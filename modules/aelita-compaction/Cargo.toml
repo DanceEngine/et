@@ -1,0 +1,36 @@
+[package]
+name = "aelita-compaction"
+version = "0.1.0"
+edition.workspace = true
+description = "Versioned context compaction strategy traits, V1 implementation, and shared utilities for Aelita"
+
+[dependencies]
+aelita-events = { workspace = true }
+aelita-protocol-serialization = { workspace = true }
+aelita-sampler = { workspace = true }
+aelita-token-estimation = { workspace = true }
+aelita-types = { workspace = true }
+blake3 = { workspace = true }
+bytes = { workspace = true }
+futures = { workspace = true }
+serde = { workspace = true, features = ["derive", "rc"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = [
+    "rt",
+    "rt-multi-thread",
+    "macros",
+    "time",
+    "sync",
+    "net",
+    "io-util",
+] }
+
+[lints]
+workspace = true
