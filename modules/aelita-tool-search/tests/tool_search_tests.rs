@@ -589,7 +589,7 @@ fn large_scale_1000_tools_hybrid_semantic_cjk_typo_and_zero_hit_recovery() {
         top_names(&hits)
     );
 
-    // 2. 纯中文“屏幕截图” -> Top-1 命中 mcp__desktop__capture_display
+    // 2. 纯中文“屏幕截图”与口语插字“截个图” -> Top-1 命中 mcp__desktop__capture_display
     let _d = index.search(
         &reg,
         &ToolSearchQuery::new("把桌面的屏幕截图保存下来"),
@@ -600,6 +600,18 @@ fn large_scale_1000_tools_hybrid_semantic_cjk_typo_and_zero_hit_recovery() {
         top_names(&hits).first().copied(),
         Some("mcp__desktop__capture_display"),
         "got {:?}",
+        top_names(&hits)
+    );
+    let _d_colloq = index.search(
+        &reg,
+        &ToolSearchQuery::new("截个图"),
+        &mut scratch,
+        &mut hits,
+    );
+    assert_eq!(
+        top_names(&hits).first().copied(),
+        Some("mcp__desktop__capture_display"),
+        "colloquial '截个图' failed: got {:?}",
         top_names(&hits)
     );
 

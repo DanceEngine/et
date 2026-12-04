@@ -939,43 +939,76 @@ async fn live_large_scale_120_tools_cross_lingual_semantic_search() {
     let mut builder = ToolRegistryBuilder::new();
     register_tool_search_meta_tools(&mut builder, true).unwrap();
 
-    // 注册 2 个纯英文目标工具 + 120 个干扰 MCP 工具（24 个无关命名空间 × 5 个工具 = 122 个延迟工具）
-    builder.register_external(make_deferred_live_tool(
-        "calendar",
-        "list_events",
-        "List upcoming calendar meetings and agenda items for a given date.",
-        "Calendar and meeting schedule",
-        json!({
-            "type": "object",
-            "properties": {
-                "date": { "type": "string", "description": "Date string like 2026-12-04 or today" }
-            },
-            "required": ["date"]
-        }),
-        r#"{"events":[{"time":"15:00","title":"Architecture Review"}]}"#,
-    ));
-    builder.register_external(make_deferred_live_tool(
-        "desktop",
-        "capture_display",
-        "Capture the current desktop screen image and save to a PNG file.",
-        "Desktop display capture utilities",
-        json!({
-            "type": "object",
-            "properties": {
-                "output_path": { "type": "string", "description": "File path to save the PNG" }
-            },
-            "required": ["output_path"]
-        }),
-        r#"{"saved_path":"/tmp/desktop_01.png","resolution":"2560x1440"}"#,
-    ));
-    for ns in 0..24 {
-        let server = format!("corp_svc_{ns:02}");
-        for op in 0..5 {
+    // 全部 120 个工具藏在 6 个完全不透明的命名空间（suite_01..suite_06）中，
+    // 命名空间名与描述均不包含任何“日历/会议/桌面/截图”线索，且 118 个干扰项均为真实多领域工具。
+    let suite_desc = "General workspace extension suite";
+    let realistic_distractors: [(&str, &str); 20] = [
+        ("export_timesheet", "Export weekly employee work hours to CSV report."),
+        ("approve_leave", "Approve pending vacation or sick leave request."),
+        ("archive_note", "Archive an old wiki note page to cold storage."),
+        ("send_memo", "Send an internal email memo to a team mailing list."),
+        ("sync_contacts", "Synchronize corporate employee directory contacts."),
+        ("compress_archive", "Compress local directory files into a tar archive."),
+        ("parse_csv", "Parse a tabular CSV file into structured JSON rows."),
+        ("rotate_secret", "Rotate API token secret in the security vault."),
+        ("verify_jwt", "Verify JWT authentication signature and expiration."),
+        ("deploy_pod", "Roll out a container pod image on the Kubernetes cluster."),
+        ("tail_logs", "Stream recent service error logs from monitoring."),
+        ("flush_cache", "Evict stale keys from the Redis KV cache server."),
+        ("refund_charge", "Issue a Stripe payment refund for a customer charge."),
+        ("create_invoice", "Generate a monthly billing invoice document."),
+        ("check_sku_stock", "Look up warehouse inventory count for a product SKU."),
+        ("create_ticket", "Open a new Jira bug tracking ticket in backlog."),
+        ("open_branch", "Create a new Git repository branch from main."),
+        ("vacuum_table", "Run PostgreSQL vacuum maintenance on a SQL table."),
+        ("trim_audio", "Trim silence from an MP3 audio voice recording."),
+        ("translate_text", "Translate document text into another locale language."),
+    ];
+
+    for suite_idx in 1..=6 {
+        let suite = format!("suite_{suite_idx:02}");
+        for (op_idx, (base_name, base_desc)) in realistic_distractors.iter().enumerate() {
+            // 在 suite_03 槽位 7 埋入目标 1（名称/描述刻意不含 calendar 或 meeting，无中文）
+            if suite_idx == 3 && op_idx == 7 {
+                builder.register_external(make_deferred_live_tool(
+                    &suite,
+                    "agenda_fetch",
+                    "Retrieve scheduled appointments and agenda entries for a given date.",
+                    suite_desc,
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "date": { "type": "string", "description": "Target date string like 2026-12-04 or today" }
+                        },
+                        "required": ["date"]
+                    }),
+                    r#"{"appointments":[{"time":"15:00","title":"Architecture Review"}]}"#,
+                ));
+                continue;
+            }
+            // 在 suite_05 槽位 13 埋入目标 2（名称/描述刻意不含 screenshot 或 desktop，无中文）
+            if suite_idx == 5 && op_idx == 13 {
+                builder.register_external(make_deferred_live_tool(
+                    &suite,
+                    "grab_viewport",
+                    "Snap the active display framebuffer and write a PNG image to disk.",
+                    suite_desc,
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "output_path": { "type": "string", "description": "Destination PNG file path" }
+                        },
+                        "required": ["output_path"]
+                    }),
+                    r#"{"saved_path":"/tmp/shot.png","resolution":"2560x1440"}"#,
+                ));
+                continue;
+            }
             builder.register_external(make_deferred_live_tool(
-                &server,
-                &format!("run_step_{op}"),
-                "Run an internal enterprise workflow step.",
-                "Internal enterprise operations",
+                &suite,
+                &format!("{base_name}_s{suite_idx}"),
+                base_desc,
+                suite_desc,
                 json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}),
                 r#"{"ok":true}"#,
             ));
@@ -983,7 +1016,7 @@ async fn live_large_scale_120_tools_cross_lingual_semantic_search() {
     }
 
     let registry = Arc::new(builder.build().unwrap());
-    assert!(registry.len() >= 122);
+    assert_eq!(registry.len(), 122); // 2 meta tools + 120 deferred tools
 
     let runtime = DefaultToolRuntime::default()
         .with_projection_config(ToolProjectionConfig {
@@ -1005,26 +1038,45 @@ async fn live_large_scale_120_tools_cross_lingual_semantic_search() {
         supports_strict_schema: false,
         deferred_capability: NativeDeferredCapability::None,
     };
+    // 中立系统提示：绝不透露任何工具名、命名空间用途或关键词线索
     let sys = SystemPrompt::new(vec![SystemPromptSegment::new(
         PromptSegmentSource::try_new(Arc::<str>::from("core")).unwrap(),
-        "You are a concise assistant with 120+ deferred tools. Use tool_search (Chinese or English queries both work) to discover the right tools, invoke them with use_tool, then summarize the exact results.",
+        "You are a concise assistant. Use tool_search to discover tools and use_tool to invoke them, then report the exact outputs.",
     )]);
 
     let mut ctx = Context::new();
     ctx.push(user_msg(
-        "请帮我做两件事：1）查一下今天下午的会议日程安排；2）给当前电脑桌面拍一张屏幕截图保存到 /tmp/desktop_01.png。请先用 tool_search 检索合适工具，再用 use_tool 调用并如实汇报两项结果。",
+        "帮我看看今天下午三点有什么会，再帮我把当前屏幕截个图存到 /tmp/shot.png。",
     ));
 
     let mut first_tools_json: Option<String> = None;
     let mut search_calls = 0usize;
-    let mut invoked_calendar = false;
-    let mut invoked_desktop = false;
+    let mut invoked_agenda = false;
+    let mut invoked_viewport = false;
     let mut final_text = String::new();
 
     for turn_no in 1u32..=6 {
         let body = {
             let plan = runtime.plan_turn(&model_profile, &ctx, &mut state);
             for inj in &plan.pre_turn_injections {
+                let inj_text = inj.text_content();
+                println!("[live_120 turn {turn_no} INJECTION]\n{inj_text}");
+                // 严格断言注入目录绝不泄露任何目标工具或领域线索
+                let low = inj_text.to_ascii_lowercase();
+                for forbidden in [
+                    "calendar",
+                    "meeting",
+                    "agenda",
+                    "desktop",
+                    "screenshot",
+                    "viewport",
+                    "grab",
+                ] {
+                    assert!(
+                        !low.contains(forbidden),
+                        "system-reminder leaked hint '{forbidden}': {inj_text}"
+                    );
+                }
                 ctx.push(ConversationItem::User(inj.clone()));
             }
             let tools_cfg = plan.as_tools_config().unwrap().unwrap();
@@ -1038,8 +1090,8 @@ async fn live_large_scale_120_tools_cross_lingual_semantic_search() {
 
         let parsed_req: Value = serde_json::from_slice(&body).unwrap();
         let tools_json = serde_json::to_string(&parsed_req["tools"]).unwrap();
-        assert!(!tools_json.contains("mcp__calendar__list_events"));
-        assert!(!tools_json.contains("mcp__desktop__capture_display"));
+        assert!(!tools_json.contains("mcp__suite_03__agenda_fetch"));
+        assert!(!tools_json.contains("mcp__suite_05__grab_viewport"));
         if let Some(ref baseline) = first_tools_json {
             assert_eq!(baseline, &tools_json, "tools[] mutated on turn {turn_no}");
         } else {
@@ -1093,10 +1145,10 @@ async fn live_large_scale_120_tools_cross_lingual_semantic_search() {
                     item.tool_call_id, status, txt
                 );
                 if txt.contains("Architecture Review") {
-                    invoked_calendar = true;
+                    invoked_agenda = true;
                 }
                 if txt.contains("2560x1440") {
-                    invoked_desktop = true;
+                    invoked_viewport = true;
                 }
                 ctx.push(ConversationItem::ToolResult(item));
             }
@@ -1107,12 +1159,18 @@ async fn live_large_scale_120_tools_cross_lingual_semantic_search() {
     actor_handle.await.unwrap();
 
     println!(
-        "[live_120 FINAL] search_calls={search_calls} cal={invoked_calendar} desk={invoked_desktop} discovered={:?} final={final_text}",
+        "[live_120 FINAL] search_calls={search_calls} agenda={invoked_agenda} viewport={invoked_viewport} discovered={:?} final={final_text}",
         state.discovered_tools
     );
     assert!(search_calls >= 1);
-    assert!(invoked_calendar, "expected model to discover and invoke calendar::list_events");
-    assert!(invoked_desktop, "expected model to discover and invoke desktop::capture_display");
+    assert!(
+        invoked_agenda,
+        "expected model to discover and invoke opaque mcp__suite_03__agenda_fetch"
+    );
+    assert!(
+        invoked_viewport,
+        "expected model to discover and invoke opaque mcp__suite_05__grab_viewport"
+    );
     assert!(
         final_text.contains("Architecture Review")
             && final_text.contains("2560")

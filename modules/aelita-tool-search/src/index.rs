@@ -19,7 +19,8 @@ use crate::query::{
 };
 use crate::semantic::{
     CONCEPT_COUNT, DenseToolEmbeddings, STEM_STACK_BUF_BYTES, emit_ascii_trigrams, emit_cjk_ngrams,
-    is_stopword, lookup_concepts, split_multilingual_tokens, stem_english_ascii,
+    is_stopword, lookup_cjk_skip_concepts, lookup_concepts, split_multilingual_tokens,
+    stem_english_ascii,
 };
 
 /// 字段位掩码：决定各字段命中权重。
@@ -705,6 +706,11 @@ impl ArenaBm25SearchIndex {
                     lexical_scores,
                     hit_marker.as_deref_mut(),
                 );
+            }
+        });
+        lookup_cjk_skip_concepts(cjk_run, |cid| {
+            if usize::from(cid) < CONCEPT_COUNT {
+                *concept_mask |= 1u32 << cid;
             }
         });
     }

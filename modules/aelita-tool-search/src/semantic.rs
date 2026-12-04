@@ -311,8 +311,11 @@ pub fn split_multilingual_tokens<'a>(input: &'a str, mut on_token: impl FnMut(&'
     }
 }
 
-/// 从连续 CJK 片段零拷贝产出重叠二元组（bigram）与单字（unigram）。
-pub fn emit_cjk_ngrams<'a>(cjk_run: &'a str, mut on_gram: impl FnMut(&'a str, bool /* is_bigram */)) {
+/// 从连续 CJK 片段零拷贝产出重叠二元组（bigram）、跨虚词/量词跳过二元组（如 `截个图` -> `截图`）与单字（unigram）。
+pub fn emit_cjk_ngrams<'a>(
+    cjk_run: &'a str,
+    mut on_gram: impl FnMut(&'a str, bool /* is_bigram */),
+) {
     let mut prev: Option<(usize, usize)> = None;
     for (idx, ch) in cjk_run.char_indices() {
         let end = idx + ch.len_utf8();
@@ -325,6 +328,26 @@ pub fn emit_cjk_ngrams<'a>(cjk_run: &'a str, mut on_gram: impl FnMut(&'a str, bo
             on_gram(unigram, false);
         }
         prev = Some((idx, end));
+    }
+}
+
+/// 针对中文口语中的量词/虚词插字（如 `截个图`、`截张图`、`删个表`、`查下价`），零堆分配合成紧缩 2 字概念词查表。
+pub fn lookup_cjk_skip_concepts(cjk_run: &str, mut on_concept: impl FnMut(u16)) {
+    let mut prev2: Option<char> = None;
+    let mut prev1: Option<char> = None;
+    let mut buf = [0u8; 8];
+    for ch in cjk_run.chars() {
+        if let (Some(c0), Some(c1)) = (prev2, prev1)
+            && matches!(c1, '个' | '张' | '封' | '份' | '条' | '次' | '下' | '的' | '一')
+        {
+            let n0 = c0.encode_utf8(&mut buf[..4]).len();
+            let n1 = ch.encode_utf8(&mut buf[n0..n0 + 4]).len();
+            if let Ok(pair) = str::from_utf8(&buf[..n0 + n1]) {
+                lookup_concepts(pair, &mut on_concept);
+            }
+        }
+        prev2 = prev1;
+        prev1 = Some(ch);
     }
 }
 
@@ -703,6 +726,7 @@ pub(crate) const CONCEPT_LEXICON: &[(&str, u16)] = &[
     ("pipelin", CONCEPT_DEPLOY_CLOUD),
     ("pipeline", CONCEPT_DEPLOY_CLOUD),
     ("plot", CONCEPT_ANALYTICS),
+    ("png", CONCEPT_SCREENSHOT),
     ("pod", CONCEPT_DEPLOY_CLOUD),
     ("polici", CONCEPT_SECURITY),
     ("policy", CONCEPT_SECURITY),
@@ -834,6 +858,7 @@ pub(crate) const CONCEPT_LEXICON: &[(&str, u16)] = &[
     ("valuation", CONCEPT_FINANCE),
     ("video", CONCEPT_MEDIA),
     ("view", CONCEPT_READ),
+    ("viewport", CONCEPT_SCREENSHOT),
     ("voic", CONCEPT_MEDIA),
     ("voice", CONCEPT_MEDIA),
     ("warehous", CONCEPT_INVENTORY),
