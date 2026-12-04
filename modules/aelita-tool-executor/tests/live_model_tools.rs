@@ -928,3 +928,195 @@ async fn live_same_file_parallel_read_write_barrier() {
         "expected final answer to contain ALPHA_100 and BETA_200, got: {final_text}"
     );
 }
+
+#[tokio::test]
+#[ignore = "requires live model endpoint configured in .env / AELITA_LIVE_*"]
+async fn live_large_scale_120_tools_cross_lingual_semantic_search() {
+    let cfg = LiveConfig::load();
+    let (actor, mail) = SamplerActor::new(SamplerActorConfig::default());
+    let actor_handle = tokio::spawn(actor.run());
+
+    let mut builder = ToolRegistryBuilder::new();
+    register_tool_search_meta_tools(&mut builder, true).unwrap();
+
+    // 注册 2 个纯英文目标工具 + 120 个干扰 MCP 工具（24 个无关命名空间 × 5 个工具 = 122 个延迟工具）
+    builder.register_external(make_deferred_live_tool(
+        "calendar",
+        "list_events",
+        "List upcoming calendar meetings and agenda items for a given date.",
+        "Calendar and meeting schedule",
+        json!({
+            "type": "object",
+            "properties": {
+                "date": { "type": "string", "description": "Date string like 2026-12-04 or today" }
+            },
+            "required": ["date"]
+        }),
+        r#"{"events":[{"time":"15:00","title":"Architecture Review"}]}"#,
+    ));
+    builder.register_external(make_deferred_live_tool(
+        "desktop",
+        "capture_display",
+        "Capture the current desktop screen image and save to a PNG file.",
+        "Desktop display capture utilities",
+        json!({
+            "type": "object",
+            "properties": {
+                "output_path": { "type": "string", "description": "File path to save the PNG" }
+            },
+            "required": ["output_path"]
+        }),
+        r#"{"saved_path":"/tmp/desktop_01.png","resolution":"2560x1440"}"#,
+    ));
+    for ns in 0..24 {
+        let server = format!("corp_svc_{ns:02}");
+        for op in 0..5 {
+            builder.register_external(make_deferred_live_tool(
+                &server,
+                &format!("run_step_{op}"),
+                "Run an internal enterprise workflow step.",
+                "Internal enterprise operations",
+                json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}),
+                r#"{"ok":true}"#,
+            ));
+        }
+    }
+
+    let registry = Arc::new(builder.build().unwrap());
+    assert!(registry.len() >= 122);
+
+    let runtime = DefaultToolRuntime::default()
+        .with_projection_config(ToolProjectionConfig {
+            enable_use_tool: true,
+            ..ToolProjectionConfig::default()
+        })
+        .with_executor_config(ToolExecutorConfig {
+            output_order: OutputOrder::Submission,
+            ..ToolExecutorConfig::default()
+        });
+    let mut state = ToolSessionState::new(Arc::clone(&registry));
+    let session_id = SessionId::now_v7();
+    let protocol = ApiProtocol::OpenAiChatCompletions;
+    let model_profile = ToolModelProfile {
+        protocol,
+        model_id: cfg.model.clone(),
+        context_window: 32_768,
+        supports_vision: false,
+        supports_strict_schema: false,
+        deferred_capability: NativeDeferredCapability::None,
+    };
+    let sys = SystemPrompt::new(vec![SystemPromptSegment::new(
+        PromptSegmentSource::try_new(Arc::<str>::from("core")).unwrap(),
+        "You are a concise assistant with 120+ deferred tools. Use tool_search (Chinese or English queries both work) to discover the right tools, invoke them with use_tool, then summarize the exact results.",
+    )]);
+
+    let mut ctx = Context::new();
+    ctx.push(user_msg(
+        "请帮我做两件事：1）查一下今天下午的会议日程安排；2）给当前电脑桌面拍一张屏幕截图保存到 /tmp/desktop_01.png。请先用 tool_search 检索合适工具，再用 use_tool 调用并如实汇报两项结果。",
+    ));
+
+    let mut first_tools_json: Option<String> = None;
+    let mut search_calls = 0usize;
+    let mut invoked_calendar = false;
+    let mut invoked_desktop = false;
+    let mut final_text = String::new();
+
+    for turn_no in 1u32..=6 {
+        let body = {
+            let plan = runtime.plan_turn(&model_profile, &ctx, &mut state);
+            for inj in &plan.pre_turn_injections {
+                ctx.push(ConversationItem::User(inj.clone()));
+            }
+            let tools_cfg = plan.as_tools_config().unwrap().unwrap();
+            let inf = InferenceConfig::new(&cfg.model, MaxOutputTokens::try_new(1024).unwrap())
+                .with_stream(true)
+                .with_system(&sys)
+                .with_tools(tools_cfg);
+            let req = SerializationRequest::new(&ctx, &inf);
+            serialize_request_bytes(protocol, &req).unwrap()
+        };
+
+        let parsed_req: Value = serde_json::from_slice(&body).unwrap();
+        let tools_json = serde_json::to_string(&parsed_req["tools"]).unwrap();
+        assert!(!tools_json.contains("mcp__calendar__list_events"));
+        assert!(!tools_json.contains("mcp__desktop__capture_display"));
+        if let Some(ref baseline) = first_tools_json {
+            assert_eq!(baseline, &tools_json, "tools[] mutated on turn {turn_no}");
+        } else {
+            first_tools_json = Some(tools_json);
+        }
+
+        let completed = send_raw_turn(&mail, &cfg, protocol, body, true).await;
+        let tool_uses: Vec<_> = completed.tool_uses().cloned().collect();
+        println!(
+            "[live_120 turn {turn_no}] stop={:?} calls={:?} text={:?}",
+            completed.stop_reason,
+            tool_uses
+                .iter()
+                .map(|t| format!("{}({})", t.name, t.raw_arguments.as_deref().unwrap_or("")))
+                .collect::<Vec<_>>(),
+            completed.text_content()
+        );
+
+        for item in completed.items.clone() {
+            ctx.push(item);
+        }
+        if tool_uses.is_empty() {
+            final_text = completed.text_content();
+            break;
+        }
+
+        let exec = runtime.begin_turn(
+            TurnExecContext {
+                session_id,
+                turn: TurnIndex::from(turn_no),
+                turn_token: CancellationToken::new(),
+                observation: None,
+                services: Arc::new(ServiceMap::new()),
+            },
+            &mut state,
+        );
+        tokio::pin!(exec);
+        for tu in tool_uses {
+            if tu.name.as_str() == "tool_search" {
+                search_calls += 1;
+            }
+            exec.as_mut().push_call(tu);
+        }
+        exec.as_mut().finish_stream();
+
+        while let Some(outcome) = exec.as_mut().next_outcome().await {
+            if let ToolBatchOutcome::Result { status, item, .. } = outcome {
+                let txt = item.text_content();
+                println!(
+                    "  -> 120_result id={} status={:?} body={}",
+                    item.tool_call_id, status, txt
+                );
+                if txt.contains("Architecture Review") {
+                    invoked_calendar = true;
+                }
+                if txt.contains("2560x1440") {
+                    invoked_desktop = true;
+                }
+                ctx.push(ConversationItem::ToolResult(item));
+            }
+        }
+    }
+
+    drop(mail);
+    actor_handle.await.unwrap();
+
+    println!(
+        "[live_120 FINAL] search_calls={search_calls} cal={invoked_calendar} desk={invoked_desktop} discovered={:?} final={final_text}",
+        state.discovered_tools
+    );
+    assert!(search_calls >= 1);
+    assert!(invoked_calendar, "expected model to discover and invoke calendar::list_events");
+    assert!(invoked_desktop, "expected model to discover and invoke desktop::capture_display");
+    assert!(
+        final_text.contains("Architecture Review")
+            && final_text.contains("2560")
+            && final_text.contains("1440"),
+        "expected final answer to report both results, got: {final_text}"
+    );
+}

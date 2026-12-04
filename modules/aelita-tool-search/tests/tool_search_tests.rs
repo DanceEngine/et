@@ -12,10 +12,11 @@ use aelita_protocol_serialization::{
     ToolDefSource, ToolsConfig, serialize_request,
 };
 use aelita_tool_search::{
-    ArenaBm25SearchIndex, MAX_CATALOG_RENDER_BYTES, ToolProjectionConfig, ToolSearchEngine,
-    ToolSearchHit, ToolSearchQuery, ToolSearchService, build_deferred_catalog_delta,
-    coerce_arguments_by_schema, on_compacted_tools, project_turn_tools,
-    register_tool_search_meta_tools,
+    ArenaBm25SearchIndex, DenseToolEmbeddings, EmbeddingError, MAX_CATALOG_RENDER_BYTES,
+    MAX_FALLBACK_NAMESPACES, SearchDiagnostics, ToolEmbeddingProvider, ToolProjectionConfig,
+    ToolSearchEngine, ToolSearchHit, ToolSearchQuery, ToolSearchScratch, ToolSearchService,
+    build_deferred_catalog_delta, coerce_arguments_by_schema, format_search_results_json,
+    on_compacted_tools, project_turn_tools, register_tool_search_meta_tools,
 };
 use aelita_tools::{
     DynTool, JsonSchemaDynTool, NativeDeferredCapability, SchemaPrepareConfig, ServiceMap,
@@ -93,16 +94,17 @@ fn arena_bm25_search_ranking_select_prefix_and_required_terms() {
 
     let reg = b.build().unwrap();
     let index = ArenaBm25SearchIndex::build(&reg);
-    let mut scratch = Vec::new();
+    let mut scratch = ToolSearchScratch::with_capacity(reg.len());
     let mut hits: SmallVec<[ToolSearchHit; 8]> = SmallVec::new();
 
     // 1. camelCase 切词检索
-    index.search(
+    let d1 = index.search(
         &reg,
         &ToolSearchQuery::new("stock price"),
         &mut scratch,
         &mut hits,
     );
+    assert!(!d1.relaxed_required);
     assert_eq!(hits.len(), 1);
     assert_eq!(
         reg.entries[hits[0].tool_index as usize]
@@ -113,7 +115,7 @@ fn arena_bm25_search_ranking_select_prefix_and_required_terms() {
     );
 
     // 2. select: 精确直取
-    index.search(
+    let _d2 = index.search(
         &reg,
         &ToolSearchQuery::new("select:mcp__weather__get_forecast,mcp__github__create_issue"),
         &mut scratch,
@@ -121,13 +123,14 @@ fn arena_bm25_search_ranking_select_prefix_and_required_terms() {
     );
     assert_eq!(hits.len(), 2);
 
-    // 3. +required 必选词过滤（含复合词 +stock_price 须同时命中 stock 与 price）
-    index.search(
+    // 3. +required 必选词过滤（精确命中时不松弛；交集为空时自动松弛兜底并标明 relaxed_required=true）
+    let d3 = index.search(
         &reg,
         &ToolSearchQuery::new("+github issue"),
         &mut scratch,
         &mut hits,
     );
+    assert!(!d3.relaxed_required);
     assert_eq!(hits.len(), 1);
     assert_eq!(
         reg.entries[hits[0].tool_index as usize]
@@ -137,16 +140,20 @@ fn arena_bm25_search_ranking_select_prefix_and_required_terms() {
         "mcp__github__create_issue"
     );
 
-    index.search(
+    let d4 = index.search(
         &reg,
         &ToolSearchQuery::new("+stock_humidity"),
         &mut scratch,
         &mut hits,
     );
-    assert!(hits.is_empty(), "compound +term must require ALL subtokens");
+    assert!(
+        d4.relaxed_required,
+        "unsatisfiable compound +term must relax to soft scoring and report relaxed_required=true"
+    );
+    assert!(!hits.is_empty());
 
-    // 4. mcp__ 前缀筛选
-    index.search(
+    // 4. mcp__ 前缀筛选（O(1) 命名空间快路径）
+    let _d5 = index.search(
         &reg,
         &ToolSearchQuery::new("mcp__weather__"),
         &mut scratch,
@@ -382,11 +389,11 @@ fn property_description_search_tag_neutralization_and_anthropic_departed_schemas
     ));
     let reg1 = Arc::new(b.build().unwrap());
     let index = ArenaBm25SearchIndex::build(&reg1);
-    let mut scratch = Vec::new();
+    let mut scratch = ToolSearchScratch::with_capacity(reg1.len());
     let mut hits: SmallVec<[ToolSearchHit; 8]> = SmallVec::new();
 
     // "screenshot" 只出现在参数 description 中，验证 G8 检索覆盖参数描述
-    index.search(
+    let _diag = index.search(
         &reg1,
         &ToolSearchQuery::new("screenshot"),
         &mut scratch,
@@ -465,4 +472,400 @@ fn property_description_search_tag_neutralization_and_anthropic_departed_schemas
         .find(|t| t["name"] == "mcp__media__capture_frame")
         .expect("departed discovered tool must remain in Anthropic tools[] with defer_loading:true");
     assert_eq!(departed_entry["defer_loading"], Value::Bool(true));
+}
+
+#[test]
+fn large_scale_1000_tools_hybrid_semantic_cjk_typo_and_zero_hit_recovery() {
+    use std::time::Instant;
+
+    let mut b = ToolRegistryBuilder::new();
+    register_tool_search_meta_tools(&mut b, true).unwrap();
+
+    // 真实目标工具（纯英文命名与描述，检验跨语言中文语义、同义词、词形变化与拼写错误）
+    b.register_external(make_deferred_mcp(
+        "finance",
+        "get_stock_quote",
+        "Get exact live stock quote price in USD for a ticker symbol.",
+        "Stock market prices and equity finance data",
+        Some("equity ticker quote price"),
+        json!({"type":"object","properties":{"symbol":{"type":"string","description":"Stock ticker symbol"}},"required":["symbol"]}),
+    ));
+    b.register_external(make_deferred_mcp(
+        "finance",
+        "convert_currency",
+        "Convert monetary amount between two ISO currency codes.",
+        "Stock market prices and equity finance data",
+        None,
+        json!({"type":"object","properties":{"amount":{"type":"number"},"from":{"type":"string"},"to":{"type":"string"}}}),
+    ));
+    b.register_external(make_deferred_mcp(
+        "desktop",
+        "capture_display",
+        "Capture the current desktop display screen image and save it.",
+        "Desktop GUI screen capture utilities",
+        Some("screenshot screen grab"),
+        json!({"type":"object","properties":{"output_path":{"type":"string","description":"Destination PNG path"}}}),
+    ));
+    b.register_external(make_deferred_mcp(
+        "calendar",
+        "list_events",
+        "List upcoming calendar meetings and schedule agenda for a date.",
+        "Team calendar and meeting scheduling",
+        Some("meetings schedule appointment"),
+        json!({"type":"object","properties":{"date":{"type":"string"}}}),
+    ));
+    b.register_external(make_deferred_mcp(
+        "postgres",
+        "delete_record",
+        "Delete matching rows from a PostgreSQL SQL database table.",
+        "PostgreSQL relational database operations",
+        None,
+        json!({"type":"object","properties":{"table":{"type":"string"},"where_clause":{"type":"string"}}}),
+    ));
+    b.register_external(make_deferred_mcp(
+        "postgres",
+        "read_record",
+        "Query and read rows from a PostgreSQL SQL database table.",
+        "PostgreSQL relational database operations",
+        None,
+        json!({"type":"object","properties":{"table":{"type":"string"}}}),
+    ));
+    b.register_external(make_deferred_mcp(
+        "fs",
+        "delete_file",
+        "Delete a file from the local filesystem disk.",
+        "Local filesystem operations",
+        None,
+        json!({"type":"object","properties":{"path":{"type":"string"}}}),
+    ));
+    b.register_external(make_deferred_mcp(
+        "github",
+        "create_pull_request",
+        "Create a new pull request on a GitHub repository branch.",
+        "GitHub source control and code review",
+        None,
+        json!({"type":"object","properties":{"repo":{"type":"string"},"title":{"type":"string"}}}),
+    ));
+
+    // 注入 1,000 个干扰工具（覆盖 40 个独立命名空间 × 25 个工具），构成 1,008 个延迟工具的大规模目录
+    for ns_idx in 0..40 {
+        let server = format!("svc_{ns_idx:02}");
+        for op_idx in 0..25 {
+            b.register_external(make_deferred_mcp(
+                &server,
+                &format!("handle_item_{op_idx:02}"),
+                &format!("Perform generic workflow step {op_idx} inside microservice {ns_idx}."),
+                &format!("Internal microservice domain {ns_idx}"),
+                None,
+                json!({"type":"object","properties":{"item_id":{"type":"string"}}}),
+            ));
+        }
+    }
+
+    let reg = b.build().unwrap();
+    assert!(reg.len() >= 1_008);
+    let index = ArenaBm25SearchIndex::build(&reg);
+    assert_eq!(index.deferred_doc_count(), 1_008);
+    let mut scratch = ToolSearchScratch::with_capacity(reg.len());
+    let mut hits: SmallVec<[ToolSearchHit; 8]> = SmallVec::new();
+
+    let top_names = |hits: &[ToolSearchHit]| -> Vec<&str> {
+        hits.iter()
+            .map(|h| reg.entries[h.tool_index as usize].descriptor().name.as_str())
+            .collect()
+    };
+
+    // 1. 纯中文口语语义查询 -> 1,008 工具中精准 Top-1 命中纯英文金融工具
+    let _d = index.search(
+        &reg,
+        &ToolSearchQuery::new("帮我查一下英伟达的实时股价"),
+        &mut scratch,
+        &mut hits,
+    );
+    assert_eq!(
+        top_names(&hits).first().copied(),
+        Some("mcp__finance__get_stock_quote"),
+        "got {:?}",
+        top_names(&hits)
+    );
+
+    // 2. 纯中文“屏幕截图” -> Top-1 命中 mcp__desktop__capture_display
+    let _d = index.search(
+        &reg,
+        &ToolSearchQuery::new("把桌面的屏幕截图保存下来"),
+        &mut scratch,
+        &mut hits,
+    );
+    assert_eq!(
+        top_names(&hits).first().copied(),
+        Some("mcp__desktop__capture_display"),
+        "got {:?}",
+        top_names(&hits)
+    );
+
+    // 3. 纯中文“会议日程安排” -> Top-1 命中 mcp__calendar__list_events
+    let _d = index.search(
+        &reg,
+        &ToolSearchQuery::new("看看今天下午的会议日程安排"),
+        &mut scratch,
+        &mut hits,
+    );
+    assert_eq!(
+        top_names(&hits).first().copied(),
+        Some("mcp__calendar__list_events"),
+        "got {:?}",
+        top_names(&hits)
+    );
+
+    // 4. 英文同义词双概念交叉消歧（"remove"->delete + "database row"->postgres record，击败 fs::delete_file 与 postgres::read_record）
+    let _d = index.search(
+        &reg,
+        &ToolSearchQuery::new("remove database row"),
+        &mut scratch,
+        &mut hits,
+    );
+    assert_eq!(
+        top_names(&hits).first().copied(),
+        Some("mcp__postgres__delete_record"),
+        "got {:?}",
+        top_names(&hits)
+    );
+
+    // 5. 同义词缩写（"open a merge request" -> github::create_pull_request）
+    let _d = index.search(
+        &reg,
+        &ToolSearchQuery::new("open a merge request"),
+        &mut scratch,
+        &mut hits,
+    );
+    assert!(
+        top_names(&hits).contains(&"mcp__github__create_pull_request"),
+        "got {:?}",
+        top_names(&hits)
+    );
+
+    // 6. 英语词形屈折归一化（"deleting temporary files" -> fs::delete_file）
+    let _d = index.search(
+        &reg,
+        &ToolSearchQuery::new("deleting temporary files"),
+        &mut scratch,
+        &mut hits,
+    );
+    assert_eq!(
+        top_names(&hits).first().copied(),
+        Some("mcp__fs__delete_file"),
+        "got {:?}",
+        top_names(&hits)
+    );
+
+    // 7. 双拼写错误模糊 3-gram 召回（"calender metings" -> calendar::list_events，且如实标明 fuzzy_fallback）
+    let d_typo = index.search(
+        &reg,
+        &ToolSearchQuery::new("calender metings"),
+        &mut scratch,
+        &mut hits,
+    );
+    assert!(d_typo.fuzzy_fallback, "pure typo query should report fuzzy_fallback=true");
+    assert_eq!(
+        top_names(&hits).first().copied(),
+        Some("mcp__calendar__list_events"),
+        "got {:?}",
+        top_names(&hits)
+    );
+
+    // 7.5 容错：模型向 select: 直接传入命名空间名（如 select:calendar,desktop）一步到位展开
+    let _d_ns_sel = index.search(
+        &reg,
+        &ToolSearchQuery::new("select:calendar,desktop"),
+        &mut scratch,
+        &mut hits,
+    );
+    assert_eq!(
+        top_names(&hits),
+        vec!["mcp__calendar__list_events", "mcp__desktop__capture_display"]
+    );
+
+    // 8. 真正零命中时，返回 total_deferred_tools + 有界 available_namespaces，杜绝盲搜死胡同
+    let d_zero = index.search(
+        &reg,
+        &ToolSearchQuery::new("xyzzy_quantum_flarb_9999"),
+        &mut scratch,
+        &mut hits,
+    );
+    assert!(hits.is_empty());
+    let (json_str, _) = format_search_results_json(
+        &reg,
+        "xyzzy_quantum_flarb_9999",
+        &hits,
+        32_768,
+        index.deferred_doc_count(),
+        d_zero,
+        None,
+    );
+    let parsed: Value = serde_json::from_str(&json_str).unwrap();
+    assert_eq!(parsed["total_deferred_tools"], json!(1_008));
+    let avail = parsed["available_namespaces"].as_array().unwrap();
+    assert_eq!(avail.len(), MAX_FALLBACK_NAMESPACES);
+    assert!(parsed["total_namespaces"].as_u64().unwrap() > MAX_FALLBACK_NAMESPACES as u64);
+
+    // 9. 大规模 1,008 工具检索性能验收（50 次混合查询耗时应处于毫秒级）
+    let start = Instant::now();
+    let queries = [
+        ToolSearchQuery::new("帮我查一下英伟达的实时股价"),
+        ToolSearchQuery::new("remove database row"),
+        ToolSearchQuery::new("calender metings"),
+        ToolSearchQuery::new("deleting temporary files"),
+        ToolSearchQuery::new("mcp__svc_25__"),
+    ];
+    for i in 0..50 {
+        let _d = index.search(&reg, &queries[i % queries.len()], &mut scratch, &mut hits);
+    }
+    let elapsed_ms = start.elapsed().as_millis();
+    assert!(
+        elapsed_ms < 500,
+        "50 hybrid queries over 1,008 tools took {elapsed_ms}ms (expected < 500ms)"
+    );
+}
+
+#[tokio::test]
+async fn dense_semantic_embeddings_rrf_fusion_and_provider_error_reporting() {
+    use futures::future::BoxFuture;
+
+    // 模拟真实神经网络向量嵌入（4 维语义空间：天文、烹饪、医疗、法务；工具名与查询词零词面重合、零内置概念重合！）
+    #[derive(Debug)]
+    struct MockSemanticEmbedder {
+        fail_queries: bool,
+    }
+    impl ToolEmbeddingProvider for MockSemanticEmbedder {
+        fn dimensions(&self) -> usize {
+            4
+        }
+        fn embed_texts<'a>(
+            &'a self,
+            texts: &'a [String],
+        ) -> BoxFuture<'a, Result<Vec<Vec<f32>>, EmbeddingError>> {
+            let fail = self.fail_queries;
+            Box::pin(async move {
+                if fail && texts.len() == 1 {
+                    return Err(EmbeddingError::Provider {
+                        message: "embedding endpoint unreachable".to_owned(),
+                    });
+                }
+                let out = texts
+                    .iter()
+                    .map(|t| {
+                        let low = t.to_ascii_lowercase();
+                        if low.contains("kepler") || low.contains("exoplanet") || low.contains("orbit") {
+                            vec![1.0, 0.0, 0.0, 0.0]
+                        } else if low.contains("sourdough") || low.contains("ferment") || low.contains("bread") {
+                            vec![0.0, 1.0, 0.0, 0.0]
+                        } else if low.contains("triage") || low.contains("symptom") {
+                            vec![0.0, 0.0, 1.0, 0.0]
+                        } else {
+                            vec![0.0, 0.0, 0.0, 1.0]
+                        }
+                    })
+                    .collect();
+                Ok(out)
+            })
+        }
+    }
+
+    let mut b = ToolRegistryBuilder::new();
+    register_tool_search_meta_tools(&mut b, true).unwrap();
+    b.register_external(make_deferred_mcp(
+        "lab",
+        "kepler_ephemeris",
+        "Compute Keplerian ephemeris catalog coordinates.",
+        "Observatory instruments",
+        None,
+        json!({"type":"object","properties":{"body_id":{"type":"string"}}}),
+    ));
+    b.register_external(make_deferred_mcp(
+        "kitchen",
+        "sourdough_hydration",
+        "Calculate sourdough starter hydration percentage.",
+        "Bakery formulas",
+        None,
+        json!({"type":"object","properties":{"flour_g":{"type":"number"}}}),
+    ));
+    let reg = Arc::new(b.build().unwrap());
+
+    let embedder = Arc::new(MockSemanticEmbedder { fail_queries: false });
+    let dense = DenseToolEmbeddings::build_with_provider(&reg, embedder.as_ref())
+        .await
+        .unwrap();
+    let index = Arc::new(ArenaBm25SearchIndex::build(&reg).with_dense_embeddings(dense));
+
+    let mut svc_map = ServiceMap::new();
+    svc_map.insert(Arc::new(
+        ToolSearchService::new(Arc::clone(&reg), Arc::clone(&index))
+            .with_embedding_provider(embedder),
+    ));
+    let services = Arc::new(svc_map);
+
+    let make_ctx = |svcs: Arc<ServiceMap>| ToolCallContext {
+        session_id: SessionId::now_v7(),
+        turn: TurnIndex::from(1u32),
+        call_id: ToolCallId::try_new(Arc::<str>::from("emb_1")).unwrap(),
+        ordinal: 0,
+        cancel: CancellationToken::new(),
+        background_signal: None,
+        progress: ToolProgressSink::noop(
+            TurnIndex::from(1u32),
+            ToolCallId::try_new(Arc::<str>::from("emb_1")).unwrap(),
+            ToolName::try_new(Arc::<str>::from("tool_search")).unwrap(),
+            0,
+        ),
+        services: svcs,
+    };
+
+    // 1. 零词面重合查询 "exoplanet orbit" 通过稠密向量 RRF 精准命中 lab::kepler_ephemeris
+    let search_tool = Arc::clone(reg.find_by_str("tool_search").unwrap());
+    let prep = Arc::clone(&search_tool)
+        .prepare(
+            Some(r#"{"query":"exoplanet orbit"}"#),
+            &ToolInput::new(Value::Null),
+            &services,
+        )
+        .unwrap();
+    let out = prep.inner.execute(make_ctx(Arc::clone(&services))).await.unwrap();
+    let ToolExecOutput::Text(t) = &out.content[0] else {
+        panic!("expected text");
+    };
+    let parsed: Value = serde_json::from_str(t.as_str()).unwrap();
+    assert_eq!(parsed["used_dense_semantic"], Value::Bool(true));
+    assert_eq!(parsed["matches"][0]["name"], json!("mcp__lab__kepler_ephemeris"));
+
+    // 2. 嵌入提供方故障时：不静默吞错（C2），回退本地通道并如实写入 embedding_fallback_error
+    let failing_embedder = Arc::new(MockSemanticEmbedder { fail_queries: true });
+    let mut svc_fail = ServiceMap::new();
+    svc_fail.insert(Arc::new(
+        ToolSearchService::new(Arc::clone(&reg), Arc::clone(&index))
+            .with_embedding_provider(failing_embedder),
+    ));
+    let svc_fail = Arc::new(svc_fail);
+    let prep_fail = search_tool
+        .prepare(
+            Some(r#"{"query":"sourdough"}"#),
+            &ToolInput::new(Value::Null),
+            &svc_fail,
+        )
+        .unwrap();
+    let out_fail = prep_fail.inner.execute(make_ctx(svc_fail)).await.unwrap();
+    let ToolExecOutput::Text(t_fail) = &out_fail.content[0] else {
+        panic!("expected text");
+    };
+    let parsed_fail: Value = serde_json::from_str(t_fail.as_str()).unwrap();
+    assert!(
+        parsed_fail["embedding_fallback_error"]
+            .as_str()
+            .unwrap()
+            .contains("unreachable")
+    );
+    assert_eq!(
+        parsed_fail["matches"][0]["name"],
+        json!("mcp__kitchen__sourdough_hydration")
+    );
+    assert!(!SearchDiagnostics::default().used_dense_semantic);
 }

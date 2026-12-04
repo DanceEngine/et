@@ -17,18 +17,22 @@ use serde_json::{Map, Value};
 use smallvec::SmallVec;
 
 use crate::coercion::coerce_arguments_by_schema;
-use crate::index::{ArenaBm25SearchIndex, ToolSearchEngine};
+use crate::index::{ArenaBm25SearchIndex, SearchDiagnostics, ToolSearchEngine, ToolSearchScratch};
 use crate::projection::DEFAULT_MAX_SEARCH_SCHEMA_BYTES;
 use crate::query::{TOOL_SEARCH_NAME, ToolSearchHit, ToolSearchQuery, USE_TOOL_NAME};
+use crate::semantic::ToolEmbeddingProvider;
 
 /// `tool_search` 单条返回字符上限（允许携带多条完整参数 Schema）。
 pub const TOOL_SEARCH_MAX_RESULT_CHARS: usize = 100_000;
+/// 零命中兜底返回的最大命名空间提示数量（防止超大目录刷屏）。
+pub const MAX_FALLBACK_NAMESPACES: usize = 20;
 
 /// 经 `ServiceMap` 透传给 `tool_search` 与 `use_tool` 的只读搜索服务快照（零锁）。
 #[derive(Debug)]
 pub struct ToolSearchService {
     pub registry: Arc<ToolRegistry>,
     pub index: Arc<ArenaBm25SearchIndex>,
+    pub embedding_provider: Option<Arc<dyn ToolEmbeddingProvider>>,
     pub max_returned_schema_bytes: usize,
 }
 
@@ -38,12 +42,19 @@ impl ToolSearchService {
         Self {
             registry,
             index,
+            embedding_provider: None,
             max_returned_schema_bytes: DEFAULT_MAX_SEARCH_SCHEMA_BYTES,
         }
     }
+
+    #[must_use]
+    pub fn with_embedding_provider(mut self, provider: Arc<dyn ToolEmbeddingProvider>) -> Self {
+        self.embedding_provider = Some(provider);
+        self
+    }
 }
 
-/// 将命中的延迟工具打包为紧凑 JSON（直接拼接预编码 `raw_schema_json` 与零临时分配 JSON 转义，附带可检索总数对齐 G8）。
+/// 将命中的延迟工具打包为紧凑 JSON（直接拼接预编码 `raw_schema_json` 与零临时分配 JSON 转义，附带诊断与零命中命名空间引导，对齐 G1/G8）。
 #[must_use]
 pub fn format_search_results_json(
     registry: &ToolRegistry,
@@ -51,12 +62,28 @@ pub fn format_search_results_json(
     hits: &[ToolSearchHit],
     max_schema_bytes: usize,
     total_deferred_tools: u32,
+    diagnostics: SearchDiagnostics,
+    embedding_fallback_error: Option<&str>,
 ) -> (String, SmallVec<[Arc<str>; 4]>) {
     let mut matched_names: SmallVec<[Arc<str>; 4]> = SmallVec::new();
     let mut out = String::with_capacity(512);
     out.push_str("{\"query\":");
     push_json_escaped_str(&mut out, query);
-    let _w = write!(out, ",\"total_deferred_tools\":{total_deferred_tools},\"matches\":[");
+    let _w = write!(out, ",\"total_deferred_tools\":{total_deferred_tools}");
+    if diagnostics.relaxed_required {
+        out.push_str(",\"relaxed_required\":true");
+    }
+    if diagnostics.fuzzy_fallback {
+        out.push_str(",\"fuzzy_fallback\":true");
+    }
+    if diagnostics.used_dense_semantic {
+        out.push_str(",\"used_dense_semantic\":true");
+    }
+    if let Some(err_text) = embedding_fallback_error {
+        out.push_str(",\"embedding_fallback_error\":");
+        push_json_escaped_str(&mut out, err_text);
+    }
+    out.push_str(",\"matches\":[");
 
     let mut used_schema_bytes = 0usize;
     let mut omitted = 0usize;
@@ -100,6 +127,29 @@ pub fn format_search_results_json(
     out.push(']');
     if omitted > 0 {
         let _w = write!(out, ",\"omitted_due_to_budget\":{omitted}");
+    }
+    // 零命中时附带可用命名空间摘要，消除“有工具但盲搜找不到”死胡同（G1 / G6 / G8）。
+    if matched_names.is_empty() && !registry.namespace_groups.is_empty() {
+        let mut namespaces: Vec<(&str, usize)> = registry
+            .namespace_groups
+            .iter()
+            .map(|(ns, list)| (ns.as_ref(), list.len()))
+            .collect();
+        namespaces.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        let total_ns = namespaces.len();
+        out.push_str(",\"available_namespaces\":[");
+        for (idx, (ns, count)) in namespaces.iter().take(MAX_FALLBACK_NAMESPACES).enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"name\":");
+            push_json_escaped_str(&mut out, ns);
+            let _w = write!(out, ",\"tool_count\":{count}}}");
+        }
+        out.push(']');
+        if total_ns > MAX_FALLBACK_NAMESPACES {
+            let _w = write!(out, ",\"total_namespaces\":{total_ns}");
+        }
     }
     out.push('}');
     (out, matched_names)
@@ -183,16 +233,45 @@ impl TypedTool for ToolSearchTool {
                     service: "ToolSearchService",
                 });
             };
-            let mut scratch = Vec::with_capacity(svc.registry.len());
+
+            let mut query_vec: Option<Vec<f32>> = None;
+            let mut embed_fallback_err: Option<String> = None;
+            if svc.index.has_dense_embeddings()
+                && let Some(provider) = svc.embedding_provider.as_ref()
+            {
+                let batch = [input.query.clone()];
+                match provider.embed_texts(&batch).await {
+                    Ok(mut vecs) => {
+                        if let Some(v) = vecs.pop() {
+                            query_vec = Some(v);
+                        } else {
+                            embed_fallback_err =
+                                Some("embedding provider returned empty vector batch".to_owned());
+                        }
+                    }
+                    Err(err) => {
+                        embed_fallback_err = Some(err.to_string());
+                    }
+                }
+            }
+
+            let mut scratch = ToolSearchScratch::with_capacity(svc.registry.len());
             let mut hits: SmallVec<[ToolSearchHit; 8]> = SmallVec::new();
-            svc.index
-                .search(&svc.registry, &input, &mut scratch, &mut hits);
+            let diag = svc.index.search_hybrid(
+                &svc.registry,
+                &input,
+                query_vec.as_deref(),
+                &mut scratch,
+                &mut hits,
+            );
             let (json_text, matched_names) = format_search_results_json(
                 &svc.registry,
                 &input.query,
                 &hits,
                 svc.max_returned_schema_bytes,
                 svc.index.deferred_doc_count(),
+                diag,
+                embed_fallback_err.as_deref(),
             );
             let mut output = ToolOutput::ok_text(json_text);
             output.discovered_tools = matched_names;

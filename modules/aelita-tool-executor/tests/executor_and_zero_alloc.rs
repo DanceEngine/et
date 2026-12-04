@@ -22,7 +22,7 @@ use aelita_tool_executor::{
     apply_turn_aggregate_budget, ensure_tool_result_pairing, truncate_head_tail_arc,
 };
 use aelita_tool_search::{
-    ArenaBm25SearchIndex, ToolSearchEngine, ToolSearchHit, ToolSearchQuery,
+    ArenaBm25SearchIndex, ToolSearchEngine, ToolSearchHit, ToolSearchQuery, ToolSearchScratch,
     register_tool_search_meta_tools,
 };
 use aelita_tools::{
@@ -238,15 +238,21 @@ fn zero_alloc_hot_paths_for_plan_turn_serialization_search_and_truncation() {
     });
     assert_eq!(lookup_allocs, 0);
 
-    // 热路径 BM25 查询 0 分配（预热 scratch_scores 后）
-    let mut scratch = vec![0.0f32; reg.len()];
+    // 热路径混合语义查询 0 分配（预热 ToolSearchScratch 后，含英文词干 + 中文概念 + 3-gram + RRF 全通道 0 堆分配）
+    let mut scratch = ToolSearchScratch::with_capacity(reg.len());
     let mut hits: SmallVec<[ToolSearchHit; 8]> = SmallVec::new();
-    let q = ToolSearchQuery::with_limit("deferred operation", 5);
+    let q_en = ToolSearchQuery::with_limit("deferred operations", 5);
     let search_allocs = measure_allocs(|| {
-        index.search(&reg, &q, &mut scratch, &mut hits);
+        let _d = index.search(&reg, &q_en, &mut scratch, &mut hits);
     });
     assert_eq!(search_allocs, 0);
     assert_eq!(hits.len(), 5);
+
+    let q_cjk = ToolSearchQuery::with_limit("查询实时股价", 5);
+    let cjk_allocs = measure_allocs(|| {
+        let _d = index.search(&reg, &q_cjk, &mut scratch, &mut hits);
+    });
+    assert_eq!(cjk_allocs, 0);
 
     // 预算内截断 O(1) 0 分配
     let short_arc: Arc<str> = Arc::from("hello world");
