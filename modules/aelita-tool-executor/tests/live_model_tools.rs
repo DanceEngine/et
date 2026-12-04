@@ -1105,7 +1105,13 @@ async fn live_large_scale_120_tools_cross_lingual_semantic_search() {
             completed.stop_reason,
             tool_uses
                 .iter()
-                .map(|t| format!("{}({})", t.name, t.raw_arguments.as_deref().unwrap_or("")))
+                .map(|t| {
+                    format!(
+                        "{}({})",
+                        t.name,
+                        t.raw_arguments.as_deref().unwrap_or("<parsed>")
+                    )
+                })
                 .collect::<Vec<_>>(),
             completed.text_content()
         );

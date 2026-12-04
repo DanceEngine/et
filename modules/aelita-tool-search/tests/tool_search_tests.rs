@@ -880,4 +880,72 @@ async fn dense_semantic_embeddings_rrf_fusion_and_provider_error_reporting() {
         json!("mcp__kitchen__sourdough_hydration")
     );
     assert!(!SearchDiagnostics::default().used_dense_semantic);
+
+    // 3. 回归防护：陈旧 revision 的 DenseToolEmbeddings 不得参与错位评分
+    let stale_dense =
+        DenseToolEmbeddings::try_from_vectors(reg.revision + 99, 4, &vec![Some(vec![1.0, 0.0, 0.0, 0.0]); reg.len()])
+            .unwrap();
+    let stale_index = ArenaBm25SearchIndex::build(&reg).with_dense_embeddings(stale_dense);
+    let mut scratch = ToolSearchScratch::with_capacity(reg.len());
+    let mut hits: SmallVec<[ToolSearchHit; 8]> = SmallVec::new();
+    let d_stale = stale_index.search_hybrid(
+        &reg,
+        &ToolSearchQuery::new("exoplanet orbit"),
+        Some(&[1.0, 0.0, 0.0, 0.0]),
+        &mut scratch,
+        &mut hits,
+    );
+    assert!(!d_stale.used_dense_semantic);
+    assert!(hits.is_empty());
+}
+
+#[test]
+fn uppercase_stopword_in_required_and_colloquial_cjk_description_indexing() {
+    let mut b = ToolRegistryBuilder::new();
+    register_tool_search_meta_tools(&mut b, true).unwrap();
+    b.register_external(make_deferred_mcp(
+        "suite_a",
+        "grab_cn",
+        "帮用户给当前工作区截个图并落盘保存",
+        "通用工具集",
+        None,
+        json!({"type":"object","properties":{"path":{"type":"string"}}}),
+    ));
+    b.register_external(make_deferred_mcp(
+        "suite_b",
+        "calendar_sync",
+        "Synchronize calendar meetings.",
+        "General suite",
+        None,
+        json!({"type":"object","properties":{"date":{"type":"string"}}}),
+    ));
+    let reg = b.build().unwrap();
+    let index = ArenaBm25SearchIndex::build(&reg);
+    let mut scratch = ToolSearchScratch::with_capacity(reg.len());
+    let mut hits: SmallVec<[ToolSearchHit; 8]> = SmallVec::new();
+
+    // 1. 大写停用词 +The 不得污染 req_count 导致误触发 relaxed_required
+    let d_req = index.search(
+        &reg,
+        &ToolSearchQuery::new("+The +calendar sync"),
+        &mut scratch,
+        &mut hits,
+    );
+    assert!(!d_req.relaxed_required);
+    assert_eq!(
+        reg.entries[hits[0].tool_index as usize].descriptor().name.as_str(),
+        "mcp__suite_b__calendar_sync"
+    );
+
+    // 2. 索引侧同样支持口语插字（描述中含“截个图”，用纯英文 screenshot 也能概念命中）
+    let _d_cn = index.search(
+        &reg,
+        &ToolSearchQuery::new("screenshot"),
+        &mut scratch,
+        &mut hits,
+    );
+    assert_eq!(
+        reg.entries[hits[0].tool_index as usize].descriptor().name.as_str(),
+        "mcp__suite_a__grab_cn"
+    );
 }

@@ -311,7 +311,7 @@ pub fn split_multilingual_tokens<'a>(input: &'a str, mut on_token: impl FnMut(&'
     }
 }
 
-/// 从连续 CJK 片段零拷贝产出重叠二元组（bigram）、跨虚词/量词跳过二元组（如 `截个图` -> `截图`）与单字（unigram）。
+/// 从连续 CJK 片段零拷贝产出重叠二元组（bigram）与单字（unigram）。
 pub fn emit_cjk_ngrams<'a>(
     cjk_run: &'a str,
     mut on_gram: impl FnMut(&'a str, bool /* is_bigram */),
@@ -445,6 +445,27 @@ pub fn emit_ascii_trigrams(lower: &str, mut on_tri: impl FnMut(u32)) {
 #[must_use]
 pub fn is_stopword(lower: &str) -> bool {
     STOPWORDS.binary_search(&lower).is_ok()
+}
+
+/// 大小写不敏感停用词判定（针对 ASCII 词项在栈上转小写，零堆分配）。
+#[inline]
+#[must_use]
+pub fn is_stopword_ignore_ascii_case(tok: &str) -> bool {
+    if !tok.is_ascii() {
+        return is_stopword(tok);
+    }
+    let bytes = tok.as_bytes();
+    if bytes.len() > 16 {
+        return false;
+    }
+    let mut buf = [0u8; 16];
+    for (dst, &src) in buf.iter_mut().zip(bytes) {
+        *dst = src.to_ascii_lowercase();
+    }
+    match str::from_utf8(&buf[..bytes.len()]) {
+        Ok(lower) => is_stopword(lower),
+        Err(_invalid_utf8) => false,
+    }
 }
 
 // 严格按 UTF-8 字节序递增排列（由单元测试强制守护）。
@@ -671,7 +692,7 @@ pub(crate) const CONCEPT_LEXICON: &[(&str, u16)] = &[
     ("linear", CONCEPT_ISSUE),
     ("list", CONCEPT_LIST),
     ("load", CONCEPT_READ),
-    ("local", CONCEPT_TRANSLATE),
+    ("locale", CONCEPT_TRANSLATE),
     ("locat", CONCEPT_SEARCH),
     ("locate", CONCEPT_SEARCH),
     ("log", CONCEPT_MONITOR_LOG),
@@ -813,7 +834,6 @@ pub(crate) const CONCEPT_LEXICON: &[(&str, u16)] = &[
     ("status", CONCEPT_MONITOR_LOG),
     ("stock", CONCEPT_FINANCE),
     ("stock", CONCEPT_INVENTORY),
-    ("strip", CONCEPT_PAYMENT),
     ("stripe", CONCEPT_PAYMENT),
     ("stt", CONCEPT_MEDIA),
     ("subscrib", CONCEPT_PAYMENT),
@@ -825,7 +845,6 @@ pub(crate) const CONCEPT_LEXICON: &[(&str, u16)] = &[
     ("task", CONCEPT_ISSUE),
     ("team", CONCEPT_HR_USER),
     ("teams", CONCEPT_CHAT_NOTIFY),
-    ("temp", CONCEPT_WEATHER),
     ("temperatur", CONCEPT_WEATHER),
     ("temperature", CONCEPT_WEATHER),
     ("termin", CONCEPT_SHELL),

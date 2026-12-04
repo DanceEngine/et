@@ -19,8 +19,8 @@ use crate::query::{
 };
 use crate::semantic::{
     CONCEPT_COUNT, DenseToolEmbeddings, STEM_STACK_BUF_BYTES, emit_ascii_trigrams, emit_cjk_ngrams,
-    is_stopword, lookup_cjk_skip_concepts, lookup_concepts, split_multilingual_tokens,
-    stem_english_ascii,
+    is_stopword, is_stopword_ignore_ascii_case, lookup_cjk_skip_concepts, lookup_concepts,
+    split_multilingual_tokens, stem_english_ascii,
 };
 
 /// 字段位掩码：决定各字段命中权重。
@@ -138,11 +138,11 @@ impl ToolSearchScratch {
     }
 
     fn prepare_for(&mut self, n: usize) {
-        zero_resize_f32(&mut self.lexical_scores, n);
-        zero_resize_f32(&mut self.concept_scores, n);
-        zero_resize_u16(&mut self.trigram_hits, n);
-        zero_resize_f32(&mut self.dense_scores, n);
-        zero_resize_f32(&mut self.fused_scores, n);
+        zero_resize(&mut self.lexical_scores, n, 0.0);
+        zero_resize(&mut self.concept_scores, n, 0.0);
+        zero_resize(&mut self.trigram_hits, n, 0);
+        zero_resize(&mut self.dense_scores, n, 0.0);
+        zero_resize(&mut self.fused_scores, n, 0.0);
         self.lexical_rank.clear();
         self.concept_rank.clear();
         self.trigram_rank.clear();
@@ -150,35 +150,17 @@ impl ToolSearchScratch {
     }
 
     fn prepare_req(&mut self, n: usize) {
-        zero_resize_u8(&mut self.req_hits, n);
-        zero_resize_u8(&mut self.seen_req, n);
+        zero_resize(&mut self.req_hits, n, 0);
+        zero_resize(&mut self.seen_req, n, 0);
     }
 }
 
-fn zero_resize_f32(buf: &mut Vec<f32>, n: usize) {
+fn zero_resize<T: Copy>(buf: &mut Vec<T>, n: usize, zero: T) {
     if buf.len() < n {
-        buf.resize(n, 0.0);
+        buf.resize(n, zero);
     }
     if let Some(slice) = buf.get_mut(..n) {
-        slice.fill(0.0);
-    }
-}
-
-fn zero_resize_u16(buf: &mut Vec<u16>, n: usize) {
-    if buf.len() < n {
-        buf.resize(n, 0);
-    }
-    if let Some(slice) = buf.get_mut(..n) {
-        slice.fill(0);
-    }
-}
-
-fn zero_resize_u8(buf: &mut Vec<u8>, n: usize) {
-    if buf.len() < n {
-        buf.resize(n, 0);
-    }
-    if let Some(slice) = buf.get_mut(..n) {
-        slice.fill(0);
+        slice.fill(zero);
     }
 }
 
@@ -301,6 +283,9 @@ impl ArenaBm25SearchIndex {
                             } else {
                                 record_term(gram, field_bit, false);
                             }
+                        });
+                        lookup_cjk_skip_concepts(raw_tok, |cid| {
+                            record_concept(&mut doc_concepts, cid, high_salience);
                         });
                         return;
                     }
@@ -860,6 +845,9 @@ impl ToolSearchEngine for ArenaBm25SearchIndex {
                     // 容错展开：模型直接向 `select:` 传入命名空间名（如 `select:calendar,desktop`）时，O(1) 展开该命名空间工具（G2）。
                     if let Some(ns_indices) = registry.namespace_groups.get(name) {
                         for &tool_index in ns_indices {
+                            if self.is_deferred.get(tool_index as usize).copied() != Some(true) {
+                                continue;
+                            }
                             if !out.iter().any(|h| h.tool_index == tool_index) {
                                 out.push(ToolSearchHit {
                                     tool_index,
@@ -884,6 +872,9 @@ impl ToolSearchEngine for ArenaBm25SearchIndex {
                         && let Some(indices) = registry.namespace_groups.get(ns_candidate)
                     {
                         for &tool_index in indices {
+                            if self.is_deferred.get(tool_index as usize).copied() != Some(true) {
+                                continue;
+                            }
                             if let Some(tool) = registry.entries.get(tool_index as usize)
                                 && tool.descriptor().name.as_str().starts_with(prefix)
                             {
@@ -925,7 +916,7 @@ impl ToolSearchEngine for ArenaBm25SearchIndex {
                 let mut required_subtokens: SmallVec<[(&str, bool); 8]> = SmallVec::new();
                 for req_term in &required {
                     split_multilingual_tokens(req_term, |sub, is_cjk| {
-                        if !is_stopword(sub) {
+                        if !is_stopword_ignore_ascii_case(sub) {
                             required_subtokens.push((sub, is_cjk));
                         }
                     });
@@ -995,15 +986,18 @@ impl ToolSearchEngine for ArenaBm25SearchIndex {
                 }
 
                 // 通道 2：双语语义概念词簇评分（复用 seen_req 作零分配多概念命中计数缓冲）
-                zero_resize_u8(&mut scratch.seen_req, n);
+                zero_resize(&mut scratch.seen_req, n, 0);
                 self.score_concepts(
                     concept_mask,
                     &mut scratch.concept_scores[..n],
                     &mut scratch.seen_req[..n],
                 );
 
-                // 通道 4：可选稠密语义向量余弦评分
-                if let (Some(dense), Some(q_vec)) = (self.dense.as_ref(), query_embedding) {
+                // 通道 4：可选稠密语义向量余弦评分（强校验 registry_revision 一致，防陈旧向量错配索引）
+                if let (Some(dense), Some(q_vec)) = (self.dense.as_ref(), query_embedding)
+                    && dense.registry_revision == self.registry_revision
+                    && dense.registry_revision == registry.revision
+                {
                     dense.score_query_into(q_vec, &mut scratch.dense_scores[..n]);
                     diag.used_dense_semantic = true;
                 }
@@ -1191,15 +1185,19 @@ fn record_concept(doc_concepts: &mut [u8; CONCEPT_COUNT], cid: u16, high_salienc
     }
 }
 
-fn insert_top_k_small(out: &mut SmallVec<[ToolSearchHit; 8]>, item: ToolSearchHit, limit: usize) {
-    let pos = out
+fn top_k_insert_pos(slice: &[ToolSearchHit], item: ToolSearchHit) -> usize {
+    slice
         .binary_search_by(|existing| {
             item.score
                 .partial_cmp(&existing.score)
                 .unwrap_or(Ordering::Equal)
                 .then_with(|| existing.tool_index.cmp(&item.tool_index))
         })
-        .unwrap_or_else(|idx| idx);
+        .unwrap_or_else(|idx| idx)
+}
+
+fn insert_top_k_small(out: &mut SmallVec<[ToolSearchHit; 8]>, item: ToolSearchHit, limit: usize) {
+    let pos = top_k_insert_pos(out, item);
     if pos < limit {
         out.insert(pos, item);
         if out.len() > limit {
@@ -1209,14 +1207,7 @@ fn insert_top_k_small(out: &mut SmallVec<[ToolSearchHit; 8]>, item: ToolSearchHi
 }
 
 fn insert_top_k_vec(out: &mut Vec<ToolSearchHit>, item: ToolSearchHit, limit: usize) {
-    let pos = out
-        .binary_search_by(|existing| {
-            item.score
-                .partial_cmp(&existing.score)
-                .unwrap_or(Ordering::Equal)
-                .then_with(|| existing.tool_index.cmp(&item.tool_index))
-        })
-        .unwrap_or_else(|idx| idx);
+    let pos = top_k_insert_pos(out, item);
     if pos < limit {
         out.insert(pos, item);
         if out.len() > limit {
