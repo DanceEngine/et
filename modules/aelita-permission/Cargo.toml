@@ -1,0 +1,54 @@
+[package]
+name = "aelita-permission"
+version = "0.1.0"
+edition.workspace = true
+description = "Lock-free single-owner tool permission adjudication engine, layered rule matcher, pluggable analyzer/store/auto-reviewer contracts, and monotonic subagent narrowing for Aelita"
+
+[features]
+default = []
+llm-reviewer = [
+    "dep:aelita-protocol-serialization",
+    "dep:aelita-sampler",
+    "dep:bytes",
+    "tokio/time",
+]
+
+[dependencies]
+aelita-events = { workspace = true }
+aelita-protocol-serialization = { workspace = true, optional = true }
+aelita-sampler = { workspace = true, optional = true }
+aelita-tools = { workspace = true }
+aelita-types = { workspace = true }
+ahash = { workspace = true }
+blake3 = { workspace = true }
+bytes = { workspace = true, optional = true }
+futures = { workspace = true }
+serde = { workspace = true, features = ["derive", "rc"] }
+serde_json = { workspace = true }
+smallvec = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["sync"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = [
+    "rt",
+    "rt-multi-thread",
+    "macros",
+    "sync",
+    "time",
+    "net",
+    "io-util",
+] }
+
+[[test]]
+name = "llm_reviewer_http_tests"
+required-features = ["llm-reviewer"]
+
+[[test]]
+name = "live_llm_reviewer"
+required-features = ["llm-reviewer"]
+
+[lints]
+workspace = true
