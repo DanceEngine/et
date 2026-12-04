@@ -1,0 +1,85 @@
+[workspace]
+
+[package]
+name = "aelita-protocol-serialization"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-copy protocol-agnostic LLM request serialization for OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages"
+
+[dependencies]
+aelita-types = { path = "../aelita-types" }
+bytes = { version = "1.12.1", features = ["serde"] }
+itoa = "1.0.19"
+nutype = { version = "0.8.0", features = ["serde"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+zmij = "1.0.23"
+
+[dev-dependencies]
+aelita-protocol = { path = "../aelita-protocol" }
+criterion = "0.8.2"
+jsonschema = { version = "0.30.0", default-features = false }
+
+[[bench]]
+name = "serialization_bench"
+harness = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.bench]
+lto = "thin"
+codegen-units = 1
+
+[lints.rust]
+unused_must_use = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+unwrap_in_result = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+dbg_macro = "deny"
+exit = "deny"
+mem_forget = "deny"
+undocumented_unsafe_blocks = "deny"
+uninit_assumed_init = "deny"
+drop_non_drop = "deny"
+same_length_and_capacity = "deny"
+not_unsafe_ptr_arg_deref = "deny"
+missing_transmute_annotations = "deny"
+useless_transmute = "deny"
+wrong_transmute = "deny"
+transmute_ptr_to_ptr = "deny"
+transmutes_expressible_as_ptr_casts = "deny"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+unused_async = "deny"
+ok_expect = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+let_underscore_must_use = "deny"
+map_err_ignore = "deny"
+string_slice = "deny"
+absolute_paths = "deny"
+clone_on_copy = "deny"
+clone_on_ref_ptr = "deny"
+redundant_clone = "deny"
+cloned_instead_of_copied = "deny"
+iter_cloned_collect = "deny"
+map_clone = "deny"
+assigning_clones = "deny"
+needless_collect = "deny"
+drain_collect = "deny"
+format_collect = "deny"
+unnecessary_to_owned = "deny"
+implicit_clone = "deny"
+str_to_string = "deny"
+inefficient_to_string = "deny"
+useless_format = "deny"
+uninlined_format_args = "deny"

@@ -1,0 +1,6106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "OpenAIResponsesCompact",
+  "x-extracted-from": "openai@7.69.0",
+  "$ref": "#/$defs/ResponseCompactParams",
+  "$defs": {
+    "Image": {
+      "type": "object",
+      "properties": {
+        "context_compression": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "disabled",
+            "enabled"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ApplyPatchTool": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "apply_patch"
+        },
+        "allowed_callers": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "direct",
+                  "programmatic"
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "ContainerNetworkPolicyDomainSecret": {
+      "type": "object",
+      "properties": {
+        "domain": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "domain",
+        "name",
+        "value"
+      ]
+    },
+    "ContainerNetworkPolicyAllowlist": {
+      "type": "object",
+      "properties": {
+        "allowed_domains": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "type": {
+          "const": "allowlist"
+        },
+        "domain_secrets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ContainerNetworkPolicyDomainSecret"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "allowed_domains",
+        "type"
+      ]
+    },
+    "ContainerNetworkPolicyDisabled": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "disabled"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "CodeInterpreterToolAuto": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "auto"
+        },
+        "file_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "memory_limit": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "16g",
+                "1g",
+                "4g",
+                "64g"
+              ]
+            }
+          ]
+        },
+        "network_policy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ContainerNetworkPolicyAllowlist"
+            },
+            {
+              "$ref": "#/$defs/ContainerNetworkPolicyDisabled"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "CodeInterpreter": {
+      "type": "object",
+      "properties": {
+        "container": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "$ref": "#/$defs/CodeInterpreterToolAuto"
+            }
+          ]
+        },
+        "type": {
+          "const": "code_interpreter"
+        },
+        "allowed_callers": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "direct",
+                  "programmatic"
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "container",
+        "type"
+      ]
+    },
+    "ComputerTool": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "computer"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "ComputerUsePreviewTool": {
+      "type": "object",
+      "properties": {
+        "display_height": {
+          "type": "number"
+        },
+        "display_width": {
+          "type": "number"
+        },
+        "environment": {
+          "type": "string",
+          "enum": [
+            "browser",
+            "linux",
+            "mac",
+            "ubuntu",
+            "windows"
+          ]
+        },
+        "type": {
+          "const": "computer_use_preview"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "display_height",
+        "display_width",
+        "environment",
+        "type"
+      ]
+    },
+    "Grammar": {
+      "type": "object",
+      "properties": {
+        "definition": {
+          "type": "string"
+        },
+        "syntax": {
+          "type": "string",
+          "enum": [
+            "lark",
+            "regex"
+          ]
+        },
+        "type": {
+          "const": "grammar"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "definition",
+        "syntax",
+        "type"
+      ]
+    },
+    "Text": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "text"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "CustomTool": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "type": {
+          "const": "custom"
+        },
+        "allowed_callers": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "direct",
+                  "programmatic"
+                ]
+              }
+            }
+          ]
+        },
+        "async": {
+          "type": "boolean"
+        },
+        "defer_loading": {
+          "type": "boolean"
+        },
+        "description": {
+          "type": "string"
+        },
+        "format": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Grammar"
+            },
+            {
+              "$ref": "#/$defs/Text"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "type"
+      ]
+    },
+    "ComparisonFilter": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "eq",
+            "gt",
+            "gte",
+            "in",
+            "lt",
+            "lte",
+            "ne",
+            "nin"
+          ]
+        },
+        "value": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "key",
+        "type",
+        "value"
+      ]
+    },
+    "CompoundFilter": {
+      "type": "object",
+      "properties": {
+        "filters": {
+          "type": "array",
+          "items": {}
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "and",
+            "or"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "filters",
+        "type"
+      ]
+    },
+    "HybridSearch": {
+      "type": "object",
+      "properties": {
+        "embedding_weight": {
+          "type": "number"
+        },
+        "text_weight": {
+          "type": "number"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "embedding_weight",
+        "text_weight"
+      ]
+    },
+    "RankingOptions": {
+      "type": "object",
+      "properties": {
+        "hybrid_search": {
+          "$ref": "#/$defs/HybridSearch"
+        },
+        "ranker": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "default-2024-11-15"
+          ]
+        },
+        "score_threshold": {
+          "type": "number"
+        }
+      },
+      "additionalProperties": false
+    },
+    "FileSearchTool": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "file_search"
+        },
+        "vector_store_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "filters": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/ComparisonFilter"
+            },
+            {
+              "$ref": "#/$defs/CompoundFilter"
+            }
+          ]
+        },
+        "max_num_results": {
+          "type": "number"
+        },
+        "ranking_options": {
+          "$ref": "#/$defs/RankingOptions"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "vector_store_ids"
+      ]
+    },
+    "InlineSkillSource": {
+      "type": "object",
+      "properties": {
+        "data": {
+          "type": "string"
+        },
+        "media_type": {
+          "const": "application/zip"
+        },
+        "type": {
+          "const": "base64"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "data",
+        "media_type",
+        "type"
+      ]
+    },
+    "InlineSkill": {
+      "type": "object",
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "source": {
+          "$ref": "#/$defs/InlineSkillSource"
+        },
+        "type": {
+          "const": "inline"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "description",
+        "name",
+        "source",
+        "type"
+      ]
+    },
+    "SkillReference": {
+      "type": "object",
+      "properties": {
+        "skill_id": {
+          "type": "string"
+        },
+        "type": {
+          "const": "skill_reference"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "skill_id",
+        "type"
+      ]
+    },
+    "ContainerAuto": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "container_auto"
+        },
+        "file_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "memory_limit": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "16g",
+                "1g",
+                "4g",
+                "64g"
+              ]
+            }
+          ]
+        },
+        "network_policy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ContainerNetworkPolicyAllowlist"
+            },
+            {
+              "$ref": "#/$defs/ContainerNetworkPolicyDisabled"
+            }
+          ]
+        },
+        "skills": {
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/InlineSkill"
+              },
+              {
+                "$ref": "#/$defs/SkillReference"
+              }
+            ]
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "ContainerReference": {
+      "type": "object",
+      "properties": {
+        "container_id": {
+          "type": "string"
+        },
+        "type": {
+          "const": "container_reference"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "container_id",
+        "type"
+      ]
+    },
+    "LocalSkill": {
+      "type": "object",
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "description",
+        "name",
+        "path"
+      ]
+    },
+    "LocalEnvironment": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "local"
+        },
+        "skills": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LocalSkill"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "FunctionShellTool": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "shell"
+        },
+        "allowed_callers": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "direct",
+                  "programmatic"
+                ]
+              }
+            }
+          ]
+        },
+        "environment": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/ContainerAuto"
+            },
+            {
+              "$ref": "#/$defs/ContainerReference"
+            },
+            {
+              "$ref": "#/$defs/LocalEnvironment"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "FunctionTool": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "parameters": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "additionalProperties": {}
+            }
+          ]
+        },
+        "strict": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "type": {
+          "const": "function"
+        },
+        "allowed_callers": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "direct",
+                  "programmatic"
+                ]
+              }
+            }
+          ]
+        },
+        "async": {
+          "type": "boolean"
+        },
+        "defer_loading": {
+          "type": "boolean"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "output_schema": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "additionalProperties": {}
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "parameters",
+        "strict",
+        "type"
+      ]
+    },
+    "InputImageMask": {
+      "type": "object",
+      "properties": {
+        "file_id": {
+          "type": "string"
+        },
+        "image_url": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Reasoning": {
+      "type": "object",
+      "properties": {
+        "effort": {
+          "type": "string",
+          "enum": [
+            "high",
+            "low",
+            "max",
+            "medium",
+            "minimal",
+            "none",
+            "xhigh"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Svg": {
+      "type": "object",
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "reasoning": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/Reasoning"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ImageGeneration": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "image_generation"
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "edit",
+            "generate"
+          ]
+        },
+        "background": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "opaque",
+            "transparent"
+          ]
+        },
+        "complexity": {
+          "type": "string",
+          "enum": [
+            "high",
+            "low",
+            "medium"
+          ]
+        },
+        "frame_count": {
+          "type": "number"
+        },
+        "frame_duration_ms": {
+          "type": "number"
+        },
+        "input_fidelity": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "high",
+                "low"
+              ]
+            }
+          ]
+        },
+        "input_image_mask": {
+          "$ref": "#/$defs/InputImageMask"
+        },
+        "model": {
+          "type": "string"
+        },
+        "moderation": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "low"
+          ]
+        },
+        "output_compression": {
+          "type": "number"
+        },
+        "output_format": {
+          "type": "string",
+          "enum": [
+            "gif",
+            "jpeg",
+            "png",
+            "svg",
+            "webp"
+          ]
+        },
+        "partial_images": {
+          "type": "number"
+        },
+        "quality": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "high",
+            "low",
+            "max",
+            "medium",
+            "xhigh"
+          ]
+        },
+        "size": {
+          "type": "string"
+        },
+        "svg": {
+          "$ref": "#/$defs/Svg"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "LocalShell": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "local_shell"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "McpToolFilter": {
+      "type": "object",
+      "properties": {
+        "read_only": {
+          "type": "boolean"
+        },
+        "tool_names": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "Always": {
+      "type": "object",
+      "properties": {
+        "read_only": {
+          "type": "boolean"
+        },
+        "tool_names": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "Never": {
+      "type": "object",
+      "properties": {
+        "read_only": {
+          "type": "boolean"
+        },
+        "tool_names": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "McpToolApprovalFilter": {
+      "type": "object",
+      "properties": {
+        "always": {
+          "$ref": "#/$defs/Always"
+        },
+        "never": {
+          "$ref": "#/$defs/Never"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Mcp": {
+      "type": "object",
+      "properties": {
+        "server_label": {
+          "type": "string"
+        },
+        "type": {
+          "const": "mcp"
+        },
+        "allowed_callers": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "direct",
+                  "programmatic"
+                ]
+              }
+            }
+          ]
+        },
+        "allowed_tools": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "$ref": "#/$defs/McpToolFilter"
+            }
+          ]
+        },
+        "authorization": {
+          "type": "string"
+        },
+        "connector_id": {
+          "type": "string",
+          "enum": [
+            "connector_dropbox",
+            "connector_gmail",
+            "connector_googlecalendar",
+            "connector_googledrive",
+            "connector_microsoftteams",
+            "connector_outlookcalendar",
+            "connector_outlookemail",
+            "connector_sharepoint"
+          ]
+        },
+        "defer_loading": {
+          "type": "boolean"
+        },
+        "headers": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "require_approval": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/McpToolApprovalFilter"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "always",
+                "never"
+              ]
+            }
+          ]
+        },
+        "server_description": {
+          "type": "string"
+        },
+        "server_url": {
+          "type": "string"
+        },
+        "tunnel_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "server_label",
+        "type"
+      ]
+    },
+    "Function": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "type": {
+          "const": "function"
+        },
+        "allowed_callers": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "direct",
+                  "programmatic"
+                ]
+              }
+            }
+          ]
+        },
+        "async": {
+          "type": "boolean"
+        },
+        "defer_loading": {
+          "type": "boolean"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "output_schema": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "additionalProperties": {}
+            }
+          ]
+        },
+        "parameters": {},
+        "strict": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "type"
+      ]
+    },
+    "NamespaceTool": {
+      "type": "object",
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CustomTool"
+              },
+              {
+                "$ref": "#/$defs/Function"
+              }
+            ]
+          }
+        },
+        "type": {
+          "const": "namespace"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "description",
+        "name",
+        "tools",
+        "type"
+      ]
+    },
+    "ProgrammaticToolCalling": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "programmatic_tool_calling"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "ToolSearchTool": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "tool_search"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "execution": {
+          "type": "string",
+          "enum": [
+            "client",
+            "server"
+          ]
+        },
+        "parameters": {}
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "UserLocation": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "approximate"
+        },
+        "city": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "country": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "region": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "timezone": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "WebSearchPreviewTool": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "web_search_preview",
+            "web_search_preview_2025_03_11"
+          ]
+        },
+        "search_content_types": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "image",
+              "text"
+            ]
+          }
+        },
+        "search_context_size": {
+          "type": "string",
+          "enum": [
+            "high",
+            "low",
+            "medium"
+          ]
+        },
+        "user_location": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/UserLocation"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "Filters": {
+      "type": "object",
+      "properties": {
+        "allowed_domains": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "UserLocation_2": {
+      "type": "object",
+      "properties": {
+        "city": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "country": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "region": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "timezone": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "type": {
+          "const": "approximate"
+        }
+      },
+      "additionalProperties": false
+    },
+    "WebSearchTool": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "web_search",
+            "web_search_2025_08_26"
+          ]
+        },
+        "external_web_access": {
+          "type": "boolean"
+        },
+        "filters": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/Filters"
+            }
+          ]
+        },
+        "search_context_size": {
+          "type": "string",
+          "enum": [
+            "high",
+            "low",
+            "medium"
+          ]
+        },
+        "user_location": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/UserLocation_2"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "AdditionalTools": {
+      "type": "object",
+      "properties": {
+        "role": {
+          "const": "developer"
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ApplyPatchTool"
+              },
+              {
+                "$ref": "#/$defs/CodeInterpreter"
+              },
+              {
+                "$ref": "#/$defs/ComputerTool"
+              },
+              {
+                "$ref": "#/$defs/ComputerUsePreviewTool"
+              },
+              {
+                "$ref": "#/$defs/CustomTool"
+              },
+              {
+                "$ref": "#/$defs/FileSearchTool"
+              },
+              {
+                "$ref": "#/$defs/FunctionShellTool"
+              },
+              {
+                "$ref": "#/$defs/FunctionTool"
+              },
+              {
+                "$ref": "#/$defs/ImageGeneration"
+              },
+              {
+                "$ref": "#/$defs/LocalShell"
+              },
+              {
+                "$ref": "#/$defs/Mcp"
+              },
+              {
+                "$ref": "#/$defs/NamespaceTool"
+              },
+              {
+                "$ref": "#/$defs/ProgrammaticToolCalling"
+              },
+              {
+                "$ref": "#/$defs/ToolSearchTool"
+              },
+              {
+                "$ref": "#/$defs/WebSearchPreviewTool"
+              },
+              {
+                "$ref": "#/$defs/WebSearchTool"
+              }
+            ]
+          }
+        },
+        "type": {
+          "const": "additional_tools"
+        },
+        "id": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "role",
+        "tools",
+        "type"
+      ]
+    },
+    "CreateFile": {
+      "type": "object",
+      "properties": {
+        "diff": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "type": {
+          "const": "create_file"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "diff",
+        "path",
+        "type"
+      ]
+    },
+    "DeleteFile": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "type": {
+          "const": "delete_file"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "type"
+      ]
+    },
+    "UpdateFile": {
+      "type": "object",
+      "properties": {
+        "diff": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "type": {
+          "const": "update_file"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "diff",
+        "path",
+        "type"
+      ]
+    },
+    "Direct": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "direct"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "Program": {
+      "type": "object",
+      "properties": {
+        "caller_id": {
+          "type": "string"
+        },
+        "type": {
+          "const": "program"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "caller_id",
+        "type"
+      ]
+    },
+    "ApplyPatchCall": {
+      "type": "object",
+      "properties": {
+        "call_id": {
+          "type": "string"
+        },
+        "operation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CreateFile"
+            },
+            {
+              "$ref": "#/$defs/DeleteFile"
+            },
+            {
+              "$ref": "#/$defs/UpdateFile"
+            }
+          ]
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "completed",
+            "in_progress"
+          ]
+        },
+        "type": {
+          "const": "apply_patch_call"
+        },
+        "id": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "caller": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/Direct"
+            },
+            {
+              "$ref": "#/$defs/Program"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "call_id",
+        "operation",
+        "status",
+        "type"
+      ]
+    },
+    "Direct_2": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "direct"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "Program_2": {
+      "type": "object",
+      "properties": {
+        "caller_id": {
+          "type": "string"
+        },
+        "type": {
+          "const": "program"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "caller_id",
+        "type"
+      ]
+    },
+    "ApplyPatchCallOutput": {
+      "type": "object",
+      "properties": {
+        "call_id": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "completed",
+            "failed"
+          ]
+        },
+        "type": {
+          "const": "apply_patch_call_output"
+        },
+        "id": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "caller": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/Direct_2"
+            },
+            {
+              "$ref": "#/$defs/Program_2"
+            }
+          ]
+        },
+        "output": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "call_id",
+        "status",
+        "type"
+      ]
+    },
+    "CompactionTrigger": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "compaction_trigger"
+        },
+        "id": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "ResponseComputerToolCallOutputScreenshot": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "computer_screenshot"
+        },
+        "file_id": {
+          "type": "string"
+        },
+        "image_url": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "AcknowledgedSafetyCheck": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "code": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "message": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id"
+      ]
+    },
+    "ComputerCallOutput": {
+      "type": "object",
+      "properties": {
+        "call_id": {
+          "type": "string"
+        },
+        "output": {
+          "$ref": "#/$defs/ResponseComputerToolCallOutputScreenshot"
+        },
+        "type": {
+          "const": "computer_call_output"
+        },
+        "id": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "acknowledged_safety_checks": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/AcknowledgedSafetyCheck"
+              }
+            }
+          ]
+        },
+        "status": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "completed",
+                "in_progress",
+                "incomplete"
+              ]
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "call_id",
+        "output",
+        "type"
+      ]
+    },
+    "PromptCacheBreakpoint": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "const": "explicit"
+        },
+        "ttl": {
+          "type": "string",
+          "enum": [
+            "12h",
+            "30m"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "mode"
+      ]
+    },
+    "ResponseInputFile": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "input_file"
+        },
+        "detail": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "high",
+            "low"
+          ]
+        },
+        "file_data": {
+          "type": "string"
+        },
+        "file_id": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "file_url": {
+          "type": "string"
+        },
+        "filename": {
+          "type": "string"
+        },
+        "prompt_cache_breakpoint": {
+          "$ref": "#/$defs/PromptCacheBreakpoint"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "PromptCacheBreakpoint_2": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "const": "explicit"
+        },
+        "ttl": {
+          "type": "string",
+          "enum": [
+            "12h",
+            "30m"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "mode"
+      ]
+    },
+    "ResponseInputImage": {
+      "type": "object",
+      "properties": {
+        "detail": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "high",
+            "low",
+            "original"
+          ]
+        },
+        "type": {
+          "const": "input_image"
+        },
+        "file_id": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "image_url": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "prompt_cache_breakpoint": {
+          "$ref": "#/$defs/PromptCacheBreakpoint_2"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "detail",
+        "type"
+      ]
+    },
+    "PromptCacheBreakpoint_3": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "const": "explicit"
+        },
+        "ttl": {
+          "type": "string",
+          "enum": [
+            "12h",
+            "30m"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "mode"
+      ]
+    },
+    "ResponseInputText": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "type": {
+          "const": "input_text"
+        },
+        "prompt_cache_breakpoint": {
+          "$ref": "#/$defs/PromptCacheBreakpoint_3"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "text",
+        "type"
+      ]
+    },
+    "EasyInputMessage": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ResponseInputFile"
+                  },
+                  {
+                    "$ref": "#/$defs/ResponseInputImage"
+                  },
+                  {
+                    "$ref": "#/$defs/ResponseInputText"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "role": {
+          "type": "string",
+          "enum": [
+            "assistant",
+            "developer",
+            "system",
+            "user"
+          ]
+        },
+        "phase": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "commentary",
+                "final_answer"
+              ]
+            }
+          ]
+        },
+        "type": {
+          "const": "message"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "content",
+        "role"
+      ]
+    },
+    "PromptCacheBreakpoint_4": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "const": "explicit"
+        },
+        "ttl": {
+          "type": "string",
+          "enum": [
+            "12h",
+            "30m"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "mode"
+      ]
+    },
+    "ResponseInputFileContent": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "input_file"
+        },
+        "detail": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "high",
+            "low"
+          ]
+        },
+        "file_data": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "file_id": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "file_url": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "filename": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "prompt_cache_breakpoint": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/PromptCacheBreakpoint_4"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "PromptCacheBreakpoint_5": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "const": "explicit"
+        },
+        "ttl": {
+          "type": "string",
+          "enum": [
+            "12h",
+            "30m"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "mode"
+      ]
+    },
+    "ResponseInputImageContent": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "input_image"
+        },
+        "detail": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "auto",
+                "high",
+                "low",
+                "original"
+              ]
+            }
+          ]
+        },
+        "file_id": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "image_url": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "prompt_cache_breakpoint": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/PromptCacheBreakpoint_5"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "PromptCacheBreakpoint_6": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "const": "explicit"
+        },
+        "ttl": {
+          "type": "string",
+          "enum": [
+            "12h",
+            "30m"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "mode"
+      ]
+    },
+    "ResponseInputTextContent": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "type": {
+          "const": "input_text"
+        },
+        "prompt_cache_breakpoint": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/PromptCacheBreakpoint_6"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "text",
+        "type"
+      ]
+    },
+    "Direct_3": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "direct"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "Program_3": {
+      "type": "object",
+      "properties": {
+        "caller_id": {
+          "type": "string"
+        },
+        "type": {
+          "const": "program"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "caller_id",
+        "type"
+      ]
+    },
+    "FunctionCallOutput": {
+      "type": "object",
+      "properties": {
+        "output": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ResponseInputFileContent"
+                  },
+                  {
+                    "$ref": "#/$defs/ResponseInputImageContent"
+                  },
+                  {
+                    "$ref": "#/$defs/ResponseInputTextContent"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "type": {
+          "const": "function_call_output"
+        },
+        "id": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "call_id": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "caller": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/Direct_3"
+            },
+            {
+              "$ref": "#/$defs/Program_3"
+            }
+          ]
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "namespace": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "status": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "completed",
+                "in_progress",
+                "incomplete"
+              ]
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "output",
+        "type"
+      ]
+    },
+    "ModerationDetails": {
+      "type": "object",
+      "properties": {
+        "categories": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "moderation_stage": {
+          "type": "string",
+          "enum": [
+            "input",
+            "output",
+            "unknown"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "categories",
+        "moderation_stage"
+      ]
+    },
+    "Error": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "param": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "type": {
+          "type": "string"
+        },
+        "moderation_details": {
+          "$ref": "#/$defs/ModerationDetails"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "message",
+        "param",
+        "type"
+      ]
+    },
+    "SvgUsage": {
+      "type": "object",
+      "properties": {
+        "input_tokens": {
+          "type": "number"
+        },
+        "model": {
+          "type": "string"
+        },
+        "output_tokens": {
+          "type": "number"
+        },
+        "reasoning_tokens": {
+          "type": "number"
+        },
+        "total_tokens": {
+          "type": "number"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "input_tokens",
+        "model",
+        "output_tokens",
+        "reasoning_tokens",
+        "total_tokens"
+      ]
+    },
+    "ImageGenerationCall": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "result": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "completed",
+            "failed",
+            "generating",
+            "in_progress"
+          ]
+        },
+        "type": {
+          "const": "image_generation_call"
+        },
+        "action": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "auto",
+                "edit",
+                "generate"
+              ]
+            }
+          ]
+        },
+        "background": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "auto",
+                "opaque",
+                "transparent"
+              ]
+            }
+          ]
+        },
+        "error": {
+          "$ref": "#/$defs/Error"
+        },
+        "output_format": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "gif",
+                "jpeg",
+                "png",
+                "svg",
+                "webp"
+              ]
+            }
+          ]
+        },
+        "quality": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "auto",
+                "high",
+                "low",
+                "max",
+                "medium",
+                "xhigh"
+              ]
+            }
+          ]
+        },
+        "revised_prompt": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "size": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "svg_usage": {
+          "$ref": "#/$defs/SvgUsage"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "result",
+        "status",
+        "type"
+      ]
+    },
+    "ItemReference": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "type": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "const": "item_reference"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id"
+      ]
+    },
+    "Action": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "type": {
+          "const": "exec"
+        },
+        "timeout_ms": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "number"
+            }
+          ]
+        },
+        "user": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "working_directory": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "command",
+        "env",
+        "type"
+      ]
+    },
+    "LocalShellCall": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "action": {
+          "$ref": "#/$defs/Action"
+        },
+        "call_id": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "completed",
+            "in_progress",
+            "incomplete"
+          ]
+        },
+        "type": {
+          "const": "local_shell_call"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "action",
+        "call_id",
+        "status",
+        "type"
+      ]
+    },
+    "LocalShellCallOutput": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "output": {
+          "type": "string"
+        },
+        "type": {
+          "const": "local_shell_call_output"
+        },
+        "status": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "completed",
+                "in_progress",
+                "incomplete"
+              ]
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "output",
+        "type"
+      ]
+    },
+    "McpApprovalRequest": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "arguments": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "server_label": {
+          "type": "string"
+        },
+        "type": {
+          "const": "mcp_approval_request"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "arguments",
+        "name",
+        "server_label",
+        "type"
+      ]
+    },
+    "McpApprovalResponse": {
+      "type": "object",
+      "properties": {
+        "approval_request_id": {
+          "type": "string"
+        },
+        "approve": {
+          "type": "boolean"
+        },
+        "type": {
+          "const": "mcp_approval_response"
+        },
+        "id": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "approval_request_id",
+        "approve",
+        "type"
+      ]
+    },
+    "HTTPError": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "number"
+        },
+        "message": {
+          "type": "string"
+        },
+        "type": {
+          "const": "http_error"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "message",
+        "type"
+      ]
+    },
+    "McpProtocolError": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "number"
+        },
+        "message": {
+          "type": "string"
+        },
+        "type": {
+          "const": "mcp_protocol_error"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "message",
+        "type"
+      ]
+    },
+    "McpToolExecutionError": {
+      "type": "object",
+      "properties": {
+        "content": {},
+        "type": {
+          "const": "mcp_tool_execution_error"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "content",
+        "type"
+      ]
+    },
+    "McpCall": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "arguments": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "server_label": {
+          "type": "string"
+        },
+        "type": {
+          "const": "mcp_call"
+        },
+        "approval_request_id": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "error": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/HTTPError"
+            },
+            {
+              "$ref": "#/$defs/McpProtocolError"
+            },
+            {
+              "$ref": "#/$defs/McpToolExecutionError"
+            }
+          ]
+        },
+        "output": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "calling",
+            "completed",
+            "failed",
+            "in_progress",
+            "incomplete"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "arguments",
+        "name",
+        "server_label",
+        "type"
+      ]
+    },
+    "Tool": {
+      "type": "object",
+      "properties": {
+        "input_schema": {},
+        "name": {
+          "type": "string"
+        },
+        "annotations": {},
+        "description": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "input_schema",
+        "name"
+      ]
+    },
+    "McpListTools": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "server_label": {
+          "type": "string"
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Tool"
+          }
+        },
+        "type": {
+          "const": "mcp_list_tools"
+        },
+        "error": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "server_label",
+        "tools",
+        "type"
+      ]
+    },
+    "Message": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ResponseInputFile"
+              },
+              {
+                "$ref": "#/$defs/ResponseInputImage"
+              },
+              {
+                "$ref": "#/$defs/ResponseInputText"
+              }
+            ]
+          }
+        },
+        "role": {
+          "type": "string",
+          "enum": [
+            "developer",
+            "system",
+            "user"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "completed",
+            "in_progress",
+            "incomplete"
+          ]
+        },
+        "type": {
+          "const": "message"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "content",
+        "role"
+      ]
+    },
+    "Program_4": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "call_id": {
+          "type": "string"
+        },
+        "code": {
+          "type": "string"
+        },
+        "fingerprint": {
+          "type": "string"
+        },
+        "type": {
+          "const": "program"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "call_id",
+        "code",
+        "fingerprint",
+        "type"
+      ]
+    },
+    "ProgramOutput": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "call_id": {
+          "type": "string"
+        },
+        "result": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "completed",
+            "incomplete"
+          ]
+        },
+        "type": {
+          "const": "program_output"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "call_id",
+        "result",
+        "status",
+        "type"
+      ]
+    },
+    "Image_2": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "image"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "url"
+      ]
+    },
+    "Logs": {
+      "type": "object",
+      "properties": {
+        "logs": {
+          "type": "string"
+        },
+        "type": {
+          "const": "logs"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "logs",
+        "type"
+      ]
+    },
+    "ResponseCodeInterpreterToolCall": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "code": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "container_id": {
+          "type": "string"
+        },
+        "outputs": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Image_2"
+                  },
+                  {
+                    "$ref": "#/$defs/Logs"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "completed",
+            "failed",
+            "in_progress",
+            "incomplete",
+            "interpreting"
+          ]
+        },
+        "type": {
+          "const": "code_interpreter_call"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "code",
+        "container_id",
+        "outputs",
+        "status",
+        "type"
+      ]
+    },
+    "ResponseCompactionItemParam": {
+      "type": "object",
+      "properties": {
+        "encrypted_content": {
+          "type": "string"
+        },
+        "type": {
+          "const": "compaction"
+        },
+        "id": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "encrypted_content",
+        "type"
+      ]
+    },
+    "PendingSafetyCheck": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "code": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "message": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id"
+      ]
+    },
+    "Click": {
+      "type": "object",
+      "properties": {
+        "button": {
+          "type": "string",
+          "enum": [
+            "back",
+            "forward",
+            "left",
+            "right",
+            "wheel"
+          ]
+        },
+        "type": {
+          "const": "click"
+        },
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        },
+        "keys": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "button",
+        "type",
+        "x",
+        "y"
+      ]
+    },
+    "DoubleClick": {
+      "type": "object",
+      "properties": {
+        "keys": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "type": {
+          "const": "double_click"
+        },
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "keys",
+        "type",
+        "x",
+        "y"
+      ]
+    },
+    "Path": {
+      "type": "object",
+      "properties": {
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "x",
+        "y"
+      ]
+    },
+    "Drag": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Path"
+          }
+        },
+        "type": {
+          "const": "drag"
+        },
+        "keys": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "type"
+      ]
+    },
+    "Keypress": {
+      "type": "object",
+      "properties": {
+        "keys": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "type": {
+          "const": "keypress"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "keys",
+        "type"
+      ]
+    },
+    "Move": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "move"
+        },
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        },
+        "keys": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "x",
+        "y"
+      ]
+    },
+    "Screenshot": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "screenshot"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "Scroll": {
+      "type": "object",
+      "properties": {
+        "scroll_x": {
+          "type": "number"
+        },
+        "scroll_y": {
+          "type": "number"
+        },
+        "type": {
+          "const": "scroll"
+        },
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        },
+        "keys": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "scroll_x",
+        "scroll_y",
+        "type",
+        "x",
+        "y"
+      ]
+    },
+    "Type": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "type": {
+          "const": "type"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "text",
+        "type"
+      ]
+    },
+    "Wait": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "wait"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "Click_2": {
+      "type": "object",
+      "properties": {
+        "button": {
+          "type": "string",
+          "enum": [
+            "back",
+            "forward",
+            "left",
+            "right",
+            "wheel"
+          ]
+        },
+        "type": {
+          "const": "click"
+        },
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        },
+        "keys": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "button",
+        "type",
+        "x",
+        "y"
+      ]
+    },
+    "DoubleClick_2": {
+      "type": "object",
+      "properties": {
+        "keys": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "type": {
+          "const": "double_click"
+        },
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "keys",
+        "type",
+        "x",
+        "y"
+      ]
+    },
+    "Path_2": {
+      "type": "object",
+      "properties": {
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "x",
+        "y"
+      ]
+    },
+    "Drag_2": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Path_2"
+          }
+        },
+        "type": {
+          "const": "drag"
+        },
+        "keys": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "type"
+      ]
+    },
+    "Keypress_2": {
+      "type": "object",
+      "properties": {
+        "keys": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "type": {
+          "const": "keypress"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "keys",
+        "type"
+      ]
+    },
+    "Move_2": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "move"
+        },
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        },
+        "keys": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "x",
+        "y"
+      ]
+    },
+    "Screenshot_2": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "screenshot"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "Scroll_2": {
+      "type": "object",
+      "properties": {
+        "scroll_x": {
+          "type": "number"
+        },
+        "scroll_y": {
+          "type": "number"
+        },
+        "type": {
+          "const": "scroll"
+        },
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        },
+        "keys": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "scroll_x",
+        "scroll_y",
+        "type",
+        "x",
+        "y"
+      ]
+    },
+    "Type_2": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "type": {
+          "const": "type"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "text",
+        "type"
+      ]
+    },
+    "Wait_2": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "wait"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "ResponseComputerToolCall": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "call_id": {
+          "type": "string"
+        },
+        "pending_safety_checks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PendingSafetyCheck"
+          }
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "completed",
+            "in_progress",
+            "incomplete"
+          ]
+        },
+        "type": {
+          "const": "computer_call"
+        },
+        "action": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Click"
+            },
+            {
+              "$ref": "#/$defs/DoubleClick"
+            },
+            {
+              "$ref": "#/$defs/Drag"
+            },
+            {
+              "$ref": "#/$defs/Keypress"
+            },
+            {
+              "$ref": "#/$defs/Move"
+            },
+            {
+              "$ref": "#/$defs/Screenshot"
+            },
+            {
+              "$ref": "#/$defs/Scroll"
+            },
+            {
+              "$ref": "#/$defs/Type"
+            },
+            {
+              "$ref": "#/$defs/Wait"
+            }
+          ]
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Click_2"
+              },
+              {
+                "$ref": "#/$defs/DoubleClick_2"
+              },
+              {
+                "$ref": "#/$defs/Drag_2"
+              },
+              {
+                "$ref": "#/$defs/Keypress_2"
+              },
+              {
+                "$ref": "#/$defs/Move_2"
+              },
+              {
+                "$ref": "#/$defs/Screenshot_2"
+              },
+              {
+                "$ref": "#/$defs/Scroll_2"
+              },
+              {
+                "$ref": "#/$defs/Type_2"
+              },
+              {
+                "$ref": "#/$defs/Wait_2"
+              }
+            ]
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "call_id",
+        "pending_safety_checks",
+        "status",
+        "type"
+      ]
+    },
+    "Reasoning_2": {
+      "type": "object",
+      "properties": {
+        "effort": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "high",
+                "low",
+                "max",
+                "medium",
+                "minimal",
+                "none",
+                "xhigh"
+              ]
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ResponseFormatText": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "text"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "ResponseFormatTextJSONSchemaConfig": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "schema": {
+          "type": "object",
+          "additionalProperties": {}
+        },
+        "type": {
+          "const": "json_schema"
+        },
+        "description": {
+          "type": "string"
+        },
+        "strict": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "schema",
+        "type"
+      ]
+    },
+    "Text_2": {
+      "type": "object",
+      "properties": {
+        "format": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ResponseFormatText"
+            },
+            {
+              "$ref": "#/$defs/ResponseFormatTextJSONSchemaConfig"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "format"
+      ]
+    },
+    "ResponseConfigurationUpdateItemParam": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "configuration_update"
+        },
+        "id": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "reasoning": {
+          "$ref": "#/$defs/Reasoning_2"
+        },
+        "text": {
+          "$ref": "#/$defs/Text_2"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "Direct_4": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "direct"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "Program_5": {
+      "type": "object",
+      "properties": {
+        "caller_id": {
+          "type": "string"
+        },
+        "type": {
+          "const": "program"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "caller_id",
+        "type"
+      ]
+    },
+    "ResponseCustomToolCall": {
+      "type": "object",
+      "properties": {
+        "call_id": {
+          "type": "string"
+        },
+        "input": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "type": {
+          "const": "custom_tool_call"
+        },
+        "id": {
+          "type": "string"
+        },
+        "async": {
+          "type": "boolean"
+        },
+        "caller": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/Direct_4"
+            },
+            {
+              "$ref": "#/$defs/Program_5"
+            }
+          ]
+        },
+        "namespace": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "call_id",
+        "input",
+        "name",
+        "type"
+      ]
+    },
+    "Direct_5": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "direct"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "Program_6": {
+      "type": "object",
+      "properties": {
+        "caller_id": {
+          "type": "string"
+        },
+        "type": {
+          "const": "program"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "caller_id",
+        "type"
+      ]
+    },
+    "ResponseCustomToolCallOutput": {
+      "type": "object",
+      "properties": {
+        "call_id": {
+          "type": "string"
+        },
+        "output": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ResponseInputFile"
+                  },
+                  {
+                    "$ref": "#/$defs/ResponseInputImage"
+                  },
+                  {
+                    "$ref": "#/$defs/ResponseInputText"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "type": {
+          "const": "custom_tool_call_output"
+        },
+        "id": {
+          "type": "string"
+        },
+        "caller": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/Direct_5"
+            },
+            {
+              "$ref": "#/$defs/Program_6"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "call_id",
+        "output",
+        "type"
+      ]
+    },
+    "Result": {
+      "type": "object",
+      "properties": {
+        "attributes": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "boolean"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "file_id": {
+          "type": "string"
+        },
+        "filename": {
+          "type": "string"
+        },
+        "score": {
+          "type": "number"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ResponseFileSearchToolCall": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "queries": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "completed",
+            "failed",
+            "in_progress",
+            "incomplete",
+            "searching"
+          ]
+        },
+        "type": {
+          "const": "file_search_call"
+        },
+        "results": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Result"
+              }
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "queries",
+        "status",
+        "type"
+      ]
+    },
+    "Direct_6": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "direct"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "Program_7": {
+      "type": "object",
+      "properties": {
+        "caller_id": {
+          "type": "string"
+        },
+        "type": {
+          "const": "program"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "caller_id",
+        "type"
+      ]
+    },
+    "ResponseFunctionToolCall": {
+      "type": "object",
+      "properties": {
+        "arguments": {
+          "type": "string"
+        },
+        "call_id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "type": {
+          "const": "function_call"
+        },
+        "id": {
+          "type": "string"
+        },
+        "async": {
+          "type": "boolean"
+        },
+        "caller": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/Direct_6"
+            },
+            {
+              "$ref": "#/$defs/Program_7"
+            }
+          ]
+        },
+        "namespace": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "completed",
+            "in_progress",
+            "incomplete"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "arguments",
+        "call_id",
+        "name",
+        "type"
+      ]
+    },
+    "Find": {
+      "type": "object",
+      "properties": {
+        "pattern": {
+          "type": "string"
+        },
+        "type": {
+          "const": "find_in_page"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "pattern",
+        "type",
+        "url"
+      ]
+    },
+    "OpenPage": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "open_page"
+        },
+        "url": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "Source": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "url"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "url"
+      ]
+    },
+    "Search": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "search"
+        },
+        "queries": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "query": {
+          "type": "string"
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Source"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "ResponseFunctionWebSearch": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "action": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Find"
+            },
+            {
+              "$ref": "#/$defs/OpenPage"
+            },
+            {
+              "$ref": "#/$defs/Search"
+            }
+          ]
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "completed",
+            "failed",
+            "in_progress",
+            "incomplete",
+            "searching"
+          ]
+        },
+        "type": {
+          "const": "web_search_call"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "action",
+        "status",
+        "type"
+      ]
+    },
+    "ResponseOutputRefusal": {
+      "type": "object",
+      "properties": {
+        "refusal": {
+          "type": "string"
+        },
+        "type": {
+          "const": "refusal"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "refusal",
+        "type"
+      ]
+    },
+    "ContainerFileCitation": {
+      "type": "object",
+      "properties": {
+        "container_id": {
+          "type": "string"
+        },
+        "end_index": {
+          "type": "number"
+        },
+        "file_id": {
+          "type": "string"
+        },
+        "filename": {
+          "type": "string"
+        },
+        "start_index": {
+          "type": "number"
+        },
+        "type": {
+          "const": "container_file_citation"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "container_id",
+        "end_index",
+        "file_id",
+        "filename",
+        "start_index",
+        "type"
+      ]
+    },
+    "FileCitation": {
+      "type": "object",
+      "properties": {
+        "file_id": {
+          "type": "string"
+        },
+        "filename": {
+          "type": "string"
+        },
+        "index": {
+          "type": "number"
+        },
+        "type": {
+          "const": "file_citation"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "file_id",
+        "filename",
+        "index",
+        "type"
+      ]
+    },
+    "FilePath": {
+      "type": "object",
+      "properties": {
+        "file_id": {
+          "type": "string"
+        },
+        "index": {
+          "type": "number"
+        },
+        "type": {
+          "const": "file_path"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "file_id",
+        "index",
+        "type"
+      ]
+    },
+    "URLCitation": {
+      "type": "object",
+      "properties": {
+        "end_index": {
+          "type": "number"
+        },
+        "start_index": {
+          "type": "number"
+        },
+        "title": {
+          "type": "string"
+        },
+        "type": {
+          "const": "url_citation"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "end_index",
+        "start_index",
+        "title",
+        "type",
+        "url"
+      ]
+    },
+    "TopLogprob": {
+      "type": "object",
+      "properties": {
+        "token": {
+          "type": "string"
+        },
+        "bytes": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        },
+        "logprob": {
+          "type": "number"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "token",
+        "bytes",
+        "logprob"
+      ]
+    },
+    "Logprob": {
+      "type": "object",
+      "properties": {
+        "token": {
+          "type": "string"
+        },
+        "bytes": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        },
+        "logprob": {
+          "type": "number"
+        },
+        "top_logprobs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TopLogprob"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "token",
+        "bytes",
+        "logprob",
+        "top_logprobs"
+      ]
+    },
+    "ResponseOutputText": {
+      "type": "object",
+      "properties": {
+        "annotations": {
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ContainerFileCitation"
+              },
+              {
+                "$ref": "#/$defs/FileCitation"
+              },
+              {
+                "$ref": "#/$defs/FilePath"
+              },
+              {
+                "$ref": "#/$defs/URLCitation"
+              }
+            ]
+          }
+        },
+        "text": {
+          "type": "string"
+        },
+        "type": {
+          "const": "output_text"
+        },
+        "logprobs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Logprob"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "annotations",
+        "text",
+        "type"
+      ]
+    },
+    "ResponseOutputMessage": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "content": {
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ResponseOutputRefusal"
+              },
+              {
+                "$ref": "#/$defs/ResponseOutputText"
+              }
+            ]
+          }
+        },
+        "role": {
+          "const": "assistant"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "completed",
+            "in_progress",
+            "incomplete"
+          ]
+        },
+        "type": {
+          "const": "message"
+        },
+        "phase": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "commentary",
+                "final_answer"
+              ]
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "content",
+        "role",
+        "status",
+        "type"
+      ]
+    },
+    "Summary": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "type": {
+          "const": "summary_text"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "text",
+        "type"
+      ]
+    },
+    "Content": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "type": {
+          "const": "reasoning_text"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "text",
+        "type"
+      ]
+    },
+    "ResponseReasoningItem": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Summary"
+          }
+        },
+        "type": {
+          "const": "reasoning"
+        },
+        "content": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Content"
+          }
+        },
+        "encrypted_content": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "completed",
+            "in_progress",
+            "incomplete"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "summary",
+        "type"
+      ]
+    },
+    "CodeInterpreterToolAuto_2": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "auto"
+        },
+        "file_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "memory_limit": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "16g",
+                "1g",
+                "4g",
+                "64g"
+              ]
+            }
+          ]
+        },
+        "network_policy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ContainerNetworkPolicyAllowlist"
+            },
+            {
+              "$ref": "#/$defs/ContainerNetworkPolicyDisabled"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "CodeInterpreter_2": {
+      "type": "object",
+      "properties": {
+        "container": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "$ref": "#/$defs/CodeInterpreterToolAuto_2"
+            }
+          ]
+        },
+        "type": {
+          "const": "code_interpreter"
+        },
+        "allowed_callers": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "direct",
+                  "programmatic"
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "container",
+        "type"
+      ]
+    },
+    "InputImageMask_2": {
+      "type": "object",
+      "properties": {
+        "file_id": {
+          "type": "string"
+        },
+        "image_url": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Reasoning_3": {
+      "type": "object",
+      "properties": {
+        "effort": {
+          "type": "string",
+          "enum": [
+            "high",
+            "low",
+            "max",
+            "medium",
+            "minimal",
+            "none",
+            "xhigh"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Svg_2": {
+      "type": "object",
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "reasoning": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/Reasoning_3"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ImageGeneration_2": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "image_generation"
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "edit",
+            "generate"
+          ]
+        },
+        "background": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "opaque",
+            "transparent"
+          ]
+        },
+        "complexity": {
+          "type": "string",
+          "enum": [
+            "high",
+            "low",
+            "medium"
+          ]
+        },
+        "frame_count": {
+          "type": "number"
+        },
+        "frame_duration_ms": {
+          "type": "number"
+        },
+        "input_fidelity": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "high",
+                "low"
+              ]
+            }
+          ]
+        },
+        "input_image_mask": {
+          "$ref": "#/$defs/InputImageMask_2"
+        },
+        "model": {
+          "type": "string"
+        },
+        "moderation": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "low"
+          ]
+        },
+        "output_compression": {
+          "type": "number"
+        },
+        "output_format": {
+          "type": "string",
+          "enum": [
+            "gif",
+            "jpeg",
+            "png",
+            "svg",
+            "webp"
+          ]
+        },
+        "partial_images": {
+          "type": "number"
+        },
+        "quality": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "high",
+            "low",
+            "max",
+            "medium",
+            "xhigh"
+          ]
+        },
+        "size": {
+          "type": "string"
+        },
+        "svg": {
+          "$ref": "#/$defs/Svg_2"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "LocalShell_2": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "local_shell"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "McpToolFilter_2": {
+      "type": "object",
+      "properties": {
+        "read_only": {
+          "type": "boolean"
+        },
+        "tool_names": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "Always_2": {
+      "type": "object",
+      "properties": {
+        "read_only": {
+          "type": "boolean"
+        },
+        "tool_names": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "Never_2": {
+      "type": "object",
+      "properties": {
+        "read_only": {
+          "type": "boolean"
+        },
+        "tool_names": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "McpToolApprovalFilter_2": {
+      "type": "object",
+      "properties": {
+        "always": {
+          "$ref": "#/$defs/Always_2"
+        },
+        "never": {
+          "$ref": "#/$defs/Never_2"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Mcp_2": {
+      "type": "object",
+      "properties": {
+        "server_label": {
+          "type": "string"
+        },
+        "type": {
+          "const": "mcp"
+        },
+        "allowed_callers": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "direct",
+                  "programmatic"
+                ]
+              }
+            }
+          ]
+        },
+        "allowed_tools": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "$ref": "#/$defs/McpToolFilter_2"
+            }
+          ]
+        },
+        "authorization": {
+          "type": "string"
+        },
+        "connector_id": {
+          "type": "string",
+          "enum": [
+            "connector_dropbox",
+            "connector_gmail",
+            "connector_googlecalendar",
+            "connector_googledrive",
+            "connector_microsoftteams",
+            "connector_outlookcalendar",
+            "connector_outlookemail",
+            "connector_sharepoint"
+          ]
+        },
+        "defer_loading": {
+          "type": "boolean"
+        },
+        "headers": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "require_approval": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/McpToolApprovalFilter_2"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "always",
+                "never"
+              ]
+            }
+          ]
+        },
+        "server_description": {
+          "type": "string"
+        },
+        "server_url": {
+          "type": "string"
+        },
+        "tunnel_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "server_label",
+        "type"
+      ]
+    },
+    "ProgrammaticToolCalling_2": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "programmatic_tool_calling"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "Function_2": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "type": {
+          "const": "function"
+        },
+        "allowed_callers": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "direct",
+                  "programmatic"
+                ]
+              }
+            }
+          ]
+        },
+        "async": {
+          "type": "boolean"
+        },
+        "defer_loading": {
+          "type": "boolean"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "output_schema": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "additionalProperties": {}
+            }
+          ]
+        },
+        "parameters": {},
+        "strict": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "type"
+      ]
+    },
+    "ToolSearchOutputNamespaceTool": {
+      "type": "object",
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CustomTool"
+              },
+              {
+                "$ref": "#/$defs/Function_2"
+              }
+            ]
+          }
+        },
+        "type": {
+          "const": "namespace"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "description",
+        "name",
+        "tools",
+        "type"
+      ]
+    },
+    "ResponseToolSearchOutputItemParam": {
+      "type": "object",
+      "properties": {
+        "tools": {
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ApplyPatchTool"
+              },
+              {
+                "$ref": "#/$defs/CodeInterpreter_2"
+              },
+              {
+                "$ref": "#/$defs/ComputerTool"
+              },
+              {
+                "$ref": "#/$defs/ComputerUsePreviewTool"
+              },
+              {
+                "$ref": "#/$defs/CustomTool"
+              },
+              {
+                "$ref": "#/$defs/FileSearchTool"
+              },
+              {
+                "$ref": "#/$defs/FunctionShellTool"
+              },
+              {
+                "$ref": "#/$defs/FunctionTool"
+              },
+              {
+                "$ref": "#/$defs/ImageGeneration_2"
+              },
+              {
+                "$ref": "#/$defs/LocalShell_2"
+              },
+              {
+                "$ref": "#/$defs/Mcp_2"
+              },
+              {
+                "$ref": "#/$defs/ProgrammaticToolCalling_2"
+              },
+              {
+                "$ref": "#/$defs/ToolSearchOutputNamespaceTool"
+              },
+              {
+                "$ref": "#/$defs/ToolSearchTool"
+              },
+              {
+                "$ref": "#/$defs/WebSearchPreviewTool"
+              },
+              {
+                "$ref": "#/$defs/WebSearchTool"
+              }
+            ]
+          }
+        },
+        "type": {
+          "const": "tool_search_output"
+        },
+        "id": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "call_id": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "execution": {
+          "type": "string",
+          "enum": [
+            "client",
+            "server"
+          ]
+        },
+        "status": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "completed",
+                "in_progress",
+                "incomplete"
+              ]
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "tools",
+        "type"
+      ]
+    },
+    "Action_2": {
+      "type": "object",
+      "properties": {
+        "commands": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "max_output_length": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "number"
+            }
+          ]
+        },
+        "timeout_ms": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "number"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "commands"
+      ]
+    },
+    "Direct_7": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "direct"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "Program_8": {
+      "type": "object",
+      "properties": {
+        "caller_id": {
+          "type": "string"
+        },
+        "type": {
+          "const": "program"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "caller_id",
+        "type"
+      ]
+    },
+    "ShellCall": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/Action_2"
+        },
+        "call_id": {
+          "type": "string"
+        },
+        "type": {
+          "const": "shell_call"
+        },
+        "id": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "caller": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/Direct_7"
+            },
+            {
+              "$ref": "#/$defs/Program_8"
+            }
+          ]
+        },
+        "environment": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/ContainerReference"
+            },
+            {
+              "$ref": "#/$defs/LocalEnvironment"
+            }
+          ]
+        },
+        "status": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "completed",
+                "in_progress",
+                "incomplete"
+              ]
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "action",
+        "call_id",
+        "type"
+      ]
+    },
+    "Exit": {
+      "type": "object",
+      "properties": {
+        "exit_code": {
+          "type": "number"
+        },
+        "type": {
+          "const": "exit"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "exit_code",
+        "type"
+      ]
+    },
+    "Timeout": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "timeout"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "ResponseFunctionShellCallOutputContent": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Exit"
+            },
+            {
+              "$ref": "#/$defs/Timeout"
+            }
+          ]
+        },
+        "stderr": {
+          "type": "string"
+        },
+        "stdout": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "outcome",
+        "stderr",
+        "stdout"
+      ]
+    },
+    "Direct_8": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "direct"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "Program_9": {
+      "type": "object",
+      "properties": {
+        "caller_id": {
+          "type": "string"
+        },
+        "type": {
+          "const": "program"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "caller_id",
+        "type"
+      ]
+    },
+    "ShellCallOutput": {
+      "type": "object",
+      "properties": {
+        "call_id": {
+          "type": "string"
+        },
+        "output": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ResponseFunctionShellCallOutputContent"
+          }
+        },
+        "type": {
+          "const": "shell_call_output"
+        },
+        "id": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "caller": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/Direct_8"
+            },
+            {
+              "$ref": "#/$defs/Program_9"
+            }
+          ]
+        },
+        "max_output_length": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "number"
+            }
+          ]
+        },
+        "status": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "completed",
+                "in_progress",
+                "incomplete"
+              ]
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "call_id",
+        "output",
+        "type"
+      ]
+    },
+    "ToolSearchCall": {
+      "type": "object",
+      "properties": {
+        "arguments": {},
+        "type": {
+          "const": "tool_search_call"
+        },
+        "id": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "call_id": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "execution": {
+          "type": "string",
+          "enum": [
+            "client",
+            "server"
+          ]
+        },
+        "status": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "completed",
+                "in_progress",
+                "incomplete"
+              ]
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "arguments",
+        "type"
+      ]
+    },
+    "PromptCacheOptions": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "explicit",
+            "implicit"
+          ]
+        },
+        "ttl": {
+          "const": "30m"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ResponseCompactParams": {
+      "type": "object",
+      "properties": {
+        "model": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "image": {
+          "$ref": "#/$defs/Image"
+        },
+        "input": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/AdditionalTools"
+                  },
+                  {
+                    "$ref": "#/$defs/ApplyPatchCall"
+                  },
+                  {
+                    "$ref": "#/$defs/ApplyPatchCallOutput"
+                  },
+                  {
+                    "$ref": "#/$defs/CompactionTrigger"
+                  },
+                  {
+                    "$ref": "#/$defs/ComputerCallOutput"
+                  },
+                  {
+                    "$ref": "#/$defs/EasyInputMessage"
+                  },
+                  {
+                    "$ref": "#/$defs/FunctionCallOutput"
+                  },
+                  {
+                    "$ref": "#/$defs/ImageGenerationCall"
+                  },
+                  {
+                    "$ref": "#/$defs/ItemReference"
+                  },
+                  {
+                    "$ref": "#/$defs/LocalShellCall"
+                  },
+                  {
+                    "$ref": "#/$defs/LocalShellCallOutput"
+                  },
+                  {
+                    "$ref": "#/$defs/McpApprovalRequest"
+                  },
+                  {
+                    "$ref": "#/$defs/McpApprovalResponse"
+                  },
+                  {
+                    "$ref": "#/$defs/McpCall"
+                  },
+                  {
+                    "$ref": "#/$defs/McpListTools"
+                  },
+                  {
+                    "$ref": "#/$defs/Message"
+                  },
+                  {
+                    "$ref": "#/$defs/Program_4"
+                  },
+                  {
+                    "$ref": "#/$defs/ProgramOutput"
+                  },
+                  {
+                    "$ref": "#/$defs/ResponseCodeInterpreterToolCall"
+                  },
+                  {
+                    "$ref": "#/$defs/ResponseCompactionItemParam"
+                  },
+                  {
+                    "$ref": "#/$defs/ResponseComputerToolCall"
+                  },
+                  {
+                    "$ref": "#/$defs/ResponseConfigurationUpdateItemParam"
+                  },
+                  {
+                    "$ref": "#/$defs/ResponseCustomToolCall"
+                  },
+                  {
+                    "$ref": "#/$defs/ResponseCustomToolCallOutput"
+                  },
+                  {
+                    "$ref": "#/$defs/ResponseFileSearchToolCall"
+                  },
+                  {
+                    "$ref": "#/$defs/ResponseFunctionToolCall"
+                  },
+                  {
+                    "$ref": "#/$defs/ResponseFunctionWebSearch"
+                  },
+                  {
+                    "$ref": "#/$defs/ResponseOutputMessage"
+                  },
+                  {
+                    "$ref": "#/$defs/ResponseReasoningItem"
+                  },
+                  {
+                    "$ref": "#/$defs/ResponseToolSearchOutputItemParam"
+                  },
+                  {
+                    "$ref": "#/$defs/ShellCall"
+                  },
+                  {
+                    "$ref": "#/$defs/ShellCallOutput"
+                  },
+                  {
+                    "$ref": "#/$defs/ToolSearchCall"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "instructions": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "previous_response_id": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "prompt_cache_key": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "prompt_cache_options": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/PromptCacheOptions"
+            }
+          ]
+        },
+        "prompt_cache_retention": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "24h",
+                "in_memory"
+              ]
+            }
+          ]
+        },
+        "safety_identifier": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "service_tier": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "auto",
+                "default",
+                "fast",
+                "flex",
+                "priority"
+              ]
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "model"
+      ]
+    }
+  }
+}

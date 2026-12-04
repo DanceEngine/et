@@ -1,0 +1,6156 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AnthropicMessages",
+  "x-extracted-from": "@anthropic-ai/sdk@1.17.0",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/MessageCreateParamsNonStreaming"
+    },
+    {
+      "$ref": "#/$defs/MessageCreateParamsStreaming"
+    }
+  ],
+  "$defs": {
+    "BashCodeExecutionOutputBlockParam": {
+      "type": "object",
+      "properties": {
+        "file_id": {
+          "type": "string"
+        },
+        "type": {
+          "const": "bash_code_execution_output"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "file_id",
+        "type"
+      ]
+    },
+    "BashCodeExecutionResultBlockParam": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BashCodeExecutionOutputBlockParam"
+          }
+        },
+        "return_code": {
+          "type": "number"
+        },
+        "stderr": {
+          "type": "string"
+        },
+        "stdout": {
+          "type": "string"
+        },
+        "type": {
+          "const": "bash_code_execution_result"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "content",
+        "return_code",
+        "stderr",
+        "stdout",
+        "type"
+      ]
+    },
+    "BashCodeExecutionToolResultErrorParam": {
+      "type": "object",
+      "properties": {
+        "error_code": {
+          "type": "string",
+          "enum": [
+            "execution_time_exceeded",
+            "invalid_tool_input",
+            "output_file_too_large",
+            "too_many_requests",
+            "unavailable"
+          ]
+        },
+        "type": {
+          "const": "bash_code_execution_tool_result_error"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "error_code",
+        "type"
+      ]
+    },
+    "CacheControlEphemeral": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "ephemeral"
+        },
+        "ttl": {
+          "type": "string",
+          "enum": [
+            "1h",
+            "5m"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "BashCodeExecutionToolResultBlockParam": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BashCodeExecutionResultBlockParam"
+            },
+            {
+              "$ref": "#/$defs/BashCodeExecutionToolResultErrorParam"
+            }
+          ]
+        },
+        "tool_use_id": {
+          "type": "string"
+        },
+        "type": {
+          "const": "bash_code_execution_tool_result"
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "content",
+        "tool_use_id",
+        "type"
+      ]
+    },
+    "CodeExecutionOutputBlockParam": {
+      "type": "object",
+      "properties": {
+        "file_id": {
+          "type": "string"
+        },
+        "type": {
+          "const": "code_execution_output"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "file_id",
+        "type"
+      ]
+    },
+    "CodeExecutionResultBlockParam": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CodeExecutionOutputBlockParam"
+          }
+        },
+        "return_code": {
+          "type": "number"
+        },
+        "stderr": {
+          "type": "string"
+        },
+        "stdout": {
+          "type": "string"
+        },
+        "type": {
+          "const": "code_execution_result"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "content",
+        "return_code",
+        "stderr",
+        "stdout",
+        "type"
+      ]
+    },
+    "CodeExecutionToolResultErrorParam": {
+      "type": "object",
+      "properties": {
+        "error_code": {
+          "type": "string",
+          "enum": [
+            "execution_time_exceeded",
+            "invalid_tool_input",
+            "too_many_requests",
+            "unavailable"
+          ]
+        },
+        "type": {
+          "const": "code_execution_tool_result_error"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "error_code",
+        "type"
+      ]
+    },
+    "EncryptedCodeExecutionResultBlockParam": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CodeExecutionOutputBlockParam"
+          }
+        },
+        "encrypted_stdout": {
+          "type": "string"
+        },
+        "return_code": {
+          "type": "number"
+        },
+        "stderr": {
+          "type": "string"
+        },
+        "type": {
+          "const": "encrypted_code_execution_result"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "content",
+        "encrypted_stdout",
+        "return_code",
+        "stderr",
+        "type"
+      ]
+    },
+    "CodeExecutionToolResultBlockParam": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CodeExecutionResultBlockParam"
+            },
+            {
+              "$ref": "#/$defs/CodeExecutionToolResultErrorParam"
+            },
+            {
+              "$ref": "#/$defs/EncryptedCodeExecutionResultBlockParam"
+            }
+          ]
+        },
+        "tool_use_id": {
+          "type": "string"
+        },
+        "type": {
+          "const": "code_execution_tool_result"
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "content",
+        "tool_use_id",
+        "type"
+      ]
+    },
+    "ContainerUploadBlockParam": {
+      "type": "object",
+      "properties": {
+        "file_id": {
+          "type": "string"
+        },
+        "type": {
+          "const": "container_upload"
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "file_id",
+        "type"
+      ]
+    },
+    "Base64PDFSource": {
+      "type": "object",
+      "properties": {
+        "data": {
+          "type": "string"
+        },
+        "media_type": {
+          "const": "application/pdf"
+        },
+        "type": {
+          "const": "base64"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "data",
+        "media_type",
+        "type"
+      ]
+    },
+    "Base64ImageSource": {
+      "type": "object",
+      "properties": {
+        "data": {
+          "type": "string"
+        },
+        "media_type": {
+          "type": "string",
+          "enum": [
+            "image/gif",
+            "image/jpeg",
+            "image/png",
+            "image/webp"
+          ]
+        },
+        "type": {
+          "const": "base64"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "data",
+        "media_type",
+        "type"
+      ]
+    },
+    "FileImageSource": {
+      "type": "object",
+      "properties": {
+        "file_id": {
+          "type": "string"
+        },
+        "type": {
+          "const": "file"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "file_id",
+        "type"
+      ]
+    },
+    "URLImageSource": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "url"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "url"
+      ]
+    },
+    "ImageTransformationsParam": {
+      "type": "object",
+      "properties": {
+        "oversized_image": {
+          "type": "string",
+          "enum": [
+            "downsize",
+            "error"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ImageBlockParam": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Base64ImageSource"
+            },
+            {
+              "$ref": "#/$defs/FileImageSource"
+            },
+            {
+              "$ref": "#/$defs/URLImageSource"
+            }
+          ]
+        },
+        "type": {
+          "const": "image"
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        },
+        "transformations": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/ImageTransformationsParam"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "type"
+      ]
+    },
+    "CitationCharLocationParam": {
+      "type": "object",
+      "properties": {
+        "cited_text": {
+          "type": "string"
+        },
+        "document_index": {
+          "type": "number"
+        },
+        "document_title": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "end_char_index": {
+          "type": "number"
+        },
+        "start_char_index": {
+          "type": "number"
+        },
+        "type": {
+          "const": "char_location"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "cited_text",
+        "document_index",
+        "document_title",
+        "end_char_index",
+        "start_char_index",
+        "type"
+      ]
+    },
+    "CitationContentBlockLocationParam": {
+      "type": "object",
+      "properties": {
+        "cited_text": {
+          "type": "string"
+        },
+        "document_index": {
+          "type": "number"
+        },
+        "document_title": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "end_block_index": {
+          "type": "number"
+        },
+        "start_block_index": {
+          "type": "number"
+        },
+        "type": {
+          "const": "content_block_location"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "cited_text",
+        "document_index",
+        "document_title",
+        "end_block_index",
+        "start_block_index",
+        "type"
+      ]
+    },
+    "CitationPageLocationParam": {
+      "type": "object",
+      "properties": {
+        "cited_text": {
+          "type": "string"
+        },
+        "document_index": {
+          "type": "number"
+        },
+        "document_title": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "end_page_number": {
+          "type": "number"
+        },
+        "start_page_number": {
+          "type": "number"
+        },
+        "type": {
+          "const": "page_location"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "cited_text",
+        "document_index",
+        "document_title",
+        "end_page_number",
+        "start_page_number",
+        "type"
+      ]
+    },
+    "CitationSearchResultLocationParam": {
+      "type": "object",
+      "properties": {
+        "cited_text": {
+          "type": "string"
+        },
+        "end_block_index": {
+          "type": "number"
+        },
+        "search_result_index": {
+          "type": "number"
+        },
+        "source": {
+          "type": "string"
+        },
+        "start_block_index": {
+          "type": "number"
+        },
+        "title": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "type": {
+          "const": "search_result_location"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "cited_text",
+        "end_block_index",
+        "search_result_index",
+        "source",
+        "start_block_index",
+        "title",
+        "type"
+      ]
+    },
+    "CitationWebSearchResultLocationParam": {
+      "type": "object",
+      "properties": {
+        "cited_text": {
+          "type": "string"
+        },
+        "encrypted_index": {
+          "type": "string"
+        },
+        "title": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "type": {
+          "const": "web_search_result_location"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "cited_text",
+        "encrypted_index",
+        "title",
+        "type",
+        "url"
+      ]
+    },
+    "TextBlockParam": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "type": {
+          "const": "text"
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        },
+        "citations": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/CitationCharLocationParam"
+                  },
+                  {
+                    "$ref": "#/$defs/CitationContentBlockLocationParam"
+                  },
+                  {
+                    "$ref": "#/$defs/CitationPageLocationParam"
+                  },
+                  {
+                    "$ref": "#/$defs/CitationSearchResultLocationParam"
+                  },
+                  {
+                    "$ref": "#/$defs/CitationWebSearchResultLocationParam"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "text",
+        "type"
+      ]
+    },
+    "ContentBlockSource": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ImageBlockParam"
+                  },
+                  {
+                    "$ref": "#/$defs/TextBlockParam"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "type": {
+          "const": "content"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "content",
+        "type"
+      ]
+    },
+    "FileDocumentSource": {
+      "type": "object",
+      "properties": {
+        "file_id": {
+          "type": "string"
+        },
+        "type": {
+          "const": "file"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "file_id",
+        "type"
+      ]
+    },
+    "PlainTextSource": {
+      "type": "object",
+      "properties": {
+        "data": {
+          "type": "string"
+        },
+        "media_type": {
+          "const": "text/plain"
+        },
+        "type": {
+          "const": "text"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "data",
+        "media_type",
+        "type"
+      ]
+    },
+    "URLPDFSource": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "url"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "url"
+      ]
+    },
+    "CitationsConfigParam": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "DocumentBlockParam": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Base64PDFSource"
+            },
+            {
+              "$ref": "#/$defs/ContentBlockSource"
+            },
+            {
+              "$ref": "#/$defs/FileDocumentSource"
+            },
+            {
+              "$ref": "#/$defs/PlainTextSource"
+            },
+            {
+              "$ref": "#/$defs/URLPDFSource"
+            }
+          ]
+        },
+        "type": {
+          "const": "document"
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        },
+        "citations": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CitationsConfigParam"
+            }
+          ]
+        },
+        "context": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "title": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "type"
+      ]
+    },
+    "RedactedThinkingBlockParam": {
+      "type": "object",
+      "properties": {
+        "data": {
+          "type": "string"
+        },
+        "type": {
+          "const": "redacted_thinking"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "data",
+        "type"
+      ]
+    },
+    "SearchResultBlockParam": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TextBlockParam"
+          }
+        },
+        "source": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "type": {
+          "const": "search_result"
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        },
+        "citations": {
+          "$ref": "#/$defs/CitationsConfigParam"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "content",
+        "source",
+        "title",
+        "type"
+      ]
+    },
+    "DirectCaller": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "direct"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "ServerToolCaller": {
+      "type": "object",
+      "properties": {
+        "tool_id": {
+          "type": "string"
+        },
+        "type": {
+          "const": "code_execution_20250825"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "tool_id",
+        "type"
+      ]
+    },
+    "ServerToolCaller20260120": {
+      "type": "object",
+      "properties": {
+        "tool_id": {
+          "type": "string"
+        },
+        "type": {
+          "const": "code_execution_20260120"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "tool_id",
+        "type"
+      ]
+    },
+    "ServerToolUseBlockParam": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "input": {},
+        "name": {
+          "type": "string",
+          "enum": [
+            "bash_code_execution",
+            "code_execution",
+            "text_editor_code_execution",
+            "tool_search_tool_bm25",
+            "tool_search_tool_regex",
+            "web_fetch",
+            "web_search"
+          ]
+        },
+        "type": {
+          "const": "server_tool_use"
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        },
+        "caller": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DirectCaller"
+            },
+            {
+              "$ref": "#/$defs/ServerToolCaller"
+            },
+            {
+              "$ref": "#/$defs/ServerToolCaller20260120"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "input",
+        "name",
+        "type"
+      ]
+    },
+    "TextEditorCodeExecutionCreateResultBlockParam": {
+      "type": "object",
+      "properties": {
+        "is_file_update": {
+          "type": "boolean"
+        },
+        "type": {
+          "const": "text_editor_code_execution_create_result"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "is_file_update",
+        "type"
+      ]
+    },
+    "TextEditorCodeExecutionStrReplaceResultBlockParam": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "text_editor_code_execution_str_replace_result"
+        },
+        "lines": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "new_lines": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "number"
+            }
+          ]
+        },
+        "new_start": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "number"
+            }
+          ]
+        },
+        "old_lines": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "number"
+            }
+          ]
+        },
+        "old_start": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "number"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "TextEditorCodeExecutionToolResultErrorParam": {
+      "type": "object",
+      "properties": {
+        "error_code": {
+          "type": "string",
+          "enum": [
+            "execution_time_exceeded",
+            "file_not_found",
+            "invalid_tool_input",
+            "too_many_requests",
+            "unavailable"
+          ]
+        },
+        "type": {
+          "const": "text_editor_code_execution_tool_result_error"
+        },
+        "error_message": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "error_code",
+        "type"
+      ]
+    },
+    "TextEditorCodeExecutionViewResultBlockParam": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "file_type": {
+          "type": "string",
+          "enum": [
+            "image",
+            "pdf",
+            "text"
+          ]
+        },
+        "type": {
+          "const": "text_editor_code_execution_view_result"
+        },
+        "num_lines": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "number"
+            }
+          ]
+        },
+        "start_line": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "number"
+            }
+          ]
+        },
+        "total_lines": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "number"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "content",
+        "file_type",
+        "type"
+      ]
+    },
+    "TextEditorCodeExecutionToolResultBlockParam": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TextEditorCodeExecutionCreateResultBlockParam"
+            },
+            {
+              "$ref": "#/$defs/TextEditorCodeExecutionStrReplaceResultBlockParam"
+            },
+            {
+              "$ref": "#/$defs/TextEditorCodeExecutionToolResultErrorParam"
+            },
+            {
+              "$ref": "#/$defs/TextEditorCodeExecutionViewResultBlockParam"
+            }
+          ]
+        },
+        "tool_use_id": {
+          "type": "string"
+        },
+        "type": {
+          "const": "text_editor_code_execution_tool_result"
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "content",
+        "tool_use_id",
+        "type"
+      ]
+    },
+    "ThinkingBlockParam": {
+      "type": "object",
+      "properties": {
+        "signature": {
+          "type": "string"
+        },
+        "thinking": {
+          "type": "string"
+        },
+        "type": {
+          "const": "thinking"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "signature",
+        "thinking",
+        "type"
+      ]
+    },
+    "BrowserStateTabEntry": {
+      "type": "object",
+      "properties": {
+        "tab_id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "active": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "tab_id",
+        "title",
+        "url"
+      ]
+    },
+    "BrowserStateChangeDownloadCompleted": {
+      "type": "object",
+      "properties": {
+        "download_id": {
+          "type": "string"
+        },
+        "type": {
+          "const": "download_completed"
+        },
+        "url": {
+          "type": "string"
+        },
+        "path": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "size_bytes": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "number"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "download_id",
+        "type",
+        "url"
+      ]
+    },
+    "BrowserStateChangeDownloadFailed": {
+      "type": "object",
+      "properties": {
+        "download_id": {
+          "type": "string"
+        },
+        "type": {
+          "const": "download_failed"
+        },
+        "url": {
+          "type": "string"
+        },
+        "error": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "download_id",
+        "type",
+        "url"
+      ]
+    },
+    "BrowserStateChangeDownloadStarted": {
+      "type": "object",
+      "properties": {
+        "download_id": {
+          "type": "string"
+        },
+        "type": {
+          "const": "download_started"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "download_id",
+        "type",
+        "url"
+      ]
+    },
+    "BrowserStateChangeTabOpened": {
+      "type": "object",
+      "properties": {
+        "tab_id": {
+          "type": "string"
+        },
+        "type": {
+          "const": "tab_opened"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "tab_id",
+        "type"
+      ]
+    },
+    "BrowserStateBlockParam": {
+      "type": "object",
+      "properties": {
+        "tabs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BrowserStateTabEntry"
+          }
+        },
+        "type": {
+          "const": "browser_state"
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        },
+        "state_changes": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/BrowserStateChangeDownloadCompleted"
+                  },
+                  {
+                    "$ref": "#/$defs/BrowserStateChangeDownloadFailed"
+                  },
+                  {
+                    "$ref": "#/$defs/BrowserStateChangeDownloadStarted"
+                  },
+                  {
+                    "$ref": "#/$defs/BrowserStateChangeTabOpened"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "tabs",
+        "type"
+      ]
+    },
+    "ToolReferenceBlockParam": {
+      "type": "object",
+      "properties": {
+        "tool_name": {
+          "type": "string"
+        },
+        "type": {
+          "const": "tool_reference"
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "tool_name",
+        "type"
+      ]
+    },
+    "ToolResultBlockParam": {
+      "type": "object",
+      "properties": {
+        "tool_use_id": {
+          "type": "string"
+        },
+        "type": {
+          "const": "tool_result"
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        },
+        "content": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/BrowserStateBlockParam"
+                  },
+                  {
+                    "$ref": "#/$defs/DocumentBlockParam"
+                  },
+                  {
+                    "$ref": "#/$defs/ImageBlockParam"
+                  },
+                  {
+                    "$ref": "#/$defs/SearchResultBlockParam"
+                  },
+                  {
+                    "$ref": "#/$defs/TextBlockParam"
+                  },
+                  {
+                    "$ref": "#/$defs/ToolReferenceBlockParam"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "is_error": {
+          "type": "boolean"
+        },
+        "toolset_name": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "tool_use_id",
+        "type"
+      ]
+    },
+    "ToolSearchToolResultErrorParam": {
+      "type": "object",
+      "properties": {
+        "error_code": {
+          "type": "string",
+          "enum": [
+            "execution_time_exceeded",
+            "invalid_tool_input",
+            "too_many_requests",
+            "unavailable"
+          ]
+        },
+        "type": {
+          "const": "tool_search_tool_result_error"
+        },
+        "error_message": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "error_code",
+        "type"
+      ]
+    },
+    "ToolSearchToolSearchResultBlockParam": {
+      "type": "object",
+      "properties": {
+        "tool_references": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ToolReferenceBlockParam"
+          }
+        },
+        "type": {
+          "const": "tool_search_tool_search_result"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "tool_references",
+        "type"
+      ]
+    },
+    "ToolSearchToolResultBlockParam": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ToolSearchToolResultErrorParam"
+            },
+            {
+              "$ref": "#/$defs/ToolSearchToolSearchResultBlockParam"
+            }
+          ]
+        },
+        "tool_use_id": {
+          "type": "string"
+        },
+        "type": {
+          "const": "tool_search_tool_result"
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "content",
+        "tool_use_id",
+        "type"
+      ]
+    },
+    "ToolUseBlockParam": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "input": {},
+        "name": {
+          "type": "string"
+        },
+        "type": {
+          "const": "tool_use"
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        },
+        "caller": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DirectCaller"
+            },
+            {
+              "$ref": "#/$defs/ServerToolCaller"
+            },
+            {
+              "$ref": "#/$defs/ServerToolCaller20260120"
+            }
+          ]
+        },
+        "toolset_name": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "input",
+        "name",
+        "type"
+      ]
+    },
+    "WebFetchBlockParam": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "$ref": "#/$defs/DocumentBlockParam"
+        },
+        "type": {
+          "const": "web_fetch_result"
+        },
+        "url": {
+          "type": "string"
+        },
+        "retrieved_at": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "content",
+        "type",
+        "url"
+      ]
+    },
+    "WebFetchToolResultErrorBlockParam": {
+      "type": "object",
+      "properties": {
+        "error_code": {
+          "type": "string",
+          "enum": [
+            "content_too_large",
+            "invalid_tool_input",
+            "max_uses_exceeded",
+            "too_many_requests",
+            "unavailable",
+            "unsupported_content_type",
+            "url_not_accessible",
+            "url_not_allowed",
+            "url_not_in_prior_context",
+            "url_too_long"
+          ]
+        },
+        "type": {
+          "const": "web_fetch_tool_result_error"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "error_code",
+        "type"
+      ]
+    },
+    "WebFetchToolResultBlockParam": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WebFetchBlockParam"
+            },
+            {
+              "$ref": "#/$defs/WebFetchToolResultErrorBlockParam"
+            }
+          ]
+        },
+        "tool_use_id": {
+          "type": "string"
+        },
+        "type": {
+          "const": "web_fetch_tool_result"
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        },
+        "caller": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DirectCaller"
+            },
+            {
+              "$ref": "#/$defs/ServerToolCaller"
+            },
+            {
+              "$ref": "#/$defs/ServerToolCaller20260120"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "content",
+        "tool_use_id",
+        "type"
+      ]
+    },
+    "WebSearchResultBlockParam": {
+      "type": "object",
+      "properties": {
+        "encrypted_content": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "type": {
+          "const": "web_search_result"
+        },
+        "url": {
+          "type": "string"
+        },
+        "page_age": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "encrypted_content",
+        "title",
+        "type",
+        "url"
+      ]
+    },
+    "WebSearchToolRequestErrorObject": {
+      "type": "object",
+      "properties": {
+        "error_code": {
+          "type": "string",
+          "enum": [
+            "invalid_tool_input",
+            "max_uses_exceeded",
+            "query_too_long",
+            "request_too_large",
+            "too_many_requests",
+            "unavailable"
+          ]
+        },
+        "type": {
+          "const": "web_search_tool_result_error"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "error_code",
+        "type"
+      ]
+    },
+    "WebSearchToolResultBlockParam": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/WebSearchResultBlockParam"
+              }
+            },
+            {
+              "$ref": "#/$defs/WebSearchToolRequestErrorObject"
+            }
+          ]
+        },
+        "tool_use_id": {
+          "type": "string"
+        },
+        "type": {
+          "const": "web_search_tool_result"
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        },
+        "caller": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DirectCaller"
+            },
+            {
+              "$ref": "#/$defs/ServerToolCaller"
+            },
+            {
+              "$ref": "#/$defs/ServerToolCaller20260120"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "content",
+        "tool_use_id",
+        "type"
+      ]
+    },
+    "AssistantMessageParam": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/BashCodeExecutionToolResultBlockParam"
+                  },
+                  {
+                    "$ref": "#/$defs/CodeExecutionToolResultBlockParam"
+                  },
+                  {
+                    "$ref": "#/$defs/ContainerUploadBlockParam"
+                  },
+                  {
+                    "$ref": "#/$defs/DocumentBlockParam"
+                  },
+                  {
+                    "$ref": "#/$defs/ImageBlockParam"
+                  },
+                  {
+                    "$ref": "#/$defs/RedactedThinkingBlockParam"
+                  },
+                  {
+                    "$ref": "#/$defs/SearchResultBlockParam"
+                  },
+                  {
+                    "$ref": "#/$defs/ServerToolUseBlockParam"
+                  },
+                  {
+                    "$ref": "#/$defs/TextBlockParam"
+                  },
+                  {
+                    "$ref": "#/$defs/TextEditorCodeExecutionToolResultBlockParam"
+                  },
+                  {
+                    "$ref": "#/$defs/ThinkingBlockParam"
+                  },
+                  {
+                    "$ref": "#/$defs/ToolResultBlockParam"
+                  },
+                  {
+                    "$ref": "#/$defs/ToolSearchToolResultBlockParam"
+                  },
+                  {
+                    "$ref": "#/$defs/ToolUseBlockParam"
+                  },
+                  {
+                    "$ref": "#/$defs/WebFetchToolResultBlockParam"
+                  },
+                  {
+                    "$ref": "#/$defs/WebSearchToolResultBlockParam"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "role": {
+          "const": "assistant"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "content",
+        "role"
+      ]
+    },
+    "SystemMessageParam": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/TextBlockParam"
+              }
+            }
+          ]
+        },
+        "role": {
+          "const": "system"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "content",
+        "role"
+      ]
+    },
+    "UserMessageParam": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/BashCodeExecutionToolResultBlockParam"
+                  },
+                  {
+                    "$ref": "#/$defs/CodeExecutionToolResultBlockParam"
+                  },
+                  {
+                    "$ref": "#/$defs/ContainerUploadBlockParam"
+                  },
+                  {
+                    "$ref": "#/$defs/DocumentBlockParam"
+                  },
+                  {
+                    "$ref": "#/$defs/ImageBlockParam"
+                  },
+                  {
+                    "$ref": "#/$defs/RedactedThinkingBlockParam"
+                  },
+                  {
+                    "$ref": "#/$defs/SearchResultBlockParam"
+                  },
+                  {
+                    "$ref": "#/$defs/ServerToolUseBlockParam"
+                  },
+                  {
+                    "$ref": "#/$defs/TextBlockParam"
+                  },
+                  {
+                    "$ref": "#/$defs/TextEditorCodeExecutionToolResultBlockParam"
+                  },
+                  {
+                    "$ref": "#/$defs/ThinkingBlockParam"
+                  },
+                  {
+                    "$ref": "#/$defs/ToolResultBlockParam"
+                  },
+                  {
+                    "$ref": "#/$defs/ToolSearchToolResultBlockParam"
+                  },
+                  {
+                    "$ref": "#/$defs/ToolUseBlockParam"
+                  },
+                  {
+                    "$ref": "#/$defs/WebFetchToolResultBlockParam"
+                  },
+                  {
+                    "$ref": "#/$defs/WebSearchToolResultBlockParam"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "role": {
+          "const": "user"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "content",
+        "role"
+      ]
+    },
+    "SkillParams": {
+      "type": "object",
+      "properties": {
+        "skill_id": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "anthropic",
+            "custom"
+          ]
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "skill_id",
+        "type"
+      ]
+    },
+    "ContainerParams": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "skills": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/SkillParams"
+              }
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "DiagnosticsParam": {
+      "type": "object",
+      "properties": {
+        "previous_message_id": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Metadata": {
+      "type": "object",
+      "properties": {
+        "user_id": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "JSONOutputFormat": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "type": "object",
+          "additionalProperties": {}
+        },
+        "type": {
+          "const": "json_schema"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "type"
+      ]
+    },
+    "OutputConfig": {
+      "type": "object",
+      "properties": {
+        "effort": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "high",
+                "low",
+                "max",
+                "medium",
+                "xhigh"
+              ]
+            }
+          ]
+        },
+        "format": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/JSONOutputFormat"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ThinkingConfigAdaptive": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "adaptive"
+        },
+        "display": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "omitted",
+                "summarized"
+              ]
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "ThinkingConfigBetweenTools": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "between_tools"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "ThinkingConfigDisabled": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "disabled"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "ThinkingConfigEnabled": {
+      "type": "object",
+      "properties": {
+        "budget_tokens": {
+          "type": "number"
+        },
+        "type": {
+          "const": "enabled"
+        },
+        "display": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "omitted",
+                "summarized"
+              ]
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "budget_tokens",
+        "type"
+      ]
+    },
+    "ToolChoiceAny": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "any"
+        },
+        "disable_parallel_tool_use": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "ToolChoiceAuto": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "auto"
+        },
+        "disable_parallel_tool_use": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "ToolChoiceNone": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "none"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "ToolChoiceTool": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "type": {
+          "const": "tool"
+        },
+        "disable_parallel_tool_use": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "type"
+      ]
+    },
+    "BrowserCloseTabConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "BrowserDoubleClickConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "BrowserFileUploadConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "BrowserFindConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "BrowserFormInputConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "BrowserGetPageTextConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "BrowserHoldKeyConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "BrowserHoverConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "BrowserJavascriptExecConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "BrowserKeyConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "BrowserLeftClickConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "BrowserLeftClickDragConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "BrowserLeftMouseDownConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "BrowserLeftMouseUpConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "BrowserListTabsConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "BrowserMiddleClickConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "BrowserMouseMoveConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "BrowserNavigateConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "BrowserNewTabConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "BrowserReadConsoleConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "BrowserReadNetworkConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "BrowserReadPageConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "BrowserRightClickConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "BrowserScreenshotConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "BrowserScrollConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "BrowserScrollToConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "BrowserSwitchTabConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "BrowserTripleClickConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "BrowserTypeConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "BrowserWaitConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "BrowserZoomConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "BrowserToolsetConfigs": {
+      "type": "object",
+      "properties": {
+        "close_tab": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/BrowserCloseTabConfig"
+            }
+          ]
+        },
+        "double_click": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/BrowserDoubleClickConfig"
+            }
+          ]
+        },
+        "file_upload": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/BrowserFileUploadConfig"
+            }
+          ]
+        },
+        "find": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/BrowserFindConfig"
+            }
+          ]
+        },
+        "form_input": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/BrowserFormInputConfig"
+            }
+          ]
+        },
+        "get_page_text": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/BrowserGetPageTextConfig"
+            }
+          ]
+        },
+        "hold_key": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/BrowserHoldKeyConfig"
+            }
+          ]
+        },
+        "hover": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/BrowserHoverConfig"
+            }
+          ]
+        },
+        "javascript_exec": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/BrowserJavascriptExecConfig"
+            }
+          ]
+        },
+        "key": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/BrowserKeyConfig"
+            }
+          ]
+        },
+        "left_click": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/BrowserLeftClickConfig"
+            }
+          ]
+        },
+        "left_click_drag": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/BrowserLeftClickDragConfig"
+            }
+          ]
+        },
+        "left_mouse_down": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/BrowserLeftMouseDownConfig"
+            }
+          ]
+        },
+        "left_mouse_up": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/BrowserLeftMouseUpConfig"
+            }
+          ]
+        },
+        "list_tabs": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/BrowserListTabsConfig"
+            }
+          ]
+        },
+        "middle_click": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/BrowserMiddleClickConfig"
+            }
+          ]
+        },
+        "mouse_move": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/BrowserMouseMoveConfig"
+            }
+          ]
+        },
+        "navigate": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/BrowserNavigateConfig"
+            }
+          ]
+        },
+        "new_tab": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/BrowserNewTabConfig"
+            }
+          ]
+        },
+        "read_console": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/BrowserReadConsoleConfig"
+            }
+          ]
+        },
+        "read_network": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/BrowserReadNetworkConfig"
+            }
+          ]
+        },
+        "read_page": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/BrowserReadPageConfig"
+            }
+          ]
+        },
+        "right_click": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/BrowserRightClickConfig"
+            }
+          ]
+        },
+        "screenshot": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/BrowserScreenshotConfig"
+            }
+          ]
+        },
+        "scroll": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/BrowserScrollConfig"
+            }
+          ]
+        },
+        "scroll_to": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/BrowserScrollToConfig"
+            }
+          ]
+        },
+        "switch_tab": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/BrowserSwitchTabConfig"
+            }
+          ]
+        },
+        "triple_click": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/BrowserTripleClickConfig"
+            }
+          ]
+        },
+        "type": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/BrowserTypeConfig"
+            }
+          ]
+        },
+        "wait": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/BrowserWaitConfig"
+            }
+          ]
+        },
+        "zoom": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/BrowserZoomConfig"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "BrowserToolset20260801": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "browser_toolset_20260801"
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        },
+        "configs": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/BrowserToolsetConfigs"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "CodeExecutionTool20250522": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "const": "code_execution"
+        },
+        "type": {
+          "const": "code_execution_20250522"
+        },
+        "allowed_callers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "code_execution_20250825",
+              "code_execution_20260120",
+              "code_execution_20260521",
+              "direct"
+            ]
+          }
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        },
+        "defer_loading": {
+          "type": "boolean"
+        },
+        "strict": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "type"
+      ]
+    },
+    "CodeExecutionTool20250825": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "const": "code_execution"
+        },
+        "type": {
+          "const": "code_execution_20250825"
+        },
+        "allowed_callers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "code_execution_20250825",
+              "code_execution_20260120",
+              "code_execution_20260521",
+              "direct"
+            ]
+          }
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        },
+        "defer_loading": {
+          "type": "boolean"
+        },
+        "strict": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "type"
+      ]
+    },
+    "CodeExecutionTool20260120": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "const": "code_execution"
+        },
+        "type": {
+          "const": "code_execution_20260120"
+        },
+        "allowed_callers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "code_execution_20250825",
+              "code_execution_20260120",
+              "code_execution_20260521",
+              "direct"
+            ]
+          }
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        },
+        "defer_loading": {
+          "type": "boolean"
+        },
+        "strict": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "type"
+      ]
+    },
+    "CodeExecutionTool20260521": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "const": "code_execution"
+        },
+        "type": {
+          "const": "code_execution_20260521"
+        },
+        "allowed_callers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "code_execution_20250825",
+              "code_execution_20260120",
+              "code_execution_20260521",
+              "direct"
+            ]
+          }
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        },
+        "defer_loading": {
+          "type": "boolean"
+        },
+        "strict": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "type"
+      ]
+    },
+    "ComputerCursorPositionConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ComputerDoubleClickConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ComputerHoldKeyConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ComputerKeyConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ComputerLeftClickConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ComputerLeftClickDragConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ComputerLeftMouseDownConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ComputerLeftMouseUpConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ComputerMiddleClickConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ComputerMouseMoveConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ComputerRightClickConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ComputerScreenshotConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ComputerScrollConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ComputerTripleClickConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ComputerTypeConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ComputerWaitConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ComputerZoomConfig": {
+      "type": "object",
+      "properties": {
+        "defer_loading": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ComputerToolsetConfigs": {
+      "type": "object",
+      "properties": {
+        "cursor_position": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/ComputerCursorPositionConfig"
+            }
+          ]
+        },
+        "double_click": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/ComputerDoubleClickConfig"
+            }
+          ]
+        },
+        "hold_key": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/ComputerHoldKeyConfig"
+            }
+          ]
+        },
+        "key": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/ComputerKeyConfig"
+            }
+          ]
+        },
+        "left_click": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/ComputerLeftClickConfig"
+            }
+          ]
+        },
+        "left_click_drag": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/ComputerLeftClickDragConfig"
+            }
+          ]
+        },
+        "left_mouse_down": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/ComputerLeftMouseDownConfig"
+            }
+          ]
+        },
+        "left_mouse_up": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/ComputerLeftMouseUpConfig"
+            }
+          ]
+        },
+        "middle_click": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/ComputerMiddleClickConfig"
+            }
+          ]
+        },
+        "mouse_move": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/ComputerMouseMoveConfig"
+            }
+          ]
+        },
+        "right_click": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/ComputerRightClickConfig"
+            }
+          ]
+        },
+        "screenshot": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/ComputerScreenshotConfig"
+            }
+          ]
+        },
+        "scroll": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/ComputerScrollConfig"
+            }
+          ]
+        },
+        "triple_click": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/ComputerTripleClickConfig"
+            }
+          ]
+        },
+        "type": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/ComputerTypeConfig"
+            }
+          ]
+        },
+        "wait": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/ComputerWaitConfig"
+            }
+          ]
+        },
+        "zoom": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/ComputerZoomConfig"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ComputerToolset20260801": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "computer_toolset_20260801"
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        },
+        "configs": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/ComputerToolsetConfigs"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "MemoryTool20250818": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "const": "memory"
+        },
+        "type": {
+          "const": "memory_20250818"
+        },
+        "allowed_callers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "code_execution_20250825",
+              "code_execution_20260120",
+              "code_execution_20260521",
+              "direct"
+            ]
+          }
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        },
+        "defer_loading": {
+          "type": "boolean"
+        },
+        "input_examples": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": {}
+          }
+        },
+        "strict": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "type"
+      ]
+    },
+    "InputSchema": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "object"
+        },
+        "properties": {},
+        "required": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        }
+      },
+      "additionalProperties": {},
+      "required": [
+        "type"
+      ]
+    },
+    "Tool": {
+      "type": "object",
+      "properties": {
+        "input_schema": {
+          "$ref": "#/$defs/InputSchema"
+        },
+        "name": {
+          "type": "string"
+        },
+        "allowed_callers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "code_execution_20250825",
+              "code_execution_20260120",
+              "code_execution_20260521",
+              "direct"
+            ]
+          }
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        },
+        "defer_loading": {
+          "type": "boolean"
+        },
+        "description": {
+          "type": "string"
+        },
+        "eager_input_streaming": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "input_examples": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": {}
+          }
+        },
+        "strict": {
+          "type": "boolean"
+        },
+        "type": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "const": "custom"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "input_schema",
+        "name"
+      ]
+    },
+    "ToolBash20250124": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "const": "bash"
+        },
+        "type": {
+          "const": "bash_20250124"
+        },
+        "allowed_callers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "code_execution_20250825",
+              "code_execution_20260120",
+              "code_execution_20260521",
+              "direct"
+            ]
+          }
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        },
+        "defer_loading": {
+          "type": "boolean"
+        },
+        "input_examples": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": {}
+          }
+        },
+        "strict": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "type"
+      ]
+    },
+    "ToolSearchToolBm25_20251119": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "const": "tool_search_tool_bm25"
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "tool_search_tool_bm25",
+            "tool_search_tool_bm25_20251119"
+          ]
+        },
+        "allowed_callers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "code_execution_20250825",
+              "code_execution_20260120",
+              "code_execution_20260521",
+              "direct"
+            ]
+          }
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        },
+        "defer_loading": {
+          "type": "boolean"
+        },
+        "strict": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "type"
+      ]
+    },
+    "ToolSearchToolRegex20251119": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "const": "tool_search_tool_regex"
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "tool_search_tool_regex",
+            "tool_search_tool_regex_20251119"
+          ]
+        },
+        "allowed_callers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "code_execution_20250825",
+              "code_execution_20260120",
+              "code_execution_20260521",
+              "direct"
+            ]
+          }
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        },
+        "defer_loading": {
+          "type": "boolean"
+        },
+        "strict": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "type"
+      ]
+    },
+    "ToolTextEditor20250124": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "const": "str_replace_editor"
+        },
+        "type": {
+          "const": "text_editor_20250124"
+        },
+        "allowed_callers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "code_execution_20250825",
+              "code_execution_20260120",
+              "code_execution_20260521",
+              "direct"
+            ]
+          }
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        },
+        "defer_loading": {
+          "type": "boolean"
+        },
+        "input_examples": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": {}
+          }
+        },
+        "strict": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "type"
+      ]
+    },
+    "ToolTextEditor20250429": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "const": "str_replace_based_edit_tool"
+        },
+        "type": {
+          "const": "text_editor_20250429"
+        },
+        "allowed_callers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "code_execution_20250825",
+              "code_execution_20260120",
+              "code_execution_20260521",
+              "direct"
+            ]
+          }
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        },
+        "defer_loading": {
+          "type": "boolean"
+        },
+        "input_examples": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": {}
+          }
+        },
+        "strict": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "type"
+      ]
+    },
+    "ToolTextEditor20250728": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "const": "str_replace_based_edit_tool"
+        },
+        "type": {
+          "const": "text_editor_20250728"
+        },
+        "allowed_callers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "code_execution_20250825",
+              "code_execution_20260120",
+              "code_execution_20260521",
+              "direct"
+            ]
+          }
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        },
+        "defer_loading": {
+          "type": "boolean"
+        },
+        "input_examples": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": {}
+          }
+        },
+        "max_characters": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "number"
+            }
+          ]
+        },
+        "strict": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "type"
+      ]
+    },
+    "WebFetchURLSourceAll": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "all"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "WebFetchURLSourceToolReference": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "type": {
+          "const": "tool_reference"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "type"
+      ]
+    },
+    "WebFetchURLSourceExcept": {
+      "type": "object",
+      "properties": {
+        "tools": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WebFetchURLSourceToolReference"
+          }
+        },
+        "type": {
+          "const": "except"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "tools",
+        "type"
+      ]
+    },
+    "WebFetchURLSourceNone": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "none"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "WebFetchURLSourceOnly": {
+      "type": "object",
+      "properties": {
+        "tools": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WebFetchURLSourceToolReference"
+          }
+        },
+        "type": {
+          "const": "only"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "tools",
+        "type"
+      ]
+    },
+    "WebFetchURLSources": {
+      "type": "object",
+      "properties": {
+        "client_tool_results": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WebFetchURLSourceAll"
+            },
+            {
+              "$ref": "#/$defs/WebFetchURLSourceExcept"
+            },
+            {
+              "$ref": "#/$defs/WebFetchURLSourceNone"
+            },
+            {
+              "$ref": "#/$defs/WebFetchURLSourceOnly"
+            }
+          ]
+        },
+        "server_tool_results": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WebFetchURLSourceAll"
+            },
+            {
+              "$ref": "#/$defs/WebFetchURLSourceExcept"
+            },
+            {
+              "$ref": "#/$defs/WebFetchURLSourceNone"
+            },
+            {
+              "$ref": "#/$defs/WebFetchURLSourceOnly"
+            }
+          ]
+        },
+        "user_input": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WebFetchURLSourceAll"
+            },
+            {
+              "$ref": "#/$defs/WebFetchURLSourceNone"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "WebFetchTool20250910": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "const": "web_fetch"
+        },
+        "type": {
+          "const": "web_fetch_20250910"
+        },
+        "allowed_callers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "code_execution_20250825",
+              "code_execution_20260120",
+              "code_execution_20260521",
+              "direct"
+            ]
+          }
+        },
+        "allowed_domains": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "blocked_domains": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        },
+        "citations": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CitationsConfigParam"
+            }
+          ]
+        },
+        "defer_loading": {
+          "type": "boolean"
+        },
+        "max_content_tokens": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "number"
+            }
+          ]
+        },
+        "max_uses": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "number"
+            }
+          ]
+        },
+        "strict": {
+          "type": "boolean"
+        },
+        "url_sources": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/WebFetchURLSources"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "type"
+      ]
+    },
+    "WebFetchTool20260209": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "const": "web_fetch"
+        },
+        "type": {
+          "const": "web_fetch_20260209"
+        },
+        "allowed_callers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "code_execution_20250825",
+              "code_execution_20260120",
+              "code_execution_20260521",
+              "direct"
+            ]
+          }
+        },
+        "allowed_domains": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "blocked_domains": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        },
+        "citations": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CitationsConfigParam"
+            }
+          ]
+        },
+        "defer_loading": {
+          "type": "boolean"
+        },
+        "max_content_tokens": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "number"
+            }
+          ]
+        },
+        "max_uses": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "number"
+            }
+          ]
+        },
+        "strict": {
+          "type": "boolean"
+        },
+        "url_sources": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/WebFetchURLSources"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "type"
+      ]
+    },
+    "WebFetchTool20260309": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "const": "web_fetch"
+        },
+        "type": {
+          "const": "web_fetch_20260309"
+        },
+        "allowed_callers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "code_execution_20250825",
+              "code_execution_20260120",
+              "code_execution_20260521",
+              "direct"
+            ]
+          }
+        },
+        "allowed_domains": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "blocked_domains": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        },
+        "citations": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CitationsConfigParam"
+            }
+          ]
+        },
+        "defer_loading": {
+          "type": "boolean"
+        },
+        "max_content_tokens": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "number"
+            }
+          ]
+        },
+        "max_uses": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "number"
+            }
+          ]
+        },
+        "strict": {
+          "type": "boolean"
+        },
+        "url_sources": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/WebFetchURLSources"
+            }
+          ]
+        },
+        "use_cache": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "type"
+      ]
+    },
+    "WebFetchTool20260318": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "const": "web_fetch"
+        },
+        "type": {
+          "const": "web_fetch_20260318"
+        },
+        "allowed_callers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "code_execution_20250825",
+              "code_execution_20260120",
+              "code_execution_20260521",
+              "direct"
+            ]
+          }
+        },
+        "allowed_domains": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "blocked_domains": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        },
+        "citations": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CitationsConfigParam"
+            }
+          ]
+        },
+        "defer_loading": {
+          "type": "boolean"
+        },
+        "max_content_tokens": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "number"
+            }
+          ]
+        },
+        "max_uses": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "number"
+            }
+          ]
+        },
+        "response_inclusion": {
+          "type": "string",
+          "enum": [
+            "excluded",
+            "full"
+          ]
+        },
+        "strict": {
+          "type": "boolean"
+        },
+        "url_sources": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/WebFetchURLSources"
+            }
+          ]
+        },
+        "use_cache": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "type"
+      ]
+    },
+    "UserLocation": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "approximate"
+        },
+        "city": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "country": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "region": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "timezone": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ]
+    },
+    "WebSearchTool20250305": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "const": "web_search"
+        },
+        "type": {
+          "const": "web_search_20250305"
+        },
+        "allowed_callers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "code_execution_20250825",
+              "code_execution_20260120",
+              "code_execution_20260521",
+              "direct"
+            ]
+          }
+        },
+        "allowed_domains": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "blocked_domains": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        },
+        "defer_loading": {
+          "type": "boolean"
+        },
+        "max_uses": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "number"
+            }
+          ]
+        },
+        "strict": {
+          "type": "boolean"
+        },
+        "user_location": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/UserLocation"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "type"
+      ]
+    },
+    "WebSearchTool20260209": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "const": "web_search"
+        },
+        "type": {
+          "const": "web_search_20260209"
+        },
+        "allowed_callers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "code_execution_20250825",
+              "code_execution_20260120",
+              "code_execution_20260521",
+              "direct"
+            ]
+          }
+        },
+        "allowed_domains": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "blocked_domains": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        },
+        "defer_loading": {
+          "type": "boolean"
+        },
+        "max_uses": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "number"
+            }
+          ]
+        },
+        "strict": {
+          "type": "boolean"
+        },
+        "user_location": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/UserLocation"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "type"
+      ]
+    },
+    "WebSearchTool20260318": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "const": "web_search"
+        },
+        "type": {
+          "const": "web_search_20260318"
+        },
+        "allowed_callers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "code_execution_20250825",
+              "code_execution_20260120",
+              "code_execution_20260521",
+              "direct"
+            ]
+          }
+        },
+        "allowed_domains": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "blocked_domains": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        },
+        "defer_loading": {
+          "type": "boolean"
+        },
+        "max_uses": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "number"
+            }
+          ]
+        },
+        "response_inclusion": {
+          "type": "string",
+          "enum": [
+            "excluded",
+            "full"
+          ]
+        },
+        "strict": {
+          "type": "boolean"
+        },
+        "user_location": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/UserLocation"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "type"
+      ]
+    },
+    "MessageCreateParamsNonStreaming": {
+      "type": "object",
+      "properties": {
+        "stream": {
+          "const": false
+        },
+        "max_tokens": {
+          "type": "number"
+        },
+        "messages": {
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/AssistantMessageParam"
+              },
+              {
+                "$ref": "#/$defs/SystemMessageParam"
+              },
+              {
+                "$ref": "#/$defs/UserMessageParam"
+              }
+            ]
+          }
+        },
+        "model": {
+          "type": "string"
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        },
+        "container": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "$ref": "#/$defs/ContainerParams"
+            }
+          ]
+        },
+        "diagnostics": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/DiagnosticsParam"
+            }
+          ]
+        },
+        "inference_geo": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "metadata": {
+          "$ref": "#/$defs/Metadata"
+        },
+        "output_config": {
+          "$ref": "#/$defs/OutputConfig"
+        },
+        "service_tier": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "standard_only"
+          ]
+        },
+        "speed": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "fast",
+                "standard"
+              ]
+            }
+          ]
+        },
+        "stop_sequences": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "system": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/TextBlockParam"
+              }
+            }
+          ]
+        },
+        "thinking": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThinkingConfigAdaptive"
+            },
+            {
+              "$ref": "#/$defs/ThinkingConfigBetweenTools"
+            },
+            {
+              "$ref": "#/$defs/ThinkingConfigDisabled"
+            },
+            {
+              "$ref": "#/$defs/ThinkingConfigEnabled"
+            }
+          ]
+        },
+        "tool_choice": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ToolChoiceAny"
+            },
+            {
+              "$ref": "#/$defs/ToolChoiceAuto"
+            },
+            {
+              "$ref": "#/$defs/ToolChoiceNone"
+            },
+            {
+              "$ref": "#/$defs/ToolChoiceTool"
+            }
+          ]
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/BrowserToolset20260801"
+              },
+              {
+                "$ref": "#/$defs/CodeExecutionTool20250522"
+              },
+              {
+                "$ref": "#/$defs/CodeExecutionTool20250825"
+              },
+              {
+                "$ref": "#/$defs/CodeExecutionTool20260120"
+              },
+              {
+                "$ref": "#/$defs/CodeExecutionTool20260521"
+              },
+              {
+                "$ref": "#/$defs/ComputerToolset20260801"
+              },
+              {
+                "$ref": "#/$defs/MemoryTool20250818"
+              },
+              {
+                "$ref": "#/$defs/Tool"
+              },
+              {
+                "$ref": "#/$defs/ToolBash20250124"
+              },
+              {
+                "$ref": "#/$defs/ToolSearchToolBm25_20251119"
+              },
+              {
+                "$ref": "#/$defs/ToolSearchToolRegex20251119"
+              },
+              {
+                "$ref": "#/$defs/ToolTextEditor20250124"
+              },
+              {
+                "$ref": "#/$defs/ToolTextEditor20250429"
+              },
+              {
+                "$ref": "#/$defs/ToolTextEditor20250728"
+              },
+              {
+                "$ref": "#/$defs/WebFetchTool20250910"
+              },
+              {
+                "$ref": "#/$defs/WebFetchTool20260209"
+              },
+              {
+                "$ref": "#/$defs/WebFetchTool20260309"
+              },
+              {
+                "$ref": "#/$defs/WebFetchTool20260318"
+              },
+              {
+                "$ref": "#/$defs/WebSearchTool20250305"
+              },
+              {
+                "$ref": "#/$defs/WebSearchTool20260209"
+              },
+              {
+                "$ref": "#/$defs/WebSearchTool20260318"
+              }
+            ]
+          }
+        },
+        "user_profile_id": {
+          "type": "string"
+        },
+        "workspace_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "max_tokens",
+        "messages",
+        "model"
+      ]
+    },
+    "MessageCreateParamsStreaming": {
+      "type": "object",
+      "properties": {
+        "stream": {
+          "const": true
+        },
+        "max_tokens": {
+          "type": "number"
+        },
+        "messages": {
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/AssistantMessageParam"
+              },
+              {
+                "$ref": "#/$defs/SystemMessageParam"
+              },
+              {
+                "$ref": "#/$defs/UserMessageParam"
+              }
+            ]
+          }
+        },
+        "model": {
+          "type": "string"
+        },
+        "cache_control": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/CacheControlEphemeral"
+            }
+          ]
+        },
+        "container": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "$ref": "#/$defs/ContainerParams"
+            }
+          ]
+        },
+        "diagnostics": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/DiagnosticsParam"
+            }
+          ]
+        },
+        "inference_geo": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "metadata": {
+          "$ref": "#/$defs/Metadata"
+        },
+        "output_config": {
+          "$ref": "#/$defs/OutputConfig"
+        },
+        "service_tier": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "standard_only"
+          ]
+        },
+        "speed": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "fast",
+                "standard"
+              ]
+            }
+          ]
+        },
+        "stop_sequences": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "system": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/TextBlockParam"
+              }
+            }
+          ]
+        },
+        "thinking": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThinkingConfigAdaptive"
+            },
+            {
+              "$ref": "#/$defs/ThinkingConfigBetweenTools"
+            },
+            {
+              "$ref": "#/$defs/ThinkingConfigDisabled"
+            },
+            {
+              "$ref": "#/$defs/ThinkingConfigEnabled"
+            }
+          ]
+        },
+        "tool_choice": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ToolChoiceAny"
+            },
+            {
+              "$ref": "#/$defs/ToolChoiceAuto"
+            },
+            {
+              "$ref": "#/$defs/ToolChoiceNone"
+            },
+            {
+              "$ref": "#/$defs/ToolChoiceTool"
+            }
+          ]
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/BrowserToolset20260801"
+              },
+              {
+                "$ref": "#/$defs/CodeExecutionTool20250522"
+              },
+              {
+                "$ref": "#/$defs/CodeExecutionTool20250825"
+              },
+              {
+                "$ref": "#/$defs/CodeExecutionTool20260120"
+              },
+              {
+                "$ref": "#/$defs/CodeExecutionTool20260521"
+              },
+              {
+                "$ref": "#/$defs/ComputerToolset20260801"
+              },
+              {
+                "$ref": "#/$defs/MemoryTool20250818"
+              },
+              {
+                "$ref": "#/$defs/Tool"
+              },
+              {
+                "$ref": "#/$defs/ToolBash20250124"
+              },
+              {
+                "$ref": "#/$defs/ToolSearchToolBm25_20251119"
+              },
+              {
+                "$ref": "#/$defs/ToolSearchToolRegex20251119"
+              },
+              {
+                "$ref": "#/$defs/ToolTextEditor20250124"
+              },
+              {
+                "$ref": "#/$defs/ToolTextEditor20250429"
+              },
+              {
+                "$ref": "#/$defs/ToolTextEditor20250728"
+              },
+              {
+                "$ref": "#/$defs/WebFetchTool20250910"
+              },
+              {
+                "$ref": "#/$defs/WebFetchTool20260209"
+              },
+              {
+                "$ref": "#/$defs/WebFetchTool20260309"
+              },
+              {
+                "$ref": "#/$defs/WebFetchTool20260318"
+              },
+              {
+                "$ref": "#/$defs/WebSearchTool20250305"
+              },
+              {
+                "$ref": "#/$defs/WebSearchTool20260209"
+              },
+              {
+                "$ref": "#/$defs/WebSearchTool20260318"
+              }
+            ]
+          }
+        },
+        "user_profile_id": {
+          "type": "string"
+        },
+        "workspace_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "stream",
+        "max_tokens",
+        "messages",
+        "model"
+      ]
+    }
+  }
+}
