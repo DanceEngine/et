@@ -1,0 +1,36 @@
+[package]
+name = "cordis-core"
+version = "0.6.1"
+edition.workspace = true
+license = "MIT"
+autotests = false
+
+[features]
+default = []
+internal-api = []
+
+[dependencies]
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "macros"] }
+parking_lot = { workspace = true }
+thiserror = { workspace = true }
+futures = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["time", "test-util"] }
+serde = { workspace = true }
+criterion = { workspace = true, features = ["async_tokio"] }
+
+[[test]]
+name = "dependency_lifecycle"
+path = "tests/dependency_lifecycle.rs"
+
+[[test]]
+name = "event_occurrences"
+path = "tests/event_occurrences.rs"
+
+[[bench]]
+name = "runtime_paths"
+harness = false
+
+[lints]
+workspace = true

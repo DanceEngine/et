@@ -1,0 +1,27 @@
+[package]
+name = "cordis-loader"
+description = "Immutable declarative loading plans and typed resolution for Cordis v3"
+keywords = ["cordis", "plugin", "loader", "config"]
+categories = ["config", "rust-patterns"]
+version = "0.6.1"
+edition.workspace = true
+license = "MIT"
+readme = "README.md"
+autotests = false
+
+[dependencies]
+cordis-core = { workspace = true, features = ["internal-api"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync"] }
+
+[[test]]
+name = "realm_policy"
+path = "tests/realm_policy.rs"
+
+[[test]]
+name = "handoff"
+path = "tests/handoff.rs"

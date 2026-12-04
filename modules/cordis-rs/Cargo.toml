@@ -1,0 +1,21 @@
+[package]
+name = "cordis-rs"
+version = "0.11.1"
+description = "Application-facing facade for the Cordis v3 runtime"
+keywords = ["cordis", "plugin", "events", "lifecycle", "framework"]
+categories = ["asynchronous", "rust-patterns"]
+edition.workspace = true
+license = "MIT"
+readme = "README.md"
+autotests = false
+autoexamples = false
+
+[lib]
+name = "cordis"
+path = "crates/cordis/src/lib.rs"
+
+[features]
+default = []
+
+[dependencies]
+cordis-core = { workspace = true }

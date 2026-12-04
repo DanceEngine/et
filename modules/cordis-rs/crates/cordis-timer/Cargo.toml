@@ -1,0 +1,21 @@
+[package]
+name = "cordis-timer"
+description = "Generation-owned sleep, interval, and timeout operations for Cordis v3"
+keywords = ["cordis", "timer", "async", "lifecycle"]
+categories = ["asynchronous", "rust-patterns"]
+version = "0.6.1"
+edition.workspace = true
+license = "MIT"
+readme = "README.md"
+autotests = false
+
+[dependencies]
+tokio = { workspace = true, features = ["time", "rt"] }
+thiserror = { workspace = true }
+cordis-core = { workspace = true, features = ["internal-api"] }
+futures = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "test-util"] }
+futures = { workspace = true }
+parking_lot = { workspace = true }
