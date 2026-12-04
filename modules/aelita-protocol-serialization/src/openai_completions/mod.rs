@@ -17,7 +17,7 @@ use serde_json::Value;
 use crate::common::{CompactionResolution, FlatItemIter, non_blank, resolve_compaction};
 use crate::config::{
     OutputFormat, ReasoningConfig, RequestMode, SchemaName, SerializationRequest, StopSequences,
-    Temperature, TextVerbosity, ToolDefSource, ToolDefinition, TopP,
+    Temperature, TextVerbosity, ToolDefSource, ToolDefinition, ToolSchemaRef, TopP,
 };
 use crate::json_schema::validate_openai_strict_schema;
 use crate::openai_common::{openai_service_tier_wire, validate_openai_output_format};
@@ -315,7 +315,7 @@ struct OpenAIToolFunctionPayload<'a> {
     name: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<&'a str>,
-    parameters: &'a Value,
+    parameters: ToolSchemaRef<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     strict: Option<bool>,
 }
@@ -323,7 +323,9 @@ struct OpenAIToolFunctionPayload<'a> {
 impl Serialize for OpenAIToolFunctionView<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         if self.0.strict == Some(true) {
-            validate_openai_strict_schema::<S::Error>(self.0.parameters)?;
+            self.0
+                .parameters
+                .validate_with(validate_openai_strict_schema::<S::Error>)?;
         }
         OpenAIToolFunctionPayload {
             name: self.0.name.as_str(),

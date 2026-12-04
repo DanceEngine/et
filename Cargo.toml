@@ -1,10 +1,15 @@
 [workspace]
 members = [
     "modules/aelita-agent-loop",
+    "modules/aelita-compaction",
     "modules/aelita-events",
     "modules/aelita-protocol",
     "modules/aelita-protocol-serialization",
     "modules/aelita-sampler",
+    "modules/aelita-token-estimation",
+    "modules/aelita-tool-executor",
+    "modules/aelita-tool-search",
+    "modules/aelita-tools",
     "modules/aelita-types",
     "modules/cordis-rs",
     "modules/cordis-rs/crates/cordis-core",
@@ -198,9 +203,15 @@ documented = "0.9.2"
 objc2 = "0.6.5"
 
 
+aelita-compaction = { path = "modules/aelita-compaction" }
 aelita-events = { path = "modules/aelita-events" }
 aelita-protocol = { path = "modules/aelita-protocol" }
 aelita-protocol-serialization = { path = "modules/aelita-protocol-serialization" }
+aelita-sampler = { path = "modules/aelita-sampler" }
+aelita-token-estimation = { path = "modules/aelita-token-estimation" }
+aelita-tool-executor = { path = "modules/aelita-tool-executor" }
+aelita-tool-search = { path = "modules/aelita-tool-search" }
+aelita-tools = { path = "modules/aelita-tools" }
 aelita-types = { path = "modules/aelita-types" }
 cordis-rs = { path = "modules/cordis-rs" }
 cordis-core = { path = "modules/cordis-rs/crates/cordis-core" }

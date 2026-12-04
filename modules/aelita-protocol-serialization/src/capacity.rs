@@ -17,7 +17,15 @@ pub(crate) fn estimate_request_bytes(req: &SerializationRequest<'_>) -> usize {
     }
 
     if let Some(tools) = req.config.tools {
-        bytes += tools.custom_len() * 384 + tools.hosted_len() * 48;
+        if let Some(custom) = tools.custom() {
+            for index in 0..custom.tool_len() {
+                let def = custom.tool_at(index);
+                let schema_bytes = def.parameters.raw_len().unwrap_or(256);
+                let desc_bytes = def.description.map_or(0, str::len);
+                bytes += def.name.as_str().len() + desc_bytes + schema_bytes + 96;
+            }
+        }
+        bytes += tools.hosted_len() * 48;
     }
 
     let items = match req.mode {

@@ -14,7 +14,8 @@ use serde_json::Value;
 use crate::common::{JoinedText, join_text};
 use crate::config::{
     HostedTool, OutputFormat, ReasoningConfig, RequestMode, SchemaName, SerializationRequest,
-    Temperature, TextVerbosity, ToolDefinition, ToolsConfig, TopP, WebSocketMetadata,
+    Temperature, TextVerbosity, ToolDefinition, ToolSchemaRef, ToolsConfig, TopP,
+    WebSocketMetadata,
 };
 use crate::json_schema::validate_openai_strict_schema;
 use crate::openai_common::{openai_service_tier_wire, validate_openai_output_format};
@@ -385,15 +386,19 @@ struct ResponsesToolDefPayload<'a> {
     name: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<&'a str>,
-    parameters: &'a Value,
+    parameters: ToolSchemaRef<'a>,
     strict: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    defer_loading: Option<bool>,
 }
 
 impl Serialize for ResponsesToolDefView<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let strict = self.0.strict.unwrap_or(false);
         if strict {
-            validate_openai_strict_schema::<S::Error>(self.0.parameters)?;
+            self.0
+                .parameters
+                .validate_with(validate_openai_strict_schema::<S::Error>)?;
         }
         ResponsesToolDefPayload {
             kind: "function",
@@ -401,6 +406,7 @@ impl Serialize for ResponsesToolDefView<'_> {
             description: self.0.description,
             parameters: self.0.parameters,
             strict,
+            defer_loading: self.0.defer_loading.filter(|v| *v),
         }
         .serialize(serializer)
     }

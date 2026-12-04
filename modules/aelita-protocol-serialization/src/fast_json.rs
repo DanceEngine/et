@@ -19,6 +19,8 @@ use serde::ser::{
 };
 use serde_json::{Error, Value};
 
+use crate::config::RAW_VALUE_TOKEN;
+
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
 // 非 0 表示对应字节必须转义：b'"'、b'\\'、控制字符 0x00..=0x1F。
@@ -577,7 +579,7 @@ impl<'a> Serializer for &'a mut FastJsonSerializer<'_> {
     type SerializeTupleStruct = Compound<'a>;
     type SerializeTupleVariant = VariantCompound<'a>;
     type SerializeMap = Compound<'a>;
-    type SerializeStruct = Compound<'a>;
+    type SerializeStruct = StructSerializer<'a>;
     type SerializeStructVariant = VariantCompound<'a>;
 
     #[inline]
@@ -828,15 +830,18 @@ impl<'a> Serializer for &'a mut FastJsonSerializer<'_> {
     #[inline]
     fn serialize_struct(
         self,
-        _name: &'static str,
+        name: &'static str,
         _len: usize,
     ) -> Result<Self::SerializeStruct, Error> {
+        if name == RAW_VALUE_TOKEN {
+            return Ok(StructSerializer::RawJson(self.buf));
+        }
         self.buf.push(b'{');
-        Ok(Compound {
+        Ok(StructSerializer::Compound(Compound {
             buf: self.buf,
             first: true,
             avx2: self.avx2,
-        })
+        }))
     }
 
     #[inline]
@@ -988,7 +993,12 @@ impl SerializeMap for Compound<'_> {
     }
 }
 
-impl SerializeStruct for Compound<'_> {
+pub(crate) enum StructSerializer<'a> {
+    Compound(Compound<'a>),
+    RawJson(&'a mut Vec<u8>),
+}
+
+impl SerializeStruct for StructSerializer<'_> {
     type Ok = ();
     type Error = Error;
 
@@ -998,16 +1008,165 @@ impl SerializeStruct for Compound<'_> {
         key: &'static str,
         value: &T,
     ) -> Result<(), Error> {
-        write_static_field_key(self.buf, self.first, key, self.avx2);
-        self.first = false;
-        let mut ser = FastJsonSerializer::with_avx2(self.buf, self.avx2);
-        value.serialize(&mut ser)
+        match self {
+            Self::Compound(compound) => {
+                write_static_field_key(compound.buf, compound.first, key, compound.avx2);
+                compound.first = false;
+                let mut ser = FastJsonSerializer::with_avx2(compound.buf, compound.avx2);
+                value.serialize(&mut ser)
+            }
+            Self::RawJson(buf) => value.serialize(RawJsonBytesSerializer { buf }),
+        }
     }
 
     #[inline]
     fn end(self) -> Result<(), Error> {
-        self.buf.push(b'}');
+        match self {
+            Self::Compound(compound) => {
+                compound.buf.push(b'}');
+                Ok(())
+            }
+            Self::RawJson(_) => Ok(()),
+        }
+    }
+}
+
+struct RawJsonBytesSerializer<'a> {
+    buf: &'a mut Vec<u8>,
+}
+
+fn raw_json_must_be_str() -> Error {
+    ser::Error::custom("raw json payload must be a string")
+}
+
+impl Serializer for RawJsonBytesSerializer<'_> {
+    type Ok = ();
+    type Error = Error;
+    type SerializeSeq = ser::Impossible<(), Error>;
+    type SerializeTuple = ser::Impossible<(), Error>;
+    type SerializeTupleStruct = ser::Impossible<(), Error>;
+    type SerializeTupleVariant = ser::Impossible<(), Error>;
+    type SerializeMap = ser::Impossible<(), Error>;
+    type SerializeStruct = ser::Impossible<(), Error>;
+    type SerializeStructVariant = ser::Impossible<(), Error>;
+
+    #[inline]
+    fn serialize_str(self, v: &str) -> Result<(), Error> {
+        self.buf.extend_from_slice(v.as_bytes());
         Ok(())
+    }
+
+    fn serialize_bool(self, _: bool) -> Result<(), Error> {
+        Err(raw_json_must_be_str())
+    }
+    fn serialize_i8(self, _: i8) -> Result<(), Error> {
+        Err(raw_json_must_be_str())
+    }
+    fn serialize_i16(self, _: i16) -> Result<(), Error> {
+        Err(raw_json_must_be_str())
+    }
+    fn serialize_i32(self, _: i32) -> Result<(), Error> {
+        Err(raw_json_must_be_str())
+    }
+    fn serialize_i64(self, _: i64) -> Result<(), Error> {
+        Err(raw_json_must_be_str())
+    }
+    fn serialize_u8(self, _: u8) -> Result<(), Error> {
+        Err(raw_json_must_be_str())
+    }
+    fn serialize_u16(self, _: u16) -> Result<(), Error> {
+        Err(raw_json_must_be_str())
+    }
+    fn serialize_u32(self, _: u32) -> Result<(), Error> {
+        Err(raw_json_must_be_str())
+    }
+    fn serialize_u64(self, _: u64) -> Result<(), Error> {
+        Err(raw_json_must_be_str())
+    }
+    fn serialize_f32(self, _: f32) -> Result<(), Error> {
+        Err(raw_json_must_be_str())
+    }
+    fn serialize_f64(self, _: f64) -> Result<(), Error> {
+        Err(raw_json_must_be_str())
+    }
+    fn serialize_char(self, _: char) -> Result<(), Error> {
+        Err(raw_json_must_be_str())
+    }
+    fn serialize_bytes(self, v: &[u8]) -> Result<(), Error> {
+        self.buf.extend_from_slice(v);
+        Ok(())
+    }
+    fn serialize_none(self) -> Result<(), Error> {
+        Err(raw_json_must_be_str())
+    }
+    fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<(), Error> {
+        Err(raw_json_must_be_str())
+    }
+    fn serialize_unit(self) -> Result<(), Error> {
+        Err(raw_json_must_be_str())
+    }
+    fn serialize_unit_struct(self, _: &'static str) -> Result<(), Error> {
+        Err(raw_json_must_be_str())
+    }
+    fn serialize_unit_variant(self, _: &'static str, _: u32, _: &'static str) -> Result<(), Error> {
+        Err(raw_json_must_be_str())
+    }
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        value: &T,
+    ) -> Result<(), Error> {
+        value.serialize(self)
+    }
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: &T,
+    ) -> Result<(), Error> {
+        Err(raw_json_must_be_str())
+    }
+    fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, Error> {
+        Err(raw_json_must_be_str())
+    }
+    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, Error> {
+        Err(raw_json_must_be_str())
+    }
+    fn serialize_tuple_struct(
+        self,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleStruct, Error> {
+        Err(raw_json_must_be_str())
+    }
+    fn serialize_tuple_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleVariant, Error> {
+        Err(raw_json_must_be_str())
+    }
+    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, Error> {
+        Err(raw_json_must_be_str())
+    }
+    fn serialize_struct(
+        self,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStruct, Error> {
+        Err(raw_json_must_be_str())
+    }
+    fn serialize_struct_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStructVariant, Error> {
+        Err(raw_json_must_be_str())
     }
 }
 

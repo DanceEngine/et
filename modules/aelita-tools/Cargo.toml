@@ -1,0 +1,27 @@
+[package]
+name = "aelita-tools"
+version = "0.1.0"
+edition.workspace = true
+description = "Zero-copy trait-based tool abstractions, pre-encoded schema arena registry, and AgentLoop runtime contracts for Aelita"
+
+[dependencies]
+aelita-events = { workspace = true }
+aelita-protocol-serialization = { workspace = true }
+aelita-types = { workspace = true }
+ahash = { workspace = true }
+futures = { workspace = true }
+indexmap = { workspace = true }
+jsonschema = { workspace = true }
+rustc-hash = { workspace = true }
+schemars = { workspace = true }
+serde = { workspace = true, features = ["derive", "rc"] }
+serde_json = { workspace = true }
+smallvec = { workspace = true }
+thiserror = { workspace = true }
+tokio-util = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros"] }
+
+[lints]
+workspace = true

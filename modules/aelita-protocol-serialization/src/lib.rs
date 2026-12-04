@@ -26,8 +26,8 @@ pub use aelita_types::protocol::{ApiProtocol, ReasoningEffort, ReasoningSummary}
 pub use config::{
     HostedTool, InferenceConfig, OutputFormat, ReasoningConfig, ReasoningLevel, RequestMode,
     SchemaName, SerializationRequest, ServiceTier, StopSequences, Temperature, TextVerbosity,
-    ThinkingBudget, ToolDefSource, ToolDefinition, ToolsConfig, TopP, WebSocketFrame,
-    WebSocketMetadata,
+    ThinkingBudget, ToolDefSource, ToolDefinition, ToolSchemaRef, ToolsConfig, TopP,
+    WebSocketFrame, WebSocketMetadata,
 };
 pub use error::{ConfigError, SerializationError};
 

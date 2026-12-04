@@ -22,7 +22,7 @@ use crate::common::{
 };
 use crate::config::{
     HostedTool, OutputFormat, RequestMode, SerializationRequest, ServiceTier, StopSequences,
-    ToolDefinition, ToolsConfig,
+    ToolDefinition, ToolSchemaRef, ToolsConfig,
 };
 use crate::json_schema::validate_anthropic_strict_schema;
 
@@ -409,9 +409,11 @@ struct AnthropicToolDefPayload<'a> {
     name: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<&'a str>,
-    input_schema: &'a Value,
+    input_schema: ToolSchemaRef<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     strict: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    defer_loading: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cache_control: Option<&'a CacheControl>,
 }
@@ -419,13 +421,16 @@ struct AnthropicToolDefPayload<'a> {
 impl Serialize for AnthropicToolDefView<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         if self.0.strict == Some(true) {
-            validate_anthropic_strict_schema::<S::Error>(self.0.parameters)?;
+            self.0
+                .parameters
+                .validate_with(validate_anthropic_strict_schema::<S::Error>)?;
         }
         AnthropicToolDefPayload {
             name: self.0.name.as_str(),
             description: self.0.description,
             input_schema: self.0.parameters,
             strict: self.0.strict,
+            defer_loading: self.0.defer_loading.filter(|v| *v),
             cache_control: self.0.cache_control,
         }
         .serialize(serializer)

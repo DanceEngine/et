@@ -1,0 +1,23 @@
+[package]
+name = "aelita-tool-search"
+version = "0.1.0"
+edition.workspace = true
+description = "Zero-lock flat-arena BM25 tool search, deferred tool projection, FNV-1a delta catalog, and meta-tools for Aelita"
+
+[dependencies]
+aelita-tools = { workspace = true }
+aelita-types = { workspace = true }
+ahash = { workspace = true }
+futures = { workspace = true }
+schemars = { workspace = true }
+serde = { workspace = true, features = ["derive", "rc"] }
+serde_json = { workspace = true }
+smallvec = { workspace = true }
+
+[dev-dependencies]
+aelita-protocol-serialization = { workspace = true }
+tokio = { workspace = true, features = ["rt", "macros"] }
+tokio-util = { workspace = true }
+
+[lints]
+workspace = true

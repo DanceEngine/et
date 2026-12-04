@@ -10,10 +10,14 @@ use aelita_types::id::{ContainerId, EndpointUrl, MaxOutputTokens, ModelId, ToolN
 use aelita_types::prompt::SystemPrompt;
 use aelita_types::protocol::{ReasoningEffort, ReasoningSummary};
 use nutype::nutype;
-use serde::{Deserialize, Serialize, Serializer, ser::SerializeSeq};
+use serde::{
+    Deserialize, Serialize, Serializer,
+    ser::{Error as SerializeError, SerializeSeq, SerializeStruct},
+};
 use serde_json::Value;
 
 use crate::error::ConfigError;
+use crate::fast_json::is_valid_json;
 
 /// 采样温度（有限浮点数，`0.0..=2.0`）。
 #[nutype(
@@ -173,14 +177,79 @@ impl ReasoningConfig {
     }
 }
 
+/// `serde_json::value::RawValue` 内部协议标记，与 `FastJsonSerializer` 共用零拷贝直写通道。
+pub(crate) const RAW_VALUE_TOKEN: &str = "$serde_json::private::RawValue";
+
+/// 零拷贝工具参数 Schema 引用。
+#[derive(Debug, Clone, Copy)]
+pub enum ToolSchemaRef<'a> {
+    /// 借用内存中的 `serde_json::Value`。
+    Value(&'a Value),
+    /// 借用已预编码并校验合法的紧凑 UTF-8 JSON 字节切片（直通单次 `memcpy`）。
+    RawJson(&'a str),
+}
+
+impl<'a> ToolSchemaRef<'a> {
+    #[must_use]
+    pub const fn as_value(self) -> Option<&'a Value> {
+        match self {
+            Self::Value(v) => Some(v),
+            Self::RawJson(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn raw_len(self) -> Option<usize> {
+        match self {
+            Self::Value(_) => None,
+            Self::RawJson(raw) => Some(raw.len()),
+        }
+    }
+
+    /// 校验 Schema（`Value` 零分配直验；`RawJson` 仅在开启 `strict: true` 时解析并执行同等校验）。
+    pub(crate) fn validate_with<E, F>(self, validator: F) -> Result<(), E>
+    where
+        E: SerializeError,
+        F: FnOnce(&Value) -> Result<(), E>,
+    {
+        match self {
+            Self::Value(value) => validator(value),
+            Self::RawJson(raw) => {
+                let parsed: Value = serde_json::from_str(raw).map_err(|err| {
+                    E::custom(format!("invalid raw tool schema JSON: {err}"))
+                })?;
+                validator(&parsed)
+            }
+        }
+    }
+}
+
+impl Serialize for ToolSchemaRef<'_> {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Value(value) => value.serialize(serializer),
+            Self::RawJson(raw) => {
+                if !is_valid_json(raw) {
+                    return Err(S::Error::custom("raw tool schema is not valid JSON"));
+                }
+                let mut s = serializer.serialize_struct(RAW_VALUE_TOKEN, 1)?;
+                s.serialize_field(RAW_VALUE_TOKEN, raw)?;
+                s.end()
+            }
+        }
+    }
+}
+
 /// 零拷贝单条工具定义借用视图。
 #[derive(Debug, Clone, Copy)]
 pub struct ToolDefinition<'a> {
     pub name: &'a ToolName,
     pub description: Option<&'a str>,
-    pub parameters: &'a Value,
+    pub parameters: ToolSchemaRef<'a>,
     pub cache_control: Option<&'a CacheControl>,
     pub strict: Option<bool>,
+    pub defer_loading: Option<bool>,
 }
 
 impl<'a> ToolDefinition<'a> {
@@ -193,9 +262,27 @@ impl<'a> ToolDefinition<'a> {
         Self {
             name,
             description,
-            parameters,
+            parameters: ToolSchemaRef::Value(parameters),
             cache_control: None,
             strict: None,
+            defer_loading: None,
+        }
+    }
+
+    /// 以预编码紧凑 JSON Schema 构造零拷贝工具定义。
+    #[must_use]
+    pub const fn from_raw_schema(
+        name: &'a ToolName,
+        description: Option<&'a str>,
+        raw_schema: &'a str,
+    ) -> Self {
+        Self {
+            name,
+            description,
+            parameters: ToolSchemaRef::RawJson(raw_schema),
+            cache_control: None,
+            strict: None,
+            defer_loading: None,
         }
     }
 
@@ -212,13 +299,20 @@ impl<'a> ToolDefinition<'a> {
     }
 
     #[must_use]
+    pub const fn with_defer_loading(mut self, defer_loading: bool) -> Self {
+        self.defer_loading = Some(defer_loading);
+        self
+    }
+
+    #[must_use]
     pub fn from_spec(spec: &'a ToolSpec) -> Self {
         Self {
             name: &spec.name,
             description: spec.description.as_deref(),
-            parameters: &spec.parameters,
+            parameters: ToolSchemaRef::Value(&spec.parameters),
             cache_control: None,
             strict: None,
+            defer_loading: None,
         }
     }
 }
