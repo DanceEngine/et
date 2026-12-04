@@ -31,10 +31,10 @@ pub trait ToolEmbeddingProvider: Send + Sync + Debug {
     /// 向量维度（必须 > 0）。
     fn dimensions(&self) -> usize;
 
-    /// 批量计算文本向量（注册表构建时一次性批量嵌入全部延迟工具，查询时嵌入单条 query）。
+    /// 批量计算文本向量（注册表构建时一次性批量嵌入全部延迟工具，查询时直接借用 `&str` 零克隆嵌入）。
     fn embed_texts<'a>(
         &'a self,
-        texts: &'a [String],
+        texts: &'a [&'a str],
     ) -> BoxFuture<'a, Result<Vec<Vec<f32>>, EmbeddingError>>;
 }
 
@@ -117,7 +117,8 @@ impl DenseToolEmbeddings {
             return Self::try_from_vectors(registry.revision, dim, &vec![None; registry.entries.len()]);
         }
 
-        let embedded = provider.embed_texts(&texts).await?;
+        let text_refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let embedded = provider.embed_texts(&text_refs).await?;
         if embedded.len() != texts.len() {
             return Err(EmbeddingError::CountMismatch {
                 expected: texts.len(),
@@ -516,11 +517,13 @@ pub const CONCEPT_TIME_CRON: u16 = 31;
 /// 同一词项若属于多个概念（极少数多义词如 `stock`），返回匹配区间内全部概念 ID。
 pub fn lookup_concepts(lower_or_stem: &str, mut on_concept: impl FnMut(u16)) {
     let start = CONCEPT_LEXICON.partition_point(|&(k, _)| k < lower_or_stem);
-    for &(k, cid) in CONCEPT_LEXICON.get(start..).unwrap_or(&[]) {
-        if k != lower_or_stem {
-            break;
+    if let Some(tail) = CONCEPT_LEXICON.get(start..) {
+        for &(k, cid) in tail {
+            if k != lower_or_stem {
+                break;
+            }
+            on_concept(cid);
         }
-        on_concept(cid);
     }
 }
 

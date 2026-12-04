@@ -159,8 +159,6 @@ pub struct ToolSessionState {
     /// 投影槽位缓存键（命中时 `plan_turn` 0 次堆分配直接借用 `cached_slots`）。
     pub cached_plan_key: Option<PlanCacheKey>,
     pub cached_slots: Vec<ProjectedToolSlot>,
-    /// Tool Search 复用的浮点评分暂存缓冲。
-    pub scratch_scores: Vec<f32>,
     /// 绑定 `registry.revision` 的只读检索引擎缓存（类型擦除避免 crate 循环依赖，单所有权零锁）。
     pub search_index_cache: Option<(u64, Arc<dyn Any + Send + Sync>)>,
 }
@@ -177,7 +175,6 @@ impl ToolSessionState {
             content_replacements: ContentReplacementState::default(),
             cached_plan_key: None,
             cached_slots: Vec::new(),
-            scratch_scores: Vec::new(),
             search_index_cache: None,
         }
     }
@@ -219,7 +216,6 @@ impl ToolSessionState {
             content_replacements: self.content_replacements.clone(),
             cached_plan_key: None,
             cached_slots: Vec::new(),
-            scratch_scores: Vec::new(),
             search_index_cache: self
                 .search_index_cache
                 .as_ref()

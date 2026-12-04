@@ -255,8 +255,8 @@ impl ToolRegistryBuilder {
 
         for tool in self.core_tools {
             let desc = tool.descriptor();
-            let name_arc = Arc::<str>::from(desc.name.as_str());
-            if !seen_core.insert(Arc::clone(&name_arc)) {
+            let name_arc = Arc::clone(desc.name.as_ref());
+            if !seen_core.insert(name_arc) {
                 return Err(ToolRegistryError::DuplicateCoreTool(desc.name.clone()));
             }
             if self.policy.allows(desc.name.as_str(), desc.kind.is_meta()) {
@@ -272,7 +272,7 @@ impl ToolRegistryBuilder {
             if seen_core.contains(name_str) || self.reserved_names.contains(name_str) {
                 return Err(ToolRegistryError::ReservedNameConflict(desc.name.clone()));
             }
-            if !seen_external.insert(Arc::<str>::from(name_str)) {
+            if !seen_external.insert(Arc::clone(desc.name.as_ref())) {
                 if self.error_on_external_collision {
                     return Err(ToolRegistryError::ExternalCollision(desc.name.clone()));
                 }
@@ -323,11 +323,11 @@ impl ToolRegistryBuilder {
             spans.push(ArenaSpan { offset, len });
 
             let desc = tool.descriptor();
-            let name_key = Arc::<str>::from(desc.name.as_str());
+            let name_key = Arc::clone(desc.name.as_ref());
             let _prev = name_index.insert(name_key, idx);
 
             for alias in &desc.aliases {
-                let alias_key = Arc::<str>::from(alias.as_str());
+                let alias_key = Arc::clone(alias.as_ref());
                 if !name_index.contains_key(alias_key.as_ref()) {
                     let _prev = alias_index.entry(alias_key).or_insert(idx);
                 }
@@ -355,9 +355,10 @@ impl ToolRegistryBuilder {
 
         let mut namespace_fingerprints = AHashMap::with_capacity(namespace_groups.len());
         for (ns, indices) in &namespace_groups {
-            let desc_hash = namespace_descriptions
-                .get(ns)
-                .map_or(0, |d| fnv1a_hash_str(d.as_ref()));
+            let desc_hash = match namespace_descriptions.get(ns) {
+                Some(d) => fnv1a_hash_str(d.as_ref()),
+                None => 0,
+            };
             let mut names_buf = Vec::new();
             for &idx in indices {
                 if let Some(tool) = accepted.get(idx as usize) {

@@ -208,9 +208,8 @@ impl JsonSchemaDynTool {
         concurrency_safe: bool,
         handler: RawToolHandler,
     ) -> Result<Self, SchemaBuildError> {
-        let name_arc = Arc::<str>::from(descriptor.name.as_str());
         let schema = prepare_raw_schema(raw_schema, cfg)?;
-        let validator = compile_schema_validator(&name_arc, &schema.value)?;
+        let validator = compile_schema_validator(descriptor.name.as_ref(), &schema.value)?;
         Ok(Self {
             descriptor,
             schema,

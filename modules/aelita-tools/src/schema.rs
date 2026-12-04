@@ -180,8 +180,8 @@ fn normalize_schema_node(node: &mut Value, depth: usize) {
 }
 
 fn prune_unreachable_definitions(schema: &mut Value) {
-    let mut referenced = AHashSet::new();
-    let mut worklist = VecDeque::new();
+    let mut referenced: AHashSet<Arc<str>> = AHashSet::new();
+    let mut worklist: VecDeque<Arc<str>> = VecDeque::new();
     collect_refs(schema, &mut referenced, &mut worklist, 0, true);
 
     // 传递闭包 BFS：若 $defs/A 引用 $defs/B，必须一并保留 B，防止悬空 $ref。
@@ -191,7 +191,7 @@ fn prune_unreachable_definitions(schema: &mut Value) {
                 .as_object()
                 .and_then(|m| m.get(defs_key))
                 .and_then(Value::as_object)
-                .and_then(|defs| defs.get(def_name.as_str()))
+                .and_then(|defs| defs.get(def_name.as_ref()))
             {
                 collect_refs(def_node, &mut referenced, &mut worklist, 0, false);
             }
@@ -216,8 +216,8 @@ fn prune_unreachable_definitions(schema: &mut Value) {
 
 fn collect_refs(
     value: &Value,
-    refs: &mut AHashSet<String>,
-    worklist: &mut VecDeque<String>,
+    refs: &mut AHashSet<Arc<str>>,
+    worklist: &mut VecDeque<Arc<str>>,
     depth: usize,
     skip_root_defs: bool,
 ) {
@@ -232,9 +232,9 @@ fn collect_refs(
                     .or_else(|| raw_ref.strip_prefix("#/definitions/"))
                 && !refs.contains(name)
             {
-                let owned = name.to_owned();
-                let _inserted = refs.insert(owned.clone());
-                worklist.push_back(owned);
+                let shared = Arc::<str>::from(name);
+                let _inserted = refs.insert(Arc::clone(&shared));
+                worklist.push_back(shared);
             }
             for (k, v) in map {
                 if skip_root_defs && depth == 0 && (k == "$defs" || k == "definitions") {

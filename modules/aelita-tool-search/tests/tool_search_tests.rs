@@ -345,7 +345,7 @@ async fn meta_tool_search_and_use_tool_with_coercion() {
     assert!(t.as_str().contains("mcp__math__add"));
     assert!(t.as_str().contains("\"total_deferred_tools\":1"));
     assert_eq!(res.discovered_tools.len(), 1);
-    assert_eq!(res.discovered_tools[0].as_ref(), "mcp__math__add");
+    assert_eq!(res.discovered_tools[0].as_str(), "mcp__math__add");
 
     // 2. 调 use_tool 故意传字符串化的整数触发自动 Coercion
     let use_tool = Arc::clone(reg.find_by_str("use_tool").unwrap());
@@ -754,7 +754,7 @@ async fn dense_semantic_embeddings_rrf_fusion_and_provider_error_reporting() {
         }
         fn embed_texts<'a>(
             &'a self,
-            texts: &'a [String],
+            texts: &'a [&'a str],
         ) -> BoxFuture<'a, Result<Vec<Vec<f32>>, EmbeddingError>> {
             let fail = self.fail_queries;
             Box::pin(async move {

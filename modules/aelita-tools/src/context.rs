@@ -70,7 +70,6 @@ impl ServiceMap {
 }
 
 /// 工具执行期流式进度上报通道（无订阅者时零开销跳过事件构造）。
-#[derive(Clone)]
 pub struct ToolProgressSink {
     observation: Option<Observation>,
     turn: TurnIndex,
@@ -168,8 +167,8 @@ pub struct ToolOutput {
     pub background_task_id: Option<TaskId>,
     /// 严格在同批全部 `ToolResultItem` 写回后再追加，严守协议邻接性。
     pub followup_items: SmallVec<[UserItem; 1]>,
-    /// 由检索类工具直接上报的新发现延迟工具名（免去执行器二次反序列化输出 JSON）。
-    pub discovered_tools: SmallVec<[Arc<str>; 4]>,
+    /// 由检索类工具直接上报的新发现延迟工具名（免去执行器二次反序列化输出 JSON 与重复名称校验）。
+    pub discovered_tools: SmallVec<[ToolName; 4]>,
     pub skip_truncation: bool,
 }
 

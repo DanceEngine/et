@@ -78,7 +78,10 @@ pub fn format_persisted_preview(text: &str, path: &str, preview_chars: usize) ->
         .get(half..end_limit)
         .and_then(|tail| tail.as_bytes().iter().rposition(|&b| b == b'\n'))
         .map_or(end_limit, |rel| half + rel + 1);
-    let preview = text.get(..cut).unwrap_or(text);
+    let preview = match text.get(..cut) {
+        Some(slice) => slice,
+        None => text,
+    };
     let total_bytes = text.len();
 
     let mut out = String::with_capacity(preview.len() + path.len() + 160);
@@ -167,7 +170,7 @@ pub async fn apply_turn_aggregate_budget(
 
         // 桶 2：frozen —— 已见过且未替换者永久冻结；媒体/显式豁免项同样豁免。
         if *skip_budget || has_media || state.seen_ids.contains(id_str) {
-            let _ins = state.seen_ids.insert(Arc::<str>::from(id_str));
+            let _ins = state.seen_ids.insert(Arc::clone(item.tool_call_id.as_ref()));
             continue;
         }
 
@@ -202,7 +205,7 @@ pub async fn apply_turn_aggregate_budget(
                 continue;
             }
             replace_text_blocks_in_place(item, Arc::clone(&replacement));
-            let key = Arc::<str>::from(item.tool_call_id.as_str());
+            let key = Arc::clone(item.tool_call_id.as_ref());
             let _prev = state.replacements.insert(Arc::clone(&key), replacement);
             let _seen = state.seen_ids.insert(key);
             total_chars = total_chars
@@ -215,7 +218,7 @@ pub async fn apply_turn_aggregate_budget(
         if let Some((item, _)) = results.get(idx) {
             let _seen = state
                 .seen_ids
-                .insert(Arc::<str>::from(item.tool_call_id.as_str()));
+                .insert(Arc::clone(item.tool_call_id.as_ref()));
         }
     }
 }
@@ -228,14 +231,22 @@ pub(crate) async fn spill_or_truncate(
     preview_chars: usize,
     spill_store: Option<&dyn OutputSpillStore>,
 ) -> Arc<str> {
-    if let Some(store) = spill_store
-        && let Ok(path) = store
-            .spill(session_id, tool_call_id, "txt", text.as_bytes())
-            .await
+    let Some(store) = spill_store else {
+        return truncate_head_tail_arc(text, fallback_limit);
+    };
+    match store
+        .spill(session_id, tool_call_id, "txt", text.as_bytes())
+        .await
     {
-        return format_persisted_preview(text.as_ref(), path.as_ref(), preview_chars);
+        Ok(path) => format_persisted_preview(text.as_ref(), path.as_ref(), preview_chars),
+        Err(err) => {
+            let truncated = truncate_head_tail_arc(text, fallback_limit);
+            let mut out = String::with_capacity(truncated.len() + 96);
+            out.push_str(truncated.as_ref());
+            let _w = write!(out, "\n[output spill failed: {err}; truncated in place]");
+            Arc::from(out)
+        }
     }
-    truncate_head_tail_arc(text, fallback_limit)
 }
 
 pub(crate) fn item_text_bytes(item: &ToolResultItem) -> usize {

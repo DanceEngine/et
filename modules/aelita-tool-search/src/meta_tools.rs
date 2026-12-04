@@ -64,8 +64,8 @@ pub fn format_search_results_json(
     total_deferred_tools: u32,
     diagnostics: SearchDiagnostics,
     embedding_fallback_error: Option<&str>,
-) -> (String, SmallVec<[Arc<str>; 4]>) {
-    let mut matched_names: SmallVec<[Arc<str>; 4]> = SmallVec::new();
+) -> (String, SmallVec<[ToolName; 4]>) {
+    let mut matched_names: SmallVec<[ToolName; 4]> = SmallVec::new();
     let mut out = String::with_capacity(512);
     out.push_str("{\"query\":");
     push_json_escaped_str(&mut out, query);
@@ -109,7 +109,7 @@ pub fn format_search_results_json(
         first = false;
 
         let desc = tool.descriptor();
-        matched_names.push(Arc::<str>::from(desc.name.as_str()));
+        matched_names.push(desc.name.clone());
 
         out.push_str("{\"name\":");
         push_json_escaped_str(&mut out, desc.name.as_str());
@@ -239,7 +239,7 @@ impl TypedTool for ToolSearchTool {
             if svc.index.has_dense_embeddings()
                 && let Some(provider) = svc.embedding_provider.as_ref()
             {
-                let batch = [input.query.clone()];
+                let batch = [input.query.as_str()];
                 match provider.embed_texts(&batch).await {
                     Ok(mut vecs) => {
                         if let Some(v) = vecs.pop() {
@@ -285,13 +285,8 @@ impl TypedTool for ToolSearchTool {
 pub struct UseToolInput {
     /// 目标延迟工具完整名称（先经 `tool_search` 查得）。
     pub name: String,
-    /// 符合目标工具 JSON Schema 的参数对象。
-    #[serde(default = "default_empty_object")]
-    pub arguments: Value,
-}
-
-fn default_empty_object() -> Value {
-    Value::Object(Map::new())
+    /// 符合目标工具 JSON Schema 的参数对象（无参数工具可省略）。
+    pub arguments: Option<Value>,
 }
 
 /// 协议无关的延迟工具路由调用元工具 `use_tool`（内置自动类型 Coercion 与误用纠偏）。
@@ -388,7 +383,11 @@ impl TypedTool for UseTool {
                 Err(msg) => return Ok(ToolOutput::error_text(msg)),
             };
 
-            let mut tool_input = ToolInput::new(input.arguments);
+            let args_value = match input.arguments {
+                Some(v) => v,
+                None => Value::Object(Map::new()),
+            };
+            let mut tool_input = ToolInput::new(args_value);
             let prepared = match Arc::clone(&target).prepare(None, &tool_input, &ctx.services) {
                 Ok(p) => p,
                 Err(first_err) => {

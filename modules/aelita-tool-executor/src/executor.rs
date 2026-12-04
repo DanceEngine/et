@@ -117,7 +117,7 @@ struct SettledSlot {
     outcome: ToolBatchOutcome,
     skip_aggregate_budget: bool,
     ends_turn: bool,
-    discovered: SmallVec<[Arc<str>; 4]>,
+    discovered: SmallVec<[ToolName; 4]>,
     followups: Vec<UserItem>,
 }
 
@@ -294,27 +294,23 @@ impl<'a, H: ToolHookChain, P: ToolPermissionGate> DefaultTurnToolExecutor<'a, H,
             .state
             .content_replacements
             .seen_ids
-            .insert(Arc::<str>::from(call.id.as_str()));
+            .insert(Arc::clone(call.id.as_ref()));
         let ordinal = slot.ordinal;
-        let output = item.content.clone();
+        emit_obs(&self.observation, || Event::ToolCallInterrupted {
+            turn: self.turn,
+            tool_call_id: call.id,
+            tool_name: call.name,
+            ordinal,
+            reason: ToolInterruptReason::Cancelled,
+            output: item.content.clone(),
+            duration_ms: DurationMs::from(0u64),
+        });
         slot.completed = Some(ToolBatchOutcome::Result {
             ordinal,
             status: ToolResultStatus::Cancelled,
             item,
         });
         slot.state = SlotState::Completed;
-        emit_obs(
-            &self.observation,
-            Event::ToolCallInterrupted {
-                turn: self.turn,
-                tool_call_id: call.id,
-                tool_name: call.name,
-                ordinal,
-                reason: ToolInterruptReason::Cancelled,
-                output,
-                duration_ms: DurationMs::from(0u64),
-            },
-        );
     }
 
     fn launch_slot(&mut self, idx: usize, exclusive: bool) {
@@ -430,7 +426,7 @@ impl<'a, H: ToolHookChain, P: ToolPermissionGate> DefaultTurnToolExecutor<'a, H,
                 orig_len,
             } => {
                 if let ToolBatchOutcome::Result { ref mut item, .. } = settled.outcome {
-                    let id_arc = Arc::<str>::from(item.tool_call_id.as_str());
+                    let id_arc = Arc::clone(item.tool_call_id.as_ref());
                     if replacement.len() < orig_len {
                         let new_len = replacement.len();
                         replace_text_blocks_in_place(item, Arc::clone(&replacement));
@@ -496,23 +492,24 @@ impl<'a, H: ToolHookChain, P: ToolPermissionGate> DefaultTurnToolExecutor<'a, H,
         } = settled;
 
         if !discovered.is_empty() {
-            let mut newly_activated = Vec::new();
-            for name in discovered {
-                if self.state.mark_discovered(Arc::clone(&name))
-                    && let Ok(tool_name) = ToolName::try_new(name)
-                {
-                    newly_activated.push(tool_name);
+            if self.observation.is_some() {
+                let mut newly_activated = Vec::new();
+                for tool_name in discovered {
+                    if self.state.mark_discovered(Arc::clone(tool_name.as_ref())) {
+                        newly_activated.push(tool_name);
+                    }
                 }
-            }
-            if !newly_activated.is_empty() {
-                emit_obs(
-                    &self.observation,
-                    Event::DynamicToolsActivated {
+                if !newly_activated.is_empty() {
+                    emit_obs(&self.observation, || Event::DynamicToolsActivated {
                         turn: Some(self.turn),
                         activated: newly_activated,
                         deactivated: Vec::new(),
-                    },
-                );
+                    });
+                }
+            } else {
+                for tool_name in discovered {
+                    let _added = self.state.mark_discovered(Arc::clone(tool_name.as_ref()));
+                }
             }
         }
 
@@ -548,7 +545,7 @@ impl<'a, H: ToolHookChain, P: ToolPermissionGate> DefaultTurnToolExecutor<'a, H,
             .any(|b| !matches!(b, ToolExecOutput::Text(_)));
         let text_len = item_text_bytes(item);
 
-        let id_arc = Arc::<str>::from(id_str);
+        let id_arc = Arc::clone(item.tool_call_id.as_ref());
         if skip_budget
             || has_media
             || self.state.content_replacements.seen_ids.contains(id_str)
@@ -689,7 +686,11 @@ impl<'a, H: ToolHookChain, P: ToolPermissionGate> DefaultTurnToolExecutor<'a, H,
 
         // 保留原始 call.id，将名称与载荷切换为真实目标工具以便 Hook/权限/审计/并发屏障完整生效。
         call.name = target_desc.name.clone();
-        call.input = ToolInput::new(use_input.arguments);
+        let unwrapped_args = match use_input.arguments {
+            Some(v) => v,
+            None => Value::Object(Map::new()),
+        };
+        call.input = ToolInput::new(unwrapped_args);
         call.raw_arguments = None;
 
         let after_resp = target_desc.starts_after_response;
@@ -733,14 +734,17 @@ fn error_slot(ordinal: u32, call: ToolUse, msg: impl Into<Arc<str>>) -> CallSlot
 fn parse_use_tool_input(call: &mut ToolUse) -> Result<UseToolInput, String> {
     if let Some(raw) = call.raw_arguments.as_deref() {
         let trimmed = raw.trim();
-        let slice = if trimmed.is_empty() { "{}" } else { trimmed };
-        match serde_json::from_str::<UseToolInput>(slice) {
+        if trimmed.is_empty() {
+            return Err("empty raw arguments".to_owned());
+        }
+        match serde_json::from_str::<UseToolInput>(trimmed) {
             Ok(parsed) => return Ok(parsed),
             Err(first_err) => {
-                if let Some(recovered) = try_recover_concatenated_json(raw)
-                    && let Ok(parsed) = UseToolInput::deserialize(&recovered)
-                {
-                    return Ok(parsed);
+                if let Ok(Some(recovered)) = try_recover_concatenated_json(raw) {
+                    match UseToolInput::deserialize(&recovered) {
+                        Ok(parsed) => return Ok(parsed),
+                        Err(_recovery_err) => {}
+                    }
                 }
                 return Err(first_err.to_string());
             }
@@ -765,59 +769,62 @@ fn prepare_with_recovery(
     };
 
     // 冷路径 1：连写多 JSON 恢复（同步更新 call.input，确保 Hook/权限/审计看到实际执行的载荷）。
-    if let Some(recovered) = raw_args.and_then(try_recover_concatenated_json) {
+    if let Some(raw) = raw_args
+        && let Ok(Some(recovered)) = try_recover_concatenated_json(raw)
+    {
         let mut rec_input = ToolInput::new(recovered);
-        if let Ok(prep) = Arc::clone(tool).prepare(None, &rec_input, services) {
-            let safe = prep.concurrency_safe;
-            call.input = rec_input;
-            call.raw_arguments = None;
-            return (Some(prep), None, safe);
+        match Arc::clone(tool).prepare(None, &rec_input, services) {
+            Ok(prep) => {
+                let safe = prep.concurrency_safe;
+                call.input = rec_input;
+                call.raw_arguments = None;
+                return (Some(prep), None, safe);
+            }
+            Err(_rec_err) => {}
         }
-        if allow_coercion
-            && coerce_arguments_by_schema(&mut rec_input.0, tool.schema_value())
-            && let Ok(prep) = Arc::clone(tool).prepare(None, &rec_input, services)
-        {
-            let safe = prep.concurrency_safe;
-            call.input = rec_input;
-            call.raw_arguments = None;
-            return (Some(prep), None, safe);
+        if allow_coercion && coerce_arguments_by_schema(&mut rec_input.0, tool.schema_value()) {
+            match Arc::clone(tool).prepare(None, &rec_input, services) {
+                Ok(prep) => {
+                    let safe = prep.concurrency_safe;
+                    call.input = rec_input;
+                    call.raw_arguments = None;
+                    return (Some(prep), None, safe);
+                }
+                Err(_coerced_rec_err) => {}
+            }
         }
     }
 
     // 冷路径 2：外部/延迟工具 Schema 自动类型纠偏（误字符串化的数字/布尔/数组/对象；语法非法则保留原始 first_err）。
     if allow_coercion {
         let candidate_res: Result<Value, serde_json::Error> = match raw_args {
-            Some(raw) => {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    Ok(Value::Object(Map::new()))
-                } else {
-                    serde_json::from_str::<Value>(trimmed)
-                }
-            }
+            Some(raw) => serde_json::from_str::<Value>(raw.trim()),
             None => Ok(call.input.0.clone()),
         };
 
-        if let Ok(mut val) = candidate_res
-            && coerce_arguments_by_schema(&mut val, tool.schema_value())
-        {
-            let coerced = ToolInput::new(val);
-            match Arc::clone(tool).prepare(None, &coerced, services) {
-                Ok(prep) => {
-                    let safe = prep.concurrency_safe;
-                    call.input = coerced;
-                    call.raw_arguments = None;
-                    return (Some(prep), None, safe);
-                }
-                Err(second_err) => {
-                    let msg = format_validation_error_with_hint(
-                        tool.as_ref(),
-                        &second_err.to_string(),
-                        TOOL_SEARCH_NAME,
-                    );
-                    return (None, Some(Arc::from(msg)), false);
+        match candidate_res {
+            Ok(mut val) => {
+                if coerce_arguments_by_schema(&mut val, tool.schema_value()) {
+                    let coerced = ToolInput::new(val);
+                    match Arc::clone(tool).prepare(None, &coerced, services) {
+                        Ok(prep) => {
+                            let safe = prep.concurrency_safe;
+                            call.input = coerced;
+                            call.raw_arguments = None;
+                            return (Some(prep), None, safe);
+                        }
+                        Err(second_err) => {
+                            let msg = format_validation_error_with_hint(
+                                tool.as_ref(),
+                                &second_err.to_string(),
+                                TOOL_SEARCH_NAME,
+                            );
+                            return (None, Some(Arc::from(msg)), false);
+                        }
+                    }
                 }
             }
+            Err(_parse_err) => {}
         }
     }
 
@@ -1041,16 +1048,13 @@ async fn execute_slot<'a, H: ToolHookChain, P: ToolPermissionGate>(
 
     // 4. 启动执行前发出 ToolCallStarted（严守 Started -> Progress -> Completed/Interrupted 顺序）
     let desc = tool.descriptor();
-    emit_obs(
-        &env.observation,
-        Event::ToolCallStarted {
-            turn: env.turn,
-            tool_call_id: call.id.clone(),
-            tool_name: call.name.clone(),
-            ordinal,
-            input: call.input.clone(),
-        },
-    );
+    emit_obs(&env.observation, || Event::ToolCallStarted {
+        turn: env.turn,
+        tool_call_id: call.id.clone(),
+        tool_name: call.name.clone(),
+        ordinal,
+        input: call.input.clone(),
+    });
 
     let call_cancel = env.batch_token.child_token();
     let bg_signal =
@@ -1091,18 +1095,15 @@ async fn execute_slot<'a, H: ToolHookChain, P: ToolPermissionGate>(
 
     let Some(mut exec_parts) = unpack_exec_outcome(exec_outcome) else {
         // 已发出 ToolCallStarted 后遭流丢弃：补齐配对 ToolCallInterrupted 保持事件流闭合。
-        emit_obs(
-            &env.observation,
-            Event::ToolCallInterrupted {
-                turn: env.turn,
-                tool_call_id: call.id,
-                tool_name: call.name,
-                ordinal,
-                reason: ToolInterruptReason::Cancelled,
-                output: Vec::new(),
-                duration_ms: elapsed_ms(started_at),
-            },
-        );
+        emit_obs(&env.observation, || Event::ToolCallInterrupted {
+            turn: env.turn,
+            tool_call_id: call.id,
+            tool_name: call.name,
+            ordinal,
+            reason: ToolInterruptReason::Cancelled,
+            output: Vec::new(),
+            duration_ms: elapsed_ms(started_at),
+        });
         return CompletedSlot::Discarded { ordinal };
     };
 
@@ -1263,18 +1264,15 @@ async fn run_permission_phase<H: ToolHookChain, P: ToolPermissionGate>(
     match perm_decision {
         ToolPermissionDecision::Allow => GateOutcome::Continue(call, prepared),
         ToolPermissionDecision::Deny { why, ends_turn } => {
-            emit_obs(
-                &env.observation,
-                Event::ToolPermissionDecided {
-                    turn: env.turn,
-                    tool_call_id: call.id.clone(),
-                    tool_name: call.name.clone(),
-                    ordinal,
-                    actor: PermissionActor::Policy,
-                    decision: PermissionDecision::Deny,
-                    reason: Some(Arc::clone(&why)),
-                },
-            );
+            emit_obs(&env.observation, || Event::ToolPermissionDecided {
+                turn: env.turn,
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                ordinal,
+                actor: PermissionActor::Policy,
+                decision: PermissionDecision::Deny,
+                reason: Some(Arc::clone(&why)),
+            });
             GateOutcome::Done(
                 settle_denied(
                     env,
@@ -1328,18 +1326,15 @@ async fn run_permission_phase<H: ToolHookChain, P: ToolPermissionGate>(
                     hook_phase_done: true,
                 });
             }
-            emit_obs(
-                &env.observation,
-                Event::ToolPermissionRequested {
-                    turn: env.turn,
-                    tool_call_id: call.id.clone(),
-                    tool_name: call.name.clone(),
-                    ordinal,
-                    input: call.input.clone(),
-                    stage: ApprovalStage::HumanApproval,
-                    summary,
-                },
-            );
+            emit_obs(&env.observation, || Event::ToolPermissionRequested {
+                turn: env.turn,
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                ordinal,
+                input: call.input.clone(),
+                stage: ApprovalStage::HumanApproval,
+                summary,
+            });
 
             let answer = tokio::select! {
                 biased;
@@ -1363,27 +1358,40 @@ async fn run_permission_phase<H: ToolHookChain, P: ToolPermissionGate>(
             };
 
             match answer {
-                ToolPermissionAnswer::AllowOnce
-                | ToolPermissionAnswer::AllowSession
-                | ToolPermissionAnswer::AllowAlways => {
-                    let decision = match answer {
-                        ToolPermissionAnswer::AllowOnce => PermissionDecision::AllowOnce,
-                        ToolPermissionAnswer::AllowSession => PermissionDecision::AllowSession,
-                        ToolPermissionAnswer::AllowAlways => PermissionDecision::AllowAlways,
-                        _ => PermissionDecision::AllowOnce,
-                    };
-                    emit_obs(
-                        &env.observation,
-                        Event::ToolPermissionDecided {
-                            turn: env.turn,
-                            tool_call_id: call.id.clone(),
-                            tool_name: call.name.clone(),
-                            ordinal,
-                            actor: PermissionActor::User,
-                            decision,
-                            reason: None,
-                        },
-                    );
+                ToolPermissionAnswer::AllowOnce => {
+                    emit_obs(&env.observation, || Event::ToolPermissionDecided {
+                        turn: env.turn,
+                        tool_call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        ordinal,
+                        actor: PermissionActor::User,
+                        decision: PermissionDecision::AllowOnce,
+                        reason: None,
+                    });
+                    GateOutcome::Continue(call, prepared)
+                }
+                ToolPermissionAnswer::AllowSession => {
+                    emit_obs(&env.observation, || Event::ToolPermissionDecided {
+                        turn: env.turn,
+                        tool_call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        ordinal,
+                        actor: PermissionActor::User,
+                        decision: PermissionDecision::AllowSession,
+                        reason: None,
+                    });
+                    GateOutcome::Continue(call, prepared)
+                }
+                ToolPermissionAnswer::AllowAlways => {
+                    emit_obs(&env.observation, || Event::ToolPermissionDecided {
+                        turn: env.turn,
+                        tool_call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        ordinal,
+                        actor: PermissionActor::User,
+                        decision: PermissionDecision::AllowAlways,
+                        reason: None,
+                    });
                     GateOutcome::Continue(call, prepared)
                 }
                 ToolPermissionAnswer::Deny {
@@ -1391,18 +1399,15 @@ async fn run_permission_phase<H: ToolHookChain, P: ToolPermissionGate>(
                     ends_turn,
                 } => {
                     let why = feedback.unwrap_or_else(|| Arc::from(DEFAULT_USER_DENY_REASON));
-                    emit_obs(
-                        &env.observation,
-                        Event::ToolPermissionDecided {
-                            turn: env.turn,
-                            tool_call_id: call.id.clone(),
-                            tool_name: call.name.clone(),
-                            ordinal,
-                            actor: PermissionActor::User,
-                            decision: PermissionDecision::Deny,
-                            reason: Some(Arc::clone(&why)),
-                        },
-                    );
+                    emit_obs(&env.observation, || Event::ToolPermissionDecided {
+                        turn: env.turn,
+                        tool_call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        ordinal,
+                        actor: PermissionActor::User,
+                        decision: PermissionDecision::Deny,
+                        reason: Some(Arc::clone(&why)),
+                    });
                     GateOutcome::Done(
                         settle_denied(
                             env,
@@ -1433,7 +1438,7 @@ struct ExecParts {
     content: Vec<ToolExecOutput>,
     status: ToolResultStatus,
     background_task_id: Option<TaskId>,
-    discovered: SmallVec<[Arc<str>; 4]>,
+    discovered: SmallVec<[ToolName; 4]>,
     followups: Vec<UserItem>,
     skip_truncation: bool,
 }
@@ -1576,21 +1581,17 @@ async fn run_post_hook_and_emit<H: ToolHookChain, P: ToolPermissionGate>(
 
     let duration_ms = elapsed_ms(started_at);
     match parts.status {
-        ToolResultStatus::TimedOut => emit_obs(
-            &env.observation,
-            Event::ToolCallInterrupted {
-                turn: env.turn,
-                tool_call_id: call.id.clone(),
-                tool_name: call.name.clone(),
-                ordinal,
-                reason: ToolInterruptReason::Timeout,
-                output: parts.content.clone(),
-                duration_ms,
-            },
-        ),
-        ToolResultStatus::Cancelled | ToolResultStatus::CompletionUnknown => emit_obs(
-            &env.observation,
-            Event::ToolCallInterrupted {
+        ToolResultStatus::TimedOut => emit_obs(&env.observation, || Event::ToolCallInterrupted {
+            turn: env.turn,
+            tool_call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            ordinal,
+            reason: ToolInterruptReason::Timeout,
+            output: parts.content.clone(),
+            duration_ms,
+        }),
+        ToolResultStatus::Cancelled | ToolResultStatus::CompletionUnknown => {
+            emit_obs(&env.observation, || Event::ToolCallInterrupted {
                 turn: env.turn,
                 tool_call_id: call.id.clone(),
                 tool_name: call.name.clone(),
@@ -1598,21 +1599,18 @@ async fn run_post_hook_and_emit<H: ToolHookChain, P: ToolPermissionGate>(
                 reason: ToolInterruptReason::Cancelled,
                 output: parts.content.clone(),
                 duration_ms,
-            },
-        ),
-        _ => emit_obs(
-            &env.observation,
-            Event::ToolCallCompleted {
-                turn: env.turn,
-                tool_call_id: call.id.clone(),
-                tool_name: call.name.clone(),
-                ordinal,
-                is_error,
-                output: parts.content.clone(),
-                duration_ms,
-                background_task_id: parts.background_task_id,
-            },
-        ),
+            });
+        }
+        _ => emit_obs(&env.observation, || Event::ToolCallCompleted {
+            turn: env.turn,
+            tool_call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            ordinal,
+            is_error,
+            output: parts.content.clone(),
+            duration_ms,
+            background_task_id: parts.background_task_id,
+        }),
     }
 
     let item = ToolResultItem::with_outputs(call.id, parts.content, is_error);
@@ -1639,19 +1637,16 @@ fn settle_error_item<H: ToolHookChain, P: ToolPermissionGate>(
     started_at: Instant,
 ) -> CompletedSlot {
     let item = ToolResultItem::error_text(call.id.clone(), err_msg);
-    emit_obs(
-        &env.observation,
-        Event::ToolCallCompleted {
-            turn: env.turn,
-            tool_call_id: call.id,
-            tool_name: call.name,
-            ordinal,
-            is_error: true,
-            output: item.content.clone(),
-            duration_ms: elapsed_ms(started_at),
-            background_task_id: None,
-        },
-    );
+    emit_obs(&env.observation, || Event::ToolCallCompleted {
+        turn: env.turn,
+        tool_call_id: call.id,
+        tool_name: call.name,
+        ordinal,
+        is_error: true,
+        output: item.content.clone(),
+        duration_ms: elapsed_ms(started_at),
+        background_task_id: None,
+    });
     CompletedSlot::Settled(Box::new(SettledSlot {
         ordinal,
         outcome: ToolBatchOutcome::Result {
@@ -1708,15 +1703,20 @@ async fn run_with_controls(
                     sig.cancel();
                 }
                 let raw_id = format!("bg_{}", Uuid::now_v7());
-                if let Ok(task_id) = TaskId::try_new(Arc::<str>::from(raw_id)) {
-                    // 移交未完成 future 至后台真正继续执行，避免丢弃造成虚假后台化（G1）。
-                    drop(tokio::spawn(async move {
-                        drop(exec_fut.await);
-                    }));
-                    ExecControlResult::Backgrounded(task_id)
-                } else {
-                    call_cancel.cancel();
-                    ExecControlResult::TimedOut(timeout_ms)
+                match TaskId::try_new(Arc::<str>::from(raw_id)) {
+                    Ok(task_id) => {
+                        // 移交未完成 future 至后台真正继续执行，避免丢弃造成虚假后台化（G1）。
+                        drop(tokio::spawn(async move {
+                            drop(exec_fut.await);
+                        }));
+                        ExecControlResult::Backgrounded(task_id)
+                    }
+                    Err(err) => {
+                        call_cancel.cancel();
+                        ExecControlResult::Completed(Box::new(Err(ToolExecError::Failed {
+                            message: format!("failed to allocate background task id: {err}"),
+                        })))
+                    }
                 }
             }
             BackgroundingPolicy::SelfManaged => {
@@ -1765,18 +1765,15 @@ async fn settle_denied<H: ToolHookChain, P: ToolPermissionGate>(
             reason: why.as_ref(),
         })
         .await;
-    emit_obs(
-        &env.observation,
-        Event::ToolCallDenied {
-            turn: env.turn,
-            tool_call_id: call.id.clone(),
-            tool_name: call.name.clone(),
-            ordinal,
-            input: call.input.clone(),
-            source,
-            reason: Arc::clone(&why),
-        },
-    );
+    emit_obs(&env.observation, || Event::ToolCallDenied {
+        turn: env.turn,
+        tool_call_id: call.id.clone(),
+        tool_name: call.name.clone(),
+        ordinal,
+        input: call.input.clone(),
+        source,
+        reason: Arc::clone(&why),
+    });
     let item = ToolResultItem::deny(call.id, source, why.as_ref());
     CompletedSlot::Settled(Box::new(SettledSlot {
         ordinal,
@@ -1792,9 +1789,9 @@ async fn settle_denied<H: ToolHookChain, P: ToolPermissionGate>(
     }))
 }
 
-fn emit_obs(obs: &Option<Observation>, event: Event) {
+fn emit_obs(obs: &Option<Observation>, build: impl FnOnce() -> Event) {
     if let Some(tx) = obs.as_ref() {
-        drop(tx.try_send(event));
+        drop(tx.try_send(build()));
     }
 }
 
@@ -1832,16 +1829,13 @@ fn settle_cancelled_approval<H: ToolHookChain, P: ToolPermissionGate>(
     message: &'static str,
     skip_aggregate_budget: bool,
 ) -> CompletedSlot {
-    emit_obs(
-        &env.observation,
-        Event::ToolApprovalWithdrawn {
-            turn: env.turn,
-            tool_call_id: call.id.clone(),
-            tool_name: call.name.clone(),
-            ordinal,
-            reason,
-        },
-    );
+    emit_obs(&env.observation, || Event::ToolApprovalWithdrawn {
+        turn: env.turn,
+        tool_call_id: call.id.clone(),
+        tool_name: call.name.clone(),
+        ordinal,
+        reason,
+    });
     let item = ToolResultItem::deny(call.id, ToolDenialSource::Cancelled, message);
     CompletedSlot::Settled(Box::new(SettledSlot {
         ordinal,
@@ -1858,15 +1852,15 @@ fn settle_cancelled_approval<H: ToolHookChain, P: ToolPermissionGate>(
 }
 
 /// 尝试从连写的畸形多 JSON 字符串（如 `{"a":1}{"b":2}`）提取首个合法 JSON 对象。
-fn try_recover_concatenated_json(raw: &str) -> Option<Value> {
+fn try_recover_concatenated_json(raw: &str) -> Result<Option<Value>, serde_json::Error> {
     let trimmed = raw.trim();
     if !trimmed.starts_with('{') {
-        return None;
+        return Ok(None);
     }
     let mut stream = Deserializer::from_str(trimmed).into_iter::<Value>();
-    let first = match stream.next()? {
-        Ok(value) => value,
-        Err(_malformed) => return None,
+    let Some(first_res) = stream.next() else {
+        return Ok(None);
     };
-    first.is_object().then_some(first)
+    let first = first_res?;
+    Ok(first.is_object().then_some(first))
 }

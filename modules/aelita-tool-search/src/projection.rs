@@ -119,7 +119,7 @@ fn rebuild_projected_slots(
         for tool in &registry.entries {
             let desc = tool.descriptor();
             if desc.exposure.is_direct() {
-                let _ins = held.insert(Arc::<str>::from(desc.name.as_str()));
+                let _ins = held.insert(Arc::clone(desc.name.as_ref()));
             }
         }
         state.held_inline_tools = Some(held);

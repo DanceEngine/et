@@ -44,7 +44,7 @@ pub fn ensure_tool_result_pairing(items: &mut Vec<ConversationItem>) -> (usize, 
                 active_assistant_calls.clear();
                 for block in &assistant.content {
                     if let ContentBlock::ToolUse(tu) = block {
-                        let _ins = active_assistant_calls.insert(Arc::<str>::from(tu.id.as_str()));
+                        let _ins = active_assistant_calls.insert(Arc::clone(tu.id.as_ref()));
                     }
                 }
                 cleaned.push(item);
@@ -52,7 +52,7 @@ pub fn ensure_tool_result_pairing(items: &mut Vec<ConversationItem>) -> (usize, 
             ConversationItem::ToolResult(tr) => {
                 let id_str = tr.tool_call_id.as_str();
                 if active_assistant_calls.contains(id_str)
-                    && seen_results.insert(Arc::<str>::from(id_str))
+                    && seen_results.insert(Arc::clone(tr.tool_call_id.as_ref()))
                 {
                     cleaned.push(item);
                 } else {
@@ -94,7 +94,7 @@ pub fn ensure_tool_result_pairing(items: &mut Vec<ConversationItem>) -> (usize, 
                 }
             }
             for missing_id in missing_ids {
-                let _ins = seen_results.insert(Arc::<str>::from(missing_id.as_str()));
+                let _ins = seen_results.insert(Arc::clone(missing_id.as_ref()));
                 final_items.push(ConversationItem::ToolResult(synthetic_missing_result(
                     missing_id,
                 )));

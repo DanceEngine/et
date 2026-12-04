@@ -167,7 +167,7 @@ impl<H: ToolHookChain, P: ToolPermissionGate> ToolRuntime for DefaultToolRuntime
         let mut present = AHashSet::new();
         for item in context.conversations() {
             if let ConversationItem::ToolResult(tr) = item {
-                let _ins = present.insert(Arc::<str>::from(tr.tool_call_id.as_str()));
+                let _ins = present.insert(Arc::clone(tr.tool_call_id.as_ref()));
             }
         }
         state.content_replacements.retain_present(&present);

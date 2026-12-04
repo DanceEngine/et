@@ -561,6 +561,40 @@ async fn ask_withdrawal_timeout_backgrounding_spill_aggregate_and_pairing() {
     assert_eq!(replay_batch[0].0.text_content().len(), 80);
     assert_eq!(replay_batch[1].0.text_content(), big_preview_first);
 
+    // 1.5 落盘失败时严禁静默吞错（C2）：必须如实留痕 spill failure 事实
+    #[derive(Debug)]
+    struct FailingSpillStore;
+    impl OutputSpillStore for FailingSpillStore {
+        fn spill<'a>(
+            &'a self,
+            _session_id: SessionId,
+            _tool_call_id: &'a ToolCallId,
+            _ext: &'static str,
+            _payload: &'a [u8],
+        ) -> BoxFuture<'a, Result<Arc<str>, SpillError>> {
+            Box::pin(async {
+                Err(SpillError::Io {
+                    message: "disk full".to_owned(),
+                })
+            })
+        }
+    }
+    let mut fail_state = aelita_tools::ContentReplacementState::default();
+    let mut fail_batch = vec![(
+        ToolResultItem::ok_text(
+            ToolCallId::try_new(Arc::<str>::from("spill_fail")).unwrap(),
+            "x".repeat(400),
+        ),
+        false,
+    )];
+    apply_turn_aggregate_budget(sid, &mut fail_batch, &mut fail_state, cfg, Some(&FailingSpillStore))
+        .await;
+    let fail_text = fail_batch[0].0.text_content();
+    assert!(
+        fail_text.contains("output spill failed") && fail_text.contains("disk full"),
+        "spill failure must be surfaced instead of silently swallowed: {fail_text}"
+    );
+
     // 2. 1:1 配对修复验证（孤儿清除 + 缺失合成补齐）
     let mut history = vec![
         ConversationItem::ToolResult(ToolResultItem::ok_text(

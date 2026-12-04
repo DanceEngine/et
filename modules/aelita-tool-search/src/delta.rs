@@ -171,8 +171,8 @@ fn render_budgeted_delta(
     out.push_str(&header);
     for (idx, (ns, count, desc_opt)) in active_entries.iter().enumerate() {
         let _w = write!(out, "- {ns} ({count} tools)");
-        let budget = desc_budgets.get(idx).copied().unwrap_or(0);
-        if budget > 0
+        if let Some(&budget) = desc_budgets.get(idx)
+            && budget > 0
             && let Some(desc) = desc_opt.as_deref()
         {
             let cut = desc.floor_char_boundary(budget.min(desc.len()));

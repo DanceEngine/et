@@ -524,18 +524,20 @@ impl ArenaBm25SearchIndex {
             None => true,
         });
         let mut expanded = 0usize;
-        for &entry in self.terms.get(start..).unwrap_or(&[]) {
-            let Some(candidate) = self.term_str(entry) else {
-                break;
-            };
-            if !candidate.starts_with(prefix) {
-                break;
-            }
-            if candidate != prefix {
-                on_match(entry);
-                expanded += 1;
-                if expanded >= MAX_PREFIX_TERM_EXPANSIONS {
+        if let Some(tail) = self.terms.get(start..) {
+            for &entry in tail {
+                let Some(candidate) = self.term_str(entry) else {
                     break;
+                };
+                if !candidate.starts_with(prefix) {
+                    break;
+                }
+                if candidate != prefix {
+                    on_match(entry);
+                    expanded += 1;
+                    if expanded >= MAX_PREFIX_TERM_EXPANSIONS {
+                        break;
+                    }
                 }
             }
         }
@@ -721,7 +723,10 @@ impl ArenaBm25SearchIndex {
                 *flag = 1;
             }
 
-            let dl = self.doc_lengths.get(idx).copied().unwrap_or(1).max(1) as f32;
+            let Some(&raw_dl) = self.doc_lengths.get(idx) else {
+                continue;
+            };
+            let dl = raw_dl.max(1) as f32;
             let tf = f32::from(posting.tf);
             let bm25 = entry.idf
                 * ((tf * (BM25_K1 + 1.0))
