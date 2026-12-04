@@ -1,0 +1,20 @@
+[package]
+name = "aelita-hooks"
+version = "0.1.0"
+edition.workspace = true
+description = "Unified lock-free lifecycle hook contracts, typed contexts/outcomes, governance policies, and adjudication core for Aelita"
+
+[dependencies]
+aelita-events = { workspace = true }
+aelita-tools = { workspace = true }
+aelita-types = { workspace = true }
+futures = { workspace = true }
+serde = { workspace = true, features = ["derive", "rc"] }
+smallvec = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
+
+[lints]
+workspace = true
