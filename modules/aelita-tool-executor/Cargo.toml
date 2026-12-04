@@ -2,7 +2,7 @@
 name = "aelita-tool-executor"
 version = "0.1.0"
 edition.workspace = true
-description = "Zero-lock streaming barrier ToolExecutor, Hook/Permission pipeline, O(1) truncation/spilling, and 1:1 pairing runtime for Aelita"
+description = "Zero-lock eager streaming barrier ToolExecutor, Hook pipeline, O(1) truncation/spilling, and 1:1 pairing runtime for Aelita"
 
 [dependencies]
 aelita-events = { workspace = true }
@@ -15,7 +15,7 @@ futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 smallvec = { workspace = true }
-tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+tokio = { workspace = true, features = ["rt", "time", "macros"] }
 tokio-util = { workspace = true }
 uuid = { workspace = true }
 

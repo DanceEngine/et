@@ -29,7 +29,7 @@ pub struct ToolPreHookRequest<'a> {
 #[derive(Debug)]
 pub enum ToolPreHookAction {
     Proceed,
-    /// 改写参数：执行器强制重跑 `prepare`（重校验 + 重算 `concurrency_safe`）后再交权限裁决。
+    /// 改写参数：执行器强制重跑 `prepare`（重校验 + 重算 `concurrency_safe`），并发降级时退回独占屏障重排。
     Rewrite(ToolInput),
     /// 拒绝执行；`ends_turn = true` 时级联取消同批兄弟调用。
     Deny {

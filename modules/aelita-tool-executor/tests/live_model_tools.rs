@@ -10,12 +10,13 @@
 //! 1. 核心强类型工具 + 并发安全预跑 + 非并发写屏障 + 真实模型多轮回环；
 //! 2. Tool Search 动态延迟工具发现（`tool_search` + `use_tool` / 直调恢复）+ KV Cache `tools[]` 前缀零变动 + 真实模型多轮回环。
 
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use aelita_protocol_serialization::{
     ApiProtocol, Context, InferenceConfig, MaxOutputTokens, ModelId, ReasoningEffort,
@@ -34,8 +35,11 @@ use aelita_tools::{
     ToolOutput, ToolRegistryBuilder, ToolResultStatus, ToolRuntime, ToolSessionState, ToolSource,
     TurnExecContext, TurnToolExecutor, TurnToolExecutorExt, TypedTool,
 };
+use aelita_types::basic_types::{ToolInput, ToolUse};
 use aelita_types::context::{ConversationItem, UserItem};
-use aelita_types::id::{PromptId, PromptSegmentSource, SessionId, Timestamp, ToolName, TurnIndex};
+use aelita_types::id::{
+    PromptId, PromptSegmentSource, SessionId, Timestamp, ToolCallId, ToolName, TurnIndex,
+};
 use aelita_types::prompt::{Prompt, SystemPromptSegment};
 use bytes::Bytes;
 use futures::future::BoxFuture;
@@ -185,7 +189,10 @@ struct CityWeatherArgs {
 }
 
 #[derive(Debug)]
-struct CityWeatherTool;
+struct CityWeatherTool {
+    stream_open: Arc<AtomicBool>,
+    started_during_stream: Arc<AtomicUsize>,
+}
 
 impl TypedTool for CityWeatherTool {
     type Input = CityWeatherArgs;
@@ -208,6 +215,9 @@ impl TypedTool for CityWeatherTool {
         _ctx: ToolCallContext,
     ) -> BoxFuture<'static, Result<ToolOutput, ToolExecError>> {
         Box::pin(async move {
+            if self.stream_open.load(Ordering::SeqCst) {
+                self.started_during_stream.fetch_add(1, Ordering::SeqCst);
+            }
             let temp = match input.city.to_ascii_lowercase().as_str() {
                 c if c.contains("tokyo") => 19,
                 c if c.contains("paris") => 14,
@@ -228,7 +238,10 @@ struct MultiplyArgs {
 }
 
 #[derive(Debug)]
-struct MultiplyTool;
+struct MultiplyTool {
+    stream_open: Arc<AtomicBool>,
+    started_during_stream: Arc<AtomicUsize>,
+}
 
 impl TypedTool for MultiplyTool {
     type Input = MultiplyArgs;
@@ -251,6 +264,9 @@ impl TypedTool for MultiplyTool {
         _ctx: ToolCallContext,
     ) -> BoxFuture<'static, Result<ToolOutput, ToolExecError>> {
         Box::pin(async move {
+            if self.stream_open.load(Ordering::SeqCst) {
+                self.started_during_stream.fetch_add(1, Ordering::SeqCst);
+            }
             let prod = input.a * input.b;
             Ok(ToolOutput::ok_text(format!("{{\"product\":{prod}}}")))
         })
@@ -326,7 +342,7 @@ fn make_deferred_live_tool(
     )
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires live model endpoint configured in .env / AELITA_LIVE_*"]
 async fn live_core_tools_streaming_and_barrier() {
     let cfg = LiveConfig::load();
@@ -334,9 +350,21 @@ async fn live_core_tools_streaming_and_barrier() {
     let actor_handle = tokio::spawn(actor.run());
 
     let writes = Arc::new(AtomicUsize::new(0));
+    let stream_open = Arc::new(AtomicBool::new(false));
+    let started_during_stream = Arc::new(AtomicUsize::new(0));
     let mut builder = ToolRegistryBuilder::new();
-    builder.register_core(CityWeatherTool).unwrap();
-    builder.register_core(MultiplyTool).unwrap();
+    builder
+        .register_core(CityWeatherTool {
+            stream_open: Arc::clone(&stream_open),
+            started_during_stream: Arc::clone(&started_during_stream),
+        })
+        .unwrap();
+    builder
+        .register_core(MultiplyTool {
+            stream_open: Arc::clone(&stream_open),
+            started_during_stream: Arc::clone(&started_during_stream),
+        })
+        .unwrap();
     builder
         .register_core(SaveAuditNoteTool {
             writes: Arc::clone(&writes),
@@ -388,23 +416,34 @@ async fn live_core_tools_streaming_and_barrier() {
         };
 
         println!("[live_core turn {turn_no}] request {} bytes", body.len());
-        let completed = send_raw_turn(&mail, &cfg, protocol, body, true).await;
-        let tool_uses: Vec<_> = completed.tool_uses().cloned().collect();
-        println!(
-            "[live_core turn {turn_no}] stop={:?} tool_calls={} text={:?}",
-            completed.stop_reason,
-            tool_uses.len(),
-            completed.text_content()
+
+        // 真流式：在消费 SSE 之前先启动执行器；每当 ToolCallDelta 推进到下一个 tool_index，
+        // 立刻将上一个完整 ToolUse push_call 并行预跑，无需等整个模型回复结束！
+        let (tx, mut rx) = mpsc::channel(256);
+        let req = SamplerRequest::with_options(
+            RequestId::now_v7(),
+            cfg.endpoint(AuthScheme::Bearer),
+            HttpRequestSpec {
+                path: "/v1/chat/completions".to_owned(),
+                headers: vec![],
+                body,
+            },
+            tx,
+            RequestOptions {
+                response_mode: ResponseMode::SseStream,
+                decode: ResponseDecode::Protocol(ProtocolDecodeContext {
+                    protocol,
+                    model_id: cfg.model.clone(),
+                    reasoning_effort: ReasoningEffort::None,
+                }),
+                timeouts: TimeoutConfig {
+                    connect_timeout: Duration::from_secs(15),
+                    idle_timeout: Duration::from_secs(120),
+                },
+                ..Default::default()
+            },
         );
-
-        for item in completed.items.clone() {
-            ctx.push(item);
-        }
-
-        if tool_uses.is_empty() {
-            final_text = completed.text_content();
-            break;
-        }
+        mail.submit(req).await.unwrap();
 
         let exec = runtime.begin_turn(
             TurnExecContext {
@@ -417,8 +456,94 @@ async fn live_core_tools_streaming_and_barrier() {
             &mut state,
         );
         tokio::pin!(exec);
+
+        stream_open.store(true, Ordering::SeqCst);
+        let turn_t0 = Instant::now();
+        let mut active_delta: Option<(u32, Option<ToolCallId>, Option<ToolName>, String)> = None;
+        let mut pushed_ids: HashSet<String> = HashSet::new();
+        let mut streamed_early_pushes = 0usize;
+
+        let completed = timeout(Duration::from_secs(180), async {
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    SamplerEvent::ToolCallDelta {
+                        tool_index,
+                        id,
+                        name,
+                        arguments_delta,
+                        ..
+                    } => {
+                        println!(
+                            "  [sse +{:?}] ToolCallDelta idx={tool_index} id={id:?} name={name:?} args={arguments_delta:?}",
+                            turn_t0.elapsed()
+                        );
+                        if let Some((prev_idx, _, _, _)) = active_delta.as_ref()
+                            && *prev_idx != tool_index
+                            && let Some((_, Some(prev_id), Some(prev_name), prev_args)) =
+                                active_delta.take()
+                        {
+                            let tu = ToolUse::new(
+                                prev_id.clone(),
+                                prev_name,
+                                ToolInput::from_json_str_or_empty(&prev_args),
+                            )
+                            .with_raw_arguments(prev_args);
+                            pushed_ids.insert(prev_id.as_str().to_owned());
+                            streamed_early_pushes += 1;
+                            exec.as_mut().push_call(tu);
+                        }
+
+                        let entry = active_delta
+                            .get_or_insert_with(|| (tool_index, None, None, String::new()));
+                        if let Some(cid) = id {
+                            entry.1 = Some(cid);
+                        }
+                        if let Some(tname) = name {
+                            entry.2 = Some(tname);
+                        }
+                        if let Some(delta) = arguments_delta {
+                            entry.3.push_str(&delta);
+                        }
+                    }
+                    SamplerEvent::Completed { response, .. } => {
+                        println!("  [sse +{:?}] Completed", turn_t0.elapsed());
+                        return *response;
+                    }
+                    SamplerEvent::Failed { error, .. } => {
+                        panic!("live model request failed: {error:?}");
+                    }
+                    _ => {}
+                }
+            }
+            panic!("sampler channel closed without terminal response");
+        })
+        .await
+        .unwrap();
+        stream_open.store(false, Ordering::SeqCst);
+
+        let tool_uses: Vec<_> = completed.tool_uses().cloned().collect();
+        println!(
+            "[live_core turn {turn_no}] stop={:?} tool_calls={} early_stream_pushes={} started_during_stream={} text={:?}",
+            completed.stop_reason,
+            tool_uses.len(),
+            streamed_early_pushes,
+            started_during_stream.load(Ordering::SeqCst),
+            completed.text_content()
+        );
+
+        for item in completed.items.clone() {
+            ctx.push(item);
+        }
+
+        if tool_uses.is_empty() {
+            final_text = completed.text_content();
+            break;
+        }
+
         for tu in tool_uses {
-            exec.as_mut().push_call(tu);
+            if !pushed_ids.contains(tu.id.as_str()) {
+                exec.as_mut().push_call(tu);
+            }
         }
         exec.as_mut().finish_stream();
 
@@ -447,8 +572,15 @@ async fn live_core_tools_streaming_and_barrier() {
     drop(mail);
     actor_handle.await.unwrap();
 
-    println!("[live_core FINAL] tools_executed={total_executed_tools} final={final_text}");
+    println!(
+        "[live_core FINAL] tools_executed={total_executed_tools} started_during_stream={} final={final_text}",
+        started_during_stream.load(Ordering::SeqCst)
+    );
     assert!(total_executed_tools >= 2, "expected model to call tools");
+    assert!(
+        started_during_stream.load(Ordering::SeqCst) >= 1,
+        "expected at least one concurrent-safe tool to execute eagerly while SSE stream was still open"
+    );
     assert!(
         final_text.contains("19") && final_text.contains("1591"),
         "expected final answer to contain Tokyo temp 19 and 37*43=1591, got: {final_text}"

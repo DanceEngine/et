@@ -1,9 +1,10 @@
-//! Aelita 零锁流式工具执行器、Hook/Permission 门控流水线、截断落盘与全路径 1:1 配对运行时。
+//! Aelita 零锁流式主动派发工具执行器、Hook 流水线、截断落盘与全路径 1:1 配对运行时。
+//!
+//! 权限裁决与审批流归属独立 `aelita-permission` crate；本 crate 仅负责工具调度、并发屏障与执行治理。
 
 pub mod executor;
 pub mod hooks;
 pub mod pairing;
-pub mod permission;
 pub mod runtime;
 pub mod truncation;
 
@@ -18,10 +19,6 @@ pub use hooks::{
 pub use pairing::{
     MISSING_RESULT_TEXT, SYNTHETIC_OUTPUT_NAMESPACE, deterministic_synthetic_id,
     ensure_tool_result_pairing, synthetic_missing_result,
-};
-pub use permission::{
-    AllowAllPermissionGate, ToolPermissionAnswer, ToolPermissionDecision, ToolPermissionGate,
-    ToolPermissionRequest,
 };
 pub use runtime::DefaultToolRuntime;
 pub use truncation::{
