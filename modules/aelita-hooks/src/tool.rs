@@ -1,10 +1,10 @@
-//! 工具全生命周期与权限请求 Hook 上下文和决策类型（替代 `aelita-tool-executor::hooks`）。
+//! 工具全生命周期与权限请求 Hook 上下文和决策类型。
 
 use std::sync::Arc;
 
 use aelita_tools::{ServiceMap, ToolDescriptor, ToolResultStatus};
 use aelita_types::basic_types::{ToolDenialSource, ToolExecOutput, ToolInput};
-use aelita_types::context::UserItem;
+use aelita_types::context::{Context, UserItem};
 use aelita_types::id::{DurationMs, SessionId, ToolCallId, ToolName, TurnIndex};
 use smallvec::SmallVec;
 
@@ -20,6 +20,7 @@ pub struct PreToolUseContext<'a> {
     pub descriptor: &'a ToolDescriptor,
     pub raw_arguments: Option<&'a str>,
     pub input: &'a ToolInput,
+    pub context: &'a Context,
     pub subagent: Option<SubagentContext<'a>>,
     pub services: &'a ServiceMap,
 }
@@ -59,6 +60,8 @@ pub struct PermissionRequestHookContext<'a> {
     pub ordinal: u32,
     pub descriptor: &'a ToolDescriptor,
     pub input: &'a ToolInput,
+    pub context: &'a Context,
+    /// 是否命中不可由 Hook 放行的底线（`HumanOnly` / `CircuitBreakerTraits`）。
     pub hook_allow_forbidden: bool,
     pub subagent: Option<SubagentContext<'a>>,
     pub services: &'a ServiceMap,
@@ -168,6 +171,7 @@ pub struct PostToolBatchContext<'a> {
     pub session_id: SessionId,
     pub turn: TurnIndex,
     pub tools: &'a [BatchToolSummary<'a>],
+    pub context: &'a Context,
     pub subagent: Option<SubagentContext<'a>>,
     pub services: &'a ServiceMap,
 }

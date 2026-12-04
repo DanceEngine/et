@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use aelita_events::{ModelError, SessionCloseReason, SessionOrigin, TurnInterruptReason};
 use aelita_tools::ServiceMap;
+use aelita_types::context::Context;
 use aelita_types::id::{DurationMs, ModeName, ModelId, PromptId, SessionId, TurnIndex};
 use aelita_types::prompt::Prompt;
 use aelita_types::protocol::{ApiProtocol, Usage};
@@ -64,6 +65,7 @@ pub struct UserPromptSubmitContext<'a> {
     pub session_id: SessionId,
     pub turn: Option<TurnIndex>,
     pub prompt: &'a Prompt,
+    pub context: &'a Context,
     pub subagent: Option<SubagentContext<'a>>,
     pub services: &'a ServiceMap,
 }
@@ -90,6 +92,7 @@ pub struct LoopStartContext<'a> {
     pub start_turn: TurnIndex,
     pub model_id: &'a ModelId,
     pub protocol: ApiProtocol,
+    pub context: &'a Context,
     pub subagent: Option<SubagentContext<'a>>,
     pub services: &'a ServiceMap,
 }
@@ -98,6 +101,7 @@ pub struct LoopStartContext<'a> {
 pub struct LoopEndContext<'a> {
     pub session_id: SessionId,
     pub state: LoopStateSnapshot<'a>,
+    pub context: &'a Context,
     pub error: Option<&'a ModelError>,
     pub message: Option<&'a str>,
     pub subagent: Option<SubagentContext<'a>>,
@@ -110,6 +114,7 @@ pub struct TurnStartContext<'a> {
     pub turn: TurnIndex,
     pub model_id: &'a ModelId,
     pub protocol: ApiProtocol,
+    pub context: &'a Context,
     pub pending_prompts: &'a [Prompt],
     pub subagent: Option<SubagentContext<'a>>,
     pub services: &'a ServiceMap,
@@ -134,6 +139,7 @@ pub struct TurnEndContext<'a> {
     pub session_id: SessionId,
     pub turn_state: TurnStateSnapshot<'a>,
     pub loop_state: LoopStateSnapshot<'a>,
+    pub context: &'a Context,
     pub subagent: Option<SubagentContext<'a>>,
     pub services: &'a ServiceMap,
 }
@@ -167,6 +173,7 @@ pub struct TurnInterruptContext<'a> {
 pub struct TurnErrorContext<'a> {
     pub session_id: SessionId,
     pub turn: TurnIndex,
+    pub context: &'a Context,
     pub error: &'a ModelError,
     pub partial_usage: Option<&'a Usage>,
     pub duration_ms: DurationMs,
@@ -188,6 +195,7 @@ pub struct StopHookContext<'a> {
     pub session_id: SessionId,
     pub turn_state: TurnStateSnapshot<'a>,
     pub loop_state: LoopStateSnapshot<'a>,
+    pub context: &'a Context,
     pub stop_hook_active: bool,
     pub continuation_count: u32,
     pub max_continuations: u32,
@@ -242,6 +250,7 @@ pub struct SubagentStopContext<'a> {
     pub agent_type: &'a str,
     pub turn_state: TurnStateSnapshot<'a>,
     pub loop_state: LoopStateSnapshot<'a>,
+    pub context: &'a Context,
     pub stop_hook_active: bool,
     pub continuation_count: u32,
     pub max_continuations: u32,

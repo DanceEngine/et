@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use aelita_events::{CompactionKind, CompactionTrigger, ModelError};
 use aelita_tools::ServiceMap;
+use aelita_types::context::Context;
 use aelita_types::id::{DurationMs, ModelId, RequestId, ResponseId, SessionId, TokenCount, TurnIndex};
 use aelita_types::protocol::{ApiProtocol, ModelStreamDelta, StopReason, Usage};
 use serde::{Deserialize, Serialize};
@@ -37,6 +38,7 @@ pub struct PreCompactContext<'a> {
     pub strategy: CompactionKind,
     pub before_tokens: TokenCount,
     pub custom_instructions: Option<&'a str>,
+    pub context: &'a Context,
     pub subagent: Option<SubagentContext<'a>>,
     pub services: &'a ServiceMap,
 }
@@ -67,6 +69,7 @@ pub struct PostCompactContext<'a> {
     pub compacted_items: u32,
     pub duration_ms: DurationMs,
     pub summary: Option<&'a str>,
+    pub context: &'a Context,
     pub subagent: Option<SubagentContext<'a>>,
     pub services: &'a ServiceMap,
 }
@@ -80,6 +83,7 @@ pub struct BeforeRequestContext<'a> {
     pub model_id: &'a ModelId,
     pub protocol: ApiProtocol,
     pub attempt: u32,
+    pub context: &'a Context,
     pub subagent: Option<SubagentContext<'a>>,
     pub services: &'a ServiceMap,
 }

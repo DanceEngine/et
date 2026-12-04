@@ -4,7 +4,7 @@ members = [
     "modules/aelita-compaction",
     "modules/aelita-events",
     "modules/aelita-permission",
-    "modules/alieta-hooks",
+    "modules/aelita-hooks",
     "modules/aelita-protocol",
     "modules/aelita-protocol-serialization",
     "modules/aelita-sampler",
@@ -207,8 +207,8 @@ objc2 = "0.6.5"
 
 aelita-compaction = { path = "modules/aelita-compaction" }
 aelita-events = { path = "modules/aelita-events" }
+aelita-hooks = { path = "modules/aelita-hooks" }
 aelita-permission = { path = "modules/aelita-permission" }
-aelita-hooks = { path = "modules/alieta-hooks" }
 aelita-protocol = { path = "modules/aelita-protocol" }
 aelita-protocol-serialization = { path = "modules/aelita-protocol-serialization" }
 aelita-sampler = { path = "modules/aelita-sampler" }

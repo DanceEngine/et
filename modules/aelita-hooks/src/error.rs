@@ -1,4 +1,4 @@
-//! Hook 错误三级分类与内部错误类型（C2 / C5）。
+//! 核心 Hook 错误三级分类与内部错误类型（C2 / C5）。
 
 use std::sync::Arc;
 
@@ -6,26 +6,23 @@ use aelita_events::HookFailureKind;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Hook 错误三级分类。
+/// Hook 错误三级分类（对齐 `CODING_GOLD_RULE.md` C2）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HookErrorSeverity {
-    /// 严重错误：核心安全契约/托管策略破坏或改写重校验失败，阻断当前操作。
+    /// 严重错误：核心契约破坏或改写校验失败，立即向上传播阻断流程。
     Fatal,
-    /// 可恢复错误：单条 Hook 执行失败、超时或输出非法，记账后按 `FailurePolicy` 处置。
+    /// 可恢复错误：单条 Hook 执行失败、超时、panic 或输出非法，按 `HookFailurePolicy` 处置。
     Recoverable,
     /// 忽略/降级错误：非关键辅助元信息失败，显式留痕不阻断。
     Ignorable,
 }
 
-/// Hook 内部错误（强制 `thiserror::Error`）。
+/// Hook 内部错误（强制 `thiserror::Error`，C5）。
 #[derive(Debug, Error)]
 pub enum HookError {
-    #[error("required hook policy invalid: {detail}")]
-    PolicyInvalid { detail: Arc<str> },
-
-    #[error("hook trust verification failed: {detail}")]
-    TrustVerificationFailed { detail: Arc<str> },
+    #[error("invalid hook configuration: {detail}")]
+    InvalidConfiguration { detail: Arc<str> },
 
     #[error("hook rewrite validation failed: {detail}")]
     RewriteValidationFailed { detail: Arc<str> },
@@ -50,9 +47,9 @@ impl HookError {
     #[must_use]
     pub const fn severity(&self) -> HookErrorSeverity {
         match self {
-            Self::PolicyInvalid { .. }
-            | Self::TrustVerificationFailed { .. }
-            | Self::RewriteValidationFailed { .. } => HookErrorSeverity::Fatal,
+            Self::InvalidConfiguration { .. } | Self::RewriteValidationFailed { .. } => {
+                HookErrorSeverity::Fatal
+            }
             Self::TimedOut { .. }
             | Self::Panicked { .. }
             | Self::InvalidOutput { .. }
@@ -66,8 +63,7 @@ impl HookError {
         match self {
             Self::TimedOut { .. } => HookFailureKind::Timeout,
             Self::Panicked { .. } => HookFailureKind::Panic,
-            Self::PolicyInvalid { .. }
-            | Self::TrustVerificationFailed { .. }
+            Self::InvalidConfiguration { .. }
             | Self::RewriteValidationFailed { .. }
             | Self::InvalidOutput { .. }
             | Self::ExecutionFailed { .. }

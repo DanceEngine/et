@@ -1,10 +1,10 @@
-//! Hook 治理元数据、扩展点枚举与跨事件共享载荷类型。
+//! 核心 Hook 扩展点、执行策略、健康度与跨事件共享载荷类型。
 
 use std::sync::Arc;
 
-use aelita_events::LoopOutcome;
+use aelita_events::{HookFailureKind, HookPoint, LoopOutcome};
 use aelita_types::context::SyntheticReason;
-use aelita_types::id::{DurationMs, InjectionTag, SessionId, TurnIndex};
+use aelita_types::id::{DurationMs, HookName, InjectionTag, SessionId, TurnIndex};
 use aelita_types::prompt::PromptContent;
 use aelita_types::protocol::{StopReason, Usage};
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,7 @@ use crate::constants::{
     DEFAULT_SHORT_LIFECYCLE_TIMEOUT_MS, MAX_SHORT_LIFECYCLE_TIMEOUT_MS,
 };
 
-/// Aelita Core 全生命周期 26 个 Hook 扩展点。
+/// Aelita Core 全生命周期 26 个核心 Hook 扩展点。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CoreHookPoint {
@@ -48,6 +48,36 @@ pub enum CoreHookPoint {
 }
 
 impl CoreHookPoint {
+    /// 全量 26 个核心扩展点常量表（与枚举声明顺序一致）。
+    pub const ALL: [Self; 26] = [
+        Self::SessionStart,
+        Self::SessionEnd,
+        Self::UserPromptSubmit,
+        Self::LoopStart,
+        Self::LoopEnd,
+        Self::TurnStart,
+        Self::TurnEnd,
+        Self::TurnInterrupt,
+        Self::TurnError,
+        Self::BeforeCompact,
+        Self::AfterCompact,
+        Self::BeforeRequest,
+        Self::AfterRequest,
+        Self::StreamEvent,
+        Self::PreToolUse,
+        Self::PermissionRequest,
+        Self::PostToolUse,
+        Self::PostToolUseFailure,
+        Self::ToolCallDeny,
+        Self::PostToolBatch,
+        Self::BeforeStop,
+        Self::SubagentStart,
+        Self::SubagentStop,
+        Self::ToolsUpdate,
+        Self::ConfigChange,
+        Self::Notification,
+    ];
+
     #[must_use]
     pub const fn scope(self) -> HookScope {
         match self {
@@ -77,27 +107,6 @@ impl CoreHookPoint {
             | Self::ToolCallDeny
             | Self::PostToolBatch => HookScope::Tool,
         }
-    }
-
-    #[must_use]
-    pub const fn supports_matcher(self) -> bool {
-        matches!(
-            self,
-            Self::SessionStart
-                | Self::SessionEnd
-                | Self::BeforeCompact
-                | Self::AfterCompact
-                | Self::PreToolUse
-                | Self::PermissionRequest
-                | Self::PostToolUse
-                | Self::PostToolUseFailure
-                | Self::ToolCallDeny
-                | Self::PostToolBatch
-                | Self::SubagentStart
-                | Self::SubagentStop
-                | Self::ConfigChange
-                | Self::Notification
-        )
     }
 
     /// 排除短终态、流式观测及 `Stop` 续跑点（防故障诱发死循环）。
@@ -139,6 +148,39 @@ impl CoreHookPoint {
             _ => None,
         }
     }
+
+    /// 映射至当前 `aelita-events::HookPoint`；尚未同步新增的 9 个扩展点返回 `None`。
+    #[must_use]
+    pub const fn to_event_hook_point(self) -> Option<HookPoint> {
+        match self {
+            Self::SessionStart => Some(HookPoint::SessionStart),
+            Self::SessionEnd => Some(HookPoint::SessionEnd),
+            Self::LoopStart => Some(HookPoint::LoopStart),
+            Self::LoopEnd => Some(HookPoint::LoopEnd),
+            Self::TurnStart => Some(HookPoint::TurnStart),
+            Self::TurnEnd => Some(HookPoint::TurnEnd),
+            Self::TurnError => Some(HookPoint::TurnError),
+            Self::BeforeRequest => Some(HookPoint::BeforeRequest),
+            Self::AfterRequest => Some(HookPoint::AfterRequest),
+            Self::BeforeCompact => Some(HookPoint::BeforeCompact),
+            Self::AfterCompact => Some(HookPoint::AfterCompact),
+            Self::PreToolUse => Some(HookPoint::PreToolUse),
+            Self::PostToolUse => Some(HookPoint::PostToolUse),
+            Self::ToolCallDeny => Some(HookPoint::ToolCallDeny),
+            Self::BeforeStop => Some(HookPoint::BeforeStop),
+            Self::StreamEvent => Some(HookPoint::StreamEvent),
+            Self::ToolsUpdate => Some(HookPoint::ToolsUpdate),
+            Self::UserPromptSubmit
+            | Self::TurnInterrupt
+            | Self::PermissionRequest
+            | Self::PostToolUseFailure
+            | Self::PostToolBatch
+            | Self::SubagentStart
+            | Self::SubagentStop
+            | Self::ConfigChange
+            | Self::Notification => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -148,78 +190,6 @@ pub enum HookScope {
     Loop,
     Turn,
     Tool,
-}
-
-/// Hook 来源与 12 级权威序（跨源去重保留最高 `authority_rank`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HookProvenance {
-    SignedRequirements,
-    Requirements,
-    SystemManaged,
-    FlagConfig,
-    UserManaged,
-    User,
-    Project,
-    Plugin,
-    InlineExtension,
-    Environment,
-    ClientRpc,
-    Builtin,
-}
-
-impl HookProvenance {
-    #[must_use]
-    pub const fn authority_rank(self) -> u8 {
-        match self {
-            Self::SignedRequirements => 11,
-            Self::Requirements => 10,
-            Self::SystemManaged => 9,
-            Self::Builtin => 8,
-            Self::Environment => 7,
-            Self::FlagConfig => 6,
-            Self::UserManaged => 5,
-            Self::User => 4,
-            Self::ClientRpc => 3,
-            Self::Project => 2,
-            Self::Plugin => 1,
-            Self::InlineExtension => 0,
-        }
-    }
-
-    #[must_use]
-    pub const fn is_managed_policy(self) -> bool {
-        matches!(
-            self,
-            Self::SignedRequirements | Self::Requirements | Self::SystemManaged
-        )
-    }
-
-    #[must_use]
-    pub const fn is_environment_restricted(self) -> bool {
-        matches!(self, Self::Environment)
-    }
-
-    #[must_use]
-    pub const fn requires_workspace_trust(self) -> bool {
-        matches!(self, Self::Project | Self::Plugin | Self::InlineExtension)
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HookExecutionMode {
-    #[default]
-    Sync,
-    Async,
-    AsyncRewake,
-}
-
-impl HookExecutionMode {
-    #[must_use]
-    pub const fn can_apply_control_effects(self) -> bool {
-        matches!(self, Self::Sync)
-    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -238,36 +208,68 @@ pub enum HookHealth {
     Broken,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HookTrustStatus {
-    Managed,
-    Trusted,
-    Untrusted,
-    Changed,
-}
+/// 26 个核心 Hook 扩展点的零分配位集合。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct HookPointSet(u32);
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct HookMetadata {
-    pub provenance: HookProvenance,
-    pub execution_mode: HookExecutionMode,
-    pub failure_policy: HookFailurePolicy,
-    pub timeout_ms: u64,
-    pub once: bool,
-    pub builtin: bool,
-}
+impl HookPointSet {
+    pub const EMPTY: Self = Self(0);
+    pub const ALL: Self = Self((1u32 << 26) - 1);
 
-impl Default for HookMetadata {
-    fn default() -> Self {
-        Self {
-            provenance: HookProvenance::Builtin,
-            execution_mode: HookExecutionMode::Sync,
-            failure_policy: HookFailurePolicy::Continue,
-            timeout_ms: DEFAULT_HOOK_TIMEOUT_MS,
-            once: false,
-            builtin: false,
-        }
+    #[must_use]
+    pub const fn of(point: CoreHookPoint) -> Self {
+        Self(1u32 << (point as u8))
     }
+
+    #[must_use]
+    pub const fn with(self, point: CoreHookPoint) -> Self {
+        Self(self.0 | (1u32 << (point as u8)))
+    }
+
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[must_use]
+    pub const fn contains(self, point: CoreHookPoint) -> bool {
+        (self.0 & (1u32 << (point as u8))) != 0
+    }
+
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// 返回集合中首个不允许配置 `HookFailurePolicy::Block` 的扩展点。
+    #[must_use]
+    pub fn first_non_blockable(self) -> Option<CoreHookPoint> {
+        CoreHookPoint::ALL
+            .into_iter()
+            .find(|&point| self.contains(point) && !point.supports_failure_block())
+    }
+}
+
+/// 单条注册 Hook 的核心运行期治理属性（与上层配置/MDM 业务概念解耦）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HookEntryConfig {
+    pub failure_policy: HookFailurePolicy,
+    /// `true` 时仅允许收紧决策（在 `PermissionRequest` 中剥离 `Allow`）。
+    pub deny_only: bool,
+    /// `true` 时在首次成功执行后自动从 `HookChain` 移除；失败/取消不消费。
+    pub once: bool,
+    /// 仅在指定扩展点触发；`None` 表示监听全部 26 个扩展点。
+    pub points: Option<HookPointSet>,
+}
+
+/// 结构化 Hook 故障审计记录（供观测与测试留痕，杜绝吞错）。
+#[derive(Debug, PartialEq, Eq)]
+pub struct HookFailureRecord {
+    pub hook_name: HookName,
+    pub point: CoreHookPoint,
+    pub turn: Option<TurnIndex>,
+    pub kind: HookFailureKind,
+    pub message: Arc<str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

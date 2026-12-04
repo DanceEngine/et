@@ -1,23 +1,28 @@
-//! Aelita 统一 Hook 边界契约与强类型模型门面。
+//! Aelita 单所有权零锁 Hook 核心契约与最小组合链门面。
 
+#![deny(clippy::indexing_slicing)]
+
+pub mod chain;
 pub mod constants;
 pub mod error;
 pub mod hook;
 pub mod lifecycle;
+pub mod merge;
 pub mod model;
+pub mod sanitize;
+pub mod stop_guard;
 pub mod system;
 pub mod tool;
 pub mod types;
 
+pub use chain::HookChain;
 pub use constants::{
-    DEFAULT_HOOK_SPILL_TOKENS, DEFAULT_HOOK_TIMEOUT_MS, DEFAULT_INTERACTIVE_GATE_TIMEOUT_MS,
-    DEFAULT_MAX_STOP_CONTINUATIONS, DEFAULT_SHORT_LIFECYCLE_TIMEOUT_MS, MAX_CONCURRENT_ASYNC_HOOKS,
-    MAX_EXTENSION_HOOKS_PER_SESSION, MAX_HOOK_CONTEXT_INJECTION_CHARS, MAX_HOOK_DENIAL_REASON_BYTES,
-    MAX_HOOK_MATCHER_CHARS, MAX_HOOK_OUTPUT_REPLACEMENT_BYTES, MAX_HOOK_STDIN_BYTES,
-    MAX_HOOK_STDIO_BYTES, MAX_MCP_HOOK_SPILL_TOKENS, MAX_SHORT_LIFECYCLE_TIMEOUT_MS,
+    DEFAULT_HOOK_TIMEOUT_MS, DEFAULT_INTERACTIVE_GATE_TIMEOUT_MS, DEFAULT_MAX_STOP_CONTINUATIONS,
+    DEFAULT_SHORT_LIFECYCLE_TIMEOUT_MS, MAX_HOOK_DENIAL_REASON_BYTES,
+    MAX_HOOK_OUTPUT_REPLACEMENT_BYTES, MAX_SHORT_LIFECYCLE_TIMEOUT_MS,
 };
 pub use error::{HookError, HookErrorSeverity};
-pub use hook::{AgentLoopHook, NoopAgentLoopHook};
+pub use hook::{AgentLoopHook, HookFuture, NoopAgentLoopHook};
 pub use lifecycle::{
     LoopEndContext, LoopStartContext, SessionEndContext, SessionStartAction, SessionStartContext,
     SessionStartHookOutcome, SessionStartSource, StopHookAction, StopHookContext, StopHookOutcome,
@@ -31,6 +36,11 @@ pub use model::{
     BeforeRequestHookOutcome, ModelRequestKind, ModelRequestStatus, PostCompactContext,
     PreCompactAction, PreCompactContext, PreCompactHookOutcome, StreamEventContext,
 };
+pub use sanitize::{
+    cap_denial_reason, replacement_output_bytes, truncate_utf8_bytes, validate_entry_config,
+    validate_entry_config_for_point, validate_post_tool_replacement,
+};
+pub use stop_guard::{StopGuard, TurnEndClaim};
 pub use system::{
     ConfigChangeAction, ConfigChangeContext, ConfigChangeHookOutcome, ConfigSource,
     NotificationContext, NotificationKind,
@@ -44,7 +54,7 @@ pub use tool::{
     ToolsUpdateHookOutcome,
 };
 pub use types::{
-    ContextHookOutcome, CoreHookPoint, HookContextInjection, HookExecutionMode, HookFailurePolicy,
-    HookHealth, HookMetadata, HookProvenance, HookScope, HookTrustStatus, LoopStateSnapshot,
-    ObserveHookOutcome, RequestEphemeralInjection, SubagentContext, TurnStateSnapshot,
+    ContextHookOutcome, CoreHookPoint, HookContextInjection, HookEntryConfig, HookFailurePolicy,
+    HookFailureRecord, HookHealth, HookPointSet, HookScope, LoopStateSnapshot, ObserveHookOutcome,
+    RequestEphemeralInjection, SubagentContext, TurnStateSnapshot,
 };

@@ -2,7 +2,7 @@
 name = "aelita-hooks"
 version = "0.1.0"
 edition.workspace = true
-description = "Unified lock-free lifecycle hook contracts, typed contexts/outcomes, governance policies, and adjudication core for Aelita"
+description = "Core single-owner zero-lock AgentLoopHook contract, typed lifecycle contexts/outcomes, and minimal HookChain composition for Aelita"
 
 [dependencies]
 aelita-events = { workspace = true }
@@ -12,8 +12,10 @@ futures = { workspace = true }
 serde = { workspace = true, features = ["derive", "rc"] }
 smallvec = { workspace = true }
 thiserror = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
+serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
 
 [lints]
