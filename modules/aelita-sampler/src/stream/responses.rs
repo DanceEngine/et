@@ -24,7 +24,7 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 
 use crate::error::{ApiErrorCode, TransportError, is_recoverable_stream_error};
-use crate::event::{CompletionReason, SamplerEvent, SamplingChannel, Usage};
+use crate::event::{SamplerEvent, SamplingChannel, StopReason, Usage};
 use crate::request::ProtocolDecodeContext;
 use crate::stream::convert_responses::{convert_proto_output_item, convert_proto_reasoning};
 use crate::stream::metadata::{
@@ -913,7 +913,7 @@ fn finalize_responses_output(
 
     let server_tool_calls = count_server_tool_calls(&response.output);
     let mut stop_message: Option<String> = None;
-    let completion_reason: Option<CompletionReason> = match status {
+    let stop_reason: Option<StopReason> = match status {
         ResponseStatus::Completed => {
             let mut has_text = false;
             let mut has_refusal = !streamed_refusal.is_empty();
@@ -945,7 +945,7 @@ fn finalize_responses_output(
                 response
                     .output
                     .retain(|item| !matches!(item, ProtoOutputItem::FunctionCall { .. }));
-                Some(CompletionReason::Refusal)
+                Some(StopReason::Refusal)
             } else {
                 let mut calls = HashSet::new();
                 let mut has_client_tool_search = false;
@@ -995,9 +995,9 @@ fn finalize_responses_output(
                     }
                 }
                 if calls.is_empty() && !has_client_tool_search {
-                    Some(CompletionReason::EndTurn)
+                    Some(StopReason::EndTurn)
                 } else {
-                    None
+                    Some(StopReason::ToolUse)
                 }
             }
         }
@@ -1008,11 +1008,11 @@ fn finalize_responses_output(
                 .and_then(|value| value.reason.as_ref())
                 .map_or("incomplete", |value| value.as_str());
             let mapped = match reason {
-                "content_filter" => CompletionReason::ContentFilter,
-                "max_output_tokens" => CompletionReason::MaxTokens,
+                "content_filter" => StopReason::ContentFilter,
+                "max_output_tokens" => StopReason::MaxTokens,
                 "max_messages" | "steered" | "max_time_limit" => {
                     stop_message = Some(reason.to_owned());
-                    CompletionReason::EndTurn
+                    StopReason::EndTurn
                 }
                 _ => {
                     let msg = if reason.is_empty() {
@@ -1200,7 +1200,7 @@ fn finalize_responses_output(
     Ok(CompletedParts {
         items,
         usage,
-        stop_reason: completion_reason,
+        stop_reason,
         stop_message,
         stop_sequence: None,
         cost_usd_ticks,

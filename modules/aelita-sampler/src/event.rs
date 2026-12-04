@@ -7,6 +7,7 @@ use aelita_types::anthropic::MessagesContentBlock;
 use aelita_types::basic_types::{ContentBlock, ToolUse};
 use aelita_types::context::{AssistantItem, ConversationItem, ReasoningItem};
 use aelita_types::id::{ModelId, ProviderMessageId, Timestamp, ToolCallId, ToolName};
+pub use aelita_types::protocol::{ModelStreamDelta, StopReason, Usage};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,71 +17,6 @@ pub use crate::error::ResponseModelMetadata;
 use crate::error::{RetryReason, TransportError};
 use crate::metrics::InferenceLatencyStats;
 use crate::types::{AttemptNumber, DurationMs, HttpStatusCode, MaxAttempts, RequestId};
-
-/// 跨三协议归一化的单次模型调用 token 与服务端工具用量。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Usage {
-    /// 输入总 token 数（含缓存命中与缓存写入）。
-    pub prompt_tokens: u64,
-    /// 输出总 token 数。
-    pub completion_tokens: u64,
-    /// 本轮总 token 数（Responses 若上报 `context_details` 则取实时上下文总量）。
-    pub total_tokens: u64,
-    /// 推理/思考消耗 token 数。
-    pub reasoning_tokens: u64,
-    /// 命中提示词缓存读取的输入 token 数。
-    pub cached_prompt_tokens: u64,
-    /// 写入提示词缓存的输入 token 数。
-    pub cache_creation_prompt_tokens: u64,
-    /// 服务端托管工具调用次数。
-    pub server_tool_calls: u64,
-}
-
-/// 跨三协议统一的模型回复正常/受限终止原因。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CompletionReason {
-    /// 模型自然结束本轮回复或命中停止序列。
-    EndTurn,
-    /// 达到输出长度或上下文窗口上限。
-    MaxTokens,
-    /// 模型安全拒答。
-    Refusal,
-    /// 触发内容审核过滤。
-    ContentFilter,
-}
-
-/// 面向观测层转发的协议无关流式增量投影。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ModelStreamDelta {
-    /// 可见正文增量。
-    Text(Arc<str>),
-    /// 推理/思考增量。
-    Reasoning(Arc<str>),
-    /// 本地工具调用分片增量。
-    ToolCall {
-        /// 本轮工具调用序号。
-        index: u32,
-        /// 工具调用 ID（首次出现时有值）。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<ToolCallId>,
-        /// 工具名称（首次出现时有值）。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        name: Option<ToolName>,
-        /// 参数 JSON 增量片段。
-        arguments_delta: Arc<str>,
-    },
-    /// 服务端托管工具调用状态/载荷更新。
-    HostedTool {
-        /// 托管工具调用 ID。
-        call_id: ToolCallId,
-        /// 托管工具名称。
-        name: ToolName,
-        /// 结构化结果序列化文本（开始事件为空串）。
-        payload: Arc<str>,
-    },
-}
 
 /// 流式文本内容增量所属通道。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,8 +37,8 @@ pub struct CompletedResponse {
     pub items: Vec<ConversationItem>,
     /// 本轮跨协议归一化真实用量。
     pub usage: Option<Usage>,
-    /// 统一停止原因（需执行本地工具或 Anthropic `pause_turn` 续传时为 `None`）。
-    pub stop_reason: Option<CompletionReason>,
+    /// 统一停止原因。
+    pub stop_reason: Option<StopReason>,
     /// 可选停止补充说明（如拒答说明或中断原因）。
     pub stop_message: Option<String>,
     /// 命中的停止序列（如有）。
@@ -452,12 +388,15 @@ impl SamplerEvent {
     pub fn to_model_stream_delta(&self) -> Option<ModelStreamDelta> {
         match self {
             Self::ChannelToken { channel, text, .. } => match channel {
-                SamplingChannel::Text | SamplingChannel::Narration => {
-                    Some(ModelStreamDelta::Text(Arc::<str>::from(text.as_str())))
-                }
-                SamplingChannel::Reasoning => {
-                    Some(ModelStreamDelta::Reasoning(Arc::<str>::from(text.as_str())))
-                }
+                SamplingChannel::Text => Some(ModelStreamDelta::Text {
+                    text: Arc::<str>::from(text.as_str()),
+                }),
+                SamplingChannel::Narration => Some(ModelStreamDelta::Narration {
+                    text: Arc::<str>::from(text.as_str()),
+                }),
+                SamplingChannel::Reasoning => Some(ModelStreamDelta::Reasoning {
+                    text: Arc::<str>::from(text.as_str()),
+                }),
             },
             Self::ToolCallDelta {
                 tool_index,
@@ -475,7 +414,7 @@ impl SamplerEvent {
                 Some(ModelStreamDelta::HostedTool {
                     call_id: call_id.clone(),
                     name: name.clone(),
-                    payload: Arc::<str>::from(""),
+                    payload: None,
                 })
             }
             Self::BackendToolCallCompleted {
@@ -486,13 +425,9 @@ impl SamplerEvent {
             } => Some(ModelStreamDelta::HostedTool {
                 call_id: call_id.clone(),
                 name: name.clone(),
-                payload: Arc::<str>::from(
-                    result
-                        .as_ref()
-                        .map(Value::to_string)
-                        .unwrap_or_default()
-                        .as_str(),
-                ),
+                payload: result
+                    .as_ref()
+                    .map(|value| Arc::<str>::from(value.to_string())),
             }),
             _ => None,
         }

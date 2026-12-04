@@ -18,10 +18,10 @@ use aelita_protocol_serialization::{
     ToolSpec, ToolsConfig, serialize_request_bytes,
 };
 use aelita_sampler::{
-    AuthScheme, CompletedResponse, CompletionReason, CredentialSource, Endpoint, EndpointUrl,
-    HttpRequestSpec, ProtocolDecodeContext, RequestOptions, ResponseDecode, ResponseMode,
-    SamplerActor, SamplerActorConfig, SamplerEvent, SamplerMailAddr, SamplerRequest,
-    SamplingChannel, SecretToken, TimeoutConfig,
+    AuthScheme, CompletedResponse, CredentialSource, Endpoint, EndpointUrl, HttpRequestSpec,
+    ProtocolDecodeContext, RequestOptions, ResponseDecode, ResponseMode, SamplerActor,
+    SamplerActorConfig, SamplerEvent, SamplerMailAddr, SamplerRequest, SamplingChannel,
+    SecretToken, StopReason, TimeoutConfig,
 };
 use aelita_types::anthropic::CacheControl;
 use aelita_types::context::{ConversationItem, ReasoningItem, ToolResultItem, UserItem};
@@ -597,7 +597,7 @@ async fn verify_protocol_suite(mail: &SamplerMailAddr, cfg: &LiveConfig, protoco
         "[{protocol:?}] expected '4' in SSE reply, got {:?}",
         sse.completed.text_content()
     );
-    assert_eq!(sse.completed.stop_reason, Some(CompletionReason::EndTurn));
+    assert_eq!(sse.completed.stop_reason, Some(StopReason::EndTurn));
     assert!(!sse.completed.items.is_empty());
 
     // 2. Unary (stream=false) simple QA.
@@ -620,7 +620,7 @@ async fn verify_protocol_suite(mail: &SamplerMailAddr, cfg: &LiveConfig, protoco
         "[{protocol:?}] expected '4' in unary reply, got {:?}",
         unary.completed.text_content()
     );
-    assert_eq!(unary.completed.stop_reason, Some(CompletionReason::EndTurn));
+    assert_eq!(unary.completed.stop_reason, Some(StopReason::EndTurn));
 
     // 3. Multi-turn Tool Calling roundtrip (Turn 1 -> ToolUse -> ToolResult -> Turn 2).
     let tools = weather_tool();
@@ -693,7 +693,7 @@ async fn verify_protocol_suite(mail: &SamplerMailAddr, cfg: &LiveConfig, protoco
         answer.contains("23"),
         "[{protocol:?}] expected turn 2 reply to mention 23, got {answer:?}"
     );
-    assert_eq!(turn2.completed.stop_reason, Some(CompletionReason::EndTurn));
+    assert_eq!(turn2.completed.stop_reason, Some(StopReason::EndTurn));
 }
 
 fn item_buffer_ptr(item: &ConversationItem) -> usize {

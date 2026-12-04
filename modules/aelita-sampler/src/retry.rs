@@ -10,7 +10,10 @@ use reqwest::header::{HeaderMap, RETRY_AFTER};
 use serde::{Deserialize, Serialize};
 
 use crate::error::RetryReason;
-use crate::types::{AttemptNumber, HttpStatusCode, MaxAttempts, RateLimitMaxAttempts};
+use crate::types::{
+    AttemptNumber, HttpStatusCode, MaxAttempts, RateLimitMaxAttempts, is_http_rate_limited,
+    is_http_server_error,
+};
 
 /// 通用指数退避上限（30s）。
 pub const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(30);
@@ -169,7 +172,7 @@ pub fn classify_http_status_retry(
         return RetryDecision::Stop;
     }
 
-    if status.is_rate_limited() {
+    if is_http_rate_limited(status) {
         if attempt.into_inner() >= policy.rate_limit_max_attempts.into_inner() {
             return RetryDecision::Stop;
         }
@@ -185,7 +188,7 @@ pub fn classify_http_status_retry(
         };
     }
 
-    if status.is_server_error() {
+    if is_http_server_error(status) {
         let code = status.into_inner();
         // HTTP 501 Not Implemented 为确定性不支持，禁止重试。
         if code == 501 {

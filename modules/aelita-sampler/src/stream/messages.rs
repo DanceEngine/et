@@ -12,7 +12,8 @@ use aelita_protocol::anthropic::types::content::{
 };
 use aelita_protocol::anthropic::types::error::{ErrorObject, ErrorResponse};
 use aelita_protocol::anthropic::types::event::{
-    ContentBlockDelta, MessageDelta, MessageDeltaUsage, StopReason, StreamErrorEvent, StreamEvent,
+    ContentBlockDelta, MessageDelta, MessageDeltaUsage, StopReason as ProtoStopReason,
+    StreamErrorEvent, StreamEvent,
 };
 use aelita_protocol::anthropic::types::usage::Usage as ProtoMessagesUsage;
 use aelita_types::anthropic::{
@@ -26,7 +27,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::error::{ApiErrorCode, TransportError, is_recoverable_stream_error};
-use crate::event::{CompletionReason, SamplerEvent, SamplingChannel, Usage};
+use crate::event::{SamplerEvent, SamplingChannel, StopReason, Usage};
 use crate::request::ProtocolDecodeContext;
 use crate::stream::convert_messages::convert_proto_block;
 use crate::stream::metadata::{
@@ -1005,7 +1006,7 @@ impl MessagesDecoder {
 
         let is_length = matches!(
             response.stop_reason,
-            Some(StopReason::MaxTokens | StopReason::ModelContextWindowExceeded)
+            Some(ProtoStopReason::MaxTokens | ProtoStopReason::ModelContextWindowExceeded)
         );
 
         let mut dropped_incomplete_tool = invalid_tool_input.is_some();
@@ -1183,7 +1184,7 @@ fn finalize_messages_response(
 
     let is_length = matches!(
         stop_reason,
-        StopReason::MaxTokens | StopReason::ModelContextWindowExceeded
+        ProtoStopReason::MaxTokens | ProtoStopReason::ModelContextWindowExceeded
     );
 
     if is_length
@@ -1202,7 +1203,7 @@ fn finalize_messages_response(
         }
     }
 
-    let is_pause_turn = matches!(stop_reason, StopReason::PauseTurn);
+    let is_pause_turn = matches!(stop_reason, ProtoStopReason::PauseTurn);
     let mut has_tool = false;
     let mut unified_content: Vec<ContentBlock> =
         Vec::with_capacity(if is_pause_turn { 0 } else { blocks.len() });
@@ -1277,22 +1278,23 @@ fn finalize_messages_response(
         }
     }
 
-    if matches!(stop_reason, StopReason::ToolUse) && !has_tool {
+    if matches!(stop_reason, ProtoStopReason::ToolUse) && !has_tool {
         return Err(TransportError::ProtocolDecode {
             detail: "Anthropic tool_use stop_reason without any tool_use block".to_owned(),
         });
     }
 
-    let completion_reason = match stop_reason {
-        StopReason::EndTurn
-        | StopReason::StopSequence
-        | StopReason::Compaction
-        | StopReason::Unknown(_) => Some(CompletionReason::EndTurn),
-        StopReason::MaxTokens | StopReason::ModelContextWindowExceeded => {
-            Some(CompletionReason::MaxTokens)
+    let unified_stop_reason = match stop_reason {
+        ProtoStopReason::EndTurn
+        | ProtoStopReason::StopSequence
+        | ProtoStopReason::Compaction
+        | ProtoStopReason::Unknown(_) => Some(StopReason::EndTurn),
+        ProtoStopReason::MaxTokens | ProtoStopReason::ModelContextWindowExceeded => {
+            Some(StopReason::MaxTokens)
         }
-        StopReason::Refusal => Some(CompletionReason::Refusal),
-        StopReason::ToolUse | StopReason::PauseTurn => None,
+        ProtoStopReason::Refusal => Some(StopReason::Refusal),
+        ProtoStopReason::ToolUse => Some(StopReason::ToolUse),
+        ProtoStopReason::PauseTurn => Some(StopReason::PauseTurn),
     };
 
     let stop_message = response.stop_details.take().and_then(|details| {
@@ -1316,7 +1318,7 @@ fn finalize_messages_response(
     let container = parse_container_id(raw_container);
     let native_arc: Arc<[MessagesContentBlock]> = Arc::from(native_blocks);
 
-    let items = if matches!(stop_reason, StopReason::PauseTurn) {
+    let items = if matches!(stop_reason, ProtoStopReason::PauseTurn) {
         vec![ConversationItem::MessagesPause(MessagesPauseHistory::new(
             native_arc, container,
         ))]
@@ -1338,7 +1340,7 @@ fn finalize_messages_response(
     Ok(CompletedParts {
         items,
         usage,
-        stop_reason: completion_reason,
+        stop_reason: unified_stop_reason,
         stop_message,
         stop_sequence,
         cost_usd_ticks: None,

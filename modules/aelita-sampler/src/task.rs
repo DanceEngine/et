@@ -37,7 +37,10 @@ use crate::sse::{SseError, SseEvent, SseStream};
 use crate::stream::metadata::{extract_model_metadata, now_timestamp, parse_error_code};
 use crate::stream::{ProtocolStreamDecoder, StreamStep, StreamTerminal};
 use crate::transport::ResolvedClients;
-use crate::types::{AttemptNumber, DurationMs, HttpStatusCode, RequestId, SecretToken};
+use crate::types::{
+    AttemptNumber, DurationMs, HttpStatusCode, RequestId, SecretToken, is_http_rate_limited,
+    is_http_success,
+};
 
 /// 单请求后台任务结束时回传给 `SamplerActor` 的完成凭证。
 #[derive(Debug, Clone, Copy)]
@@ -523,7 +526,7 @@ async fn open_with_retries(params: OpenParams<'_>, latency: &mut LatencyTracker)
                         return OpenOutcome::Failed(transport_err);
                     }
                 };
-                let is_success = status.is_success();
+                let is_success = is_http_success(status);
                 timing.record_response_headers(status, is_success);
 
                 if is_success {
@@ -554,7 +557,7 @@ async fn open_with_retries(params: OpenParams<'_>, latency: &mut LatencyTracker)
                         reason,
                         switch_http1,
                     } => {
-                        if status.is_rate_limited() {
+                        if is_http_rate_limited(status) {
                             let resp_headers = collect_response_headers(resp.headers());
                             let model_metadata =
                                 extract_model_metadata(&resp_headers).map(Box::new);
@@ -2068,5 +2071,5 @@ fn emit_cancelled_nonblocking(
 }
 
 fn duration_to_ms(duration: Duration) -> DurationMs {
-    DurationMs::from(u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+    DurationMs::from(duration)
 }

@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use aelita_sampler::transport::configure_http2_client;
 use aelita_sampler::{
-    ApiErrorCode, ApiProtocol, AttemptNumber, AuthScheme, CompletionReason, CredentialFetch,
-    CredentialSource, CredentialSuffix, DEFAULT_CONNECT_TIMEOUT, DEFAULT_POOL_IDLE_TIMEOUT,
+    ApiErrorCode, ApiProtocol, AttemptNumber, AuthScheme, CredentialFetch, CredentialSource,
+    CredentialSuffix, DEFAULT_CONNECT_TIMEOUT, DEFAULT_POOL_IDLE_TIMEOUT,
     DOOM_LOOP_CHECK_EVENT_TYPE, DOOM_LOOP_CHECK_HEADER, DoomLoopConfig, DoomLoopDetector,
     DoomLoopSignalKind, EXACT_REPETITION_CHECK_HEADER, Endpoint, EndpointUrl, FrameMetricClass,
     HttpRequestSpec, HttpStatusCode, INVALID_IMAGE_ERROR_CODE, MAX_BUFFER, MAX_EVENT_DATA,
@@ -16,7 +16,7 @@ use aelita_sampler::{
     QueuedRequest, RateLimitMaxAttempts, RequestCompression, RequestId, RequestOptions,
     RequestRingBuffer, ResponseMode, RetryDecision, RetryPolicy, RetryReason, SamplerActor,
     SamplerActorConfig, SamplerEvent, SamplerRequest, SamplingChannel, SecretToken,
-    SentCredentialState, SseError, SseStream, TimeoutConfig, TransportError,
+    SentCredentialState, SseError, SseStream, StopReason, TimeoutConfig, TransportError,
     classify_header_timeout_retry, classify_http_status_retry, compute_percentiles,
     parse_retry_after_secs, retry_backoff_with_jitter,
 };
@@ -2148,8 +2148,12 @@ async fn protocol_chat_completions_decodes_sse_metadata_unary_and_incomplete_eof
     assert_eq!(
         deltas,
         vec![
-            ModelStreamDelta::Reasoning(Arc::<str>::from("plan ")),
-            ModelStreamDelta::Text(Arc::<str>::from("hi ")),
+            ModelStreamDelta::Reasoning {
+                text: Arc::<str>::from("plan "),
+            },
+            ModelStreamDelta::Text {
+                text: Arc::<str>::from("hi "),
+            },
             ModelStreamDelta::ToolCall {
                 index: 0,
                 id: Some(ToolCallId::try_new(Arc::<str>::from("call_1")).unwrap()),
@@ -2168,7 +2172,7 @@ async fn protocol_chat_completions_decodes_sse_metadata_unary_and_incomplete_eof
     let Some(SamplerEvent::Completed { response, .. }) = events1.last() else {
         panic!("expected Completed event, got {events1:?}");
     };
-    assert_eq!(response.stop_reason, None);
+    assert_eq!(response.stop_reason, Some(StopReason::ToolUse));
     assert_eq!(response.cost_usd_ticks, Some(42_000));
     assert_eq!(response.message_chunks_emitted, 1);
     let usage = response.usage.unwrap();
@@ -2213,7 +2217,7 @@ async fn protocol_chat_completions_decodes_sse_metadata_unary_and_incomplete_eof
     else {
         panic!("expected Completed unary response, got {events2:?}");
     };
-    assert_eq!(u_resp.stop_reason, Some(CompletionReason::EndTurn));
+    assert_eq!(u_resp.stop_reason, Some(StopReason::EndTurn));
     assert_eq!(u_resp.metrics.frame_count, 1);
     assert_eq!(u_resp.text_content(), "unary ok");
     assert_eq!(u_resp.thinking_content(), "why");
@@ -2362,7 +2366,7 @@ async fn protocol_messages_decodes_sse_thinking_narration_server_tool_container_
     let Some(SamplerEvent::Completed { response, .. }) = events1.last() else {
         panic!("expected Completed Messages response, got {events1:?}");
     };
-    assert_eq!(response.stop_reason, None);
+    assert_eq!(response.stop_reason, Some(StopReason::PauseTurn));
     let usage = response.usage.unwrap();
     assert_eq!(usage.prompt_tokens, 130);
     assert_eq!(usage.completion_tokens, 55);
@@ -2409,7 +2413,7 @@ async fn protocol_messages_decodes_sse_thinking_narration_server_tool_container_
     else {
         panic!("expected Completed unary Messages response, got {events2:?}");
     };
-    assert_eq!(u_resp.stop_reason, Some(CompletionReason::EndTurn));
+    assert_eq!(u_resp.stop_reason, Some(StopReason::EndTurn));
     assert_eq!(u_resp.text_content(), "unary claude");
     assert_eq!(
         u_resp
@@ -2673,7 +2677,7 @@ async fn protocol_responses_decodes_sse_hosted_tool_reasoning_backfill_context_u
     let Some(SamplerEvent::Completed { response, .. }) = events1.last() else {
         panic!("expected Completed Responses event, got {events1:?}");
     };
-    assert_eq!(response.stop_reason, None);
+    assert_eq!(response.stop_reason, Some(StopReason::ToolUse));
     assert_eq!(response.cost_usd_ticks, Some(77_000));
     let usage = response.usage.unwrap();
     assert_eq!(usage.total_tokens, 350);
@@ -2712,7 +2716,7 @@ async fn protocol_responses_decodes_sse_hosted_tool_reasoning_backfill_context_u
     else {
         panic!("expected Completed unary Responses event, got {events2:?}");
     };
-    assert_eq!(u_resp.stop_reason, Some(CompletionReason::EndTurn));
+    assert_eq!(u_resp.stop_reason, Some(StopReason::EndTurn));
     assert_eq!(u_resp.metrics.frame_count, 1);
 
     server.await.unwrap();
@@ -2774,7 +2778,7 @@ async fn protocol_responses_handles_incomplete_duplicate_call_id_and_doom_loop_w
     assert!(matches!(
         events1.last(),
         Some(SamplerEvent::Completed { response, .. })
-            if response.stop_reason == Some(CompletionReason::MaxTokens)
+            if response.stop_reason == Some(StopReason::MaxTokens)
     ));
 
     // 2. max_prompt_tokens -> Failed(StreamError { code: Some(ContextOverflow("context_length_exceeded")) })
@@ -3100,7 +3104,7 @@ async fn tc_sa_035_audit_stream_finalization_retry_and_doom_loop_invariants() {
     else {
         panic!("expected Completed for model_context_window_exceeded, got {ev1:?}");
     };
-    assert_eq!(resp1.stop_reason, Some(CompletionReason::MaxTokens));
+    assert_eq!(resp1.stop_reason, Some(StopReason::MaxTokens));
     assert_eq!(resp1.text_content(), "partial win");
 
     // 2. Messages max_tokens with explicit {} zero-arg tool -> Completed preserving ping_tool
@@ -3119,7 +3123,7 @@ async fn tc_sa_035_audit_stream_finalization_retry_and_doom_loop_invariants() {
     else {
         panic!("expected Completed for zero-arg tool call, got {ev2:?}");
     };
-    assert_eq!(resp2.stop_reason, Some(CompletionReason::MaxTokens));
+    assert_eq!(resp2.stop_reason, Some(StopReason::MaxTokens));
     let tool_uses2: Vec<_> = resp2.tool_uses().collect();
     assert_eq!(tool_uses2.len(), 1);
     assert_eq!(tool_uses2[0].name.as_str(), "ping_tool");
@@ -3156,7 +3160,7 @@ async fn tc_sa_035_audit_stream_finalization_retry_and_doom_loop_invariants() {
     else {
         panic!("expected Completed for refusal, got {ev4:?}");
     };
-    assert_eq!(resp4.stop_reason, Some(CompletionReason::Refusal));
+    assert_eq!(resp4.stop_reason, Some(StopReason::Refusal));
     assert_eq!(resp4.stop_message.as_deref(), Some("cannot comply"));
     assert_eq!(resp4.refusals().collect::<Vec<_>>(), vec!["cannot comply"]);
 
@@ -3269,7 +3273,7 @@ async fn tc_sa_035_audit_stream_finalization_retry_and_doom_loop_invariants() {
     else {
         panic!("expected Completed for Responses incomplete, got {ev10:?}");
     };
-    assert_eq!(resp10.stop_reason, Some(CompletionReason::MaxTokens));
+    assert_eq!(resp10.stop_reason, Some(StopReason::MaxTokens));
     let Some(ConversationItem::ResponsesOutput(history10)) = resp10.items.first() else {
         panic!("expected ConversationItem::ResponsesOutput");
     };
@@ -3452,7 +3456,7 @@ async fn in_stream_openai_error_envelope_and_retry_after_ms_and_protocol_agnosti
         let Some(SamplerEvent::Completed { response, .. }) = events.last() else {
             panic!("expected Completed for {protocol:?}, got {events:?}");
         };
-        assert_eq!(response.stop_reason, Some(CompletionReason::EndTurn));
+        assert_eq!(response.stop_reason, Some(StopReason::EndTurn));
         assert_eq!(response.text_content(), "done");
         assert_eq!(response.thinking_content(), "think");
         assert_eq!(response.items.len(), 1);

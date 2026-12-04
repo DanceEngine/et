@@ -13,7 +13,7 @@ use aelita_types::protocol::ApiProtocol;
 
 use crate::doom_loop::DoomLoopSignal;
 use crate::error::TransportError;
-use crate::event::{CompletedResponse, CompletionReason, SamplerEvent, Usage};
+use crate::event::{CompletedResponse, SamplerEvent, StopReason, Usage};
 use crate::metrics::InferenceLatencyStats;
 use crate::request::ProtocolDecodeContext;
 use crate::types::RequestId;
@@ -24,7 +24,7 @@ pub use metadata::{extract_model_metadata, parse_error_code};
 pub(crate) struct CompletedParts {
     pub(crate) items: Vec<ConversationItem>,
     pub(crate) usage: Option<Usage>,
-    pub(crate) stop_reason: Option<CompletionReason>,
+    pub(crate) stop_reason: Option<StopReason>,
     pub(crate) stop_message: Option<String>,
     pub(crate) stop_sequence: Option<String>,
     pub(crate) cost_usd_ticks: Option<u64>,

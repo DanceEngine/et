@@ -7,6 +7,7 @@
 //! - 领域名称与外部标识：全部要求去空白后非空，并在反序列化边界自动校验。
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use nutype::nutype;
 use url::{ParseError, Url};
@@ -343,11 +344,7 @@ impl MessageId {
 ))]
 pub struct Timestamp(i64);
 
-// ============================================================================
-// 序号、计数、耗时与边界容量
-// ============================================================================
-
-/// 单会话内严格单调递增的观测事件序号（对齐 `观测事件定义_2026-11-30.md` §一）。
+/// 毫秒级耗时。
 #[nutype(
     default = 0,
     derive(
@@ -367,45 +364,40 @@ pub struct Timestamp(i64);
         Deserialize
     )
 )]
-pub struct EventSeq(u64);
+pub struct DurationMs(u64);
 
-impl EventSeq {
-    /// 返回下一条严格单调序号；整数溢出时返回 `None`。
-    #[must_use]
-    pub fn checked_next(self) -> Option<Self> {
-        self.into_inner().checked_add(1).map(Self::new)
+impl From<Duration> for DurationMs {
+    fn from(duration: Duration) -> Self {
+        Self::new(u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
     }
 }
 
-/// `PromptQueue` 读端接收队列记录时分配的严格递增到达序号（对齐 `PromptQueue细化设计_2026-11-30.md` §一、§三）。
+impl From<DurationMs> for Duration {
+    fn from(ms: DurationMs) -> Self {
+        Duration::from_millis(ms.into_inner())
+    }
+}
+
+/// 合法 HTTP 状态码（`100..=599`）。
 #[nutype(
-    default = 0,
+    validate(greater_or_equal = 100, less_or_equal = 599),
     derive(
         Debug,
         Clone,
         Copy,
-        Default,
         PartialEq,
         Eq,
         PartialOrd,
         Ord,
         Hash,
         Display,
-        From,
         Into,
         Serialize,
         Deserialize
     )
 )]
-pub struct ArrivalSeq(u64);
+pub struct HttpStatusCode(u16);
 
-impl ArrivalSeq {
-    /// 返回下一条严格递增到达序号；整数溢出时返回 `None`。
-    #[must_use]
-    pub fn checked_next(self) -> Option<Self> {
-        self.into_inner().checked_add(1).map(Self::new)
-    }
-}
 
 /// 单次运行内的回合序号（对齐 `观测事件定义_2026-11-30.md` §二与 `Hook细化设计_2026-11-30.md` §2.2）。
 #[nutype(

@@ -2,7 +2,7 @@
 
 use std::fmt::{self, Debug, Formatter};
 
-pub use aelita_types::id::{ChannelCapacity, RequestId};
+pub use aelita_types::id::{ChannelCapacity, DurationMs, HttpStatusCode, RequestId};
 use bytes::Bytes;
 use nutype::nutype;
 use url::Url;
@@ -37,66 +37,22 @@ pub const DEFAULT_DOOM_LOOP_WINDOW_TOKENS: u32 = 1024;
 /// 默认精确重复检测最小序列长度（token 数）。
 pub const DEFAULT_EXACT_REPETITION_MIN_TOKENS: usize = 64;
 
-/// 毫秒级耗时新类型。
-#[nutype(
-    default = 0,
-    derive(
-        Debug,
-        Clone,
-        Copy,
-        Default,
-        PartialEq,
-        Eq,
-        PartialOrd,
-        Ord,
-        Hash,
-        Display,
-        From,
-        Into,
-        Serialize,
-        Deserialize
-    )
-)]
-pub struct DurationMs(u64);
+/// 是否为 `2xx` 成功响应。
+#[must_use]
+pub(crate) fn is_http_success(status: HttpStatusCode) -> bool {
+    (200..300).contains(&status.into_inner())
+}
 
-/// 合法 HTTP 状态码（`100..=599`）。
-#[nutype(
-    validate(greater_or_equal = 100, less_or_equal = 599),
-    derive(
-        Debug,
-        Clone,
-        Copy,
-        PartialEq,
-        Eq,
-        PartialOrd,
-        Ord,
-        Hash,
-        Display,
-        Into,
-        Serialize,
-        Deserialize
-    )
-)]
-pub struct HttpStatusCode(u16);
+/// 是否为 `429 Too Many Requests`。
+#[must_use]
+pub(crate) fn is_http_rate_limited(status: HttpStatusCode) -> bool {
+    status.into_inner() == 429
+}
 
-impl HttpStatusCode {
-    /// 是否为 `2xx` 成功响应。
-    #[must_use]
-    pub fn is_success(self) -> bool {
-        (200..300).contains(&self.into_inner())
-    }
-
-    /// 是否为 `429 Too Many Requests`。
-    #[must_use]
-    pub fn is_rate_limited(self) -> bool {
-        self.into_inner() == 429
-    }
-
-    /// 是否为 `5xx` 服务端错误。
-    #[must_use]
-    pub fn is_server_error(self) -> bool {
-        (500..600).contains(&self.into_inner())
-    }
+/// 是否为 `5xx` 服务端错误。
+#[must_use]
+pub(crate) fn is_http_server_error(status: HttpStatusCode) -> bool {
+    (500..600).contains(&status.into_inner())
 }
 
 /// 已序列化的出站 HTTP 请求描述（路径、非认证请求头、原始字节请求体）。

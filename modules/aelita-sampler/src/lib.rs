@@ -39,7 +39,7 @@ pub use error::{
     SentCredentialState, TransportError,
 };
 pub use event::{
-    CompletedResponse, CompletionReason, ModelStreamDelta, SamplerEvent, SamplingChannel, Usage,
+    CompletedResponse, ModelStreamDelta, SamplerEvent, SamplingChannel, StopReason, Usage,
 };
 pub use metrics::{
     InferenceLatencyStats, LatencyPercentiles, LatencyTracker, TtftOutcome, compute_percentiles,

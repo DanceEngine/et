@@ -15,7 +15,7 @@ use aelita_types::openai::completions::{AudioReference, RefusalContent};
 use serde::Deserialize;
 
 use crate::error::TransportError;
-use crate::event::{CompletionReason, SamplerEvent, SamplingChannel, Usage};
+use crate::event::{SamplerEvent, SamplingChannel, StopReason, Usage};
 use crate::request::ProtocolDecodeContext;
 use crate::stream::metadata::{
     contains_bytes, decode_openai_response, parse_model_fingerprint, parse_model_id,
@@ -106,28 +106,26 @@ pub(crate) fn chat_usage_to_usage(usage: &CompletionUsage, server_tool_calls: u6
     }
 }
 
-fn map_completion_reason(
+fn map_stop_reason(
     finish_reason: Option<&FinishReason>,
     has_tool_calls: bool,
     has_refusal_only: bool,
-) -> Option<CompletionReason> {
+) -> Option<StopReason> {
     // 输出长度截断优先级高于 `has_tool_calls`，防止工具参数半截截断时丢失 `MaxTokens` 终态。
     if matches!(finish_reason, Some(FinishReason::Length)) {
-        return Some(CompletionReason::MaxTokens);
+        return Some(StopReason::MaxTokens);
     }
     if has_tool_calls {
-        return None;
+        return Some(StopReason::ToolUse);
     }
     if has_refusal_only {
-        return Some(CompletionReason::Refusal);
+        return Some(StopReason::Refusal);
     }
     match finish_reason {
-        Some(FinishReason::ToolCalls | FinishReason::FunctionCall) => None,
-        Some(FinishReason::Stop | FinishReason::Unknown(_)) | None => {
-            Some(CompletionReason::EndTurn)
-        }
-        Some(FinishReason::Length) => Some(CompletionReason::MaxTokens),
-        Some(FinishReason::ContentFilter) => Some(CompletionReason::ContentFilter),
+        Some(FinishReason::ToolCalls | FinishReason::FunctionCall) => Some(StopReason::ToolUse),
+        Some(FinishReason::Stop | FinishReason::Unknown(_)) | None => Some(StopReason::EndTurn),
+        Some(FinishReason::Length) => Some(StopReason::MaxTokens),
+        Some(FinishReason::ContentFilter) => Some(StopReason::ContentFilter),
     }
 }
 
@@ -565,7 +563,7 @@ impl ChatCompletionsDecoder {
         }
 
         let has_refusal_only = !has_content && has_refusal;
-        let stop_reason = map_completion_reason(
+        let stop_reason = map_stop_reason(
             self.finish_reason.as_ref(),
             has_tool_calls,
             has_refusal_only,
@@ -753,7 +751,7 @@ pub(crate) fn decode_unary(
     }
 
     let has_refusal_only = !has_content && refusal_opt.is_some();
-    let stop_reason = map_completion_reason(
+    let stop_reason = map_stop_reason(
         choice.finish_reason.as_ref(),
         has_tool_calls,
         has_refusal_only,

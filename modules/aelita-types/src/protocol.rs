@@ -1,11 +1,14 @@
 //! 跨协议共享的协议类型、推理等级、推理摘要与助手输出阶段定义。
 
 use std::fmt::{Display, Formatter, Result as FmtResult};
+use std::ops::{Add, AddAssign};
 use std::str::FromStr;
+use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize, de::Error as DeError};
 
 use crate::error::ParseReasoningEffortError;
+use crate::id::{ToolCallId, ToolName};
 
 /// LLM 上游 wire 协议类型。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -156,4 +159,95 @@ impl AssistantPhase {
     pub const fn is_nonterminal(self) -> bool {
         matches!(self, Self::Commentary | Self::PartialAnswer)
     }
+}
+
+/// 跨协议归一化的 token 与服务端托管工具用量。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Usage {
+    #[serde(default)]
+    pub prompt_tokens: u64,
+    #[serde(default)]
+    pub completion_tokens: u64,
+    #[serde(default)]
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub reasoning_tokens: u64,
+    #[serde(default)]
+    pub cached_prompt_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_prompt_tokens: u64,
+    #[serde(default)]
+    pub server_tool_calls: u64,
+}
+
+impl Add for Usage {
+    type Output = Self;
+
+    fn add(self, rhs: Self) -> Self::Output {
+        Self {
+            prompt_tokens: self.prompt_tokens.saturating_add(rhs.prompt_tokens),
+            completion_tokens: self.completion_tokens.saturating_add(rhs.completion_tokens),
+            total_tokens: self.total_tokens.saturating_add(rhs.total_tokens),
+            reasoning_tokens: self.reasoning_tokens.saturating_add(rhs.reasoning_tokens),
+            cached_prompt_tokens: self
+                .cached_prompt_tokens
+                .saturating_add(rhs.cached_prompt_tokens),
+            cache_creation_prompt_tokens: self
+                .cache_creation_prompt_tokens
+                .saturating_add(rhs.cache_creation_prompt_tokens),
+            server_tool_calls: self.server_tool_calls.saturating_add(rhs.server_tool_calls),
+        }
+    }
+}
+
+impl AddAssign for Usage {
+    fn add_assign(&mut self, rhs: Self) {
+        *self = *self + rhs;
+    }
+}
+
+/// 跨协议归一化的模型回复终止原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    /// 模型自然结束本轮回复或命中停止序列。
+    EndTurn,
+    /// 模型发出客户端工具调用，等待工具执行结果。
+    ToolUse,
+    /// 达到输出长度或上下文窗口上限。
+    MaxTokens,
+    /// Anthropic `pause_turn` 服务端工具长循环暂停，需原样续传。
+    PauseTurn,
+    /// 模型安全拒答。
+    Refusal,
+    /// 触发内容审核过滤。
+    ContentFilter,
+}
+
+/// 协议无关的模型流式输出增量帧。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ModelStreamDelta {
+    /// 可见正文增量。
+    Text { text: Arc<str> },
+    /// 推理/思考增量。
+    Reasoning { text: Arc<str> },
+    /// 模型在工具调用间输出的进度叙述。
+    Narration { text: Arc<str> },
+    /// 本地工具调用分片增量。
+    ToolCall {
+        index: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<ToolCallId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<ToolName>,
+        arguments_delta: Arc<str>,
+    },
+    /// 服务端托管工具调用状态或载荷更新。
+    HostedTool {
+        call_id: ToolCallId,
+        name: ToolName,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payload: Option<Arc<str>>,
+    },
 }

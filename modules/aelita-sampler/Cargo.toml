@@ -5,8 +5,8 @@ edition.workspace = true
 description = "Protocol-agnostic Actor-based HTTP streaming and transport layer with ring-buffer queuing, doom-loop detection, and inference latency metrics"
 
 [dependencies]
-aelita-protocol = { path = "../aelita-protocol" }
-aelita-types = { path = "../aelita-types" }
+aelita-protocol = { workspace = true }
+aelita-types = { workspace = true }
 blake3 = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true }
@@ -26,7 +26,7 @@ url = { workspace = true }
 zstd = { workspace = true }
 
 [dev-dependencies]
-aelita-protocol-serialization = { path = "../aelita-protocol-serialization" }
+aelita-protocol-serialization = { workspace = true }
 tokio = { workspace = true, features = [
     "rt",
     "rt-multi-thread",
