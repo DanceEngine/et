@@ -71,9 +71,6 @@ pub enum SessionMailError {
     /// 目标会话邮箱或内部 `PromptQueue` 已关闭。
     #[error("session mail channel is closed")]
     Closed,
-    /// 有界邮箱通道已满。
-    #[error("session mail channel is full")]
-    Full,
     /// `Prompt` 内容为空。
     #[error("prompt content must not be empty")]
     EmptyContent,

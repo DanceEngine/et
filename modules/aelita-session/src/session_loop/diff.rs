@@ -1,20 +1,21 @@
-//! 从实际前后运行状态计算 `aelita_events::ConfigChange` 观测差异，避免由控制面调用方手工拼装事件结构。
+//! 从实际前后运行状态计算 `aelita_events::ConfigChange` 观测差异，零无谓分配且不吞序列化错误。
 
 use std::fmt::Debug;
 use std::sync::Arc;
 
 use aelita_agent_loop::{ActiveModelConfig, AgentLoopConfig, InferencePatch};
 use aelita_events::ConfigChange;
+use aelita_sampler::RequestOptions;
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
-fn to_opt_value<T: Serialize>(value: &T) -> Option<Value> {
+fn to_opt_value<T: Serialize>(key: &'static str, value: &T) -> Option<Value> {
     match serde_json::to_value(value) {
         Ok(Value::Null) => None,
         Ok(v) => Some(v),
         Err(err) => {
-            tracing::warn!(%err, "failed to serialize config diff value");
-            None
+            tracing::error!(key, %err, "failed to serialize config diff value");
+            Some(Value::String(format!("<unserializable:{key}:{err}>")))
         }
     }
 }
@@ -28,25 +29,50 @@ fn push_diff<T: PartialEq + Serialize>(
     if prev != next {
         changes.push(ConfigChange {
             key: Arc::from(key),
-            previous: to_opt_value(prev),
-            current: to_opt_value(next),
+            previous: to_opt_value(key, prev),
+            current: to_opt_value(key, next),
         });
     }
 }
 
-fn push_debug_diff<T: Debug>(
+fn push_eq_debug_diff<T: PartialEq + Debug>(
     changes: &mut Vec<ConfigChange>,
     key: &'static str,
     prev: &T,
     next: &T,
 ) {
-    let prev_s = format!("{prev:?}");
-    let next_s = format!("{next:?}");
-    if prev_s != next_s {
+    if prev != next {
         changes.push(ConfigChange {
             key: Arc::from(key),
-            previous: Some(json!(prev_s)),
-            current: Some(json!(next_s)),
+            previous: Some(Value::String(format!("{prev:?}"))),
+            current: Some(Value::String(format!("{next:?}"))),
+        });
+    }
+}
+
+fn request_options_eq(a: &RequestOptions, b: &RequestOptions) -> bool {
+    a.response_mode == b.response_mode
+        && a.decode == b.decode
+        && a.compression == b.compression
+        && a.max_request_bytes == b.max_request_bytes
+        && a.retry_policy == b.retry_policy
+        && a.timeouts == b.timeouts
+        && a.doom_loop == b.doom_loop
+        && a.cancel_token.is_some() == b.cancel_token.is_some()
+        && a.raw_frame_classifier.is_some() == b.raw_frame_classifier.is_some()
+        && a.emit_raw_frames == b.emit_raw_frames
+}
+
+fn push_request_options_diff(
+    changes: &mut Vec<ConfigChange>,
+    prev: &RequestOptions,
+    next: &RequestOptions,
+) {
+    if !request_options_eq(prev, next) {
+        changes.push(ConfigChange {
+            key: Arc::from("sampler_options"),
+            previous: Some(Value::String(format!("{prev:?}"))),
+            current: Some(Value::String(format!("{next:?}"))),
         });
     }
 }
@@ -65,10 +91,20 @@ pub(super) fn diff_inference_patch(
         );
     }
     if let Some(next) = patch.reasoning_effort {
-        push_diff(&mut changes, "reasoning_effort", &current.reasoning_effort, &next);
+        push_diff(
+            &mut changes,
+            "reasoning_effort",
+            &current.reasoning_effort,
+            &next,
+        );
     }
     if let Some(next) = &patch.reasoning_config {
-        push_debug_diff(&mut changes, "reasoning_config", &current.reasoning_config, next);
+        push_eq_debug_diff(
+            &mut changes,
+            "reasoning_config",
+            &current.reasoning_config,
+            next,
+        );
     }
     if let Some(next) = patch.temperature {
         push_diff(&mut changes, "temperature", &current.temperature, &next);
@@ -77,13 +113,23 @@ pub(super) fn diff_inference_patch(
         push_diff(&mut changes, "top_p", &current.top_p, &next);
     }
     if let Some(next) = patch.text_verbosity {
-        push_debug_diff(&mut changes, "text_verbosity", &current.text_verbosity, &next);
+        push_diff(
+            &mut changes,
+            "text_verbosity",
+            &current.text_verbosity,
+            &next,
+        );
     }
     if let Some(next) = patch.service_tier {
-        push_debug_diff(&mut changes, "service_tier", &current.service_tier, &next);
+        push_diff(&mut changes, "service_tier", &current.service_tier, &next);
     }
     if let Some(next) = &patch.prompt_cache_key {
-        push_diff(&mut changes, "prompt_cache_key", &current.prompt_cache_key, next);
+        push_diff(
+            &mut changes,
+            "prompt_cache_key",
+            &current.prompt_cache_key,
+            next,
+        );
     }
     if let Some(next) = patch.store {
         push_diff(&mut changes, "store", &current.store, &next);
@@ -101,10 +147,15 @@ pub(super) fn diff_inference_patch(
         push_diff(&mut changes, "output_format", &current.output_format, next);
     }
     if let Some(next) = &patch.stop_sequences {
-        push_diff(&mut changes, "stop_sequences", &current.stop_sequences, next);
+        push_diff(
+            &mut changes,
+            "stop_sequences",
+            &current.stop_sequences,
+            next,
+        );
     }
     if let Some(next) = &patch.sampler_options {
-        push_debug_diff(&mut changes, "sampler_options", &current.sampler_options, next);
+        push_request_options_diff(&mut changes, &current.sampler_options, next);
     }
     changes
 }
@@ -152,25 +203,68 @@ pub(super) fn diff_active_model(
     );
     push_diff(
         &mut changes,
+        "extra_headers",
+        &prev.extra_headers,
+        &next.extra_headers,
+    );
+    push_request_options_diff(&mut changes, &prev.sampler_options, &next.sampler_options);
+    push_diff(
+        &mut changes,
         "reasoning_effort",
         &prev.reasoning_effort,
         &next.reasoning_effort,
     );
+    push_eq_debug_diff(
+        &mut changes,
+        "reasoning_config",
+        &prev.reasoning_config,
+        &next.reasoning_config,
+    );
     push_diff(&mut changes, "temperature", &prev.temperature, &next.temperature);
     push_diff(&mut changes, "top_p", &prev.top_p, &next.top_p);
-    push_diff(&mut changes, "store", &prev.store, &next.store);
-    push_diff(&mut changes, "user_id", &prev.user_id, &next.user_id);
+    push_diff(
+        &mut changes,
+        "text_verbosity",
+        &prev.text_verbosity,
+        &next.text_verbosity,
+    );
+    push_diff(
+        &mut changes,
+        "service_tier",
+        &prev.service_tier,
+        &next.service_tier,
+    );
     push_diff(
         &mut changes,
         "prompt_cache_key",
         &prev.prompt_cache_key,
         &next.prompt_cache_key,
     );
+    push_diff(&mut changes, "store", &prev.store, &next.store);
+    push_diff(&mut changes, "user_id", &prev.user_id, &next.user_id);
     push_diff(
         &mut changes,
         "container_id",
         &prev.container_id,
         &next.container_id,
+    );
+    push_diff(
+        &mut changes,
+        "hosted_tools",
+        &prev.hosted_tools,
+        &next.hosted_tools,
+    );
+    push_diff(
+        &mut changes,
+        "output_format",
+        &prev.output_format,
+        &next.output_format,
+    );
+    push_diff(
+        &mut changes,
+        "stop_sequences",
+        &prev.stop_sequences,
+        &next.stop_sequences,
     );
     changes
 }

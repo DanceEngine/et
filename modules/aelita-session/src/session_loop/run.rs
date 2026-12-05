@@ -1,4 +1,4 @@
-//! 活跃运行任务装配：`AgentLoop` 与 `ManualCompaction` 均通过整体 `move` 接管 `Box<SessionRunData>`。
+//! 活跃运行任务装配：`AgentLoop`（零侵入套 `SessionPersistHook`）与 `ManualCompaction`。
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -25,13 +25,13 @@ use aelita_types::prompt::{Delivery, Prompt, PromptContent, PromptSource, TrustL
 use aelita_types::protocol::Usage;
 use tokio_util::sync::CancellationToken;
 
+use super::persist_hook::SessionPersistHook;
 use super::types::{
-    ActiveRun, ActiveRunKind, RunCompletion, RunOutcome, SessionLoopConfig, SessionPermission,
-    SessionRunData,
+    ActiveRun, RunCompletion, RunOutcome, SessionLoopConfig, SessionRunData,
 };
 
 #[must_use]
-pub(super) fn now_timestamp() -> Timestamp {
+pub(crate) fn now_timestamp() -> Timestamp {
     let ms = match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(d) => match i64::try_from(d.as_millis()) {
             Ok(v) => v,
@@ -75,18 +75,11 @@ const fn saturating_u32_from_u64(v: u64) -> u32 {
 
 /// 将 `Box<SessionRunData>` 整块移入瞬态 `AgentLoop` 任务并返回 `ActiveRun`。
 #[allow(clippy::boxed_local)]
-pub(super) fn spawn_agent_loop_run<R, C, H, P>(
-    data: Box<SessionRunData<R, C, H, P>>,
+pub(super) fn spawn_agent_loop_run(
+    data: Box<SessionRunData>,
     pending_preempt: Option<PromptId>,
     config: &SessionLoopConfig,
-) -> ActiveRun<R, C, H, P>
-where
-    R: ToolRuntime + 'static,
-    for<'e> R::Executor<'e>: Unpin,
-    C: CompactionStrategy + 'static,
-    H: AgentLoopHook + 'static,
-    P: SessionPermission,
-{
+) -> ActiveRun {
     let (obs_tx, obs_rx) = observation_channel(config.capacities.observation);
     let (control_tx, control_rx) = loop_control_channel();
     let run_cancel = config.close_token.child_token();
@@ -99,7 +92,6 @@ where
 
     let handle = tokio::spawn(agent_loop_task(data, control_rx, obs_tx, run_cancel.clone()));
     ActiveRun {
-        kind: ActiveRunKind::AgentLoop,
         handle,
         cancel: run_cancel,
         control_tx: Some(control_tx),
@@ -110,19 +102,12 @@ where
 
 /// 将 `Box<SessionRunData>` 整块移入独立 `ManualCompaction` 任务并返回 `ActiveRun`。
 #[allow(clippy::boxed_local)]
-pub(super) fn spawn_manual_compaction_run<R, C, H, P>(
-    data: Box<SessionRunData<R, C, H, P>>,
+pub(super) fn spawn_manual_compaction_run(
+    data: Box<SessionRunData>,
     custom_instructions: Option<Arc<str>>,
     hook_name: HookName,
     config: &SessionLoopConfig,
-) -> ActiveRun<R, C, H, P>
-where
-    R: ToolRuntime + 'static,
-    for<'e> R::Executor<'e>: Unpin,
-    C: CompactionStrategy + 'static,
-    H: AgentLoopHook + 'static,
-    P: SessionPermission,
-{
+) -> ActiveRun {
     let (obs_tx, obs_rx) = observation_channel(config.capacities.observation);
     let run_cancel = config.close_token.child_token();
 
@@ -134,7 +119,6 @@ where
         run_cancel.clone(),
     ));
     ActiveRun {
-        kind: ActiveRunKind::ManualCompaction,
         handle,
         cancel: run_cancel,
         control_tx: None,
@@ -143,77 +127,74 @@ where
     }
 }
 
-async fn agent_loop_task<R, C, H, P>(
-    mut data: Box<SessionRunData<R, C, H, P>>,
+#[allow(clippy::boxed_local)]
+async fn agent_loop_task(
+    data: Box<SessionRunData>,
     mut control_rx: LoopControlReceiver,
     obs_tx: Observation,
     run_cancel: CancellationToken,
-) -> Box<RunCompletion<R, C, H, P>>
-where
-    R: ToolRuntime + 'static,
-    for<'e> R::Executor<'e>: Unpin,
-    C: CompactionStrategy + 'static,
-    H: AgentLoopHook + 'static,
-    P: SessionPermission,
-{
+) -> Box<RunCompletion> {
+    let SessionRunData {
+        paths,
+        meta,
+        mut context,
+        mut config,
+        mut prompt_rx,
+        mut pending_queue,
+        mut tool_state,
+        mut compaction_state,
+        mut stop_guard,
+        mut loop_state,
+        tool_runtime,
+        compaction,
+        hooks,
+        mut permission,
+        sampler,
+        permission_tx,
+        services,
+        reconstruction_provider,
+    } = *data;
+
     // 每轮独立运行重置单次用量与触发 Prompt，保留 `next_turn` 单调递增。
-    data.loop_state.total_usage = Usage::default();
-    data.loop_state.trigger_prompt_id = None;
+    loop_state.total_usage = Usage::default();
+    loop_state.trigger_prompt_id = None;
+
+    let session_id = meta.identity.id;
+    let mut persist_hook = SessionPersistHook::new(hooks, paths, meta);
 
     let result = {
-        let SessionRunData {
-            session_id,
-            context,
-            system_prompt,
-            active_model,
-            loop_config,
-            prompt_rx,
-            pending_queue,
-            tool_state,
-            compaction_state,
-            stop_guard,
-            loop_state,
-            tool_runtime,
-            compaction,
-            hooks,
-            permission,
-            sampler,
-            permission_tx,
-            services,
-            reconstruction_provider,
-            ..
-        } = &mut *data;
-
         let deps = LoopDeps {
-            session_id: *session_id,
-            system_prompt: system_prompt.as_deref(),
-            sampler,
-            tool_runtime,
-            compaction,
-            hooks,
-            permission,
+            session_id,
+            system_prompt: config.system_prompt.as_deref(),
+            sampler: &sampler,
+            tool_runtime: &tool_runtime,
+            compaction: &compaction,
+            hooks: &mut persist_hook,
+            permission: &mut permission,
             permission_tx: permission_tx.as_ref(),
             observation: Some(&obs_tx),
-            services: Arc::clone(services),
+            services: Arc::clone(&services),
             cancel: &run_cancel,
-            config: loop_config,
+            config: &config.loop_config,
             reconstruction_provider: reconstruction_provider.as_deref(),
         };
         let io = LoopIo {
-            context,
-            prompt_rx,
-            pending_queue,
+            context: &mut context,
+            prompt_rx: &mut prompt_rx,
+            pending_queue: &mut pending_queue,
             control_rx: &mut control_rx,
-            active_model,
-            tool_state,
-            compaction_state,
-            stop_guard,
-            loop_state,
+            active_model: &mut config.active_model,
+            tool_state: &mut tool_state,
+            compaction_state: &mut compaction_state,
+            stop_guard: &mut stop_guard,
+            loop_state: &mut loop_state,
         };
         run_agent_loop(deps, io).await
     };
 
-    let usage_delta = data.loop_state.total_usage;
+    let (hooks, paths, meta, persist_error, usage_overflow, last_persisted) =
+        persist_hook.into_parts();
+    let usage_delta = loop_state.total_usage;
 
     // 关闭并排空尚未被 `AgentLoop` 消费的控制命令，经唯一归还路径交回 `SessionLoop` 同步。
     control_rx.close();
@@ -223,11 +204,34 @@ where
     }
 
     drop(obs_tx);
+    let data = Box::new(SessionRunData {
+        paths,
+        meta,
+        context,
+        config,
+        prompt_rx,
+        pending_queue,
+        tool_state,
+        compaction_state,
+        stop_guard,
+        loop_state,
+        tool_runtime,
+        compaction,
+        hooks,
+        permission,
+        sampler,
+        permission_tx,
+        services,
+        reconstruction_provider,
+    });
     Box::new(RunCompletion {
         data,
         outcome: RunOutcome::AgentLoop(result),
         usage_delta,
         unconsumed_controls,
+        persist_error,
+        usage_overflow,
+        last_persisted,
     })
 }
 
@@ -237,21 +241,34 @@ async fn emit_best_effort(obs_tx: &Observation, event: Event) {
     }
 }
 
-async fn manual_compaction_task<R, C, H, P>(
-    mut data: Box<SessionRunData<R, C, H, P>>,
+async fn emit_hook_chain_failures(obs_tx: &Observation, hooks: &mut aelita_hooks::HookChain) {
+    for rec in hooks.take_failures() {
+        if let Some(hook_point) = rec.point.to_event_hook_point() {
+            emit_best_effort(
+                obs_tx,
+                Event::HookFailed {
+                    turn: rec.turn,
+                    hook_name: rec.hook_name,
+                    hook_point,
+                    failure: rec.kind,
+                    message: rec.message,
+                },
+            )
+            .await;
+        }
+    }
+}
+
+async fn manual_compaction_task(
+    mut data: Box<SessionRunData>,
     custom_instructions: Option<Arc<str>>,
     hook_name: HookName,
     obs_tx: Observation,
     run_cancel: CancellationToken,
-) -> Box<RunCompletion<R, C, H, P>>
-where
-    R: ToolRuntime + 'static,
-    for<'e> R::Executor<'e>: Unpin,
-    C: CompactionStrategy + 'static,
-    H: AgentLoopHook + 'static,
-    P: SessionPermission,
-{
-    let strategy = default_compaction_kind(&data.active_model.window_spec);
+) -> Box<RunCompletion> {
+    let strategy = default_compaction_kind(&data.config.active_model.window_spec);
+    let session_id = data.meta.identity.id;
+
     if run_cancel.is_cancelled() {
         emit_best_effort(
             &obs_tx,
@@ -267,20 +284,23 @@ where
             outcome: RunOutcome::ManualCompaction(Err(CompactionError::Cancelled)),
             usage_delta: Usage::default(),
             unconsumed_controls: VecDeque::new(),
+            persist_error: None,
+            usage_overflow: false,
+            last_persisted: None,
         });
     }
 
     let status = data.compaction.evaluate(
         &data.context,
         &data.compaction_state,
-        &data.active_model.window_spec,
+        &data.config.active_model.window_spec,
     );
     let before_tokens = TokenCount::new(saturating_u32_from_u64(status.active_tokens));
 
     let pre_res = data
         .hooks
         .before_compact(PreCompactContext {
-            session_id: data.session_id,
+            session_id,
             turn: None,
             trigger: CompactionTrigger::Manual,
             strategy,
@@ -293,14 +313,21 @@ where
         .await;
 
     let pre_outcome = match pre_res {
-        Ok(outcome) => outcome,
+        Ok(outcome) => {
+            emit_hook_chain_failures(&obs_tx, &mut data.hooks).await;
+            outcome
+        }
         Err(err) => {
+            let _ = data.hooks.take_failures();
             if err.severity() == HookErrorSeverity::Fatal {
                 return Box::new(RunCompletion {
                     data,
                     outcome: RunOutcome::ManualCompactionHookFatal(err),
                     usage_delta: Usage::default(),
                     unconsumed_controls: VecDeque::new(),
+                    persist_error: None,
+                    usage_overflow: false,
+                    last_persisted: None,
                 });
             }
             emit_best_effort(
@@ -327,6 +354,9 @@ where
                 outcome: RunOutcome::ManualCompactionSkipped,
                 usage_delta: Usage::default(),
                 unconsumed_controls: VecDeque::new(),
+                persist_error: None,
+                usage_overflow: false,
+                last_persisted: None,
             });
         }
         PreCompactAction::Abort { reason } => {
@@ -335,6 +365,9 @@ where
                 outcome: RunOutcome::ManualCompactionHookAborted(reason),
                 usage_delta: Usage::default(),
                 unconsumed_controls: VecDeque::new(),
+                persist_error: None,
+                usage_overflow: false,
+                last_persisted: None,
             });
         }
     };
@@ -367,8 +400,8 @@ where
                 })
         })
         .collect();
-    let pending_deferred_calls = match &data.deferred_call {
-        Some(suspended) => vec![suspended.deferred_call.tool_call.id.clone()],
+    let pending_deferred_calls = match &data.meta.deferred_call {
+        Some(suspended) => vec![suspended.tool_call.id.clone()],
         None => Vec::new(),
     };
     let cwd_generation = data
@@ -387,19 +420,20 @@ where
         .as_ref()
         .map(|provider| provider(&data.context));
     let system_prompt = data
+        .config
         .system_prompt
         .as_deref()
         .map(CompactionSystemPrompt::from_frozen);
 
     let transport = CompactionTransport {
-        request_path: Some(data.active_model.request_path.as_str()),
-        extra_headers: &data.active_model.extra_headers,
-        sampler_options: Some(&data.active_model.sampler_options),
+        request_path: Some(data.config.active_model.request_path.as_str()),
+        extra_headers: &data.config.active_model.extra_headers,
+        sampler_options: Some(&data.config.active_model.sampler_options),
     };
     let req = CompactionRequest {
         trigger: CompactionTrigger::Manual,
-        model: &data.active_model.window_spec,
-        endpoint: &data.active_model.endpoint,
+        model: &data.config.active_model.window_spec,
+        endpoint: &data.config.active_model.endpoint,
         system_prompt,
         tools: None,
         custom_instructions: effective_instructions.as_deref(),
@@ -452,7 +486,7 @@ where
             let post_res = data
                 .hooks
                 .after_compact(PostCompactContext {
-                    session_id: data.session_id,
+                    session_id,
                     turn: None,
                     trigger: CompactionTrigger::Manual,
                     strategy: outcome.kind,
@@ -469,6 +503,7 @@ where
 
             match post_res {
                 Ok(post_out) => {
+                    emit_hook_chain_failures(&obs_tx, &mut data.hooks).await;
                     for inj in post_out.additional_context {
                         if inj.content.iter().all(|c| match c {
                             PromptContent::Text(t) => t.as_str().trim().is_empty(),
@@ -505,12 +540,16 @@ where
                     }
                 }
                 Err(err) => {
+                    let _ = data.hooks.take_failures();
                     if err.severity() == HookErrorSeverity::Fatal {
                         return Box::new(RunCompletion {
                             data,
                             outcome: RunOutcome::ManualCompactionHookFatal(err),
                             usage_delta: step_usage,
                             unconsumed_controls: VecDeque::new(),
+                            persist_error: None,
+                            usage_overflow: false,
+                            last_persisted: None,
                         });
                     }
                     emit_best_effort(
@@ -532,6 +571,9 @@ where
                 outcome: RunOutcome::ManualCompaction(Ok(outcome)),
                 usage_delta: step_usage,
                 unconsumed_controls: VecDeque::new(),
+                persist_error: None,
+                usage_overflow: false,
+                last_persisted: None,
             })
         }
         Err(CompactionError::Cancelled) => {
@@ -549,6 +591,9 @@ where
                 outcome: RunOutcome::ManualCompaction(Err(CompactionError::Cancelled)),
                 usage_delta: step_usage,
                 unconsumed_controls: VecDeque::new(),
+                persist_error: None,
+                usage_overflow: false,
+                last_persisted: None,
             })
         }
         Err(err) => {
@@ -572,6 +617,9 @@ where
                 outcome: RunOutcome::ManualCompaction(Err(err)),
                 usage_delta: step_usage,
                 unconsumed_controls: VecDeque::new(),
+                persist_error: None,
+                usage_overflow: false,
+                last_persisted: None,
             })
         }
     }

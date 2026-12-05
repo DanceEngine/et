@@ -1,19 +1,15 @@
-//! `SessionLoop` 串行入口处理：`handle_mail`、`handle_command`、`handle_owner_command`。
+//! `SessionLoop` 串行入口处理：`handle_mail`、`handle_command`（含 `Fork`）、`handle_owner_command`。
 
 use aelita_agent_loop::LoopControlCommand;
 use aelita_agent_loop::prompt_queue::{QueueRecord, QueueRecordKind};
-use aelita_compaction::CompactionStrategy;
-use aelita_hooks::AgentLoopHook;
-use aelita_tools::ToolRuntime;
 use aelita_types::prompt::PromptContent;
 
 use crate::control::{ControlDisposition, SessionCommand, SessionControlError};
 use crate::mail::{MailReceipt, SessionMail, SessionMailError};
 
-use super::state::{SessionLoopState, reply_dropped};
+use super::state::{LoopDriver, reply_dropped};
 use super::types::{
     DeferredControl, Occupancy, OwnerCommand, SessionExitReason, SessionLoopError,
-    SessionPermission,
 };
 
 /// 单条邮件或命令处理完后，控制循环的下一步走向。
@@ -31,14 +27,7 @@ fn has_effective_content(content: &[PromptContent]) -> bool {
 }
 
 /// 受理一条 `SessionMail`：校验非空并同步写入内部 `PromptQueue`，立即回执受理事实。
-pub(super) fn handle_mail<R, C, H, P>(state: &mut SessionLoopState<R, C, H, P>, mail: SessionMail)
-where
-    R: ToolRuntime + 'static,
-    for<'e> R::Executor<'e>: Unpin,
-    C: CompactionStrategy + 'static,
-    H: AgentLoopHook + 'static,
-    P: SessionPermission,
-{
+pub(super) fn handle_mail(state: &mut LoopDriver, mail: SessionMail) {
     let (prompt_id, kind, record, reply) = match mail {
         SessionMail::Push {
             prompt,
@@ -108,17 +97,7 @@ where
 }
 
 /// 串行消化一条 `OwnerCommand`（独占生命周期销毁/淘汰权）。
-pub(super) fn handle_owner_command<R, C, H, P>(
-    state: &mut SessionLoopState<R, C, H, P>,
-    command: OwnerCommand,
-) -> LoopEffect
-where
-    R: ToolRuntime + 'static,
-    for<'e> R::Executor<'e>: Unpin,
-    C: CompactionStrategy + 'static,
-    H: AgentLoopHook + 'static,
-    P: SessionPermission,
-{
+pub(super) fn handle_owner_command(state: &mut LoopDriver, command: OwnerCommand) -> LoopEffect {
     match command {
         OwnerCommand::Evict { reason, reply } => match &state.occupancy {
             Some(Occupancy::Idle(_)) => {
@@ -148,18 +127,8 @@ where
     }
 }
 
-/// 串行消化一条 `SessionCommand`（运行控制与配置热更新，无销毁权）。
-pub(super) async fn handle_command<R, C, H, P>(
-    state: &mut SessionLoopState<R, C, H, P>,
-    command: SessionCommand,
-) -> LoopEffect
-where
-    R: ToolRuntime + 'static,
-    for<'e> R::Executor<'e>: Unpin,
-    C: CompactionStrategy + 'static,
-    H: AgentLoopHook + 'static,
-    P: SessionPermission,
-{
+/// 串行消化一条 `SessionCommand`（运行控制、配置热更新与分叉，无销毁权）。
+pub(super) async fn handle_command(state: &mut LoopDriver, command: SessionCommand) -> LoopEffect {
     if !state.has_active_run()
         && let Err(err) = state.apply_deferred().await
     {
@@ -418,11 +387,35 @@ where
             reply_dropped(reply.send(outcome), "switch_mode");
             LoopEffect::Continue
         }
+        SessionCommand::ResolveDeferred { result, reply } => {
+            let outcome = match &state.occupancy {
+                Some(Occupancy::Idle(_)) => match state.apply_idle_resolve_deferred(*result).await {
+                    Ok(Ok(())) => Ok(ControlDisposition::Applied),
+                    Ok(Err(err)) => Err(err),
+                    Err(err) => {
+                        reply_dropped(
+                            reply.send(Err(SessionControlError::Closed)),
+                            "resolve_deferred",
+                        );
+                        return LoopEffect::Fail(err);
+                    }
+                },
+                Some(Occupancy::Busy(_)) => Err(SessionControlError::DeferredBusy),
+                None => Err(SessionControlError::Closed),
+            };
+            reply_dropped(reply.send(outcome), "resolve_deferred");
+            LoopEffect::Continue
+        }
+        SessionCommand::Fork { request, reply } => {
+            let outcome = state.handle_fork(*request).await;
+            reply_dropped(reply.send(outcome), "fork");
+            LoopEffect::Continue
+        }
     }
 }
 
 fn fail_with_command(command: SessionCommand, err: SessionLoopError) -> LoopEffect {
-    let reply = match command {
+    match command {
         SessionCommand::Interrupt { reply, .. }
         | SessionCommand::Preempt { reply, .. }
         | SessionCommand::UpdateInference { reply, .. }
@@ -431,8 +424,13 @@ fn fail_with_command(command: SessionCommand, err: SessionLoopError) -> LoopEffe
         | SessionCommand::ForceCompact { reply, .. }
         | SessionCommand::UpdateLoopConfig { reply, .. }
         | SessionCommand::SetPermissionMode { reply, .. }
-        | SessionCommand::SwitchMode { reply, .. } => reply,
-    };
-    reply_dropped(reply.send(Err(SessionControlError::Closed)), "session_command");
+        | SessionCommand::SwitchMode { reply, .. }
+        | SessionCommand::ResolveDeferred { reply, .. } => {
+            reply_dropped(reply.send(Err(SessionControlError::Closed)), "session_command");
+        }
+        SessionCommand::Fork { reply, .. } => {
+            reply_dropped(reply.send(Err(SessionControlError::Closed)), "fork");
+        }
+    }
     LoopEffect::Fail(err)
 }

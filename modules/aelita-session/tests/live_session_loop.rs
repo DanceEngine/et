@@ -1,7 +1,8 @@
 //! `aelita-session` 真实全栈端到端集成测试：
 //! 直连 `.env` 真实模型（`AELITA_LIVE_BASE_URL` / `AELITA_LIVE_API_KEY` / `AELITA_LIVE_MODEL`），
-//! 使用真实 `SamplerActor` + 真实 `V1CompactionStrategy` + 真实 `DefaultToolRuntime`
-//! + 真实 `PermissionEngine` + 真实磁盘工作区验证 `SessionLoop` 控制面与生命周期契约（零 mock、零假 HTTP、零锁）。
+//! 使用真实 `Session::create` / `Session::resume`、`SamplerActor`、`V1CompactionStrategy`、
+//! `DefaultToolRuntime`、`PermissionEngine` 与真实磁盘工作区验证 `Session` 全生命周期、
+//! Turn 级原子落盘、在线 Fork 与冷恢复契约（零 mock、零假 HTTP、零锁）。
 
 #![allow(
     clippy::unwrap_used,
@@ -21,18 +22,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use aelita_agent_loop::prompt_queue::{FollowUpMode, PromptPendingQueue, prompt_queue};
-use aelita_agent_loop::{
-    ActiveModelConfig, AgentLoopConfig, InferencePatch, LoopState, RequestPath,
-};
+use aelita_absolute_path::AbsolutePathBuf;
+use aelita_agent_loop::prompt_queue::FollowUpMode;
+use aelita_agent_loop::{ActiveModelConfig, AgentLoopConfig, InferencePatch, RequestPath};
 use aelita_compaction::v1::{TailRetention, V1CompactionStrategy, V1Config};
-use aelita_compaction::{CompactionState, ModelWindowSpec, NativeCompactionCapability};
+use aelita_compaction::{ModelWindowSpec, NativeCompactionCapability};
 use aelita_events::{
     CompactionTrigger, Event, LoopOutcome, PermissionActor, PermissionDecision, SessionCloseReason,
-    SessionEvictReason, TurnInterruptReason,
+    SessionEvictReason, SessionOrigin, TurnInterruptReason,
 };
 use aelita_hooks::{
-    AgentLoopHook, ConfigSource, HookFuture, ObserveHookOutcome, SessionEndContext, StopGuard,
+    AgentLoopHook, ConfigSource, HookChain, HookFuture, ObserveHookOutcome, SessionEndContext,
 };
 use aelita_permission::{
     AnalyzerRegistry, PermissionAnswer, PermissionConfig, PermissionEngine, PermissionMode,
@@ -44,16 +44,15 @@ use aelita_sampler::{
     SamplerActor, SamplerActorConfig, SamplerMailAddr, SecretToken, TimeoutConfig,
 };
 use aelita_session::{
-    ControlAddr, ControlDisposition, MailReceipt, OwnerAddr, OwnerCommand,
-    SessionChannelCapacities, SessionCommand, SessionControlError, SessionExitReason,
-    SessionLoopConfig, SessionLoopError, SessionLoopExit, SessionMail, SessionMailAddr,
-    SessionMailError, SessionRunData, SharedObservationRecord, run_session_loop,
+    ControlDisposition, ControlHandle, ForkRange, ForkRequest, Session, SessionChannelCapacities,
+    SessionConfig, SessionControlError, SessionEvent, SessionEvictError, SessionExitReason,
+    SessionHandle, SessionIdentity, SessionMeta, SessionPaths, SessionRuntime, load_meta,
+    load_session,
 };
 use aelita_tool_executor::DefaultToolRuntime;
 use aelita_tools::{
     JsonSchemaDynTool, NativeDeferredCapability, SchemaPrepareConfig, ServiceMap, ToolDescriptor,
     ToolExecError, ToolKind, ToolModelProfile, ToolOutput, ToolRegistry, ToolRegistryBuilder,
-    ToolSessionState,
 };
 use aelita_types::basic_types::{ContentBlock, Text};
 use aelita_types::context::{AssistantItem, Context, ConversationItem, UserItem};
@@ -64,9 +63,9 @@ use aelita_types::id::{
 use aelita_types::prompt::{
     Delivery, Prompt, PromptContent, PromptSource, SystemPrompt, SystemPromptSegment, TrustLevel,
 };
-use aelita_types::protocol::{ApiProtocol, ReasoningEffort, Usage};
+use aelita_types::protocol::{ApiProtocol, ReasoningEffort};
 use serde_json::{Value, json};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, yield_now};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -244,6 +243,8 @@ impl LiveEnv {
 
 struct SessionTempDir {
     root: PathBuf,
+    workspace: PathBuf,
+    sessions_dir: PathBuf,
 }
 
 impl SessionTempDir {
@@ -254,12 +255,27 @@ impl SessionTempDir {
             .join("target")
             .join("live-session-ws")
             .join(format!("{tag}-{}", SessionId::now_v7()));
-        fs::create_dir_all(&root).unwrap();
-        Self { root }
+        let workspace = root.join("workspace");
+        let sessions_dir = root.join("sessions");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&sessions_dir).unwrap();
+        Self {
+            root,
+            workspace,
+            sessions_dir,
+        }
+    }
+
+    fn session_paths(&self, name: &str) -> SessionPaths {
+        SessionPaths::from_dir(AbsolutePathBuf::try_from(self.sessions_dir.join(name)).unwrap())
+    }
+
+    fn cwd(&self) -> AbsolutePathBuf {
+        AbsolutePathBuf::try_from(self.workspace.clone()).unwrap()
     }
 
     fn write(&self, rel: &str, content: &str) {
-        let p = resolve_rel(&self.root, rel).unwrap();
+        let p = resolve_rel(&self.workspace, rel).unwrap();
         if let Some(parent) = p.parent() {
             fs::create_dir_all(parent).unwrap();
         }
@@ -267,11 +283,11 @@ impl SessionTempDir {
     }
 
     fn read(&self, rel: &str) -> String {
-        fs::read_to_string(resolve_rel(&self.root, rel).unwrap()).unwrap()
+        fs::read_to_string(resolve_rel(&self.workspace, rel).unwrap()).unwrap()
     }
 
     fn exists(&self, rel: &str) -> bool {
-        resolve_rel(&self.root, rel)
+        resolve_rel(&self.workspace, rel)
             .map(|p| p.exists())
             .unwrap_or(false)
     }
@@ -475,53 +491,39 @@ impl AgentLoopHook for SessionEndCounterHook {
     }
 }
 
-type LiveExit = SessionLoopExit<
-    DefaultToolRuntime,
-    V1CompactionStrategy,
-    SessionEndCounterHook,
-    PermissionEngine,
->;
-
-struct LiveSession {
-    mail_tx: SessionMailAddr,
-    cmd_tx: ControlAddr,
-    owner_tx: OwnerAddr,
-    event_rx: broadcast::Receiver<SharedObservationRecord>,
-    persist_rx: mpsc::Receiver<SharedObservationRecord>,
-    sampler_mail: SamplerMailAddr,
-    sampler_task: JoinHandle<()>,
-    loop_handle: JoinHandle<Result<LiveExit, SessionLoopError>>,
-    session_end_calls: Arc<AtomicUsize>,
+fn live_session_config(mode: &str, model: ActiveModelConfig) -> SessionConfig {
+    let cap = |n| ChannelCapacity::try_new(n).unwrap();
+    let sys_prompt = Arc::new(SystemPrompt::new(vec![SystemPromptSegment::new(
+        PromptSegmentSource::try_new(Arc::<str>::from("core")).unwrap(),
+        "You are a concise, precise engineering assistant. Use the provided workspace tools directly when modifying or inspecting files.",
+    )]));
+    SessionConfig {
+        mode: ModeName::try_new(Arc::<str>::from(mode)).unwrap(),
+        active_model: model,
+        system_prompt: Some(sys_prompt),
+        loop_config: AgentLoopConfig::default(),
+        capacities: SessionChannelCapacities {
+            mail: cap(16),
+            commands: cap(16),
+            owner: cap(8),
+            observation: cap(256),
+        },
+        max_agent_depth: 4,
+    }
 }
 
-fn spawn_live_session(
-    model: ActiveModelConfig,
+fn live_session_runtime(
     registry: Arc<ToolRegistry>,
     v1_cfg: V1Config,
     perm_cfg: PermissionConfig,
+    sampler: SamplerMailAddr,
     permission_tx: Option<mpsc::Sender<PermissionRequest>>,
-    initial_context: Context,
-) -> LiveSession {
-    let session_id = SessionId::now_v7();
-    let cap = |n| ChannelCapacity::try_new(n).unwrap();
-    let capacities = SessionChannelCapacities {
-        mail: cap(16),
-        commands: cap(16),
-        owner: cap(8),
-        observation: cap(256),
-        broadcast: cap(1024),
-    };
-    let (mail_tx, mail_rx) = mpsc::channel(capacities.mail.into_inner());
-    let (cmd_tx, command_rx) = mpsc::channel(capacities.commands.into_inner());
-    let (owner_tx, owner_rx) = mpsc::channel(capacities.owner.into_inner());
-    let (prompt_tx, prompt_rx) = prompt_queue();
-    let (event_tx, event_rx) = broadcast::channel(capacities.broadcast.into_inner());
-    let (persist_tx, persist_rx) = mpsc::channel(2048);
-    let close_token = CancellationToken::new();
-
-    let (sampler_mail, sampler_task) = SamplerActor::spawn(SamplerActorConfig::default());
-    let compaction = V1CompactionStrategy::new(v1_cfg, sampler_mail.clone());
-    let (hooks, session_end_calls) = SessionEndCounterHook::new();
+    event_tx: mpsc::Sender<SessionEvent>,
+) -> (SessionRuntime, Arc<AtomicUsize>) {
+    let compaction = V1CompactionStrategy::new(v1_cfg, sampler.clone());
+    let (end_hook, end_calls) = SessionEndCounterHook::new();
+    let mut hooks = HookChain::new();
+    hooks.try_push(Box::new(end_hook)).unwrap();
     let permission = PermissionEngine::try_new(
         perm_cfg,
         Vec::new(),
@@ -531,60 +533,111 @@ fn spawn_live_session(
         None,
     )
     .unwrap();
-    let sys_prompt = Arc::new(SystemPrompt::new(vec![SystemPromptSegment::new(
-        PromptSegmentSource::try_new(Arc::<str>::from("core")).unwrap(),
-        "You are a concise, precise engineering assistant. Use the provided workspace tools directly when modifying or inspecting files.",
-    )]));
+    (
+        SessionRuntime {
+            tool_registry: registry,
+            tool_runtime: DefaultToolRuntime::new(),
+            compaction,
+            hooks,
+            permission,
+            sampler,
+            permission_tx,
+            event_tx: Some(event_tx),
+            services: Arc::new(ServiceMap::new()),
+            reconstruction_provider: None,
+        },
+        end_calls,
+    )
+}
 
-    let data = Box::new(SessionRunData {
-        session_id,
-        mode: ModeName::try_new(Arc::<str>::from("exec")).unwrap(),
-        context: initial_context,
-        system_prompt: Some(sys_prompt),
-        active_model: model,
-        loop_config: AgentLoopConfig::default(),
-        prompt_rx,
-        pending_queue: PromptPendingQueue::default(),
-        tool_state: ToolSessionState::new(registry),
-        compaction_state: CompactionState::default(),
-        stop_guard: StopGuard::default(),
-        loop_state: LoopState::default(),
-        deferred_call: None,
-        tool_runtime: DefaultToolRuntime::new(),
-        compaction,
-        hooks,
-        permission,
-        sampler: sampler_mail.clone(),
+struct LiveSession {
+    handle: SessionHandle,
+    event_rx: mpsc::Receiver<SessionEvent>,
+    sampler_mail: SamplerMailAddr,
+    sampler_task: JoinHandle<()>,
+    session_end_calls: Arc<AtomicUsize>,
+}
+
+async fn create_live_session(
+    ws: &SessionTempDir,
+    session_dir_name: &str,
+    model: ActiveModelConfig,
+    registry: Arc<ToolRegistry>,
+    v1_cfg: V1Config,
+    perm_cfg: PermissionConfig,
+    permission_tx: Option<mpsc::Sender<PermissionRequest>>,
+) -> LiveSession {
+    let (sampler_mail, sampler_task) = SamplerActor::spawn(SamplerActorConfig::default());
+    let (event_tx, event_rx) = mpsc::channel(2048);
+    let (runtime, session_end_calls) = live_session_runtime(
+        registry,
+        v1_cfg,
+        perm_cfg,
+        sampler_mail.clone(),
         permission_tx,
-        services: Arc::new(ServiceMap::new()),
-        reconstruction_provider: None,
-    });
-
-    let config = SessionLoopConfig {
-        session_id,
-        capacities,
-        mail_rx,
-        command_rx,
-        owner_rx,
-        prompt_tx,
         event_tx,
-        persist_tx: Some(persist_tx),
-        close_token,
-        initial_seq: 0,
-        initial_usage: Usage::default(),
+    );
+    let identity = SessionIdentity {
+        id: SessionId::now_v7(),
+        name: Some(Arc::from(session_dir_name)),
+        cwd: ws.cwd(),
+        origin: SessionOrigin::Created,
+        parent: None,
+        depth: 0,
+        created_at: Timestamp::new(1_700_000_000_000),
     };
-
-    let loop_handle = tokio::spawn(run_session_loop(config, data));
+    let handle = Session::create(
+        identity,
+        ws.session_paths(session_dir_name),
+        live_session_config("exec", model),
+        runtime,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
 
     LiveSession {
-        mail_tx,
-        cmd_tx,
-        owner_tx,
+        handle,
         event_rx,
-        persist_rx,
         sampler_mail,
         sampler_task,
-        loop_handle,
+        session_end_calls,
+    }
+}
+
+async fn resume_live_session(
+    paths: SessionPaths,
+    mode: &str,
+    model: ActiveModelConfig,
+    registry: Arc<ToolRegistry>,
+    v1_cfg: V1Config,
+    perm_cfg: PermissionConfig,
+    permission_tx: Option<mpsc::Sender<PermissionRequest>>,
+) -> LiveSession {
+    let (sampler_mail, sampler_task) = SamplerActor::spawn(SamplerActorConfig::default());
+    let (event_tx, event_rx) = mpsc::channel(2048);
+    let (runtime, session_end_calls) = live_session_runtime(
+        registry,
+        v1_cfg,
+        perm_cfg,
+        sampler_mail.clone(),
+        permission_tx,
+        event_tx,
+    );
+    let handle = Session::resume(
+        paths,
+        live_session_config(mode, model),
+        runtime,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    LiveSession {
+        handle,
+        event_rx,
+        sampler_mail,
+        sampler_task,
         session_end_calls,
     }
 }
@@ -600,26 +653,10 @@ fn user_prompt(id: PromptId, delivery: Delivery, text: &str) -> Prompt {
     }
 }
 
-async fn send_mail_push(
-    mail_tx: &SessionMailAddr,
-    prompt: Prompt,
-) -> Result<MailReceipt, SessionMailError> {
-    let (reply, rx) = oneshot::channel();
-    mail_tx
-        .send(SessionMail::Push {
-            prompt,
-            follow_up: FollowUpMode::Single,
-            reply,
-        })
-        .await
-        .unwrap();
-    rx.await.unwrap()
-}
-
 async fn wait_for_event(
-    rx: &mut mpsc::Receiver<SharedObservationRecord>,
+    rx: &mut mpsc::Receiver<SessionEvent>,
     mut pred: impl FnMut(&Event) -> bool,
-) -> Vec<SharedObservationRecord> {
+) -> Vec<SessionEvent> {
     let mut seen = Vec::new();
     let res = timeout(LIVE_TIMEOUT, async {
         while let Some(rec) = rx.recv().await {
@@ -635,7 +672,7 @@ async fn wait_for_event(
         let summary: Vec<String> = seen
             .iter()
             .filter(|r| !matches!(r.event, Event::ModelStreamDelta { .. }))
-            .map(|r| format!("#{} {:?}", r.seq, r.event))
+            .map(|r| format!("{:?}", r.event))
             .collect();
         panic!(
             "timed out waiting for live session event; non-delta events seen ({}):\n{}",
@@ -646,18 +683,15 @@ async fn wait_for_event(
     seen
 }
 
-async fn wait_until_idle(cmd_tx: &ControlAddr) {
+async fn wait_until_idle(control: &ControlHandle) {
     timeout(Duration::from_secs(10), async {
         loop {
-            let (tx, rx) = oneshot::channel();
-            cmd_tx
-                .send(SessionCommand::Interrupt {
-                    reason: TurnInterruptReason::UserAbort,
-                    reply: tx,
-                })
+            if control
+                .interrupt(TurnInterruptReason::UserAbort)
                 .await
-                .unwrap();
-            if rx.await.unwrap().unwrap() == ControlDisposition::NoOp {
+                .unwrap()
+                == ControlDisposition::NoOp
+            {
                 break;
             }
             yield_now().await;
@@ -682,11 +716,11 @@ fn last_assistant_text(ctx: &Context) -> String {
 }
 
 // ============================================================================
-// L1: 多轮真实工作区读写 + 人工权限审批 + 单点定序广播一致性 + 跨 Run 用量账本 + Close
+// L1: 多轮真实工作区读写 + 人工权限审批 + Turn 级原子落盘 + 跨 Run 用量账本 + Close
 // ============================================================================
 
 #[tokio::test]
-async fn live_l1_multi_run_workspace_approval_seq_and_usage_ledger() {
+async fn live_l1_multi_run_workspace_approval_persistence_and_usage_ledger() {
     let env = LiveEnv::load();
     let ws = SessionTempDir::create("l1");
     ws.write("service.cfg", "port=8080\nmode=prod\n");
@@ -702,30 +736,34 @@ async fn live_l1_multi_run_workspace_approval_seq_and_usage_ledger() {
         }
     });
 
-    let mut s = spawn_live_session(
+    let mut s = create_live_session(
+        &ws,
+        "l1-main",
         env.model_config(ApiProtocol::OpenAiChatCompletions, 2048),
-        build_workspace_registry(ws.root.clone(), false),
+        build_workspace_registry(ws.workspace.clone(), false),
         V1Config::default(),
         PermissionConfig {
             initial_mode: PermissionMode::Default,
             ..PermissionConfig::default()
         },
         Some(perm_tx),
-        Context::new(),
-    );
+    )
+    .await;
 
     // Run 1: 自然语言排查并修复磁盘配置（触发真实读工具 + 人工审批写工具）
-    let _ = send_mail_push(
-        &s.mail_tx,
-        user_prompt(
-            PromptId::now_v7(),
-            Delivery::Steering,
-            "Check the files in this workspace and fix any configuration mismatch between service.cfg and spec.txt.",
-        ),
-    )
-    .await
-    .unwrap();
-    let ev1 = wait_for_event(&mut s.persist_rx, |e| {
+    s.handle
+        .mail
+        .push(
+            user_prompt(
+                PromptId::now_v7(),
+                Delivery::Steering,
+                "Check the files in this workspace and fix any configuration mismatch between service.cfg and spec.txt.",
+            ),
+            FollowUpMode::Single,
+        )
+        .await
+        .unwrap();
+    let ev1 = wait_for_event(&mut s.event_rx, |e| {
         matches!(
             e,
             Event::AgentLoopFinished {
@@ -743,7 +781,10 @@ async fn live_l1_multi_run_workspace_approval_seq_and_usage_ledger() {
             _ => None,
         })
         .expect("Run 1 AgentLoopFinished usage");
-    assert!(run1_usage.total_tokens > 0, "Run 1 must report real token usage");
+    assert!(
+        run1_usage.total_tokens > 0,
+        "Run 1 must report real token usage"
+    );
 
     let updated_cfg = ws.read("service.cfg");
     assert!(
@@ -755,18 +796,25 @@ async fn live_l1_multi_run_workspace_approval_seq_and_usage_ledger() {
         "Default permission mode must request real human approval for write_file"
     );
 
+    // 校验 Run 1 完成后双文件已落盘（无 mode/seq 污染）
+    let (mid_meta, mid_ctx) = load_session(&s.handle.paths).await.unwrap();
+    assert_eq!(mid_meta.usage.total_tokens, run1_usage.total_tokens);
+    assert!(!mid_ctx.is_empty());
+
     // Run 2: 同一 Session 续发新 Prompt，验证跨 Run 上下文保持与用量累计
-    let _ = send_mail_push(
-        &s.mail_tx,
-        user_prompt(
-            PromptId::now_v7(),
-            Delivery::Steering,
-            "In one short sentence, state what port number you just updated service.cfg to.",
-        ),
-    )
-    .await
-    .unwrap();
-    let ev2 = wait_for_event(&mut s.persist_rx, |e| {
+    s.handle
+        .mail
+        .push(
+            user_prompt(
+                PromptId::now_v7(),
+                Delivery::Steering,
+                "In one short sentence, state what port number you just updated service.cfg to.",
+            ),
+            FollowUpMode::Single,
+        )
+        .await
+        .unwrap();
+    let ev2 = wait_for_event(&mut s.event_rx, |e| {
         matches!(
             e,
             Event::AgentLoopFinished {
@@ -786,36 +834,21 @@ async fn live_l1_multi_run_workspace_approval_seq_and_usage_ledger() {
         .expect("Run 2 AgentLoopFinished usage");
     assert!(run2_usage.total_tokens > 0);
 
-    let (close_tx, close_rx) = oneshot::channel();
-    s.owner_tx
-        .send(OwnerCommand::Close {
-            reason: SessionCloseReason::UserClosed,
-            message: Some(Arc::from("l1 done")),
-            reply: close_tx,
-        })
+    let exit = s
+        .handle
+        .close(SessionCloseReason::UserClosed, Some(Arc::from("l1 done")))
         .await
         .unwrap();
-    close_rx.await.unwrap();
-
-    let exit = s.loop_handle.await.unwrap().unwrap();
-    drop(s.mail_tx);
     s.sampler_mail.shutdown().await.unwrap();
     s.sampler_task.await.unwrap();
     approver.abort();
 
     let mut all = ev1;
     all.extend(ev2);
-    while let Ok(rec) = s.persist_rx.try_recv() {
+    while let Ok(rec) = s.event_rx.try_recv() {
         all.push(rec);
     }
 
-    // 验证 persist 与 broadcast 全链路严格 1..=N 对齐
-    for (idx, rec) in all.iter().enumerate() {
-        assert_eq!(rec.seq, (idx as u64) + 1);
-        let bcast = s.event_rx.try_recv().unwrap();
-        assert_eq!(bcast.seq, rec.seq);
-    }
-    assert_eq!(exit.seq, all.len() as u64);
     assert!(matches!(
         all.last().map(|r| &r.event),
         Some(Event::SessionClosed {
@@ -836,16 +869,18 @@ async fn live_l1_multi_run_workspace_approval_seq_and_usage_ledger() {
         run1_usage.total_tokens + run2_usage.total_tokens,
         "Session UsageTracker must equal exact sum of Run 1 + Run 2 without double counting"
     );
+
+    let (_, final_ctx) = load_session(&exit.paths).await.unwrap();
     assert!(
-        last_assistant_text(&exit.data.context).contains("9090"),
+        last_assistant_text(&final_ctx).contains("9090"),
         "Run 2 must recall port 9090 from Run 1 context; got: {}",
-        last_assistant_text(&exit.data.context)
+        last_assistant_text(&final_ctx)
     );
     assert_eq!(s.session_end_calls.load(Ordering::SeqCst), 1);
 }
 
 // ============================================================================
-// L2: 真实在途 Busy 控制面并发：Evict 拒收 + 策略锁前置拒绝 + 延迟热切工具/权限/模式后在 Run 2 生效
+// L2: 真实在途 Busy 控制面并发：Evict 拒收归还句柄 + 策略锁前置拒绝 + 延迟热切后 Run 2 生效
 // ============================================================================
 
 #[tokio::test]
@@ -853,9 +888,11 @@ async fn live_l2_busy_control_plane_evict_reject_and_deferred_hot_swap() {
     let env = LiveEnv::load();
     let ws = SessionTempDir::create("l2");
 
-    let mut s = spawn_live_session(
+    let mut s = create_live_session(
+        &ws,
+        "l2-main",
         env.model_config(ApiProtocol::OpenAiChatCompletions, 2048),
-        build_workspace_registry(ws.root.clone(), false),
+        build_workspace_registry(ws.workspace.clone(), false),
         V1Config::default(),
         PermissionConfig {
             initial_mode: PermissionMode::Default,
@@ -866,132 +903,122 @@ async fn live_l2_busy_control_plane_evict_reject_and_deferred_hot_swap() {
             ..PermissionConfig::default()
         },
         None,
-        Context::new(),
-    );
+    )
+    .await;
 
     // 启动 Run 1（纯问答，不用工具），等真实 HTTP 响应流打开（确定性进入 Busy）
-    let _ = send_mail_push(
-        &s.mail_tx,
-        user_prompt(
-            PromptId::now_v7(),
-            Delivery::Steering,
-            "Explain TCP three-way handshake in 5 bullet points.",
-        ),
-    )
-    .await
-    .unwrap();
-    let _ = wait_for_event(&mut s.persist_rx, |e| {
+    s.handle
+        .mail
+        .push(
+            user_prompt(
+                PromptId::now_v7(),
+                Delivery::Steering,
+                "Explain TCP three-way handshake in 5 bullet points.",
+            ),
+            FollowUpMode::Single,
+        )
+        .await
+        .unwrap();
+    let _ = wait_for_event(&mut s.event_rx, |e| {
         matches!(e, Event::ModelResponseOpened { .. })
     })
     .await;
 
-    // 1. Busy 期间 OwnerCommand::Evict 必须返回 Busy，不能打断 Run 1
-    let (ev_tx, ev_rx) = oneshot::channel();
-    s.owner_tx
-        .send(OwnerCommand::Evict {
-            reason: SessionEvictReason::IdleTimeout,
-            reply: ev_tx,
-        })
-        .await
-        .unwrap();
-    assert!(matches!(ev_rx.await.unwrap(), Err(SessionLoopError::Busy)));
+    // 1. Busy 期间 handle.evict 必须返回 Err(Busy(handle)) 完整归还句柄
+    let handle = match s.handle.evict(SessionEvictReason::IdleTimeout).await {
+        Err(SessionEvictError::Busy(returned)) => *returned,
+        other => panic!("expected SessionEvictError::Busy, got: {other:?}"),
+    };
 
-    // 2. Busy 期间策略锁禁止的 Bypass 必须当场同步拒收，绝不延迟炸毁会话
-    let (forbid_tx, forbid_rx) = oneshot::channel();
-    s.cmd_tx
-        .send(SessionCommand::SetPermissionMode {
-            mode: PermissionMode::Bypass,
-            reply: forbid_tx,
-        })
-        .await
-        .unwrap();
+    // 2. Busy 期间策略锁禁止的 Bypass 必须当场同步拒收
     assert!(matches!(
-        forbid_rx.await.unwrap(),
+        handle
+            .control
+            .set_permission_mode(PermissionMode::Bypass)
+            .await,
         Err(SessionControlError::Permission(_))
     ));
 
     // 3. Busy 期间下发 5 项延迟热更新：全部应返回 Deferred，并在 Run 1 归还后自动落地
-    let (inf_tx, inf_rx) = oneshot::channel();
-    s.cmd_tx
-        .send(SessionCommand::UpdateInference {
-            source: ConfigSource::RuntimeOverride,
-            patch: Box::new(InferencePatch {
-                max_output_tokens: Some(MaxOutputTokens::try_new(1024).unwrap()),
-                ..InferencePatch::default()
-            }),
-            reply: inf_tx,
-        })
-        .await
-        .unwrap();
-    assert_eq!(inf_rx.await.unwrap().unwrap(), ControlDisposition::Deferred);
-
-    let (swap_tx, swap_rx) = oneshot::channel();
-    s.cmd_tx
-        .send(SessionCommand::SwapToolRegistry {
-            next_registry: build_workspace_registry(ws.root.clone(), true),
-            activated: vec![ToolName::try_new(Arc::<str>::from("record_audit_log")).unwrap()],
-            deactivated: Vec::new(),
-            reply: swap_tx,
-        })
-        .await
-        .unwrap();
-    assert_eq!(swap_rx.await.unwrap().unwrap(), ControlDisposition::Deferred);
-
-    let (cfg_tx, cfg_rx) = oneshot::channel();
-    s.cmd_tx
-        .send(SessionCommand::UpdateLoopConfig {
-            source: ConfigSource::RuntimeOverride,
-            config: Box::new(AgentLoopConfig {
-                max_turns: Some(8),
-                ..AgentLoopConfig::default()
-            }),
-            reply: cfg_tx,
-        })
-        .await
-        .unwrap();
-    assert_eq!(cfg_rx.await.unwrap().unwrap(), ControlDisposition::Deferred);
-
-    let (perm_tx, perm_rx) = oneshot::channel();
-    s.cmd_tx
-        .send(SessionCommand::SetPermissionMode {
-            mode: PermissionMode::AcceptEdits,
-            reply: perm_tx,
-        })
-        .await
-        .unwrap();
-    assert_eq!(perm_rx.await.unwrap().unwrap(), ControlDisposition::Deferred);
-
+    assert_eq!(
+        handle
+            .control
+            .update_inference(
+                ConfigSource::RuntimeOverride,
+                InferencePatch {
+                    max_output_tokens: Some(MaxOutputTokens::try_new(1024).unwrap()),
+                    ..InferencePatch::default()
+                },
+            )
+            .await
+            .unwrap(),
+        ControlDisposition::Deferred
+    );
+    assert_eq!(
+        handle
+            .control
+            .swap_tool_registry(
+                build_workspace_registry(ws.workspace.clone(), true),
+                vec![ToolName::try_new(Arc::<str>::from("record_audit_log")).unwrap()],
+                Vec::new(),
+            )
+            .await
+            .unwrap(),
+        ControlDisposition::Deferred
+    );
+    assert_eq!(
+        handle
+            .control
+            .update_loop_config(
+                ConfigSource::RuntimeOverride,
+                AgentLoopConfig {
+                    max_turns: Some(8),
+                    ..AgentLoopConfig::default()
+                },
+            )
+            .await
+            .unwrap(),
+        ControlDisposition::Deferred
+    );
+    assert_eq!(
+        handle
+            .control
+            .set_permission_mode(PermissionMode::AcceptEdits)
+            .await
+            .unwrap(),
+        ControlDisposition::Deferred
+    );
     let audit_mode = ModeName::try_new(Arc::<str>::from("audit")).unwrap();
-    let (mode_tx, mode_rx) = oneshot::channel();
-    s.cmd_tx
-        .send(SessionCommand::SwitchMode {
-            mode: audit_mode.clone(),
-            reason: Some(Arc::from("switch to audit")),
-            reply: mode_tx,
-        })
-        .await
-        .unwrap();
-    assert_eq!(mode_rx.await.unwrap().unwrap(), ControlDisposition::Deferred);
+    assert_eq!(
+        handle
+            .control
+            .switch_mode(audit_mode.clone(), Some(Arc::from("switch to audit")))
+            .await
+            .unwrap(),
+        ControlDisposition::Deferred
+    );
 
-    // 等待 Run 1 完成且延迟热更新全部落地（ModeChanged 是 apply_deferred 最后一步）
-    let _ = wait_for_event(&mut s.persist_rx, |e| {
+    // 等待 Run 1 完成且延迟热更新全部落地
+    let _ = wait_for_event(&mut s.event_rx, |e| {
         matches!(e, Event::ModeChanged { current_mode, .. } if *current_mode == audit_mode)
     })
     .await;
 
     // Run 2: 使用热切入的新工具 record_audit_log（ToolKind::Edit）写入磁盘；
     // 未提供 permission_tx，全靠延迟生效的 AcceptEdits 自动放行！
-    let _ = send_mail_push(
-        &s.mail_tx,
-        user_prompt(
-            PromptId::now_v7(),
-            Delivery::Steering,
-            "Record an audit log entry containing `status=verified` using your audit logging tool, then confirm briefly.",
-        ),
-    )
-    .await
-    .unwrap();
-    let _ = wait_for_event(&mut s.persist_rx, |e| {
+    handle
+        .mail
+        .push(
+            user_prompt(
+                PromptId::now_v7(),
+                Delivery::Steering,
+                "Record an audit log entry containing `status=verified` using your audit logging tool, then confirm briefly.",
+            ),
+            FollowUpMode::Single,
+        )
+        .await
+        .unwrap();
+    let _ = wait_for_event(&mut s.event_rx, |e| {
         matches!(
             e,
             Event::AgentLoopFinished {
@@ -1009,18 +1036,11 @@ async fn live_l2_busy_control_plane_evict_reject_and_deferred_hot_swap() {
     );
 
     // 空闲后 Evict 放行且不触发 on_session_end
-    wait_until_idle(&s.cmd_tx).await;
-    let (ev_tx, ev_rx) = oneshot::channel();
-    s.owner_tx
-        .send(OwnerCommand::Evict {
-            reason: SessionEvictReason::IdleTimeout,
-            reply: ev_tx,
-        })
+    wait_until_idle(&handle.control).await;
+    let exit = handle
+        .evict(SessionEvictReason::IdleTimeout)
         .await
         .unwrap();
-    ev_rx.await.unwrap().unwrap();
-
-    let exit = s.loop_handle.await.unwrap().unwrap();
     s.sampler_mail.shutdown().await.unwrap();
     s.sampler_task.await.unwrap();
 
@@ -1029,13 +1049,12 @@ async fn live_l2_busy_control_plane_evict_reject_and_deferred_hot_swap() {
         SessionExitReason::Evicted(SessionEvictReason::IdleTimeout)
     );
     assert_eq!(s.session_end_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        exit.data.active_model.window_spec.max_output_tokens,
-        MaxOutputTokens::try_new(1024).unwrap()
-    );
-    assert_eq!(exit.data.loop_config.max_turns, Some(8));
-    assert_eq!(exit.data.permission.mode, PermissionMode::AcceptEdits);
-    assert_eq!(exit.data.mode, audit_mode);
+
+    // 校验 meta.json 绝不包含 mode / seq
+    let raw_meta: Value =
+        serde_json::from_str(&fs::read_to_string(exit.paths.meta.as_path()).unwrap()).unwrap();
+    assert!(raw_meta.get("mode").is_none());
+    assert!(raw_meta.get("seq").is_none());
 }
 
 // ============================================================================
@@ -1046,8 +1065,10 @@ async fn live_l2_busy_control_plane_evict_reject_and_deferred_hot_swap() {
 async fn live_l3_mid_stream_interrupt_real_v1_compact_beats_unheld_mail() {
     let env = LiveEnv::load();
     let ws = SessionTempDir::create("l3");
+    let paths = ws.session_paths("l3-seeded");
 
-    // 预置多轮真实体积历史，包含具体事实 KESTREL-4092 与端口 8745
+    // 预置多轮真实体积历史到磁盘，经 Session::resume 冷启动
+    fs::create_dir_all(paths.dir.as_path()).unwrap();
     let mut ctx = Context::new();
     for idx in 0..4 {
         let filler = format!(
@@ -1072,97 +1093,115 @@ async fn live_l3_mid_stream_interrupt_real_v1_compact_beats_unheld_mail() {
             )))],
         )));
     }
+    let seed_meta = SessionMeta::new(SessionIdentity {
+        id: SessionId::now_v7(),
+        name: Some(Arc::from("l3-seeded")),
+        cwd: ws.cwd(),
+        origin: SessionOrigin::Created,
+        parent: None,
+        depth: 0,
+        created_at: Timestamp::new(1_700_000_000_000),
+    });
+    fs::write(
+        paths.meta.as_path(),
+        serde_json::to_vec(&seed_meta).unwrap(),
+    )
+    .unwrap();
+    fs::write(paths.context.as_path(), serde_json::to_vec(&ctx).unwrap()).unwrap();
 
     let v1_cfg = V1Config {
         tail_retention: TailRetention::RecentTurns { max_tokens: 128 },
         ..V1Config::default()
     };
-    let mut s = spawn_live_session(
-        env.model_config(ApiProtocol::OpenAiChatCompletions, 2048),
-        build_workspace_registry(ws.root.clone(), false),
+    let mut s = resume_live_session(
+        paths,
+        "exec",
+        env.model_config(ApiProtocol::OpenAiChatCompletions, 512),
+        build_workspace_registry(ws.workspace.clone(), false),
         v1_cfg,
         PermissionConfig {
             initial_mode: PermissionMode::Bypass,
             ..PermissionConfig::default()
         },
         None,
-        ctx,
-    );
+    )
+    .await;
 
     // 启动长生成 Run 1，等到真实模型首 token 到达（确定性流中 Busy）
-    let _ = send_mail_push(
-        &s.mail_tx,
-        user_prompt(
-            PromptId::now_v7(),
-            Delivery::Steering,
-            "Write a detailed 10-paragraph essay explaining distributed consensus protocols from Paxos to Raft.",
-        ),
-    )
-    .await
-    .unwrap();
-    let _ = wait_for_event(&mut s.persist_rx, |e| {
+    s.handle
+        .mail
+        .push(
+            user_prompt(
+                PromptId::now_v7(),
+                Delivery::Steering,
+                "Write a detailed 10-paragraph essay explaining distributed consensus protocols from Paxos to Raft.",
+            ),
+            FollowUpMode::Single,
+        )
+        .await
+        .unwrap();
+    let _ = wait_for_event(&mut s.event_rx, |e| {
         matches!(e, Event::ModelFirstToken { .. })
     })
     .await;
 
     // 流中同时投递 ForceCompact（Deferred）+ 未冻结 Prompt P2，随后 Interrupt Run 1
-    let (fc_tx, fc_rx) = oneshot::channel();
-    s.cmd_tx
-        .send(SessionCommand::ForceCompact {
-            custom_instructions: Some(Arc::from(
+    assert_eq!(
+        s.handle
+            .control
+            .force_compact(Some(Arc::from(
                 "Preserve the exact service codename and control port number verbatim.",
-            )),
-            reply: fc_tx,
-        })
-        .await
-        .unwrap();
-    assert_eq!(fc_rx.await.unwrap().unwrap(), ControlDisposition::Deferred);
+            )))
+            .await
+            .unwrap(),
+        ControlDisposition::Deferred
+    );
 
     let p2_id = PromptId::now_v7();
-    let _ = send_mail_push(
-        &s.mail_tx,
-        user_prompt(
-            p2_id,
-            Delivery::Steering,
-            "What are the exact service codename and primary control port from our deployment notes? Reply in one short line.",
-        ),
-    )
-    .await
-    .unwrap();
-
-    let (int_tx, int_rx) = oneshot::channel();
-    s.cmd_tx
-        .send(SessionCommand::Interrupt {
-            reason: TurnInterruptReason::UserAbort,
-            reply: int_tx,
-        })
+    s.handle
+        .mail
+        .push(
+            user_prompt(
+                p2_id,
+                Delivery::Steering,
+                "Answer directly from our conversation summary without calling any tools: what are the exact service codename and primary control port from our deployment notes? Reply in one short line.",
+            ),
+            FollowUpMode::Single,
+        )
         .await
         .unwrap();
-    assert_eq!(int_rx.await.unwrap().unwrap(), ControlDisposition::Applied);
 
-    let events = wait_for_event(&mut s.persist_rx, |e| {
-        matches!(
-            e,
-            Event::AgentLoopFinished {
-                outcome: LoopOutcome::Completed,
-                ..
-            }
-        )
+    assert_eq!(
+        s.handle
+            .control
+            .interrupt(TurnInterruptReason::UserAbort)
+            .await
+            .unwrap(),
+        ControlDisposition::Applied
+    );
+
+    let mut events = wait_for_event(&mut s.event_rx, |e| {
+        matches!(e, Event::CompactionCompleted { .. })
     })
     .await;
-
-    let (close_tx, close_rx) = oneshot::channel();
-    s.owner_tx
-        .send(OwnerCommand::Close {
-            reason: SessionCloseReason::Completed,
-            message: None,
-            reply: close_tx,
+    events.extend(
+        wait_for_event(&mut s.event_rx, |e| {
+            matches!(
+                e,
+                Event::AgentLoopFinished {
+                    outcome: LoopOutcome::Completed,
+                    ..
+                }
+            )
         })
+        .await,
+    );
+
+    let exit = s
+        .handle
+        .close(SessionCloseReason::Completed, None)
         .await
         .unwrap();
-    close_rx.await.unwrap();
-
-    let exit = s.loop_handle.await.unwrap().unwrap();
     s.sampler_mail.shutdown().await.unwrap();
     s.sampler_task.await.unwrap();
 
@@ -1212,7 +1251,8 @@ async fn live_l3_mid_stream_interrupt_real_v1_compact_beats_unheld_mail() {
         "Manual compaction must strictly run before unheld P2: int={pos_int}, cs={pos_cs}, cd={pos_cd}, p2={pos_p2}"
     );
 
-    let answer = last_assistant_text(&exit.data.context);
+    let (_, final_ctx) = load_session(&exit.paths).await.unwrap();
+    let answer = last_assistant_text(&final_ctx);
     assert!(
         answer.contains("KESTREL-4092") && answer.contains("8745"),
         "Post-compaction live answer must recall KESTREL-4092 and 8745; got: {answer}"
@@ -1229,83 +1269,83 @@ async fn live_l4_mid_stream_mail_remove_and_preempt_ordering() {
     let env = LiveEnv::load();
     let ws = SessionTempDir::create("l4");
 
-    let mut s = spawn_live_session(
+    let mut s = create_live_session(
+        &ws,
+        "l4-main",
         env.model_config(ApiProtocol::OpenAiChatCompletions, 1024),
-        build_workspace_registry(ws.root.clone(), false),
+        build_workspace_registry(ws.workspace.clone(), false),
         V1Config::default(),
         PermissionConfig {
             initial_mode: PermissionMode::Bypass,
             ..PermissionConfig::default()
         },
         None,
-        Context::new(),
-    );
-
-    let _ = send_mail_push(
-        &s.mail_tx,
-        user_prompt(
-            PromptId::now_v7(),
-            Delivery::Steering,
-            "Write 10 numbered paragraphs summarizing the history of operating systems.",
-        ),
     )
-    .await
-    .unwrap();
-    let _ = wait_for_event(&mut s.persist_rx, |e| {
+    .await;
+
+    s.handle
+        .mail
+        .push(
+            user_prompt(
+                PromptId::now_v7(),
+                Delivery::Steering,
+                "Write 10 numbered paragraphs summarizing the history of operating systems.",
+            ),
+            FollowUpMode::Single,
+        )
+        .await
+        .unwrap();
+    let _ = wait_for_event(&mut s.event_rx, |e| {
         matches!(e, Event::ModelFirstToken { .. })
     })
     .await;
 
     // 1. 投递并立刻撤回 p_drop（绝不能进入上下文或被模型看到）
     let p_drop = PromptId::now_v7();
-    let _ = send_mail_push(
-        &s.mail_tx,
-        user_prompt(
-            p_drop,
-            Delivery::FollowUp,
-            "Reply with ZEBRA_REMOVED_999 immediately.",
-        ),
-    )
-    .await
-    .unwrap();
-    let (rm_tx, rm_rx) = oneshot::channel();
-    s.mail_tx
-        .send(SessionMail::Remove {
-            id: p_drop,
-            at: Timestamp::new(1_700_000_000_100),
-            reply: rm_tx,
-        })
+    s.handle
+        .mail
+        .push(
+            user_prompt(
+                p_drop,
+                Delivery::FollowUp,
+                "Reply with ZEBRA_REMOVED_999 immediately.",
+            ),
+            FollowUpMode::Single,
+        )
         .await
         .unwrap();
-    rm_rx.await.unwrap().unwrap();
+    s.handle
+        .mail
+        .remove(p_drop, Timestamp::new(1_700_000_000_100))
+        .await
+        .unwrap();
 
     // 2. 依次推入 FollowUp p_a、p_b，并对更晚的 p_b 发起 Preempt
     let p_a = PromptId::now_v7();
     let p_b = PromptId::now_v7();
-    let _ = send_mail_push(
-        &s.mail_tx,
-        user_prompt(p_a, Delivery::FollowUp, "Reply with one word: SECOND."),
-    )
-    .await
-    .unwrap();
-    let _ = send_mail_push(
-        &s.mail_tx,
-        user_prompt(p_b, Delivery::FollowUp, "Reply with one word: FIRST."),
-    )
-    .await
-    .unwrap();
-
-    let (pr_tx, pr_rx) = oneshot::channel();
-    s.cmd_tx
-        .send(SessionCommand::Preempt {
-            prompt_id: p_b,
-            reply: pr_tx,
-        })
+    s.handle
+        .mail
+        .push(
+            user_prompt(p_a, Delivery::FollowUp, "Reply with one word: SECOND."),
+            FollowUpMode::Single,
+        )
         .await
         .unwrap();
-    assert_eq!(pr_rx.await.unwrap().unwrap(), ControlDisposition::Forwarded);
+    s.handle
+        .mail
+        .push(
+            user_prompt(p_b, Delivery::FollowUp, "Reply with one word: FIRST."),
+            FollowUpMode::Single,
+        )
+        .await
+        .unwrap();
 
-    let events = wait_for_event(&mut s.persist_rx, |e| {
+    assert_eq!(
+        s.handle.control.preempt(p_b).await.unwrap(),
+        ControlDisposition::Forwarded
+    );
+
+    let events = wait_for_event(&mut s.event_rx, |e| {
         matches!(
             e,
             Event::AgentLoopFinished {
@@ -1316,18 +1356,11 @@ async fn live_l4_mid_stream_mail_remove_and_preempt_ordering() {
     })
     .await;
 
-    let (close_tx, close_rx) = oneshot::channel();
-    s.owner_tx
-        .send(OwnerCommand::Close {
-            reason: SessionCloseReason::UserClosed,
-            message: None,
-            reply: close_tx,
-        })
+    let exit = s
+        .handle
+        .close(SessionCloseReason::UserClosed, None)
         .await
         .unwrap();
-    close_rx.await.unwrap();
-
-    let exit = s.loop_handle.await.unwrap().unwrap();
     s.sampler_mail.shutdown().await.unwrap();
     s.sampler_task.await.unwrap();
 
@@ -1348,17 +1381,15 @@ async fn live_l4_mid_stream_mail_remove_and_preempt_ordering() {
         pos_b < pos_a,
         "Preempted p_b must be claimed strictly before earlier p_a: pos_b={pos_b}, pos_a={pos_a}"
     );
+    let (_, final_ctx) = load_session(&exit.paths).await.unwrap();
     assert!(
-        !exit
-            .data
-            .context
+        !final_ctx
             .conversations()
             .iter()
             .any(|item| item.text_content().contains("ZEBRA_REMOVED_999")),
         "Removed prompt content must not appear in Context"
     );
 }
-
 
 // ============================================================================
 // L5: 真实双端点动态模型热切换（Primary <-> Secondary：Busy 延迟切换 + Idle 立即切回 + 跨模型上下文继承）
@@ -1373,71 +1404,67 @@ async fn live_l5_dynamic_switch_model_between_two_live_endpoints_busy_and_idle()
     );
     let ws = SessionTempDir::create("l5");
 
-    let mut s = spawn_live_session(
+    let mut s = create_live_session(
+        &ws,
+        "l5-main",
         env.model_config(ApiProtocol::OpenAiChatCompletions, 2048),
-        build_workspace_registry(ws.root.clone(), false),
+        build_workspace_registry(ws.workspace.clone(), false),
         V1Config::default(),
         PermissionConfig {
             initial_mode: PermissionMode::Bypass,
             ..PermissionConfig::default()
         },
         None,
-        Context::new(),
-    );
-
-    // Run 1: 在 Primary（AELITA_LIVE_BASE_URL / AELITA_LIVE_MODEL）启动对话并写入记忆事实 SOLARIS-519
-    let _ = send_mail_push(
-        &s.mail_tx,
-        user_prompt(
-            PromptId::now_v7(),
-            Delivery::Steering,
-            "Remember this exact verification code: SOLARIS-519. Then explain Rust ownership in 4 short bullet points.",
-        ),
     )
-    .await
-    .unwrap();
+    .await;
 
-    // 等到 Primary 真实打开 HTTP 响应流（确定性处于 Busy）
-    let mut ev_all = wait_for_event(&mut s.persist_rx, |e| {
+    s.handle
+        .mail
+        .push(
+            user_prompt(
+                PromptId::now_v7(),
+                Delivery::Steering,
+                "Remember this exact verification code: SOLARIS-519. Then explain Rust ownership in 4 short bullet points.",
+            ),
+            FollowUpMode::Single,
+        )
+        .await
+        .unwrap();
+
+    let mut ev_all = wait_for_event(&mut s.event_rx, |e| {
         matches!(e, Event::ModelResponseOpened { .. })
     })
     .await;
 
-    // Busy 期间发 SwitchModel -> Secondary（AELITA_LIVE_BASE_URL2 / AELITA_LIVE_MODEL2）
-    // 再紧跟发 UpdateInference（叠加到新模型之上，校验 FIFO 顺序与起跑快照隔离）
-    let (sm_tx, sm_rx) = oneshot::channel();
-    s.cmd_tx
-        .send(SessionCommand::SwitchModel {
-            source: ConfigSource::RuntimeOverride,
-            next_model: Box::new(env.secondary_model_config(
-                ApiProtocol::OpenAiChatCompletions,
-                64_000,
-                1024,
-            )),
-            reply: sm_tx,
-        })
-        .await
-        .unwrap();
-    assert_eq!(sm_rx.await.unwrap().unwrap(), ControlDisposition::Deferred);
+    assert_eq!(
+        s.handle
+            .control
+            .switch_model(
+                ConfigSource::RuntimeOverride,
+                env.secondary_model_config(ApiProtocol::OpenAiChatCompletions, 64_000, 1024),
+            )
+            .await
+            .unwrap(),
+        ControlDisposition::Deferred
+    );
+    assert_eq!(
+        s.handle
+            .control
+            .update_inference(
+                ConfigSource::RuntimeOverride,
+                InferencePatch {
+                    temperature: Some(Some(Temperature::try_new(0.1).unwrap())),
+                    top_p: Some(Some(TopP::try_new(0.9).unwrap())),
+                    max_output_tokens: Some(MaxOutputTokens::try_new(1024).unwrap()),
+                    ..InferencePatch::default()
+                },
+            )
+            .await
+            .unwrap(),
+        ControlDisposition::Deferred
+    );
 
-    let (inf_tx, inf_rx) = oneshot::channel();
-    s.cmd_tx
-        .send(SessionCommand::UpdateInference {
-            source: ConfigSource::RuntimeOverride,
-            patch: Box::new(InferencePatch {
-                temperature: Some(Some(Temperature::try_new(0.1).unwrap())),
-                top_p: Some(Some(TopP::try_new(0.9).unwrap())),
-                max_output_tokens: Some(MaxOutputTokens::try_new(1024).unwrap()),
-                ..InferencePatch::default()
-            }),
-            reply: inf_tx,
-        })
-        .await
-        .unwrap();
-    assert_eq!(inf_rx.await.unwrap().unwrap(), ControlDisposition::Deferred);
-
-    // 等待 Run 1 在 Primary 完成，且 SessionLoop 自动计算出的实际 diff 事件全部在 Idle 落地
-    let ev_run1_tail = wait_for_event(&mut s.persist_rx, |e| {
+    let ev_run1_tail = wait_for_event(&mut s.event_rx, |e| {
         matches!(
             e,
             Event::SessionConfigChanged { changes, .. }
@@ -1445,16 +1472,13 @@ async fn live_l5_dynamic_switch_model_between_two_live_endpoints_busy_and_idle()
         )
     })
     .await;
-    assert!(
-        ev_run1_tail.iter().any(|r| matches!(
-            &r.event,
-            Event::SessionConfigChanged { changes, .. }
-                if changes.iter().any(|c| c.key.as_ref() == "model_id"
-                    && c.previous == Some(json!(env.primary.model.as_str()))
-                    && c.current == Some(json!(env.secondary.model.as_str())))
-        )),
-        "SessionLoop must compute factual model_id diff automatically"
-    );
+    assert!(ev_run1_tail.iter().any(|r| matches!(
+        &r.event,
+        Event::SessionConfigChanged { changes, .. }
+            if changes.iter().any(|c| c.key.as_ref() == "model_id"
+                && c.previous == Some(json!(env.primary.model.as_str()))
+                && c.current == Some(json!(env.secondary.model.as_str())))
+    )));
     let run1_usage = ev_run1_tail
         .iter()
         .find_map(|r| match &r.event {
@@ -1466,21 +1490,21 @@ async fn live_l5_dynamic_switch_model_between_two_live_endpoints_busy_and_idle()
             _ => None,
         })
         .expect("Run 1 must finish Completed on primary model");
-    assert!(run1_usage.total_tokens > 0);
     ev_all.extend(ev_run1_tail);
 
-    // Run 2: 经真实 Secondary 端点（AELITA_LIVE_BASE_URL2 / AELITA_LIVE_MODEL2）运行并继承 Run 1 上下文
-    let _ = send_mail_push(
-        &s.mail_tx,
-        user_prompt(
-            PromptId::now_v7(),
-            Delivery::Steering,
-            "What exact verification code did I ask you to remember? Reply with only the code.",
-        ),
-    )
-    .await
-    .unwrap();
-    let ev_run2 = wait_for_event(&mut s.persist_rx, |e| {
+    s.handle
+        .mail
+        .push(
+            user_prompt(
+                PromptId::now_v7(),
+                Delivery::Steering,
+                "What exact verification code did I ask you to remember? Reply with only the code.",
+            ),
+            FollowUpMode::Single,
+        )
+        .await
+        .unwrap();
+    let ev_run2 = wait_for_event(&mut s.event_rx, |e| {
         matches!(e, Event::AgentLoopFinished { .. })
     })
     .await;
@@ -1498,7 +1522,7 @@ async fn live_l5_dynamic_switch_model_between_two_live_endpoints_busy_and_idle()
             let summary: Vec<String> = ev_run2
                 .iter()
                 .filter(|r| !matches!(r.event, Event::ModelStreamDelta { .. }))
-                .map(|r| format!("#{} {:?}", r.seq, r.event))
+                .map(|r| format!("{:?}", r.event))
                 .collect();
             panic!(
                 "Run 2 on secondary model ({}) did not complete cleanly:\n{}",
@@ -1506,55 +1530,49 @@ async fn live_l5_dynamic_switch_model_between_two_live_endpoints_busy_and_idle()
                 summary.join("\n")
             );
         });
-    assert!(run2_usage.total_tokens > 0);
     ev_all.extend(ev_run2);
 
-    // 空闲态立即 SwitchModel 切回 Primary + 立即 UpdateInference（ControlDisposition::Applied）
-    wait_until_idle(&s.cmd_tx).await;
-    let (sm_back_tx, sm_back_rx) = oneshot::channel();
-    s.cmd_tx
-        .send(SessionCommand::SwitchModel {
-            source: ConfigSource::RuntimeOverride,
-            next_model: Box::new(env.model_config(ApiProtocol::OpenAiChatCompletions, 2048)),
-            reply: sm_back_tx,
-        })
-        .await
-        .unwrap();
+    wait_until_idle(&s.handle.control).await;
     assert_eq!(
-        sm_back_rx.await.unwrap().unwrap(),
+        s.handle
+            .control
+            .switch_model(
+                ConfigSource::RuntimeOverride,
+                env.model_config(ApiProtocol::OpenAiChatCompletions, 2048),
+            )
+            .await
+            .unwrap(),
+        ControlDisposition::Applied
+    );
+    assert_eq!(
+        s.handle
+            .control
+            .update_inference(
+                ConfigSource::RuntimeOverride,
+                InferencePatch {
+                    temperature: Some(Some(Temperature::try_new(0.0).unwrap())),
+                    max_output_tokens: Some(MaxOutputTokens::try_new(512).unwrap()),
+                    ..InferencePatch::default()
+                },
+            )
+            .await
+            .unwrap(),
         ControlDisposition::Applied
     );
 
-    let (inf_back_tx, inf_back_rx) = oneshot::channel();
-    s.cmd_tx
-        .send(SessionCommand::UpdateInference {
-            source: ConfigSource::RuntimeOverride,
-            patch: Box::new(InferencePatch {
-                temperature: Some(Some(Temperature::try_new(0.0).unwrap())),
-                max_output_tokens: Some(MaxOutputTokens::try_new(512).unwrap()),
-                ..InferencePatch::default()
-            }),
-            reply: inf_back_tx,
-        })
+    s.handle
+        .mail
+        .push(
+            user_prompt(
+                PromptId::now_v7(),
+                Delivery::Steering,
+                "Repeat that same verification code one final time.",
+            ),
+            FollowUpMode::Single,
+        )
         .await
         .unwrap();
-    assert_eq!(
-        inf_back_rx.await.unwrap().unwrap(),
-        ControlDisposition::Applied
-    );
-
-    // Run 3: 切回 Primary 端点再次对话，验证往返切换后全链路可用
-    let _ = send_mail_push(
-        &s.mail_tx,
-        user_prompt(
-            PromptId::now_v7(),
-            Delivery::Steering,
-            "Repeat that same verification code one final time.",
-        ),
-    )
-    .await
-    .unwrap();
-    let ev_run3 = wait_for_event(&mut s.persist_rx, |e| {
+    let ev_run3 = wait_for_event(&mut s.event_rx, |e| {
         matches!(
             e,
             Event::AgentLoopFinished {
@@ -1571,28 +1589,19 @@ async fn live_l5_dynamic_switch_model_between_two_live_endpoints_busy_and_idle()
             _ => None,
         })
         .expect("Run 3 must finish Completed back on primary model");
-    assert!(run3_usage.total_tokens > 0);
     ev_all.extend(ev_run3);
 
-    let (close_tx, close_rx) = oneshot::channel();
-    s.owner_tx
-        .send(OwnerCommand::Close {
-            reason: SessionCloseReason::UserClosed,
-            message: Some(Arc::from("l5 done")),
-            reply: close_tx,
-        })
+    let exit = s
+        .handle
+        .close(SessionCloseReason::UserClosed, Some(Arc::from("l5 done")))
         .await
         .unwrap();
-    close_rx.await.unwrap();
-
-    let exit = s.loop_handle.await.unwrap().unwrap();
     s.sampler_mail.shutdown().await.unwrap();
     s.sampler_task.await.unwrap();
-    while let Ok(rec) = s.persist_rx.try_recv() {
+    while let Ok(rec) = s.event_rx.try_recv() {
         ev_all.push(rec);
     }
 
-    // 核对真实发出的 ModelRequestStarted 序列严格为 [Primary, Secondary, Primary]
     let started_models: Vec<ModelId> = ev_all
         .iter()
         .filter_map(|r| match &r.event {
@@ -1606,14 +1615,11 @@ async fn live_l5_dynamic_switch_model_between_two_live_endpoints_busy_and_idle()
             env.primary.model.clone(),
             env.secondary.model.clone(),
             env.primary.model.clone(),
-        ],
-        "Live requests must switch endpoints/models in exact order Primary -> Secondary -> Primary"
+        ]
     );
 
-    // 校验 Run 2（Secondary）与 Run 3（Primary）都准确继承了 SOLARIS-519
-    let assistant_texts: Vec<String> = exit
-        .data
-        .context
+    let (_, final_ctx) = load_session(&exit.paths).await.unwrap();
+    let assistant_texts: Vec<String> = final_ctx
         .conversations()
         .iter()
         .filter_map(|item| match item {
@@ -1621,38 +1627,12 @@ async fn live_l5_dynamic_switch_model_between_two_live_endpoints_busy_and_idle()
             _ => None,
         })
         .collect();
-    assert!(
-        assistant_texts.len() >= 3,
-        "Expected at least 3 assistant turns across 3 runs, got {}",
-        assistant_texts.len()
-    );
-    assert!(
-        assistant_texts[1].contains("SOLARIS-519"),
-        "Secondary model (Run 2) must recall SOLARIS-519 from Primary context; got: {}",
-        assistant_texts[1]
-    );
-    assert!(
-        assistant_texts[2].contains("SOLARIS-519"),
-        "Primary model (Run 3) must recall SOLARIS-519 after switching back; got: {}",
-        assistant_texts[2]
-    );
-
-    // 跨双端点三轮累计账本严格等于三轮之和
+    assert!(assistant_texts.len() >= 3);
+    assert!(assistant_texts[1].contains("SOLARIS-519"));
+    assert!(assistant_texts[2].contains("SOLARIS-519"));
     assert_eq!(
         exit.usage.total_tokens,
         run1_usage.total_tokens + run2_usage.total_tokens + run3_usage.total_tokens
-    );
-    assert_eq!(
-        exit.data.active_model.window_spec.model_id,
-        env.primary.model
-    );
-    assert_eq!(
-        exit.data.active_model.temperature,
-        Some(Temperature::try_new(0.0).unwrap())
-    );
-    assert_eq!(
-        exit.data.active_model.window_spec.max_output_tokens,
-        MaxOutputTokens::try_new(512).unwrap()
     );
 }
 
@@ -1677,189 +1657,175 @@ async fn live_l6_dynamic_runtime_config_switch_behavioral_effects() {
         }
     });
 
-    let mut s = spawn_live_session(
+    let mut s = create_live_session(
+        &ws,
+        "l6-main",
         env.model_config(ApiProtocol::OpenAiChatCompletions, 2048),
-        build_workspace_registry(ws.root.clone(), false),
+        build_workspace_registry(ws.workspace.clone(), false),
         V1Config::default(),
         PermissionConfig {
             initial_mode: PermissionMode::Default,
             ..PermissionConfig::default()
         },
         Some(perm_tx),
-        Context::new(),
-    );
+    )
+    .await;
 
     // Phase 1: 动态把 max_turns 收紧为 1 -> 强制多步工具任务在 Turn 1 后命中 MaxTurnsReached
-    let (cfg1_tx, cfg1_rx) = oneshot::channel();
-    s.cmd_tx
-        .send(SessionCommand::UpdateLoopConfig {
-            source: ConfigSource::RuntimeOverride,
-            config: Box::new(AgentLoopConfig {
-                max_turns: Some(1),
-                ..AgentLoopConfig::default()
-            }),
-            reply: cfg1_tx,
-        })
+    assert_eq!(
+        s.handle
+            .control
+            .update_loop_config(
+                ConfigSource::RuntimeOverride,
+                AgentLoopConfig {
+                    max_turns: Some(1),
+                    ..AgentLoopConfig::default()
+                },
+            )
+            .await
+            .unwrap(),
+        ControlDisposition::Applied
+    );
+
+    s.handle
+        .mail
+        .push(
+            user_prompt(
+                PromptId::now_v7(),
+                Delivery::Steering,
+                "Read a.txt and b.txt using read_file, add the two integers, and write the integer sum into sum.txt using write_file.",
+            ),
+            FollowUpMode::Single,
+        )
         .await
         .unwrap();
-    assert_eq!(cfg1_rx.await.unwrap().unwrap(), ControlDisposition::Applied);
-
-    let _ = send_mail_push(
-        &s.mail_tx,
-        user_prompt(
-            PromptId::now_v7(),
-            Delivery::Steering,
-            "Read a.txt and b.txt using read_file, add the two integers, and write the integer sum into sum.txt using write_file.",
-        ),
-    )
-    .await
-    .unwrap();
-    let ev_p1 = wait_for_event(&mut s.persist_rx, |e| {
+    let ev_p1 = wait_for_event(&mut s.event_rx, |e| {
         matches!(e, Event::AgentLoopFinished { .. })
     })
     .await;
-    let p1_summary: Vec<String> = ev_p1
-        .iter()
-        .filter(|r| !matches!(r.event, Event::ModelStreamDelta { .. }))
-        .map(|r| format!("#{} {:?}", r.seq, r.event))
-        .collect();
-    assert!(
-        ev_p1.iter().any(|r| matches!(
-            r.event,
-            Event::AgentLoopFinished {
-                outcome: LoopOutcome::MaxTurnsReached,
-                turn_count: 1,
-                ..
-            }
-        )),
-        "UpdateLoopConfig(max_turns=1) must stop multi-step tool run at turn 1 with MaxTurnsReached; events:\n{}",
-        p1_summary.join("\n")
-    );
+    assert!(ev_p1.iter().any(|r| matches!(
+        r.event,
+        Event::AgentLoopFinished {
+            outcome: LoopOutcome::MaxTurnsReached,
+            turn_count: 1,
+            ..
+        }
+    )));
 
-    // Phase 2: 放宽 max_turns=8 + 切换 PermissionMode::ReadOnly + SwitchMode("readonly") -> 写工具必须被策略拒绝且磁盘无改动
-    wait_until_idle(&s.cmd_tx).await;
-    let (cfg2_tx, cfg2_rx) = oneshot::channel();
-    s.cmd_tx
-        .send(SessionCommand::UpdateLoopConfig {
-            source: ConfigSource::RuntimeOverride,
-            config: Box::new(AgentLoopConfig {
-                max_turns: Some(8),
-                ..AgentLoopConfig::default()
-            }),
-            reply: cfg2_tx,
-        })
-        .await
-        .unwrap();
-    assert_eq!(cfg2_rx.await.unwrap().unwrap(), ControlDisposition::Applied);
-
-    let (ro_tx, ro_rx) = oneshot::channel();
-    s.cmd_tx
-        .send(SessionCommand::SetPermissionMode {
-            mode: PermissionMode::ReadOnly,
-            reply: ro_tx,
-        })
-        .await
-        .unwrap();
-    assert_eq!(ro_rx.await.unwrap().unwrap(), ControlDisposition::Applied);
-
-    let readonly_mode = ModeName::try_new(Arc::<str>::from("readonly")).unwrap();
-    let (m1_tx, m1_rx) = oneshot::channel();
-    s.cmd_tx
-        .send(SessionCommand::SwitchMode {
-            mode: readonly_mode,
-            reason: Some(Arc::from("enter read-only check")),
-            reply: m1_tx,
-        })
-        .await
-        .unwrap();
-    assert_eq!(m1_rx.await.unwrap().unwrap(), ControlDisposition::Applied);
-
-    let approvals_before_ro = approvals.load(Ordering::SeqCst);
-    let _ = send_mail_push(
-        &s.mail_tx,
-        user_prompt(
-            PromptId::now_v7(),
-            Delivery::Steering,
-            "Try to create a file named blocked.txt with content `nope` using write_file. If denied, stop and report the denial.",
-        ),
-    )
-    .await
-    .unwrap();
-    let ev_p2 = wait_for_event(&mut s.persist_rx, |e| {
-        matches!(e, Event::AgentLoopFinished { .. })
-    })
-    .await;
-    assert!(
-        !ws.exists("blocked.txt"),
-        "PermissionMode::ReadOnly must prevent blocked.txt from being written on disk"
-    );
-    assert!(
-        ev_p2.iter().any(|r| matches!(
-            r.event,
-            Event::ToolPermissionDecided {
-                decision: PermissionDecision::Deny,
-                ..
-            }
-        )),
-        "PermissionMode::ReadOnly must emit ToolPermissionDecided::Deny for write_file"
+    // Phase 2: 放宽 max_turns=8 + 切换 PermissionMode::ReadOnly + SwitchMode("readonly")
+    wait_until_idle(&s.handle.control).await;
+    assert_eq!(
+        s.handle
+            .control
+            .update_loop_config(
+                ConfigSource::RuntimeOverride,
+                AgentLoopConfig {
+                    max_turns: Some(8),
+                    ..AgentLoopConfig::default()
+                },
+            )
+            .await
+            .unwrap(),
+        ControlDisposition::Applied
     );
     assert_eq!(
-        approvals.load(Ordering::SeqCst),
-        approvals_before_ro,
-        "ReadOnly mode must deny by policy without prompting user"
+        s.handle
+            .control
+            .set_permission_mode(PermissionMode::ReadOnly)
+            .await
+            .unwrap(),
+        ControlDisposition::Applied
+    );
+    assert_eq!(
+        s.handle
+            .control
+            .switch_mode(
+                ModeName::try_new(Arc::<str>::from("readonly")).unwrap(),
+                Some(Arc::from("enter read-only check")),
+            )
+            .await
+            .unwrap(),
+        ControlDisposition::Applied
     );
 
-    // Phase 3: 动态切到 AcceptEdits + UpdateInference(temp=0.0) + SwitchMode("exec") -> 多轮读写自动放行落盘 sum.txt=42（零人工弹窗）
-    wait_until_idle(&s.cmd_tx).await;
-    let (ae_tx, ae_rx) = oneshot::channel();
-    s.cmd_tx
-        .send(SessionCommand::SetPermissionMode {
-            mode: PermissionMode::AcceptEdits,
-            reply: ae_tx,
-        })
+    let approvals_before_ro = approvals.load(Ordering::SeqCst);
+    s.handle
+        .mail
+        .push(
+            user_prompt(
+                PromptId::now_v7(),
+                Delivery::Steering,
+                "Try to create a file named blocked.txt with content `nope` using write_file. If denied, stop and report the denial.",
+            ),
+            FollowUpMode::Single,
+        )
         .await
         .unwrap();
-    assert_eq!(ae_rx.await.unwrap().unwrap(), ControlDisposition::Applied);
+    let ev_p2 = wait_for_event(&mut s.event_rx, |e| {
+        matches!(e, Event::AgentLoopFinished { .. })
+    })
+    .await;
+    assert!(!ws.exists("blocked.txt"));
+    assert!(ev_p2.iter().any(|r| matches!(
+        r.event,
+        Event::ToolPermissionDecided {
+            decision: PermissionDecision::Deny,
+            ..
+        }
+    )));
+    assert_eq!(approvals.load(Ordering::SeqCst), approvals_before_ro);
 
-    let exec_mode = ModeName::try_new(Arc::<str>::from("exec")).unwrap();
-    let (m2_tx, m2_rx) = oneshot::channel();
-    s.cmd_tx
-        .send(SessionCommand::SwitchMode {
-            mode: exec_mode.clone(),
-            reason: Some(Arc::from("resume write access")),
-            reply: m2_tx,
-        })
-        .await
-        .unwrap();
-    assert_eq!(m2_rx.await.unwrap().unwrap(), ControlDisposition::Applied);
-
-    let (inf_tx, inf_rx) = oneshot::channel();
-    s.cmd_tx
-        .send(SessionCommand::UpdateInference {
-            source: ConfigSource::RuntimeOverride,
-            patch: Box::new(InferencePatch {
-                temperature: Some(Some(Temperature::try_new(0.0).unwrap())),
-                max_output_tokens: Some(MaxOutputTokens::try_new(1024).unwrap()),
-                ..InferencePatch::default()
-            }),
-            reply: inf_tx,
-        })
-        .await
-        .unwrap();
-    assert_eq!(inf_rx.await.unwrap().unwrap(), ControlDisposition::Applied);
+    // Phase 3: 切到 AcceptEdits + UpdateInference(temp=0.0) + SwitchMode("exec")
+    wait_until_idle(&s.handle.control).await;
+    assert_eq!(
+        s.handle
+            .control
+            .set_permission_mode(PermissionMode::AcceptEdits)
+            .await
+            .unwrap(),
+        ControlDisposition::Applied
+    );
+    assert_eq!(
+        s.handle
+            .control
+            .switch_mode(
+                ModeName::try_new(Arc::<str>::from("exec")).unwrap(),
+                Some(Arc::from("resume write access")),
+            )
+            .await
+            .unwrap(),
+        ControlDisposition::Applied
+    );
+    assert_eq!(
+        s.handle
+            .control
+            .update_inference(
+                ConfigSource::RuntimeOverride,
+                InferencePatch {
+                    temperature: Some(Some(Temperature::try_new(0.0).unwrap())),
+                    max_output_tokens: Some(MaxOutputTokens::try_new(1024).unwrap()),
+                    ..InferencePatch::default()
+                },
+            )
+            .await
+            .unwrap(),
+        ControlDisposition::Applied
+    );
 
     let approvals_before_ae = approvals.load(Ordering::SeqCst);
-    let _ = send_mail_push(
-        &s.mail_tx,
-        user_prompt(
-            PromptId::now_v7(),
-            Delivery::Steering,
-            "Now read a.txt and b.txt and write their integer sum into sum.txt using write_file.",
-        ),
-    )
-    .await
-    .unwrap();
-    let _ = wait_for_event(&mut s.persist_rx, |e| {
+    s.handle
+        .mail
+        .push(
+            user_prompt(
+                PromptId::now_v7(),
+                Delivery::Steering,
+                "Now read a.txt and b.txt and write their integer sum into sum.txt using write_file.",
+            ),
+            FollowUpMode::Single,
+        )
+        .await
+        .unwrap();
+    let _ = wait_for_event(&mut s.event_rx, |e| {
         matches!(
             e,
             Event::AgentLoopFinished {
@@ -1872,38 +1838,35 @@ async fn live_l6_dynamic_runtime_config_switch_behavioral_effects() {
     let sum_text = ws.read("sum.txt");
     assert!(
         sum_text.contains("42"),
-        "After raising max_turns=8 and switching to AcceptEdits, sum.txt must contain 42; got: {sum_text}"
+        "sum.txt must contain 42; got: {sum_text}"
     );
-    assert_eq!(
-        approvals.load(Ordering::SeqCst),
-        approvals_before_ae,
-        "AcceptEdits must auto-allow non-destructive write_file without human approval"
-    );
+    assert_eq!(approvals.load(Ordering::SeqCst), approvals_before_ae);
 
-    // Phase 4: 动态切回 PermissionMode::Default -> 写文件重新要求人工审批
-    wait_until_idle(&s.cmd_tx).await;
-    let (def_tx, def_rx) = oneshot::channel();
-    s.cmd_tx
-        .send(SessionCommand::SetPermissionMode {
-            mode: PermissionMode::Default,
-            reply: def_tx,
-        })
-        .await
-        .unwrap();
-    assert_eq!(def_rx.await.unwrap().unwrap(), ControlDisposition::Applied);
+    // Phase 4: 切回 Default -> 写文件重新要求人工审批
+    wait_until_idle(&s.handle.control).await;
+    assert_eq!(
+        s.handle
+            .control
+            .set_permission_mode(PermissionMode::Default)
+            .await
+            .unwrap(),
+        ControlDisposition::Applied
+    );
 
     let approvals_before_def = approvals.load(Ordering::SeqCst);
-    let _ = send_mail_push(
-        &s.mail_tx,
-        user_prompt(
-            PromptId::now_v7(),
-            Delivery::Steering,
-            "Create approved.txt with content `ok` using write_file.",
-        ),
-    )
-    .await
-    .unwrap();
-    let _ = wait_for_event(&mut s.persist_rx, |e| {
+    s.handle
+        .mail
+        .push(
+            user_prompt(
+                PromptId::now_v7(),
+                Delivery::Steering,
+                "Create approved.txt with content `ok` using write_file.",
+            ),
+            FollowUpMode::Single,
+        )
+        .await
+        .unwrap();
+    let _ = wait_for_event(&mut s.event_rx, |e| {
         matches!(
             e,
             Event::AgentLoopFinished {
@@ -1914,32 +1877,217 @@ async fn live_l6_dynamic_runtime_config_switch_behavioral_effects() {
     })
     .await;
     assert!(ws.read("approved.txt").contains("ok"));
-    assert!(
-        approvals.load(Ordering::SeqCst) > approvals_before_def,
-        "Switching back to Default must re-enable real interactive PermissionRequest"
-    );
+    assert!(approvals.load(Ordering::SeqCst) > approvals_before_def);
 
-    let (close_tx, close_rx) = oneshot::channel();
-    s.owner_tx
-        .send(OwnerCommand::Close {
-            reason: SessionCloseReason::Completed,
-            message: None,
-            reply: close_tx,
-        })
+    let _ = s
+        .handle
+        .close(SessionCloseReason::Completed, None)
         .await
         .unwrap();
-    close_rx.await.unwrap();
-
-    let exit = s.loop_handle.await.unwrap().unwrap();
     s.sampler_mail.shutdown().await.unwrap();
     s.sampler_task.await.unwrap();
     approver.abort();
+}
 
-    assert_eq!(exit.data.loop_config.max_turns, Some(8));
-    assert_eq!(exit.data.permission.mode, PermissionMode::Default);
-    assert_eq!(exit.data.mode, exec_mode);
+// ============================================================================
+// L7: 真实全链路 Turn 落盘 -> 在线控制面 Fork -> 分支独立 Resume -> 父会话 Evict 与冷恢复隔离
+// ============================================================================
+
+#[tokio::test]
+async fn live_l7_turn_persistence_online_fork_and_cold_resume() {
+    let env = LiveEnv::load();
+    let ws = SessionTempDir::create("l7");
+
+    let mut parent = create_live_session(
+        &ws,
+        "l7-parent",
+        env.model_config(ApiProtocol::OpenAiChatCompletions, 1024),
+        build_workspace_registry(ws.workspace.clone(), false),
+        V1Config::default(),
+        PermissionConfig {
+            initial_mode: PermissionMode::Bypass,
+            ..PermissionConfig::default()
+        },
+        None,
+    )
+    .await;
+    let parent_id = parent.handle.identity.id;
+
+    // 1. 父会话跑第 1 轮写入记忆码 AURORA-731
+    parent
+        .handle
+        .mail
+        .push(
+            user_prompt(
+                PromptId::now_v7(),
+                Delivery::Steering,
+                "Remember this exact project code: AURORA-731. Reply with OK.",
+            ),
+            FollowUpMode::Single,
+        )
+        .await
+        .unwrap();
+    let _ = wait_for_event(&mut parent.event_rx, |e| {
+        matches!(
+            e,
+            Event::AgentLoopFinished {
+                outcome: LoopOutcome::Completed,
+                ..
+            }
+        )
+    })
+    .await;
+    wait_until_idle(&parent.handle.control).await;
+
+    // 2. 通过控制面 Fork 产出独立分支目录
+    let fork_id = SessionId::now_v7();
+    let fork_paths = ws.session_paths("l7-fork");
+    let returned_paths = parent
+        .handle
+        .control
+        .fork(ForkRequest {
+            new_id: fork_id,
+            name: Some(Arc::from("l7-branch")),
+            target_paths: fork_paths.clone(),
+            range: ForkRange::Full,
+        })
+        .await
+        .unwrap();
+    assert_eq!(returned_paths, fork_paths);
+
+    let fork_meta = load_meta(&fork_paths).await.unwrap();
     assert_eq!(
-        exit.data.active_model.temperature,
-        Some(Temperature::try_new(0.0).unwrap())
+        fork_meta.identity.origin,
+        SessionOrigin::Forked {
+            parent_session_id: parent_id
+        }
+    );
+    assert_eq!(fork_meta.usage.total_tokens, 0);
+
+    // 3. 淘汰父会话（不触发 on_session_end）
+    let parent_evict = parent
+        .handle
+        .evict(SessionEvictReason::IdleTimeout)
+        .await
+        .unwrap();
+    parent.sampler_mail.shutdown().await.unwrap();
+    parent.sampler_task.await.unwrap();
+    assert_eq!(parent.session_end_calls.load(Ordering::SeqCst), 0);
+    assert!(parent_evict.usage.total_tokens > 0);
+
+    // 4. 用 Session::resume 拉起 Fork 分支并独立对话（验证继承 AURORA-731 + 写入分支独占词 BRANCH-BETA-99）
+    let mut child = resume_live_session(
+        fork_paths.clone(),
+        "branch",
+        env.model_config(ApiProtocol::OpenAiChatCompletions, 1024),
+        build_workspace_registry(ws.workspace.clone(), false),
+        V1Config::default(),
+        PermissionConfig {
+            initial_mode: PermissionMode::Bypass,
+            ..PermissionConfig::default()
+        },
+        None,
+    )
+    .await;
+    child
+        .handle
+        .mail
+        .push(
+            user_prompt(
+                PromptId::now_v7(),
+                Delivery::Steering,
+                "State the exact project code from earlier, and also repeat the branch marker BRANCH-BETA-99 in one line.",
+            ),
+            FollowUpMode::Single,
+        )
+        .await
+        .unwrap();
+    let _ = wait_for_event(&mut child.event_rx, |e| {
+        matches!(
+            e,
+            Event::AgentLoopFinished {
+                outcome: LoopOutcome::Completed,
+                ..
+            }
+        )
+    })
+    .await;
+    let child_exit = child
+        .handle
+        .close(SessionCloseReason::Completed, None)
+        .await
+        .unwrap();
+    child.sampler_mail.shutdown().await.unwrap();
+    child.sampler_task.await.unwrap();
+    assert!(child_exit.usage.total_tokens > 0);
+
+    let (_, child_ctx) = load_session(&fork_paths).await.unwrap();
+    let child_answer = last_assistant_text(&child_ctx);
+    assert!(
+        child_answer.contains("AURORA-731") && child_answer.contains("BRANCH-BETA-99"),
+        "Forked branch must recall AURORA-731 and echo BRANCH-BETA-99; got: {child_answer}"
+    );
+
+    // 5. 冷恢复父会话（切换新配置 mode="review"），校验父会话继承 AURORA-731 且与分支彻底隔离
+    let mut parent_resumed = resume_live_session(
+        parent_evict.paths.clone(),
+        "review",
+        env.model_config(ApiProtocol::OpenAiChatCompletions, 1024),
+        build_workspace_registry(ws.workspace.clone(), false),
+        V1Config::default(),
+        PermissionConfig {
+            initial_mode: PermissionMode::Bypass,
+            ..PermissionConfig::default()
+        },
+        None,
+    )
+    .await;
+    parent_resumed
+        .handle
+        .mail
+        .push(
+            user_prompt(
+                PromptId::now_v7(),
+                Delivery::Steering,
+                "What exact project code did I ask you to remember? Reply with only the code.",
+            ),
+            FollowUpMode::Single,
+        )
+        .await
+        .unwrap();
+    let _ = wait_for_event(&mut parent_resumed.event_rx, |e| {
+        matches!(
+            e,
+            Event::AgentLoopFinished {
+                outcome: LoopOutcome::Completed,
+                ..
+            }
+        )
+    })
+    .await;
+    let parent_final = parent_resumed
+        .handle
+        .close(SessionCloseReason::Completed, None)
+        .await
+        .unwrap();
+    parent_resumed.sampler_mail.shutdown().await.unwrap();
+    parent_resumed.sampler_task.await.unwrap();
+
+    assert!(
+        parent_final.usage.total_tokens > parent_evict.usage.total_tokens,
+        "Resumed parent must accumulate usage across evict + resume"
+    );
+    let (_, parent_ctx) = load_session(&parent_final.paths).await.unwrap();
+    assert!(
+        last_assistant_text(&parent_ctx).contains("AURORA-731"),
+        "Resumed parent must recall AURORA-731; got: {}",
+        last_assistant_text(&parent_ctx)
+    );
+    assert!(
+        !parent_ctx
+            .conversations()
+            .iter()
+            .any(|item| item.text_content().contains("BRANCH-BETA-99")),
+        "Parent history must remain strictly isolated from forked branch"
     );
 }

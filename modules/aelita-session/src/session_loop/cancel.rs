@@ -1,22 +1,12 @@
 //! 协作式软取消：保持 `Busy` 占有状态直到活跃任务完整归还，避免 `JoinHandle` 被意外 detach。
 
 use aelita_agent_loop::LoopControlCommand;
-use aelita_compaction::CompactionStrategy;
 use aelita_events::TurnInterruptReason;
-use aelita_hooks::AgentLoopHook;
-use aelita_tools::ToolRuntime;
 
-use super::state::SessionLoopState;
-use super::types::{Occupancy, SessionLoopError, SessionPermission};
+use super::state::LoopDriver;
+use super::types::{Occupancy, SessionLoopError};
 
-impl<R, C, H, P> SessionLoopState<R, C, H, P>
-where
-    R: ToolRuntime + 'static,
-    for<'e> R::Executor<'e>: Unpin,
-    C: CompactionStrategy + 'static,
-    H: AgentLoopHook + 'static,
-    P: SessionPermission,
-{
+impl LoopDriver {
     /// 协作取消当前活跃运行并等待其经唯一归还路径写回 `Idle`。
     ///
     /// 返回 `Ok(true)` 表示成功中止了一次活跃运行，`Ok(false)` 表示当前本来就处于空闲态。
@@ -48,10 +38,10 @@ where
                                 self.config.close_token.cancel();
                                 publish_failure = match publish_failure {
                                     None => Some(err),
-                                    Some(SessionLoopError::PersistenceClosed)
-                                        if matches!(err, SessionLoopError::PersistenceClosed) =>
+                                    Some(SessionLoopError::EventChannelClosed)
+                                        if matches!(err, SessionLoopError::EventChannelClosed) =>
                                     {
-                                        Some(SessionLoopError::PersistenceClosed)
+                                        Some(SessionLoopError::EventChannelClosed)
                                     }
                                     Some(source) => Some(SessionLoopError::Cleanup {
                                         source: Box::new(source),
@@ -80,9 +70,9 @@ where
 
         match (publish_failure, restore_result) {
             (
-                Some(SessionLoopError::PersistenceClosed),
-                Err(SessionLoopError::PersistenceClosed),
-            ) => Err(SessionLoopError::PersistenceClosed),
+                Some(SessionLoopError::EventChannelClosed),
+                Err(SessionLoopError::EventChannelClosed),
+            ) => Err(SessionLoopError::EventChannelClosed),
             (Some(source), Err(cleanup)) => Err(SessionLoopError::Cleanup {
                 source: Box::new(source),
                 cleanup: Box::new(cleanup),
