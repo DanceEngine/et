@@ -1,0 +1,37 @@
+[package]
+name = "aelita-read-tool"
+version = "0.1.0"
+edition.workspace = true
+description = "Read_file tool implementation for Aelita"
+
+[dependencies]
+aelita-absolute-path = { workspace = true }
+aelita-path-uri = { workspace = true }
+anydoc = { workspace = true }
+async-stream = { workspace = true }
+base64 = { workspace = true }
+flate2 = { workspace = true }
+globset = { workspace = true }
+image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico"] }
+infer = { workspace = true }
+pdf-inspector = { workspace = true }
+quick-xml = { workspace = true }
+rusqlite = { workspace = true }
+schemars = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+strip-ansi-escapes = { workspace = true }
+tar = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
+tracing = { workspace = true }
+zip = { workspace = true }
+zstd = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Storage_FileSystem"] }
+
+[lints]
+workspace = true

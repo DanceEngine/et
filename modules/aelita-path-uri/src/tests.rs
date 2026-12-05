@@ -1405,3 +1405,42 @@ fn to_url_returns_the_validated_url() {
         Url::parse("file:///workspace/a%20file.rs").expect("valid URL")
     );
 }
+
+#[test]
+fn to_file_uri_with_query_attaches_query_and_skips_opaque_uris() {
+    let uri = PathUri::parse("file:///workspace/a%20b%3F%23%25.db").expect("valid file URI");
+    assert_eq!(
+        uri.to_file_uri_with_query("immutable=1"),
+        Some("file:///workspace/a%20b%3F%23%25.db?immutable=1".to_owned())
+    );
+    assert_eq!(
+        uri.to_file_uri_with_query(""),
+        Some("file:///workspace/a%20b%3F%23%25.db".to_owned())
+    );
+
+    let opaque = PathUri::from_opaque_path_bytes(b"/workspace/bad");
+    assert_eq!(opaque.to_file_uri_with_query("immutable=1"), None);
+}
+
+#[test]
+fn build_file_uri_with_query_encodes_special_characters() {
+    let sample = if cfg!(windows) {
+        PathBuf::from(r"\\?\C:\Users\alice bob\test#1%20.db")
+    } else {
+        PathBuf::from("/tmp/alice bob/test?1#2%20.db")
+    };
+    let uri = build_file_uri_with_query(&sample, "immutable=1");
+    assert!(uri.starts_with("file:///"), "unexpected URI: {uri}");
+    assert!(uri.ends_with("?immutable=1"), "unexpected URI: {uri}");
+    assert!(uri.contains("alice%20bob"), "space not encoded: {uri}");
+    assert!(uri.contains("%23"), "# not encoded: {uri}");
+    assert!(uri.contains("%2520"), "% not encoded: {uri}");
+    if cfg!(windows) {
+        assert!(
+            uri.starts_with("file:///C:/"),
+            "verbatim prefix should be stripped: {uri}"
+        );
+    } else {
+        assert!(uri.contains("%3F"), "? not encoded: {uri}");
+    }
+}

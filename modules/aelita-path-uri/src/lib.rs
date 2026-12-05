@@ -27,6 +27,7 @@ use url::Url;
 
 mod absolute_path_normalization;
 mod api_path_string;
+mod archive_path;
 mod config_path;
 mod native_path_bytes;
 mod platform;
@@ -34,6 +35,10 @@ mod platform;
 use absolute_path_normalization::path_uri_from_segments;
 
 pub use api_path_string::{LegacyAppPathString, LegacyAppPathStringError};
+pub use archive_path::{
+    ArchiveInnerPathError, ArchiveMemberTarget, archive_member_split_candidates,
+    canonicalize_archive_member_name, normalize_archive_inner_path, split_archive_member_syntax,
+};
 pub use platform::Platform;
 
 pub const FILE_SCHEME: &str = "file";
@@ -547,6 +552,66 @@ impl PathUri {
     pub fn to_url(&self) -> Url {
         self.0.clone()
     }
+
+    /// Renders this `file:` URI with an optional query string attached (for
+    /// example, SQLite `file:///path/to/db.sqlite?immutable=1`).
+    ///
+    /// Returns `None` for opaque fallback URIs that do not have a standard
+    /// `file:` path representation.
+    #[must_use]
+    pub fn to_file_uri_with_query(&self, query: &str) -> Option<String> {
+        if self.opaque_fallback_bytes().is_some() {
+            return None;
+        }
+        let mut url = self.0.clone();
+        url.set_query((!query.is_empty()).then_some(query));
+        Some(url.into())
+    }
+}
+
+/// Builds a `file:` URI with a query string for `path` (for example,
+/// `build_file_uri_with_query(path, "immutable=1")` for read-only immutable
+/// SQLite opens).
+///
+/// Uses [`PathUri`] when `path` can be resolved to a standard host `file:` URI,
+/// normalizing Windows verbatim prefixes (`\\?\`) and UNC paths automatically,
+/// and falls back to manual RFC 8089 percent-encoding otherwise.
+#[must_use]
+pub fn build_file_uri_with_query(path: &Path, query: &str) -> String {
+    if let Ok(uri) = PathUri::from_host_native_path(path)
+        && let Some(rendered) = uri.to_file_uri_with_query(query)
+    {
+        return rendered;
+    }
+    if let Ok(abs) = AbsolutePathBuf::relative_to_current_dir(path)
+        && let Some(rendered) = PathUri::from_abs_path(&abs).to_file_uri_with_query(query)
+    {
+        return rendered;
+    }
+    encode_fallback_file_uri_with_query(path, query)
+}
+
+fn encode_fallback_file_uri_with_query(path: &Path, query: &str) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let mut encoded = String::with_capacity(raw.len() + query.len() + 8);
+    encoded.push_str("file:");
+    if !raw.starts_with('/') {
+        encoded.push('/');
+    }
+    for ch in raw.chars() {
+        match ch {
+            '?' => encoded.push_str("%3F"),
+            '#' => encoded.push_str("%23"),
+            '%' => encoded.push_str("%25"),
+            ' ' => encoded.push_str("%20"),
+            other => encoded.push(other),
+        }
+    }
+    if !query.is_empty() {
+        encoded.push('?');
+        encoded.push_str(query);
+    }
+    encoded
 }
 
 impl TryFrom<Url> for PathUri {

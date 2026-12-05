@@ -5,13 +5,15 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::ops::Deref;
-use std::path::{Display, Path, PathBuf};
+use std::path::{Component, Display, Path, PathBuf};
 use ts_rs::TS;
 
 mod absolutize;
+pub mod link;
 mod system_aliases;
 
 /// A path that is guaranteed to be absolute and normalized (though it is not
@@ -139,6 +141,12 @@ impl AbsolutePathBuf {
     pub fn display(&self) -> Display<'_> {
         self.0.display()
     }
+
+    /// Returns whether this path is lexically equal to or inside `root`.
+    #[must_use]
+    pub fn is_within(&self, root: &Path) -> bool {
+        is_path_within_root(&self.0, root)
+    }
 }
 
 fn normalize_path_for_platform(path: &Path) -> Cow<'_, Path> {
@@ -173,12 +181,123 @@ pub fn normalize_windows_device_path(path: &str) -> Option<String> {
     None
 }
 
-fn is_windows_drive_absolute_path(path: &str) -> bool {
+pub(crate) fn is_windows_drive_absolute_path(path: &str) -> bool {
     let bytes = path.as_bytes();
     bytes.len() >= 3
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && matches!(bytes[2], b'\\' | b'/')
+}
+
+/// Lexically normalizes `path` without accessing the filesystem.
+///
+/// Strips supported Windows device/verbatim prefixes (`\\?\`, `\\.\`), collapses
+/// `.` segments, resolves `..` against preceding normal components, clamps `..`
+/// at filesystem roots, and preserves leading `..` segments on relative paths.
+#[must_use]
+pub fn lexical_normalize_path(path: &Path) -> PathBuf {
+    let normalized_input = normalize_path_for_platform(path);
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for component in normalized_input.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match stack.last() {
+                Some(Component::Normal(_)) => {
+                    stack.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                None | Some(Component::ParentDir) => {
+                    stack.push(Component::ParentDir);
+                }
+                Some(Component::CurDir) => {}
+            },
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                stack.push(component);
+            }
+        }
+    }
+
+    if stack.is_empty() {
+        if path.as_os_str().is_empty() {
+            return PathBuf::new();
+        }
+        return PathBuf::from(".");
+    }
+
+    let mut out = PathBuf::new();
+    for component in stack {
+        out.push(component.as_os_str());
+    }
+    out
+}
+
+/// Returns whether `path` is lexically equal to or contained within `root`.
+///
+/// Both paths are normalized with [`lexical_normalize_path`] before comparing
+/// whole path components. On Windows, UTF-8 components are compared ASCII
+/// case-insensitively.
+#[must_use]
+pub fn is_path_within_root(path: &Path, root: &Path) -> bool {
+    let norm_path = lexical_normalize_path(path);
+    let norm_root = lexical_normalize_path(root);
+    let mut path_components = norm_path.components();
+    let mut saw_root_component = false;
+
+    for root_component in norm_root.components() {
+        saw_root_component = true;
+        let Some(path_component) = path_components.next() else {
+            return false;
+        };
+        if !components_equal(path_component, root_component) {
+            return false;
+        }
+    }
+
+    saw_root_component
+}
+
+pub(crate) fn paths_lexically_equal(lhs: &Path, rhs: &Path) -> bool {
+    let norm_lhs = lexical_normalize_path(lhs);
+    let norm_rhs = lexical_normalize_path(rhs);
+    let mut lhs_iter = norm_lhs.components();
+    let mut rhs_iter = norm_rhs.components();
+    loop {
+        match (lhs_iter.next(), rhs_iter.next()) {
+            (Some(a), Some(b)) => {
+                if !components_equal(a, b) {
+                    return false;
+                }
+            }
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn components_equal(lhs: Component<'_>, rhs: Component<'_>) -> bool {
+    if lhs == rhs {
+        return true;
+    }
+    match (lhs.as_os_str().to_str(), rhs.as_os_str().to_str()) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    }
+}
+
+#[cfg(not(windows))]
+fn components_equal(lhs: Component<'_>, rhs: Component<'_>) -> bool {
+    lhs == rhs
+}
+
+/// Extracts the file basename from `path` as UTF-8, falling back to lossy full
+/// path display when no filename component is present (e.g. filesystem roots).
+#[must_use]
+pub fn path_filename(path: &Path) -> String {
+    match path.file_name().and_then(OsStr::to_str) {
+        Some(name) => name.to_owned(),
+        None => path.to_string_lossy().into_owned(),
+    }
 }
 
 /// Canonicalize a path when possible, but preserve the logical absolute path
@@ -790,5 +909,73 @@ mod tests {
             !canonicalized.to_string_lossy().starts_with(r"\\?\"),
             "expected a non-verbatim Windows path, got {canonicalized:?}"
         );
+    }
+
+    #[test]
+    fn lexical_normalize_path_collapses_dots_and_preserves_leading_parent_dirs() {
+        assert_eq!(lexical_normalize_path(Path::new("")), PathBuf::new());
+        assert_eq!(lexical_normalize_path(Path::new(".")), PathBuf::from("."));
+        assert_eq!(
+            lexical_normalize_path(Path::new("a/..")),
+            PathBuf::from(".")
+        );
+        assert_eq!(
+            lexical_normalize_path(Path::new("a/b/../c/./d")),
+            PathBuf::from("a").join("c").join("d")
+        );
+        assert_eq!(
+            lexical_normalize_path(Path::new("../a/b/..")),
+            PathBuf::from("..").join("a")
+        );
+        assert_eq!(
+            lexical_normalize_path(Path::new("/a/b/../../../etc")),
+            PathBuf::from("/etc")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lexical_normalize_path_strips_windows_verbatim_prefix() {
+        assert_eq!(
+            lexical_normalize_path(Path::new(r"\\?\C:\work\.\sub\..\file.txt")),
+            PathBuf::from(r"C:\work\file.txt")
+        );
+    }
+
+    #[test]
+    fn is_path_within_root_respects_component_boundaries_and_parent_traversal() {
+        let root = test_path_buf("/work/repo");
+        assert!(is_path_within_root(&root, &root));
+        assert!(is_path_within_root(&root.join("src/lib.rs"), &root));
+        assert!(is_path_within_root(
+            &root.join("src/../Cargo.toml"),
+            &root
+        ));
+        assert!(!is_path_within_root(&root.join("../repo_other"), &root));
+        assert!(!is_path_within_root(
+            &test_path_buf("/work/repo_extra/file.rs"),
+            &root
+        ));
+        assert!(!is_path_within_root(&root, Path::new("")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn is_path_within_root_is_case_insensitive_on_windows() {
+        assert!(is_path_within_root(
+            Path::new(r"c:\Work\Repo\src\lib.rs"),
+            Path::new(r"C:\work\repo")
+        ));
+        assert!(!is_path_within_root(
+            Path::new(r"D:\work\repo\src\lib.rs"),
+            Path::new(r"C:\work\repo")
+        ));
+    }
+
+    #[test]
+    fn path_filename_returns_basename_or_root_fallback() {
+        assert_eq!(path_filename(Path::new("/a/b/archive.tar.gz")), "archive.tar.gz");
+        assert_eq!(path_filename(Path::new("file.txt")), "file.txt");
+        assert_eq!(path_filename(Path::new("/")), "/");
     }
 }
