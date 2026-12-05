@@ -1,0 +1,10 @@
+[package]
+name = "aelita-token-estimation"
+version = "0.1.0"
+edition.workspace = true
+description = "Pure shared token-estimation primitives."
+
+[dependencies]
+
+[lints]
+workspace = true
