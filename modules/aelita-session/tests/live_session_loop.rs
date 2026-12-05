@@ -102,7 +102,11 @@ impl LiveEndpoint {
                 Vec::new(),
             ),
             ApiProtocol::OpenAiResponses => (
-                if has_v1 { "/responses" } else { "/v1/responses" },
+                if has_v1 {
+                    "/responses"
+                } else {
+                    "/v1/responses"
+                },
                 AuthScheme::Bearer,
                 Vec::new(),
             ),
@@ -999,9 +1003,10 @@ async fn live_l2_busy_control_plane_evict_reject_and_deferred_hot_swap() {
     );
 
     // 等待 Run 1 完成且延迟热更新全部落地
-    let _ = wait_for_event(&mut s.event_rx, |e| {
-        matches!(e, Event::ModeChanged { current_mode, .. } if *current_mode == audit_mode)
-    })
+    let _ = wait_for_event(
+        &mut s.event_rx,
+        |e| matches!(e, Event::ModeChanged { current_mode, .. } if *current_mode == audit_mode),
+    )
     .await;
 
     // Run 2: 使用热切入的新工具 record_audit_log（ToolKind::Edit）写入磁盘；
@@ -1037,10 +1042,7 @@ async fn live_l2_busy_control_plane_evict_reject_and_deferred_hot_swap() {
 
     // 空闲后 Evict 放行且不触发 on_session_end
     wait_until_idle(&handle.control).await;
-    let exit = handle
-        .evict(SessionEvictReason::IdleTimeout)
-        .await
-        .unwrap();
+    let exit = handle.evict(SessionEvictReason::IdleTimeout).await.unwrap();
     s.sampler_mail.shutdown().await.unwrap();
     s.sampler_task.await.unwrap();
 
@@ -1375,8 +1377,14 @@ async fn live_l4_mid_stream_mail_remove_and_preempt_ordering() {
         !added_ids.contains(&p_drop),
         "Removed prompt p_drop must never be claimed"
     );
-    let pos_b = added_ids.iter().position(|id| *id == p_b).expect("p_b added");
-    let pos_a = added_ids.iter().position(|id| *id == p_a).expect("p_a added");
+    let pos_b = added_ids
+        .iter()
+        .position(|id| *id == p_b)
+        .expect("p_b added");
+    let pos_a = added_ids
+        .iter()
+        .position(|id| *id == p_a)
+        .expect("p_a added");
     assert!(
         pos_b < pos_a,
         "Preempted p_b must be claimed strictly before earlier p_a: pos_b={pos_b}, pos_a={pos_a}"

@@ -333,10 +333,12 @@ fn spawn_scripted_sampler(
                     .expect("sampler request body must be valid UTF-8 JSON");
                 let _ = cap_tx.send(parsed);
 
-                let reply = queue.pop_front().unwrap_or_else(|| ScriptedReply::Immediate {
-                    text: "default-reply".to_owned(),
-                    usage: sample_usage(10, 5),
-                });
+                let reply = queue
+                    .pop_front()
+                    .unwrap_or_else(|| ScriptedReply::Immediate {
+                        text: "default-reply".to_owned(),
+                        usage: sample_usage(10, 5),
+                    });
                 tokio::spawn(async move {
                     let req = *req;
                     match reply {
@@ -638,7 +640,9 @@ async fn l1_create_on_session_start_hooks_abort_fatal_and_injection() {
         )
         .await
         .unwrap_err();
-        assert!(matches!(err, SessionError::StartAborted { reason } if &*reason == "policy-blocked"));
+        assert!(
+            matches!(err, SessionError::StartAborted { reason } if &*reason == "policy-blocked")
+        );
         assert!(!paths.meta.as_path().exists());
         assert!(!paths.context.as_path().exists());
     }
@@ -710,9 +714,10 @@ async fn l1_create_on_session_start_hooks_abort_fatal_and_injection() {
             )
         })
         .await;
-        assert!(evs
-            .iter()
-            .any(|e| matches!(e.event, Event::SessionInitialized { .. })));
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e.event, Event::SessionInitialized { .. }))
+        );
         let _ = handle
             .close(SessionCloseReason::UserClosed, None)
             .await
@@ -723,12 +728,11 @@ async fn l1_create_on_session_start_hooks_abort_fatal_and_injection() {
     {
         let paths = session_paths_in(&tmp, "start-inject");
         let initial_id = PromptId::now_v7();
-        let (sampler, calls, mut captured, _task) = spawn_scripted_sampler(vec![
-            ScriptedReply::Immediate {
+        let (sampler, calls, mut captured, _task) =
+            spawn_scripted_sampler(vec![ScriptedReply::Immediate {
                 text: "boot-done".to_owned(),
                 usage: sample_usage(40, 12),
-            },
-        ]);
+            }]);
         let (ev_tx, mut ev_rx) = mpsc::channel(64);
         let mut hooks = HookChain::new();
         hooks
@@ -771,12 +775,14 @@ async fn l1_create_on_session_start_hooks_abort_fatal_and_injection() {
             )
         })
         .await;
-        assert!(evs
-            .iter()
-            .any(|e| matches!(e.event, Event::SessionInitialized { .. })));
-        assert!(evs
-            .iter()
-            .any(|e| matches!(e.event, Event::PromptInjected { .. })));
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e.event, Event::SessionInitialized { .. }))
+        );
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e.event, Event::PromptInjected { .. }))
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         let sent_body = captured.recv().await.unwrap().to_string();
@@ -1070,18 +1076,19 @@ async fn l4_busy_fork_reads_latest_committed_turn_from_disk_and_resumes_independ
     assert_eq!(fork_meta.identity.depth, 0);
     assert_eq!(fork_meta.usage, Usage::default());
     assert_eq!(fork_meta.next_turn, TurnIndex::new(0));
-    assert!(fork_ctx
-        .conversations()
-        .iter()
-        .any(|item| item.text_content().contains("SHARED_TURN0_FACT")));
+    assert!(
+        fork_ctx
+            .conversations()
+            .iter()
+            .any(|item| item.text_content().contains("SHARED_TURN0_FACT"))
+    );
 
     // 趁父会话仍暂停在 Turn 1，直接用 Session::resume 拉起 Fork 分支并独立对话！
-    let (child_sampler, _, mut child_captured, _ctask) = spawn_scripted_sampler(vec![
-        ScriptedReply::Immediate {
+    let (child_sampler, _, mut child_captured, _ctask) =
+        spawn_scripted_sampler(vec![ScriptedReply::Immediate {
             text: "FORK_BRANCH_REPLY".to_owned(),
             usage: sample_usage(33, 11),
-        },
-    ]);
+        }]);
     let (child_ev_tx, mut child_ev_rx) = mpsc::channel(64);
     let child = Session::resume(
         fork_paths.clone(),
@@ -1136,14 +1143,18 @@ async fn l4_busy_fork_reads_latest_committed_turn_from_disk_and_resumes_independ
 
     let (_, final_child_ctx) = load_session(&fork_paths).await.unwrap();
     let (_, final_parent_ctx) = load_session(&parent_paths).await.unwrap();
-    assert!(final_child_ctx
-        .conversations()
-        .iter()
-        .any(|i| i.text_content().contains("FORK_BRANCH_REPLY")));
-    assert!(!final_parent_ctx
-        .conversations()
-        .iter()
-        .any(|i| i.text_content().contains("FORK_BRANCH_REPLY")));
+    assert!(
+        final_child_ctx
+            .conversations()
+            .iter()
+            .any(|i| i.text_content().contains("FORK_BRANCH_REPLY"))
+    );
+    assert!(
+        !final_parent_ctx
+            .conversations()
+            .iter()
+            .any(|i| i.text_content().contains("FORK_BRANCH_REPLY"))
+    );
 }
 
 // ============================================================================
@@ -1232,18 +1243,24 @@ async fn l5_idle_fork_with_truncation_and_same_path_or_existing_target_rejected(
     assert_eq!(out_paths, trunc_paths);
 
     let (_, trunc_ctx) = load_session(&trunc_paths).await.unwrap();
-    assert!(!trunc_ctx
-        .conversations()
-        .iter()
-        .any(|i| i.text_content().contains("FIRST_PROMPT")));
-    assert!(trunc_ctx
-        .conversations()
-        .iter()
-        .any(|i| i.text_content().contains("SECOND_PROMPT")));
-    assert!(trunc_ctx
-        .conversations()
-        .iter()
-        .any(|i| i.text_content().contains("REPLY_TWO")));
+    assert!(
+        !trunc_ctx
+            .conversations()
+            .iter()
+            .any(|i| i.text_content().contains("FIRST_PROMPT"))
+    );
+    assert!(
+        trunc_ctx
+            .conversations()
+            .iter()
+            .any(|i| i.text_content().contains("SECOND_PROMPT"))
+    );
+    assert!(
+        trunc_ctx
+            .conversations()
+            .iter()
+            .any(|i| i.text_content().contains("REPLY_TWO"))
+    );
 
     // 3. 复用已有目标目录必须返回 AlreadyExists
     let dup_err = handle
@@ -1467,20 +1484,26 @@ async fn l6_mail_validation_hold_remove_replace_and_preempt() {
         )
     })
     .await;
-    assert!(evs_unhold
-        .iter()
-        .any(|e| matches!(e.event, Event::PromptAdded { prompt_id, .. } if prompt_id == p_hold)));
+    assert!(
+        evs_unhold.iter().any(
+            |e| matches!(e.event, Event::PromptAdded { prompt_id, .. } if prompt_id == p_hold)
+        )
+    );
     assert!(calls.load(Ordering::SeqCst) > calls_before_unhold);
 
     let (_, final_ctx) = load_session(&handle.paths).await.unwrap();
-    assert!(final_ctx
-        .conversations()
-        .iter()
-        .any(|i| i.text_content().contains("AFTER_REPLACE")));
-    assert!(!final_ctx
-        .conversations()
-        .iter()
-        .any(|i| i.text_content().contains("BEFORE_REPLACE")));
+    assert!(
+        final_ctx
+            .conversations()
+            .iter()
+            .any(|i| i.text_content().contains("AFTER_REPLACE"))
+    );
+    assert!(
+        !final_ctx
+            .conversations()
+            .iter()
+            .any(|i| i.text_content().contains("BEFORE_REPLACE"))
+    );
 
     let _ = handle
         .close(SessionCloseReason::UserClosed, None)
@@ -1763,7 +1786,9 @@ async fn l7_control_commands_idle_and_busy_deferred_hot_swap_and_policy_lock() {
         .expect("CompactionCompleted");
     let pos_after = evs
         .iter()
-        .position(|e| matches!(e.event, Event::PromptAdded { prompt_id, .. } if prompt_id == p_after))
+        .position(
+            |e| matches!(e.event, Event::PromptAdded { prompt_id, .. } if prompt_id == p_after),
+        )
         .expect("PromptAdded(p_after)");
 
     assert!(
@@ -1851,10 +1876,7 @@ async fn l8_evict_busy_returns_handle_idle_evicts_and_cold_resume_continues() {
     wait_until_idle(&handle.control).await;
 
     // 2. Idle 时 evict 成功、返回轻量 SessionExit、发 SessionEvicted、且绝不触发 on_session_end
-    let exit1 = handle
-        .evict(SessionEvictReason::IdleTimeout)
-        .await
-        .unwrap();
+    let exit1 = handle.evict(SessionEvictReason::IdleTimeout).await.unwrap();
     assert_eq!(exit1.paths, paths);
     assert_eq!(
         exit1.reason,
@@ -1863,15 +1885,18 @@ async fn l8_evict_busy_returns_handle_idle_evicts_and_cold_resume_continues() {
     assert_eq!(exit1.usage, sample_usage(60, 15));
     assert_eq!(end_calls.load(Ordering::SeqCst), 0);
     let ev_tail = wait_event(&mut ev_rx1, |e| matches!(e, Event::SessionEvicted { .. })).await;
-    assert!(ev_tail
-        .iter()
-        .any(|e| matches!(e.event, Event::SessionEvicted { .. })));
+    assert!(
+        ev_tail
+            .iter()
+            .any(|e| matches!(e.event, Event::SessionEvicted { .. }))
+    );
 
     // 3. 冷恢复 Session::resume：显式传入新 mode="review"，继承上下文、usage、next_turn
-    let (sampler2, _, mut captured2, _t2) = spawn_scripted_sampler(vec![ScriptedReply::Immediate {
-        text: "resumed-reply".to_owned(),
-        usage: sample_usage(70, 25),
-    }]);
+    let (sampler2, _, mut captured2, _t2) =
+        spawn_scripted_sampler(vec![ScriptedReply::Immediate {
+            text: "resumed-reply".to_owned(),
+            usage: sample_usage(70, 25),
+        }]);
     let (ev_tx2, mut ev_rx2) = mpsc::channel(64);
     let resumed = Session::resume(
         exit1.paths,
@@ -1898,7 +1923,11 @@ async fn l8_evict_busy_returns_handle_idle_evicts_and_cold_resume_continues() {
     resumed
         .mail
         .push(
-            user_prompt(PromptId::now_v7(), Delivery::Steering, "turn 2 after resume"),
+            user_prompt(
+                PromptId::now_v7(),
+                Delivery::Steering,
+                "turn 2 after resume",
+            ),
             FollowUpMode::Single,
         )
         .await
@@ -2401,8 +2430,10 @@ async fn l10_deferred_suspension_persists_survives_evict_and_resume() {
         .unwrap();
     let (final_meta, final_ctx) = load_session(&paths).await.unwrap();
     assert!(final_meta.deferred_call.is_none());
-    assert!(final_ctx
-        .conversations()
-        .iter()
-        .any(|i| i.text_content().contains("EXTERNAL_EXEC_PAYLOAD_888")));
+    assert!(
+        final_ctx
+            .conversations()
+            .iter()
+            .any(|i| i.text_content().contains("EXTERNAL_EXEC_PAYLOAD_888"))
+    );
 }

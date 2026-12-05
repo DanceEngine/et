@@ -201,13 +201,26 @@ fn build_agent_100_turns_context(model: &ModelId) -> Context {
 fn build_multimodal_context() -> Context {
     let mut ctx = Context::new();
     let img_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==".repeat(8000);
-    let pdf_b64 = format!("data:application/pdf;base64,{}", "JVBERi0xLjQKJeLjz9M=".repeat(20000));
+    let pdf_b64 = format!(
+        "data:application/pdf;base64,{}",
+        "JVBERi0xLjQKJeLjz9M=".repeat(20000)
+    );
     ctx.push(make_user(vec![
-        PromptContent::text("Compare the 5 screenshots and inspect the attached PDF specification."),
-        PromptContent::Image(Image::base64_png(img_b64.clone(), None).with_detail(ImageDetail::High)),
-        PromptContent::Image(Image::base64_png(img_b64.clone(), None).with_detail(ImageDetail::High)),
-        PromptContent::Image(Image::base64_png(img_b64.clone(), None).with_detail(ImageDetail::High)),
-        PromptContent::Image(Image::base64_png(img_b64.clone(), None).with_detail(ImageDetail::High)),
+        PromptContent::text(
+            "Compare the 5 screenshots and inspect the attached PDF specification.",
+        ),
+        PromptContent::Image(
+            Image::base64_png(img_b64.clone(), None).with_detail(ImageDetail::High),
+        ),
+        PromptContent::Image(
+            Image::base64_png(img_b64.clone(), None).with_detail(ImageDetail::High),
+        ),
+        PromptContent::Image(
+            Image::base64_png(img_b64.clone(), None).with_detail(ImageDetail::High),
+        ),
+        PromptContent::Image(
+            Image::base64_png(img_b64.clone(), None).with_detail(ImageDetail::High),
+        ),
         PromptContent::Image(Image::base64_png(img_b64, None).with_detail(ImageDetail::High)),
         PromptContent::File(File::new().with_file_data(pdf_b64, "spec.pdf")),
     ]));
@@ -216,11 +229,7 @@ fn build_multimodal_context() -> Context {
         call_1,
         vec![
             ToolExecOutput::text("Screenshot captured.", None),
-            ToolExecOutput::base64_image(
-                "QUFBQkJCQ0ND".repeat(10000),
-                ImageMediaType::Png,
-                None,
-            ),
+            ToolExecOutput::base64_image("QUFBQkJCQ0ND".repeat(10000), ImageMediaType::Png, None),
         ],
         false,
     )));
@@ -349,8 +358,8 @@ fn bench_serialization(c: &mut Criterion) {
     // 3. Large multimodal (~4MB base64 screenshots + PDF)
     {
         let ctx = build_multimodal_context();
-        let cfg = InferenceConfig::new(&model, MaxOutputTokens::try_new(4096).unwrap())
-            .with_system(&sp);
+        let cfg =
+            InferenceConfig::new(&model, MaxOutputTokens::try_new(4096).unwrap()).with_system(&sp);
         let req = SerializationRequest::new(&ctx, &cfg);
 
         let mut group = c.benchmark_group("large_multimodal_into");

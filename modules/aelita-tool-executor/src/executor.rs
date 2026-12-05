@@ -340,21 +340,37 @@ impl<'a> DefaultTurnToolExecutor<'a> {
     }
 
     fn enqueue_persistable_event(&mut self, build: impl FnOnce() -> Event) {
-        let Some(tx) = (!self.obs_closed).then_some(self.observation.as_ref()).flatten() else { return };
+        let Some(tx) = (!self.obs_closed)
+            .then_some(self.observation.as_ref())
+            .flatten()
+        else {
+            return;
+        };
         let ev = build();
         if self.pending_events.is_empty() && self.pending_obs_permit.is_none() {
             match tx.try_send(ev) {
                 Ok(()) => return,
-                Err(TrySendError::Closed(_)) => { self.obs_closed = true; return; }
-                Err(TrySendError::Full(e)) => { self.pending_events.push_back(e); return; }
+                Err(TrySendError::Closed(_)) => {
+                    self.obs_closed = true;
+                    return;
+                }
+                Err(TrySendError::Full(e)) => {
+                    self.pending_events.push_back(e);
+                    return;
+                }
             }
         }
         self.pending_events.push_back(ev);
     }
 
     fn poll_flush_events(&mut self, cx: &mut TaskContext<'_>) -> bool {
-        if self.pending_events.is_empty() { return true; }
-        let Some(tx) = (!self.obs_closed).then_some(self.observation.as_ref()).flatten() else {
+        if self.pending_events.is_empty() {
+            return true;
+        }
+        let Some(tx) = (!self.obs_closed)
+            .then_some(self.observation.as_ref())
+            .flatten()
+        else {
             self.pending_obs_permit = None;
             self.pending_events.clear();
             return true;
@@ -362,15 +378,35 @@ impl<'a> DefaultTurnToolExecutor<'a> {
         while !self.pending_events.is_empty() {
             if let Some(fut) = self.pending_obs_permit.as_mut() {
                 match fut.as_mut().poll(cx) {
-                    Poll::Ready(Ok(p)) => { self.pending_obs_permit = None; if let Some(e) = self.pending_events.pop_front() { p.send(e); } continue; }
-                    Poll::Ready(Err(_)) => { (self.pending_obs_permit, self.obs_closed) = (None, true); self.pending_events.clear(); return true; }
+                    Poll::Ready(Ok(p)) => {
+                        self.pending_obs_permit = None;
+                        if let Some(e) = self.pending_events.pop_front() {
+                            p.send(e);
+                        }
+                        continue;
+                    }
+                    Poll::Ready(Err(_)) => {
+                        (self.pending_obs_permit, self.obs_closed) = (None, true);
+                        self.pending_events.clear();
+                        return true;
+                    }
                     Poll::Pending => return false,
                 }
             }
             match tx.try_reserve() {
-                Ok(p) => { if let Some(e) = self.pending_events.pop_front() { p.send(e); } }
-                Err(TrySendError::Closed(())) => { self.obs_closed = true; self.pending_events.clear(); return true; }
-                Err(TrySendError::Full(())) => self.pending_obs_permit = Some(Box::pin(tx.clone().reserve_owned())),
+                Ok(p) => {
+                    if let Some(e) = self.pending_events.pop_front() {
+                        p.send(e);
+                    }
+                }
+                Err(TrySendError::Closed(())) => {
+                    self.obs_closed = true;
+                    self.pending_events.clear();
+                    return true;
+                }
+                Err(TrySendError::Full(())) => {
+                    self.pending_obs_permit = Some(Box::pin(tx.clone().reserve_owned()))
+                }
             }
         }
         true
@@ -380,8 +416,26 @@ impl<'a> DefaultTurnToolExecutor<'a> {
         let Some(slot) = self.slots.get(idx) else {
             return;
         };
-        let (turn, ordinal, id, name) = (self.turn, slot.ordinal, slot.call_id.clone(), slot.call_name.clone());
-        self.enqueue_persistable_event(|| build_terminal_event(CallTag { turn, ordinal, id: &id, name: &name }, status, &item.content, DurationMs::from(0u64), None));
+        let (turn, ordinal, id, name) = (
+            self.turn,
+            slot.ordinal,
+            slot.call_id.clone(),
+            slot.call_name.clone(),
+        );
+        self.enqueue_persistable_event(|| {
+            build_terminal_event(
+                CallTag {
+                    turn,
+                    ordinal,
+                    id: &id,
+                    name: &name,
+                },
+                status,
+                &item.content,
+                DurationMs::from(0u64),
+                None,
+            )
+        });
         self.mark_slot_completed(
             idx,
             ToolBatchOutcome::Result {
@@ -427,7 +481,20 @@ impl<'a> DefaultTurnToolExecutor<'a> {
         let (call, tool, prepared) = match payload {
             QueuedPayload::Failed { call, error } => {
                 let (turn, item) = (self.turn, ToolResultItem::error_text(call.id, error));
-                self.enqueue_persistable_event(|| build_terminal_event(CallTag { turn, ordinal, id: &item.tool_call_id, name: &call.name }, ToolResultStatus::Error, &item.content, DurationMs::from(0u64), None));
+                self.enqueue_persistable_event(|| {
+                    build_terminal_event(
+                        CallTag {
+                            turn,
+                            ordinal,
+                            id: &item.tool_call_id,
+                            name: &call.name,
+                        },
+                        ToolResultStatus::Error,
+                        &item.content,
+                        DurationMs::from(0u64),
+                        None,
+                    )
+                });
                 self.settle_or_spill(
                     SettledSlot {
                         ordinal,
@@ -524,10 +591,29 @@ impl<'a> DefaultTurnToolExecutor<'a> {
                 id: &call.id,
                 name: &call.name,
             };
-            let raw_outcome = match catch_unwind(AssertUnwindSafe(move || prepared.inner.execute(call_ctx))) {
-                Ok(exec_fut) => run_with_controls(exec_fut, desc.timeout.or(config.default_timeout), desc.backgrounding, bg_signal.as_ref(), &discard_token, &batch_token, &call_cancel, config.cancel_grace).await,
-                Err(p) => Some((ToolResultStatus::Error, ToolOutput::error_text(format!("Tool execution panicked: {}", panic_payload_to_str(&p))))),
-            };
+            let raw_outcome =
+                match catch_unwind(AssertUnwindSafe(move || prepared.inner.execute(call_ctx))) {
+                    Ok(exec_fut) => {
+                        run_with_controls(
+                            exec_fut,
+                            desc.timeout.or(config.default_timeout),
+                            desc.backgrounding,
+                            bg_signal.as_ref(),
+                            &discard_token,
+                            &batch_token,
+                            &call_cancel,
+                            config.cancel_grace,
+                        )
+                        .await
+                    }
+                    Err(p) => Some((
+                        ToolResultStatus::Error,
+                        ToolOutput::error_text(format!(
+                            "Tool execution panicked: {}",
+                            panic_payload_to_str(&p)
+                        )),
+                    )),
+                };
             let settled = match raw_outcome {
                 Some((status, mut output)) => {
                     let kept = if output.skip_truncation {
@@ -545,7 +631,13 @@ impl<'a> DefaultTurnToolExecutor<'a> {
             };
             let Some((status, mut output)) = settled else {
                 if let Some(tx) = observation.as_ref() {
-                    drop(tx.try_send(build_terminal_event(tag, ToolResultStatus::Cancelled, &[], elapsed_ms(started_at), None)));
+                    drop(tx.try_send(build_terminal_event(
+                        tag,
+                        ToolResultStatus::Cancelled,
+                        &[],
+                        elapsed_ms(started_at),
+                        None,
+                    )));
                 }
                 return CompletedSlot::Discarded { ordinal };
             };
@@ -555,7 +647,16 @@ impl<'a> DefaultTurnToolExecutor<'a> {
                     None,
                 ));
             }
-            emit_persistable_async(&observation, &discard_token, || build_terminal_event(tag, status, &output.content, elapsed_ms(started_at), output.background_task_id)).await;
+            emit_persistable_async(&observation, &discard_token, || {
+                build_terminal_event(
+                    tag,
+                    status,
+                    &output.content,
+                    elapsed_ms(started_at),
+                    output.background_task_id,
+                )
+            })
+            .await;
             let item = ToolResultItem::with_outputs(
                 call.id,
                 output.content.into_vec(),
@@ -577,12 +678,22 @@ impl<'a> DefaultTurnToolExecutor<'a> {
 
     fn handle_inline_panic(&mut self, slot_idx: Option<usize>, payload: Box<dyn Any + Send>) {
         self.in_flight_count = self.in_flight_count.saturating_sub(1);
-        if self.in_flight_count == 0 { self.in_flight_exclusive = false; }
-        if let Some(idx) = slot_idx && idx < self.slots.len() {
+        if self.in_flight_count == 0 {
+            self.in_flight_exclusive = false;
+        }
+        if let Some(idx) = slot_idx
+            && idx < self.slots.len()
+        {
             if self.discarding || self.discard_token.is_cancelled() {
                 self.mark_slot_yielded(idx);
             } else {
-                let item = ToolResultItem::error_text(self.slots[idx].call_id.clone(), format!("Tool execution task panicked: {}", panic_payload_to_str(&payload)));
+                let item = ToolResultItem::error_text(
+                    self.slots[idx].call_id.clone(),
+                    format!(
+                        "Tool execution task panicked: {}",
+                        panic_payload_to_str(&payload)
+                    ),
+                );
                 self.emit_and_complete(idx, ToolResultStatus::Error, item);
             }
         }
@@ -990,10 +1101,20 @@ fn parse_use_tool_input(call: &ToolUse) -> Result<UseToolInput, String> {
         }
     }
 }
-fn safe_prepare_tool(tool: &Arc<dyn DynTool>, raw_args: Option<&str>, input: &ToolInput, services: &ServiceMap) -> Result<PreparedToolCall, ToolValidationError> {
-    match catch_unwind(AssertUnwindSafe(|| Arc::clone(tool).prepare(raw_args, input, services))) {
+fn safe_prepare_tool(
+    tool: &Arc<dyn DynTool>,
+    raw_args: Option<&str>,
+    input: &ToolInput,
+    services: &ServiceMap,
+) -> Result<PreparedToolCall, ToolValidationError> {
+    match catch_unwind(AssertUnwindSafe(|| {
+        Arc::clone(tool).prepare(raw_args, input, services)
+    })) {
         Ok(res) => res,
-        Err(p) => Err(ToolValidationError::semantic(format!("Tool preparation panicked: {}", panic_payload_to_str(&p)))),
+        Err(p) => Err(ToolValidationError::semantic(format!(
+            "Tool preparation panicked: {}",
+            panic_payload_to_str(&p)
+        ))),
     }
 }
 fn try_commit_input(
@@ -1191,7 +1312,11 @@ fn build_terminal_event(
         },
     }
 }
-async fn emit_persistable_async(obs: &Option<Observation>, discard_token: &CancellationToken, build: impl FnOnce() -> Event) {
+async fn emit_persistable_async(
+    obs: &Option<Observation>,
+    discard_token: &CancellationToken,
+    build: impl FnOnce() -> Event,
+) {
     let Some(tx) = obs.as_ref() else { return };
     if let Err(TrySendError::Full(ev)) = tx.try_send(build()) {
         tokio::select! {
@@ -1202,7 +1327,11 @@ async fn emit_persistable_async(obs: &Option<Observation>, discard_token: &Cance
     }
 }
 fn panic_payload_to_str(payload: &(dyn Any + Send)) -> &str {
-    payload.downcast_ref::<&str>().copied().or_else(|| payload.downcast_ref::<String>().map(String::as_str)).unwrap_or("non-string panic payload")
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic payload")
 }
 fn elapsed_ms(started_at: Instant) -> DurationMs {
     DurationMs::from(u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX))

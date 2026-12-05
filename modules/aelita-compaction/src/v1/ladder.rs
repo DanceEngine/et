@@ -171,7 +171,10 @@ fn is_compaction_summary_item(item: &ConversationItem) -> bool {
             .prompt
             .content
             .iter()
-            .find_map(|p| match p { PromptContent::Text(t) => Some(t.as_str()), _ => None })
+            .find_map(|p| match p {
+                PromptContent::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
             .is_some_and(|s| s.starts_with("<conversation_summary>")),
         _ => false,
     }
@@ -190,7 +193,10 @@ fn plan_budget_fit(
         let Some(slice) = items.get(g.range.start..g.range.end) else {
             continue;
         };
-        if body_groups.is_empty() && !slice.is_empty() && slice.iter().all(is_retained_leading_prefix) {
+        if body_groups.is_empty()
+            && !slice.is_empty()
+            && slice.iter().all(is_retained_leading_prefix)
+        {
             pinned_end = g.range.end;
         } else {
             body_groups.push(g);
@@ -200,31 +206,61 @@ fn plan_budget_fit(
         history_budget.saturating_sub(estimate_items_tokens(items.split_at(pinned_end).0, bpt));
     let mut anchors = [
         body_groups.iter().position(|g| g.has_human_user),
-        body_groups.iter().rposition(|g| items.get(g.range.start..g.range.end).is_some_and(|s| s.iter().any(is_compaction_summary_item))),
+        body_groups.iter().rposition(|g| {
+            items
+                .get(g.range.start..g.range.end)
+                .is_some_and(|s| s.iter().any(is_compaction_summary_item))
+        }),
     ];
-    if anchors[0].is_some() && anchors[0] == anchors[1] { anchors[1] = None; }
-    if let (Some(a), Some(b)) = (anchors[0], anchors[1]) && a > b { anchors.swap(0, 1); }
+    if anchors[0].is_some() && anchors[0] == anchors[1] {
+        anchors[1] = None;
+    }
+    if let (Some(a), Some(b)) = (anchors[0], anchors[1])
+        && a > b
+    {
+        anchors.swap(0, 1);
+    }
     let n_anchors = usize::from(anchors[0].is_some()) + usize::from(anchors[1].is_some());
-    let mut head_rem = if body_groups.len() > n_anchors { (rem / 2).max(512).min(rem) } else { rem };
+    let mut head_rem = if body_groups.len() > n_anchors {
+        (rem / 2).max(512).min(rem)
+    } else {
+        rem
+    };
     let (mut kept_segments, mut pinned, mut left) = (Vec::new(), [None; 2], n_anchors as u64);
     for (slot, anchor_idx) in pinned.iter_mut().zip(anchors) {
         let Some(idx) = anchor_idx else { continue };
-        let Some(g) = body_groups.get(idx) else { continue };
-        let Some(slice) = items.get(g.range.start..g.range.end) else { continue };
+        let Some(g) = body_groups.get(idx) else {
+            continue;
+        };
+        let Some(slice) = items.get(g.range.start..g.range.end) else {
+            continue;
+        };
         let (tok, cap) = (estimate_items_tokens(slice, bpt), head_rem / left.max(1));
         left = left.saturating_sub(1);
         if tok <= cap {
             kept_segments.push((g.range.start..g.range.end, None));
-            (head_rem, rem, *slot) = (head_rem.saturating_sub(tok), rem.saturating_sub(tok), Some(idx));
+            (head_rem, rem, *slot) = (
+                head_rem.saturating_sub(tok),
+                rem.saturating_sub(tok),
+                Some(idx),
+            );
         } else if cap > 0 {
             kept_segments.push((g.range.start..g.range.end, Some(cap.max(256))));
-            (head_rem, rem, *slot) = (head_rem.saturating_sub(cap), rem.saturating_sub(cap), Some(idx));
+            (head_rem, rem, *slot) = (
+                head_rem.saturating_sub(cap),
+                rem.saturating_sub(cap),
+                Some(idx),
+            );
         }
     }
     let head_len = kept_segments.len();
     for (idx, g) in body_groups.iter().enumerate().rev() {
-        if pinned[0] == Some(idx) || pinned[1] == Some(idx) { continue; }
-        let Some(slice) = items.get(g.range.start..g.range.end) else { continue };
+        if pinned[0] == Some(idx) || pinned[1] == Some(idx) {
+            continue;
+        }
+        let Some(slice) = items.get(g.range.start..g.range.end) else {
+            continue;
+        };
         let tok = estimate_items_tokens(slice, bpt);
         if tok <= rem {
             kept_segments.push((g.range.start..g.range.end, None));
@@ -237,7 +273,10 @@ fn plan_budget_fit(
         }
     }
     kept_segments.sort_unstable_by_key(|(r, _)| r.start);
-    FitPlan { pinned_end, kept_segments }
+    FitPlan {
+        pinned_end,
+        kept_segments,
+    }
 }
 
 fn fit_items_to_budget(
@@ -248,7 +287,11 @@ fn fit_items_to_budget(
     now: Timestamp,
 ) -> Context {
     let plan = plan_budget_fit(&source, budget_tokens, bpt, summary_prompt);
-    let kept: usize = plan.kept_segments.iter().map(|(r, _)| r.end.saturating_sub(r.start)).sum();
+    let kept: usize = plan
+        .kept_segments
+        .iter()
+        .map(|(r, _)| r.end.saturating_sub(r.start))
+        .sum();
     let mut final_items =
         Vec::with_capacity(plan.pinned_end.saturating_add(kept).saturating_add(2));
     match source {
@@ -260,7 +303,9 @@ fn fit_items_to_budget(
                 if let Some(s) = items.get(r) {
                     let start = final_items.len();
                     final_items.extend_from_slice(s);
-                    if let Some(b) = trunc && let Some(dst) = final_items.get_mut(start..) {
+                    if let Some(b) = trunc
+                        && let Some(dst) = final_items.get_mut(start..)
+                    {
                         truncate_items_in_place(dst, b, bpt);
                     }
                 }
@@ -273,18 +318,33 @@ fn fit_items_to_budget(
                     final_items.push(item);
                     continue;
                 }
-                while plan.kept_segments.get(cursor).is_some_and(|(r, _)| idx >= r.end) {
-                    if let Some((start, b)) = active.take() && let Some(dst) = final_items.get_mut(start..) {
+                while plan
+                    .kept_segments
+                    .get(cursor)
+                    .is_some_and(|(r, _)| idx >= r.end)
+                {
+                    if let Some((start, b)) = active.take()
+                        && let Some(dst) = final_items.get_mut(start..)
+                    {
                         truncate_items_in_place(dst, b, bpt);
                     }
                     cursor = cursor.saturating_add(1);
                 }
-                if let Some((r, trunc)) = plan.kept_segments.get(cursor) && idx >= r.start && idx < r.end {
-                    if active.is_none() && let Some(b) = *trunc { active = Some((final_items.len(), b)); }
+                if let Some((r, trunc)) = plan.kept_segments.get(cursor)
+                    && idx >= r.start
+                    && idx < r.end
+                {
+                    if active.is_none()
+                        && let Some(b) = *trunc
+                    {
+                        active = Some((final_items.len(), b));
+                    }
                     final_items.push(item);
                 }
             }
-            if let Some((start, b)) = active && let Some(dst) = final_items.get_mut(start..) {
+            if let Some((start, b)) = active
+                && let Some(dst) = final_items.get_mut(start..)
+            {
                 truncate_items_in_place(dst, b, bpt);
             }
         }

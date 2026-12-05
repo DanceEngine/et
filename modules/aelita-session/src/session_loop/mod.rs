@@ -29,7 +29,10 @@ use self::state::{LoopDriver, LoopEffect, merge_error};
 use self::types::{Occupancy, RunCompletion};
 
 const OBS_BATCH_LIMIT: usize = 32;
-const HOST_SHUTDOWN: SessionExitReason = SessionExitReason::Closed { reason: SessionCloseReason::HostShutdown, message: None };
+const HOST_SHUTDOWN: SessionExitReason = SessionExitReason::Closed {
+    reason: SessionCloseReason::HostShutdown,
+    message: None,
+};
 
 enum Wake {
     Owner(Option<OwnerCommand>),
@@ -40,14 +43,23 @@ enum Wake {
     CloseToken,
 }
 
-fn fatal_exit(err: SessionLoopError, last_error: &mut Option<SessionLoopError>) -> SessionExitReason {
-    let reason = SessionExitReason::Closed { reason: SessionCloseReason::FatalError, message: Some(Arc::from(err.to_string())) };
+fn fatal_exit(
+    err: SessionLoopError,
+    last_error: &mut Option<SessionLoopError>,
+) -> SessionExitReason {
+    let reason = SessionExitReason::Closed {
+        reason: SessionCloseReason::FatalError,
+        message: Some(Arc::from(err.to_string())),
+    };
     *last_error = Some(err);
     reason
 }
 
 async fn recv_opt_obs(obs: Option<&mut ObservationReceiver>) -> Option<Event> {
-    match obs { Some(rx) => rx.recv().await, None => pending().await }
+    match obs {
+        Some(rx) => rx.recv().await,
+        None => pending().await,
+    }
 }
 
 pub(crate) async fn run_session_loop(
@@ -78,15 +90,23 @@ pub(crate) async fn run_session_loop(
                         LoopEffect::Fail(err) => break 'control fatal_exit(err, &mut last_error),
                     }
                 }
-                if state.config.close_token.is_cancelled() || state.all_inputs_closed() { break 'control HOST_SHUTDOWN; }
-                if let Err(err) = state.apply_and_decide().await { break 'control fatal_exit(err, &mut last_error); }
-                if state.all_inputs_closed() && !state.has_active_run() { break 'control HOST_SHUTDOWN; }
+                if state.config.close_token.is_cancelled() || state.all_inputs_closed() {
+                    break 'control HOST_SHUTDOWN;
+                }
+                if let Err(err) = state.apply_and_decide().await {
+                    break 'control fatal_exit(err, &mut last_error);
+                }
+                if state.all_inputs_closed() && !state.has_active_run() {
+                    break 'control HOST_SHUTDOWN;
+                }
             } else if state.config.close_token.is_cancelled() {
                 break 'control HOST_SHUTDOWN;
             }
 
             let wake = match state.occupancy.as_mut() {
-                None => break 'control fatal_exit(SessionLoopError::OccupancyLost, &mut last_error),
+                None => {
+                    break 'control fatal_exit(SessionLoopError::OccupancyLost, &mut last_error);
+                }
                 Some(Occupancy::Idle(_)) => tokio::select! {
                     biased;
                     _ = state.config.close_token.cancelled() => Wake::CloseToken,
@@ -125,25 +145,41 @@ pub(crate) async fn run_session_loop(
                 }
                 Wake::Mail(None) => state.mail_closed = true,
                 Wake::Observation(Some(first)) => {
-                    if let Err(err) = state.publish_event(first).await { break 'control fatal_exit(err, &mut last_error); }
+                    if let Err(err) = state.publish_event(first).await {
+                        break 'control fatal_exit(err, &mut last_error);
+                    }
                     for _ in 1..OBS_BATCH_LIMIT {
                         let next = match &mut state.occupancy {
-                            Some(Occupancy::Busy(a)) => match a.obs_rx.as_mut().map(|rx| rx.try_recv()) {
-                                Some(Ok(ev)) => Some(ev),
-                                Some(Err(TryRecvError::Disconnected)) => { a.obs_rx = None; break; }
-                                _ => break,
-                            },
+                            Some(Occupancy::Busy(a)) => {
+                                match a.obs_rx.as_mut().map(|rx| rx.try_recv()) {
+                                    Some(Ok(ev)) => Some(ev),
+                                    Some(Err(TryRecvError::Disconnected)) => {
+                                        a.obs_rx = None;
+                                        break;
+                                    }
+                                    _ => break,
+                                }
+                            }
                             _ => break,
                         };
-                        if let Some(ev) = next && let Err(err) = state.publish_event(ev).await {
+                        if let Some(ev) = next
+                            && let Err(err) = state.publish_event(ev).await
+                        {
                             break 'control fatal_exit(err, &mut last_error);
                         }
                     }
                 }
-                Wake::Observation(None) => if let Some(Occupancy::Busy(a)) = &mut state.occupancy { a.obs_rx = None; },
+                Wake::Observation(None) => {
+                    if let Some(Occupancy::Busy(a)) = &mut state.occupancy {
+                        a.obs_rx = None;
+                    }
+                }
                 Wake::Completed(Ok(comp)) => {
                     let Some(Occupancy::Busy(active)) = state.occupancy.take() else {
-                        break 'control fatal_exit(SessionLoopError::OccupancyLost, &mut last_error);
+                        break 'control fatal_exit(
+                            SessionLoopError::OccupancyLost,
+                            &mut last_error,
+                        );
                     };
                     if let Err(err) = state.restore_idle(comp, active.obs_rx).await {
                         break 'control fatal_exit(err, &mut last_error);
@@ -151,21 +187,32 @@ pub(crate) async fn run_session_loop(
                 }
                 Wake::Completed(Err(join_err)) => {
                     state.occupancy = None;
-                    break 'control fatal_exit(SessionLoopError::ActiveTaskLost(join_err), &mut last_error);
+                    break 'control fatal_exit(
+                        SessionLoopError::ActiveTaskLost(join_err),
+                        &mut last_error,
+                    );
                 }
                 Wake::CloseToken => break 'control HOST_SHUTDOWN,
             }
         }
     };
 
-    if let Err(err) = state.cancel_active(TurnInterruptReason::Cancelled).await { last_error = merge_error(last_error, err); }
+    if let Err(err) = state.cancel_active(TurnInterruptReason::Cancelled).await {
+        last_error = merge_error(last_error, err);
+    }
     let prior_storage = matches!(last_error, Some(SessionLoopError::Storage(_)));
-    if let Err(err) = state.finish(&exit_reason, prior_storage).await { last_error = merge_error(last_error, err); }
+    if let Err(err) = state.finish(&exit_reason, prior_storage).await {
+        last_error = merge_error(last_error, err);
+    }
 
     match (state.take_idle(), last_error) {
         (Some(data), None) => {
             drop(data);
-            Ok(SessionExit { paths: Arc::unwrap_or_clone(state.paths), reason: exit_reason, usage: state.usage.total })
+            Ok(SessionExit {
+                paths: Arc::unwrap_or_clone(state.paths),
+                reason: exit_reason,
+                usage: state.usage.total,
+            })
         }
         (_, Some(err)) => Err(err),
         (None, None) => Err(SessionLoopError::OccupancyLost),
@@ -173,12 +220,17 @@ pub(crate) async fn run_session_loop(
 }
 
 fn drain_mail(state: &mut LoopDriver, limit: usize) {
-    if state.mail_closed { return; }
+    if state.mail_closed {
+        return;
+    }
     for _ in 0..limit {
         match state.config.mail_rx.try_recv() {
             Ok(mail) => state.handle_mail(mail),
             Err(TryRecvError::Empty) => break,
-            Err(TryRecvError::Disconnected) => { state.mail_closed = true; break; }
+            Err(TryRecvError::Disconnected) => {
+                state.mail_closed = true;
+                break;
+            }
         }
     }
 }
@@ -189,16 +241,25 @@ async fn drain_idle_inputs(state: &mut LoopDriver) -> Option<LoopEffect> {
             if !state.$closed {
                 for _ in 0..state.config.capacities.$cap.into_inner() {
                     match state.config.$rx.try_recv() {
-                        Ok($cmd) => match $handle { LoopEffect::Continue => {} effect => return Some(effect) },
+                        Ok($cmd) => match $handle {
+                            LoopEffect::Continue => {}
+                            effect => return Some(effect),
+                        },
                         Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => { state.$closed = true; break; }
+                        Err(TryRecvError::Disconnected) => {
+                            state.$closed = true;
+                            break;
+                        }
                     }
                 }
             }
         };
     }
-    drain_ctrl!(owner_closed, owner_rx, owner, |cmd| state.handle_owner_command(cmd));
-    drain_ctrl!(commands_closed, command_rx, commands, |cmd| state.handle_command(cmd).await);
+    drain_ctrl!(owner_closed, owner_rx, owner, |cmd| state
+        .handle_owner_command(cmd));
+    drain_ctrl!(commands_closed, command_rx, commands, |cmd| state
+        .handle_command(cmd)
+        .await);
     let mail_cap = state.config.capacities.mail.into_inner();
     drain_mail(state, mail_cap);
     None

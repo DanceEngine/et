@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use aelita_absolute_path::AbsolutePathBuf;
 use aelita_agent_loop::DeferredSuspension;
-use aelita_compaction::util::grouping::{ensure_valid_head, group_conversations, repair_tool_pairs};
+use aelita_compaction::util::grouping::{
+    ensure_valid_head, group_conversations, repair_tool_pairs,
+};
 use aelita_events::SessionOrigin;
 use aelita_hooks::HookError;
 use aelita_tools::DeferredToolOutcome;
@@ -40,14 +42,25 @@ impl SessionIdentity {
         }
         if self.parent.is_none() != (self.depth == 0) {
             return Err(SessionError::InvalidLineage {
-                detail: Arc::from(format!("parent presence ({}) must match non-zero depth ({})", self.parent.is_some(), self.depth)),
+                detail: Arc::from(format!(
+                    "parent presence ({}) must match non-zero depth ({})",
+                    self.parent.is_some(),
+                    self.depth
+                )),
             });
         }
         if self.depth > max_agent_depth {
-            return Err(SessionError::DepthExceeded { depth: self.depth, max_agent_depth });
+            return Err(SessionError::DepthExceeded {
+                depth: self.depth,
+                max_agent_depth,
+            });
         }
-        if self.parent == Some(self.id) || matches!(self.origin, SessionOrigin::Forked { parent_session_id } if parent_session_id == self.id) {
-            return Err(SessionError::InvalidLineage { detail: Arc::from("parent/forked session_id must not equal session id") });
+        if self.parent == Some(self.id)
+            || matches!(self.origin, SessionOrigin::Forked { parent_session_id } if parent_session_id == self.id)
+        {
+            return Err(SessionError::InvalidLineage {
+                detail: Arc::from("parent/forked session_id must not equal session id"),
+            });
         }
         Ok(())
     }
@@ -63,21 +76,35 @@ pub struct DeferredRecord {
 
 impl From<DeferredSuspension> for DeferredRecord {
     fn from(s: DeferredSuspension) -> Self {
-        Self { turn: s.turn, ordinal: s.deferred_call.ordinal, tool_call: s.deferred_call.tool_call, placeholder: s.deferred_call.placeholder }
+        Self {
+            turn: s.turn,
+            ordinal: s.deferred_call.ordinal,
+            tool_call: s.deferred_call.tool_call,
+            placeholder: s.deferred_call.placeholder,
+        }
     }
 }
 
 impl DeferredRecord {
     #[must_use]
     pub fn from_suspension(s: &DeferredSuspension) -> Self {
-        Self { turn: s.turn, ordinal: s.deferred_call.ordinal, tool_call: s.deferred_call.tool_call.clone(), placeholder: s.deferred_call.placeholder.clone() }
+        Self {
+            turn: s.turn,
+            ordinal: s.deferred_call.ordinal,
+            tool_call: s.deferred_call.tool_call.clone(),
+            placeholder: s.deferred_call.placeholder.clone(),
+        }
     }
 
     #[must_use]
     pub fn into_suspension(self) -> DeferredSuspension {
         DeferredSuspension {
             turn: self.turn,
-            deferred_call: DeferredToolOutcome { ordinal: self.ordinal, tool_call: self.tool_call, placeholder: self.placeholder },
+            deferred_call: DeferredToolOutcome {
+                ordinal: self.ordinal,
+                tool_call: self.tool_call,
+                placeholder: self.placeholder,
+            },
         }
     }
 }
@@ -97,7 +124,13 @@ pub struct SessionMeta {
 impl SessionMeta {
     #[must_use]
     pub fn new(identity: SessionIdentity) -> Self {
-        Self { identity, usage: Usage::default(), next_turn: TurnIndex::new(0), discovered_tools: Vec::new(), deferred_call: None }
+        Self {
+            identity,
+            usage: Usage::default(),
+            next_turn: TurnIndex::new(0),
+            discovered_tools: Vec::new(),
+            deferred_call: None,
+        }
     }
 
     pub fn validate(&self, max_agent_depth: u32) -> Result<(), SessionError> {
@@ -132,7 +165,10 @@ pub struct RepairSummary {
 impl RepairSummary {
     #[must_use]
     pub const fn any_changed(self) -> bool {
-        self.deduplicated_results > 0 || self.inserted_synthetic_results > 0 || self.removed_orphan_results > 0 || self.head_repaired
+        self.deduplicated_results > 0
+            || self.inserted_synthetic_results > 0
+            || self.removed_orphan_results > 0
+            || self.head_repaired
     }
 }
 
@@ -152,15 +188,27 @@ pub fn repair_context_for_resume(context: Context, now: Timestamp) -> (Context, 
     )
 }
 
-fn fork_bounds(convs: &[ConversationItem], range: ForkRange) -> Result<(usize, usize), SessionError> {
+fn fork_bounds(
+    convs: &[ConversationItem],
+    range: ForkRange,
+) -> Result<(usize, usize), SessionError> {
     match range {
         ForkRange::Full => Ok((0, convs.len())),
         ForkRange::ContextLen(len) if len <= convs.len() => Ok((0, len)),
-        ForkRange::ContextLen(requested) => Err(SessionError::InvalidForkPoint { requested, available: convs.len() }),
+        ForkRange::ContextLen(requested) => Err(SessionError::InvalidForkPoint {
+            requested,
+            available: convs.len(),
+        }),
         ForkRange::LastTurns(keep) => {
             let groups = group_conversations(convs);
             let k = keep.get();
-            let start = if groups.len() <= k { 0 } else { groups.get(groups.len().saturating_sub(k)).map_or(0, |g| g.range.start) };
+            let start = if groups.len() <= k {
+                0
+            } else {
+                groups
+                    .get(groups.len().saturating_sub(k))
+                    .map_or(0, |g| g.range.start)
+            };
             Ok((start, convs.len()))
         }
     }
@@ -176,7 +224,9 @@ fn finalize_fork(
     now: Timestamp,
 ) -> Result<(SessionMeta, Context), SessionError> {
     if new_id == parent_session_id {
-        return Err(SessionError::InvalidLineage { detail: Arc::from("forked session id must differ from parent session id") });
+        return Err(SessionError::InvalidLineage {
+            detail: Arc::from("forked session id must differ from parent session id"),
+        });
     }
     if name.as_deref().is_some_and(|n| n.trim().is_empty()) {
         return Err(SessionError::BlankName);
@@ -184,7 +234,15 @@ fn finalize_fork(
     let _ = repair_tool_pairs(&mut items);
     let _ = ensure_valid_head(&mut items, now);
     let meta = SessionMeta {
-        identity: SessionIdentity { id: new_id, name, cwd, origin: SessionOrigin::Forked { parent_session_id }, parent: None, depth: 0, created_at: now },
+        identity: SessionIdentity {
+            id: new_id,
+            name,
+            cwd,
+            origin: SessionOrigin::Forked { parent_session_id },
+            parent: None,
+            depth: 0,
+            created_at: now,
+        },
         usage: Usage::default(),
         next_turn: TurnIndex::new(0),
         discovered_tools,
@@ -193,19 +251,53 @@ fn finalize_fork(
     Ok((meta, Context::from_conversations(items)))
 }
 
-pub fn build_forked_data(src_meta: &SessionMeta, src_ctx: &Context, req: &ForkRequest, now: Timestamp) -> Result<(SessionMeta, Context), SessionError> {
+pub fn build_forked_data(
+    src_meta: &SessionMeta,
+    src_ctx: &Context,
+    req: &ForkRequest,
+    now: Timestamp,
+) -> Result<(SessionMeta, Context), SessionError> {
     let convs = src_ctx.conversations();
     let (start, end) = fork_bounds(convs, req.range)?;
-    let items = convs.get(start..end).ok_or(SessionError::InvalidForkPoint { requested: end, available: convs.len() })?.to_vec();
-    finalize_fork(src_meta.identity.id, req.new_id, req.name.clone(), src_meta.identity.cwd.clone(), src_meta.discovered_tools.clone(), items, now)
+    let items = convs
+        .get(start..end)
+        .ok_or(SessionError::InvalidForkPoint {
+            requested: end,
+            available: convs.len(),
+        })?
+        .to_vec();
+    finalize_fork(
+        src_meta.identity.id,
+        req.new_id,
+        req.name.clone(),
+        src_meta.identity.cwd.clone(),
+        src_meta.discovered_tools.clone(),
+        items,
+        now,
+    )
 }
 
-pub fn build_forked_data_owned(src_meta: SessionMeta, src_ctx: Context, req: ForkRequest, now: Timestamp) -> Result<(SessionMeta, Context), SessionError> {
+pub fn build_forked_data_owned(
+    src_meta: SessionMeta,
+    src_ctx: Context,
+    req: ForkRequest,
+    now: Timestamp,
+) -> Result<(SessionMeta, Context), SessionError> {
     let mut items = src_ctx.into_conversations();
     let (start, end) = fork_bounds(&items, req.range)?;
     items.truncate(end);
-    if start > 0 { items.drain(..start); }
-    finalize_fork(src_meta.identity.id, req.new_id, req.name, src_meta.identity.cwd, src_meta.discovered_tools, items, now)
+    if start > 0 {
+        items.drain(..start);
+    }
+    finalize_fork(
+        src_meta.identity.id,
+        req.new_id,
+        req.name,
+        src_meta.identity.cwd,
+        src_meta.discovered_tools,
+        items,
+        now,
+    )
 }
 
 #[derive(Debug, Error)]

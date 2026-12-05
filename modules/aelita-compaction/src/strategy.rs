@@ -34,11 +34,31 @@ pub trait CompactionStrategy: Send + Sync {
         request: CompactionRequest<'a>,
     ) -> BoxFuture<'a, Result<CompactionOutcome, CompactionError>>;
 
-    fn compact_with_options<'a>(&'a self, ctx: &'a mut Context, state: &'a mut CompactionState, request: CompactionRequest<'a>, _transport: &'a CompactionTransport<'a>, usage_out: &'a mut Usage) -> BoxFuture<'a, Result<CompactionOutcome, CompactionError>> {
-        Box::pin(async move { let o = self.compact(ctx, state, request).await?; *usage_out += o.usage; Ok(o) })
+    fn compact_with_options<'a>(
+        &'a self,
+        ctx: &'a mut Context,
+        state: &'a mut CompactionState,
+        request: CompactionRequest<'a>,
+        _transport: &'a CompactionTransport<'a>,
+        usage_out: &'a mut Usage,
+    ) -> BoxFuture<'a, Result<CompactionOutcome, CompactionError>> {
+        Box::pin(async move {
+            let o = self.compact(ctx, state, request).await?;
+            *usage_out += o.usage;
+            Ok(o)
+        })
     }
 
-    fn deterministic_truncate(&self, _ctx: &mut Context, _state: &mut CompactionState, _request: &CompactionRequest<'_>) -> Result<CompactionOutcome, CompactionError> { Err(CompactionError::NotCompactable { reason: "deterministic truncation unsupported" }) }
+    fn deterministic_truncate(
+        &self,
+        _ctx: &mut Context,
+        _state: &mut CompactionState,
+        _request: &CompactionRequest<'_>,
+    ) -> Result<CompactionOutcome, CompactionError> {
+        Err(CompactionError::NotCompactable {
+            reason: "deterministic truncation unsupported",
+        })
+    }
 
     fn evaluate_model_switch(
         &self,
@@ -59,7 +79,13 @@ pub trait CompactionStrategy: Send + Sync {
         Ok(None)
     }
 
-    fn try_start_prefire_with_transport(&self, ctx: &Context, state: &CompactionState, request: PrefireRequest<'_>, _transport: OwnedCompactionTransport) -> Result<Option<PrefireSlot>, CompactionError> {
+    fn try_start_prefire_with_transport(
+        &self,
+        ctx: &Context,
+        state: &CompactionState,
+        request: PrefireRequest<'_>,
+        _transport: OwnedCompactionTransport,
+    ) -> Result<Option<PrefireSlot>, CompactionError> {
         self.try_start_prefire(ctx, state, request)
     }
 

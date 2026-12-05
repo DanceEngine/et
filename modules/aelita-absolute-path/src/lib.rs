@@ -541,8 +541,7 @@ mod tests {
         let absolute_dir = tempdir().expect("absolute dir");
         let base_path = base_dir.path();
         let absolute_path = absolute_dir.path().join("file.txt");
-        let abs_path_buf =
-            AbsolutePathBuf::resolve_path_against_base(&absolute_path, base_path);
+        let abs_path_buf = AbsolutePathBuf::resolve_path_against_base(&absolute_path, base_path);
         assert_eq!(abs_path_buf.as_path(), absolute_path.as_path());
     }
 
@@ -584,10 +583,7 @@ mod tests {
         .expect("absolute path should not require current dir");
 
         env::set_current_dir(original_cwd).expect("restore cwd");
-        assert_eq!(
-            path.as_path(),
-            test_path_buf("/tmp/app-home/plugins/cache")
-        );
+        assert_eq!(path.as_path(), test_path_buf("/tmp/app-home/plugins/cache"));
         assert_eq!(relative_to_current_dir_path, path);
     }
 
@@ -947,10 +943,7 @@ mod tests {
         let root = test_path_buf("/work/repo");
         assert!(is_path_within_root(&root, &root));
         assert!(is_path_within_root(&root.join("src/lib.rs"), &root));
-        assert!(is_path_within_root(
-            &root.join("src/../Cargo.toml"),
-            &root
-        ));
+        assert!(is_path_within_root(&root.join("src/../Cargo.toml"), &root));
         assert!(!is_path_within_root(&root.join("../repo_other"), &root));
         assert!(!is_path_within_root(
             &test_path_buf("/work/repo_extra/file.rs"),
@@ -974,7 +967,10 @@ mod tests {
 
     #[test]
     fn path_filename_returns_basename_or_root_fallback() {
-        assert_eq!(path_filename(Path::new("/a/b/archive.tar.gz")), "archive.tar.gz");
+        assert_eq!(
+            path_filename(Path::new("/a/b/archive.tar.gz")),
+            "archive.tar.gz"
+        );
         assert_eq!(path_filename(Path::new("file.txt")), "file.txt");
         assert_eq!(path_filename(Path::new("/")), "/");
     }

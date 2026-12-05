@@ -4,21 +4,18 @@ members = [
     "modules/aelita-agent-loop",
     "modules/aelita-compaction",
     "modules/aelita-events",
-    "modules/aelita-permission",
     "modules/aelita-hooks",
     "modules/aelita-path-uri",
+    "modules/aelita-permission",
     "modules/aelita-protocol",
     "modules/aelita-protocol-serialization",
     "modules/aelita-sampler",
+    "modules/aelita-session",
     "modules/aelita-token-estimation",
     "modules/aelita-tool-executor",
     "modules/aelita-tool-search",
     "modules/aelita-tools",
     "modules/aelita-types",
-    "modules/cordis-rs",
-    "modules/cordis-rs/crates/cordis-core",
-    "modules/cordis-rs/crates/cordis-timer",
-    "modules/cordis-rs/crates/cordis-loader",
     "modules/agent-builtin -tools/aelita-apply-patch",
 ]
 
@@ -209,6 +206,7 @@ objc2 = "0.6.5"
 
 
 aelita-absolute-path = { path = "modules/aelita-absolute-path" }
+aelita-agent-loop = { path = "modules/aelita-agent-loop" }
 aelita-apply-patch = { path = "modules/agent-builtin -tools/aelita-apply-patch" }
 aelita-compaction = { path = "modules/aelita-compaction" }
 aelita-events = { path = "modules/aelita-events" }
@@ -218,15 +216,12 @@ aelita-permission = { path = "modules/aelita-permission" }
 aelita-protocol = { path = "modules/aelita-protocol" }
 aelita-protocol-serialization = { path = "modules/aelita-protocol-serialization" }
 aelita-sampler = { path = "modules/aelita-sampler" }
+aelita-session = { path = "modules/aelita-session" }
 aelita-token-estimation = { path = "modules/aelita-token-estimation" }
 aelita-tool-executor = { path = "modules/aelita-tool-executor" }
 aelita-tool-search = { path = "modules/aelita-tool-search" }
 aelita-tools = { path = "modules/aelita-tools" }
 aelita-types = { path = "modules/aelita-types" }
-cordis-rs = { path = "modules/cordis-rs" }
-cordis-core = { path = "modules/cordis-rs/crates/cordis-core" }
-cordis-timer = { path = "modules/cordis-rs/crates/cordis-timer" }
-cordis-loader = { path = "modules/cordis-rs/crates/cordis-loader" }
 
 
 # ── 强制静态检查策略 ────────────────────────────────────────────────────────

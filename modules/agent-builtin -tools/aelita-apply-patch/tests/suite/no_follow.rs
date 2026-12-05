@@ -273,7 +273,10 @@ mod windows_tests {
             LOCAL_FS.as_ref(),
         )
         .await?;
-        assert_eq!(fs::read_to_string(outside.join("victim.txt"))?, "followed\n");
+        assert_eq!(
+            fs::read_to_string(outside.join("victim.txt"))?,
+            "followed\n"
+        );
 
         Ok(())
     }

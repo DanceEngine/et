@@ -275,11 +275,18 @@ async fn push_synthetic_prompt(
 
 #[must_use]
 pub(crate) fn owned_compaction_transport_for(m: &ActiveModelConfig) -> OwnedCompactionTransport {
-    OwnedCompactionTransport { request_path: Some(Arc::from(m.request_path.as_str())), extra_headers: m.extra_headers.clone(), sampler_options: Some(m.sampler_options.clone()) }
+    OwnedCompactionTransport {
+        request_path: Some(Arc::from(m.request_path.as_str())),
+        extra_headers: m.extra_headers.clone(),
+        sampler_options: Some(m.sampler_options.clone()),
+    }
 }
 
 fn has_effective_prompt_content(content: &[PromptContent]) -> bool {
-    content.iter().any(|p| match p { PromptContent::Text(t) => !t.as_str().trim().is_empty(), _ => true })
+    content.iter().any(|p| match p {
+        PromptContent::Text(t) => !t.as_str().trim().is_empty(),
+        _ => true,
+    })
 }
 
 pub(crate) async fn apply_hook_injections(

@@ -428,7 +428,11 @@ pub struct OwnedCompactionTransport {
 impl OwnedCompactionTransport {
     #[must_use]
     pub fn as_borrowed(&self) -> CompactionTransport<'_> {
-        CompactionTransport { request_path: self.request_path.as_deref(), extra_headers: &self.extra_headers, sampler_options: self.sampler_options.as_ref() }
+        CompactionTransport {
+            request_path: self.request_path.as_deref(),
+            extra_headers: &self.extra_headers,
+            sampler_options: self.sampler_options.as_ref(),
+        }
     }
 }
 

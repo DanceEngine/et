@@ -1,0 +1,18 @@
+# Clippy 配置项（lint 级别统一写在根 Cargo.toml [workspace.lints]）。
+# 文档：https://doc.rust-lang.org/clippy/lint_configuration.html
+# 按条显式启用 lint，不整组开启 clippy::restriction。
+
+# 测试代码允许 unwrap / expect / panic / dbg / print（AGENTS.md、Doc/TEST_RULES.md §7.6）：
+# 以下配置仅覆盖独立维护三方库及例外保留的 `#[cfg(test)]` 单元测试，不覆盖 `tests/` 集成测试；
+# 自研与业务 crate 统一将测试放 `tests/` 并在文件顶部声明 `#![allow(...)]`。
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-dbg-in-tests = true
+allow-print-in-tests = true
+allow-expect-in-consts = true
+allow-unwrap-in-consts = true
+
+# clippy::absolute_paths：超过该段数的路径要 use。
+# 默认 2 即 `std::fs::read` 这种要改成 use。
+absolute-paths-max-segments = 2

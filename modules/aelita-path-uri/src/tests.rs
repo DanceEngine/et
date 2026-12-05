@@ -68,7 +68,10 @@ fn non_native_uri_io_conversion_is_invalid_input() {
 
         assert_eq!(
             (error.kind(), error.to_string()),
-            (ErrorKind::InvalidInput, format!("'{uri}' is invalid on '{OS}'"))
+            (
+                ErrorKind::InvalidInput,
+                format!("'{uri}' is invalid on '{OS}'")
+            )
         );
     }
 }
@@ -855,9 +858,7 @@ fn join_descendant_rejects_non_descendant_paths() {
         let base = PathUri::parse(base).expect("valid base URI");
         assert_eq!(
             base.join_descendant(path),
-            Err(PathUriParseError::JoinPathMustBeDescendant(
-                path.to_owned()
-            )),
+            Err(PathUriParseError::JoinPathMustBeDescendant(path.to_owned())),
             "joining {path}"
         );
     }

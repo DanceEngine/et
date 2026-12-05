@@ -119,11 +119,7 @@ pub trait PatchFileSystem: Send + Sync {
         options: GetMetadataOptions,
     ) -> FileSystemFuture<'a, FileMetadata>;
 
-    fn remove<'a>(
-        &'a self,
-        path: &'a PathUri,
-        options: RemoveOptions,
-    ) -> FileSystemFuture<'a, ()>;
+    fn remove<'a>(&'a self, path: &'a PathUri, options: RemoveOptions) -> FileSystemFuture<'a, ()>;
 }
 
 /// Default local filesystem implementation supporting both symlink-following and
@@ -252,19 +248,12 @@ impl PatchFileSystem for LocalFileSystem {
         Box::pin(self.get_metadata_impl(path, options))
     }
 
-    fn remove<'a>(
-        &'a self,
-        path: &'a PathUri,
-        options: RemoveOptions,
-    ) -> FileSystemFuture<'a, ()> {
+    fn remove<'a>(&'a self, path: &'a PathUri, options: RemoveOptions) -> FileSystemFuture<'a, ()> {
         Box::pin(self.remove_impl(path, options))
     }
 }
 
-async fn read_local_file(
-    path: AbsolutePathBuf,
-    options: ReadFileOptions,
-) -> io::Result<Vec<u8>> {
+async fn read_local_file(path: AbsolutePathBuf, options: ReadFileOptions) -> io::Result<Vec<u8>> {
     let cancelled = CancellationToken::new();
     let _cancel_on_drop = cancelled.clone().drop_guard();
     task::spawn_blocking(move || {

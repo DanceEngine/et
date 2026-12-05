@@ -20,7 +20,12 @@ fn to_opt_value<T: Serialize>(key: &'static str, value: &T) -> Option<Value> {
     }
 }
 
-fn push_diff<T: PartialEq + Serialize>(out: &mut Vec<ConfigChange>, key: &'static str, prev: &T, next: &T) {
+fn push_diff<T: PartialEq + Serialize>(
+    out: &mut Vec<ConfigChange>,
+    key: &'static str,
+    prev: &T,
+    next: &T,
+) {
     if prev != next {
         out.push(ConfigChange {
             key: Arc::from(key),
@@ -30,7 +35,12 @@ fn push_diff<T: PartialEq + Serialize>(out: &mut Vec<ConfigChange>, key: &'stati
     }
 }
 
-fn push_eq_debug_diff<T: PartialEq + Debug>(out: &mut Vec<ConfigChange>, key: &'static str, prev: &T, next: &T) {
+fn push_eq_debug_diff<T: PartialEq + Debug>(
+    out: &mut Vec<ConfigChange>,
+    key: &'static str,
+    prev: &T,
+    next: &T,
+) {
     if prev != next {
         out.push(ConfigChange {
             key: Arc::from(key),
@@ -53,7 +63,11 @@ fn request_options_eq(a: &RequestOptions, b: &RequestOptions) -> bool {
         && a.emit_raw_frames == b.emit_raw_frames
 }
 
-fn push_request_options_diff(out: &mut Vec<ConfigChange>, prev: &RequestOptions, next: &RequestOptions) {
+fn push_request_options_diff(
+    out: &mut Vec<ConfigChange>,
+    prev: &RequestOptions,
+    next: &RequestOptions,
+) {
     if !request_options_eq(prev, next) {
         out.push(ConfigChange {
             key: Arc::from("sampler_options"),
@@ -79,10 +93,18 @@ macro_rules! diff_patch_fields {
     };
 }
 
-pub(super) fn diff_inference_patch(cur: &ActiveModelConfig, patch: &InferencePatch) -> Vec<ConfigChange> {
+pub(super) fn diff_inference_patch(
+    cur: &ActiveModelConfig,
+    patch: &InferencePatch,
+) -> Vec<ConfigChange> {
     let mut out = Vec::new();
     if let Some(next) = patch.max_output_tokens {
-        push_diff(&mut out, "max_output_tokens", &cur.window_spec.max_output_tokens.into_inner(), &next.into_inner());
+        push_diff(
+            &mut out,
+            "max_output_tokens",
+            &cur.window_spec.max_output_tokens.into_inner(),
+            &next.into_inner(),
+        );
     }
     if let Some(next) = &patch.reasoning_config {
         push_eq_debug_diff(&mut out, "reasoning_config", &cur.reasoning_config, next);
@@ -91,39 +113,116 @@ pub(super) fn diff_inference_patch(cur: &ActiveModelConfig, patch: &InferencePat
         push_request_options_diff(&mut out, &cur.sampler_options, next);
     }
     diff_patch_fields!(
-        &mut out, cur, patch,
-        reasoning_effort, temperature, top_p, text_verbosity, service_tier,
-        prompt_cache_key, store, user_id, container_id, hosted_tools, output_format, stop_sequences,
+        &mut out,
+        cur,
+        patch,
+        reasoning_effort,
+        temperature,
+        top_p,
+        text_verbosity,
+        service_tier,
+        prompt_cache_key,
+        store,
+        user_id,
+        container_id,
+        hosted_tools,
+        output_format,
+        stop_sequences,
     );
     out
 }
 
-pub(super) fn diff_active_model(prev: &ActiveModelConfig, next: &ActiveModelConfig) -> Vec<ConfigChange> {
+pub(super) fn diff_active_model(
+    prev: &ActiveModelConfig,
+    next: &ActiveModelConfig,
+) -> Vec<ConfigChange> {
     let mut out = Vec::new();
-    push_diff(&mut out, "model_id", &prev.window_spec.model_id.as_str(), &next.window_spec.model_id.as_str());
-    push_diff(&mut out, "protocol", &prev.window_spec.protocol, &next.window_spec.protocol);
-    push_diff(&mut out, "endpoint_url", &prev.window_spec.endpoint_url.as_str(), &next.window_spec.endpoint_url.as_str());
-    push_diff(&mut out, "context_window", &prev.window_spec.context_window.into_inner(), &next.window_spec.context_window.into_inner());
-    push_diff(&mut out, "max_output_tokens", &prev.window_spec.max_output_tokens.into_inner(), &next.window_spec.max_output_tokens.into_inner());
-    push_diff(&mut out, "request_path", &prev.request_path.as_str(), &next.request_path.as_str());
+    push_diff(
+        &mut out,
+        "model_id",
+        &prev.window_spec.model_id.as_str(),
+        &next.window_spec.model_id.as_str(),
+    );
+    push_diff(
+        &mut out,
+        "protocol",
+        &prev.window_spec.protocol,
+        &next.window_spec.protocol,
+    );
+    push_diff(
+        &mut out,
+        "endpoint_url",
+        &prev.window_spec.endpoint_url.as_str(),
+        &next.window_spec.endpoint_url.as_str(),
+    );
+    push_diff(
+        &mut out,
+        "context_window",
+        &prev.window_spec.context_window.into_inner(),
+        &next.window_spec.context_window.into_inner(),
+    );
+    push_diff(
+        &mut out,
+        "max_output_tokens",
+        &prev.window_spec.max_output_tokens.into_inner(),
+        &next.window_spec.max_output_tokens.into_inner(),
+    );
+    push_diff(
+        &mut out,
+        "request_path",
+        &prev.request_path.as_str(),
+        &next.request_path.as_str(),
+    );
     push_request_options_diff(&mut out, &prev.sampler_options, &next.sampler_options);
-    push_eq_debug_diff(&mut out, "reasoning_config", &prev.reasoning_config, &next.reasoning_config);
+    push_eq_debug_diff(
+        &mut out,
+        "reasoning_config",
+        &prev.reasoning_config,
+        &next.reasoning_config,
+    );
     diff_fields!(
-        &mut out, prev, next,
-        extra_headers, reasoning_effort, temperature, top_p, text_verbosity, service_tier,
-        prompt_cache_key, store, user_id, container_id, hosted_tools, output_format, stop_sequences,
+        &mut out,
+        prev,
+        next,
+        extra_headers,
+        reasoning_effort,
+        temperature,
+        top_p,
+        text_verbosity,
+        service_tier,
+        prompt_cache_key,
+        store,
+        user_id,
+        container_id,
+        hosted_tools,
+        output_format,
+        stop_sequences,
     );
     out
 }
 
-pub(super) fn diff_loop_config(prev: &AgentLoopConfig, next: &AgentLoopConfig) -> Vec<ConfigChange> {
+pub(super) fn diff_loop_config(
+    prev: &AgentLoopConfig,
+    next: &AgentLoopConfig,
+) -> Vec<ConfigChange> {
     let mut out = Vec::new();
     diff_fields!(
-        &mut out, prev, next,
-        max_turns, stream_max_retries, overloaded_max_retries, retry_base_delay_ms,
-        enable_non_streaming_fallback, doom_loop_max_retries, max_tokens_continuations,
-        pause_turn_continuations, malformed_tool_retries, max_overflow_compact_passes,
-        max_stop_continuations, emit_raw_frames, enable_streaming_tool_dispatch,
+        &mut out,
+        prev,
+        next,
+        max_turns,
+        stream_max_retries,
+        overloaded_max_retries,
+        retry_base_delay_ms,
+        enable_non_streaming_fallback,
+        doom_loop_max_retries,
+        max_tokens_continuations,
+        pause_turn_continuations,
+        malformed_tool_retries,
+        max_overflow_compact_passes,
+        max_stop_continuations,
+        emit_raw_frames,
+        enable_streaming_tool_dispatch,
         sampler_event_channel_capacity,
     );
     out

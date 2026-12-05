@@ -485,9 +485,7 @@ impl PathUri {
                         .any(|segment| segment.contains(':')))
             || !descendant.starts_with(self)
         {
-            return Err(PathUriParseError::JoinPathMustBeDescendant(
-                path.to_owned(),
-            ));
+            return Err(PathUriParseError::JoinPathMustBeDescendant(path.to_owned()));
         }
         Ok(descendant)
     }

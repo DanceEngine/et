@@ -48,18 +48,49 @@ const BILLING_BODY_PATTERNS: &[&str] = &[
     "check your plan and billing",
 ];
 const IMAGE_REJECT_PATTERNS: &[&str] = &[
-    "invalid_image", "could not process image", "image_parse_error", "unsupported image",
-    "invalid image", "invalid base64", "invalid_base64", "decode image", "download image",
-    "process image", "image does not match", "image exceeds", "image is too large",
-    "corrupt image", "broken image",
+    "invalid_image",
+    "could not process image",
+    "image_parse_error",
+    "unsupported image",
+    "invalid image",
+    "invalid base64",
+    "invalid_base64",
+    "decode image",
+    "download image",
+    "process image",
+    "image does not match",
+    "image exceeds",
+    "image is too large",
+    "corrupt image",
+    "broken image",
 ];
 const IMAGE_URL_FAILURE_KEYWORDS: &[&str] = &[
-    "invalid", "base64", "decode", "download", "fetch", "unsupported", "corrupt", "format",
-    "too large", "exceeds", "cannot", "unable", "failed", "malformed",
+    "invalid",
+    "base64",
+    "decode",
+    "download",
+    "fetch",
+    "unsupported",
+    "corrupt",
+    "format",
+    "too large",
+    "exceeds",
+    "cannot",
+    "unable",
+    "failed",
+    "malformed",
 ];
 const ROUTE_NOT_FOUND_404_PATTERNS: &[&str] = &[
-    "invalid url", "cannot post", "cannot get", "page not found", "route not found",
-    "endpoint not found", "unknown endpoint", "unknown path", "no route", "<html>",
+    "invalid url",
+    "cannot post",
+    "cannot get",
+    "page not found",
+    "route not found",
+    "endpoint not found",
+    "unknown endpoint",
+    "unknown path",
+    "no route",
+    "<html>",
     "<!doctype html",
 ];
 const CONTEXT_OVERFLOW_PATTERNS: &[&str] = &[
@@ -185,7 +216,11 @@ pub fn classify_transport_error(err: &TransportError, now: Instant) -> Classifie
 }
 
 #[must_use]
-pub(crate) fn classify_transport_error_for_mode(err: &TransportError, is_unary: bool, now: Instant) -> ClassifiedModelError {
+pub(crate) fn classify_transport_error_for_mode(
+    err: &TransportError,
+    is_unary: bool,
+    now: Instant,
+) -> ClassifiedModelError {
     match err {
         TransportError::HttpStatus {
             status,
@@ -250,7 +285,17 @@ pub(crate) fn classify_transport_error_for_mode(err: &TransportError, is_unary: 
         } => classified(
             ModelErrorKind::Timeout,
             None,
-            if is_unary { format!("unary response timed out after {}ms", timeout_ms.into_inner()) } else { format!("stream idle timed out after {}ms (frames_delivered={frames_delivered})", timeout_ms.into_inner()) },
+            if is_unary {
+                format!(
+                    "unary response timed out after {}ms",
+                    timeout_ms.into_inner()
+                )
+            } else {
+                format!(
+                    "stream idle timed out after {}ms (frames_delivered={frames_delivered})",
+                    timeout_ms.into_inner()
+                )
+            },
             RecoveryHint::None,
             true,
         ),
@@ -260,7 +305,11 @@ pub(crate) fn classify_transport_error_for_mode(err: &TransportError, is_unary: 
         } => classified(
             ModelErrorKind::StreamIncomplete,
             None,
-            if is_unary { format!("unary response read failed: {detail}") } else { format!("stream broken after {frames_delivered} frames: {detail}") },
+            if is_unary {
+                format!("unary response read failed: {detail}")
+            } else {
+                format!("stream broken after {frames_delivered} frames: {detail}")
+            },
             RecoveryHint::None,
             true,
         ),
@@ -270,7 +319,11 @@ pub(crate) fn classify_transport_error_for_mode(err: &TransportError, is_unary: 
         } => classified(
             ModelErrorKind::StreamIncomplete,
             None,
-            if is_unary { format!("incomplete unary response: {detail}") } else { format!("incomplete protocol stream after {frames_delivered} frames: {detail}") },
+            if is_unary {
+                format!("incomplete unary response: {detail}")
+            } else {
+                format!("incomplete protocol stream after {frames_delivered} frames: {detail}")
+            },
             RecoveryHint::None,
             true,
         ),
@@ -396,7 +449,16 @@ fn classify_http_status(
             false,
         )
     } else if code == 404 {
-        (if is_route_not_found_404(provider_code.as_deref(), &body_preview) { ModelErrorKind::BadRequest } else { ModelErrorKind::ModelNotFound }, RecoveryHint::None, false, false)
+        (
+            if is_route_not_found_404(provider_code.as_deref(), &body_preview) {
+                ModelErrorKind::BadRequest
+            } else {
+                ModelErrorKind::ModelNotFound
+            },
+            RecoveryHint::None,
+            false,
+            false,
+        )
     } else if code == 413 {
         (
             ModelErrorKind::ContextOverflow,
@@ -491,22 +553,50 @@ fn classify_stream_error(
         .map(|c| c.as_str().to_owned())
         .or_else(|| (!error_type.is_empty()).then(|| error_type.to_owned()));
     let code_str = provider_code.as_deref();
-    const AUTH_CODES: &[&str] = &["authentication_error", "invalid_api_key", "unauthorized", "unauthenticated", "auth_error"];
-    const PERM_CODES: &[&str] = &["permission_error", "permission_denied", "forbidden", "access_denied"];
+    const AUTH_CODES: &[&str] = &[
+        "authentication_error",
+        "invalid_api_key",
+        "unauthorized",
+        "unauthenticated",
+        "auth_error",
+    ];
+    const PERM_CODES: &[&str] = &[
+        "permission_error",
+        "permission_denied",
+        "forbidden",
+        "access_denied",
+    ];
     const NOT_FOUND_CODES: &[&str] = &["not_found_error", "model_not_found", "resource_not_found"];
-    let matches_any = |pats: &[&str]| any_ascii_ci(error_type, pats) || code_str.is_some_and(|c| any_ascii_ci(c, pats));
-    let (kind, hint, retryable) = if matches!(code, Some(ApiErrorCode::InvalidImage)) || is_image_rejection(code_str, message) {
+    let matches_any = |pats: &[&str]| {
+        any_ascii_ci(error_type, pats) || code_str.is_some_and(|c| any_ascii_ci(c, pats))
+    };
+    let (kind, hint, retryable) = if matches!(code, Some(ApiErrorCode::InvalidImage))
+        || is_image_rejection(code_str, message)
+    {
         (ModelErrorKind::ImageRejected, RecoveryHint::None, false)
-    } else if matches_any(AUTH_CODES) || contains_ascii_ci(message, "invalid api key") || contains_ascii_ci(message, "authentication failed") {
+    } else if matches_any(AUTH_CODES)
+        || contains_ascii_ci(message, "invalid api key")
+        || contains_ascii_ci(message, "authentication failed")
+    {
         (ModelErrorKind::Authentication, RecoveryHint::None, false)
     } else if matches_any(PERM_CODES) {
         (ModelErrorKind::PermissionDenied, RecoveryHint::None, false)
-    } else if is_billing_or_quota(code_str, message) || is_billing_or_quota(Some(error_type), message) {
+    } else if is_billing_or_quota(code_str, message)
+        || is_billing_or_quota(Some(error_type), message)
+    {
         (ModelErrorKind::BillingOrQuota, RecoveryHint::None, false)
     } else if matches_any(NOT_FOUND_CODES) && !is_route_not_found_404(code_str, message) {
         (ModelErrorKind::ModelNotFound, RecoveryHint::None, false)
-    } else if code.is_some_and(ApiErrorCode::is_byte_size_overflow) || matches!(error_type, "413") || error_type.eq_ignore_ascii_case("request_too_large") || error_type.eq_ignore_ascii_case("payload_too_large") {
-        (ModelErrorKind::ContextOverflow, RecoveryHint::ByteSizeOverflow, false)
+    } else if code.is_some_and(ApiErrorCode::is_byte_size_overflow)
+        || matches!(error_type, "413")
+        || error_type.eq_ignore_ascii_case("request_too_large")
+        || error_type.eq_ignore_ascii_case("payload_too_large")
+    {
+        (
+            ModelErrorKind::ContextOverflow,
+            RecoveryHint::ByteSizeOverflow,
+            false,
+        )
     } else if code.is_some_and(ApiErrorCode::is_size_overflow)
         || (!error_type.eq_ignore_ascii_case("rate_limit_error")
             && any_ascii_ci(message, CONTEXT_OVERFLOW_PATTERNS))
@@ -609,20 +699,36 @@ pub fn extract_rejected_image_urls(message: &str) -> Vec<MediaUrl> {
     let (mut urls, mut rest) = (Vec::new(), message);
     while let Some(pos) = rest.find("http") {
         let Some(s) = rest.get(pos..) else { break };
-        let min_len = if s.starts_with("https://") { 8 } else if s.starts_with("http://") { 7 } else {
+        let min_len = if s.starts_with("https://") {
+            8
+        } else if s.starts_with("http://") {
+            7
+        } else {
             let Some(next) = s.get(4..) else { break };
             rest = next;
             continue;
         };
-        let end = s.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '<' | '>' | '[' | ']' | '{' | '}' | '(' | ')')).unwrap_or(s.len());
-        if let Some(trimmed) = s.get(..end).map(|r| r.trim_end_matches([',', ';', '.', ':']))
+        let end = s
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '"' | '\'' | '\\' | '<' | '>' | '[' | ']' | '{' | '}' | '(' | ')'
+                    )
+            })
+            .unwrap_or(s.len());
+        if let Some(trimmed) = s
+            .get(..end)
+            .map(|r| r.trim_end_matches([',', ';', '.', ':']))
             && trimmed.len() > min_len
             && let Ok(url) = MediaUrl::try_new(Arc::<str>::from(trimmed))
             && !urls.contains(&url)
         {
             urls.push(url);
         }
-        let Some(next) = s.get(end.max(min_len)..) else { break };
+        let Some(next) = s.get(end.max(min_len)..) else {
+            break;
+        };
         rest = next;
     }
     urls

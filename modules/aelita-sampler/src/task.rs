@@ -1083,7 +1083,18 @@ impl TaskRunner {
                                 mode = SseMode::Protocol(next);
                                 if self.emit_raw_frames {
                                     raw_frame_index = raw_frame_index.saturating_add(1);
-                                    if !self.send_events([SamplerEvent::RawSse { request_id: self.request_id, event: frame.event, data: frame.data, frame_index: raw_frame_index }], usage).await {
+                                    if !self
+                                        .send_events(
+                                            [SamplerEvent::RawSse {
+                                                request_id: self.request_id,
+                                                event: frame.event,
+                                                data: frame.data,
+                                                frame_index: raw_frame_index,
+                                            }],
+                                            usage,
+                                        )
+                                        .await
+                                    {
                                         sse.set(None);
                                         return;
                                     }
@@ -1097,7 +1108,18 @@ impl TaskRunner {
                                 sse.set(None);
                                 if self.emit_raw_frames {
                                     raw_frame_index = raw_frame_index.saturating_add(1);
-                                    if !self.send_events([SamplerEvent::RawSse { request_id: self.request_id, event: frame.event, data: frame.data, frame_index: raw_frame_index }], term.received_usage).await {
+                                    if !self
+                                        .send_events(
+                                            [SamplerEvent::RawSse {
+                                                request_id: self.request_id,
+                                                event: frame.event,
+                                                data: frame.data,
+                                                frame_index: raw_frame_index,
+                                            }],
+                                            term.received_usage,
+                                        )
+                                        .await
+                                    {
                                         return;
                                     }
                                 }

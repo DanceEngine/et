@@ -4,9 +4,9 @@
 
 use std::env;
 use std::io;
-use std::path::{Component, Path, PathBuf};
 #[cfg(windows)]
 use std::path::MAIN_SEPARATOR_STR;
+use std::path::{Component, Path, PathBuf};
 
 pub(super) fn absolutize(path: &Path) -> io::Result<PathBuf> {
     if path.is_absolute() {

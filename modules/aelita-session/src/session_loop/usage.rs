@@ -26,7 +26,10 @@ impl UsageTracker {
             total_tokens: add(self.total.total_tokens, d.total_tokens)?,
             reasoning_tokens: add(self.total.reasoning_tokens, d.reasoning_tokens)?,
             cached_prompt_tokens: add(self.total.cached_prompt_tokens, d.cached_prompt_tokens)?,
-            cache_creation_prompt_tokens: add(self.total.cache_creation_prompt_tokens, d.cache_creation_prompt_tokens)?,
+            cache_creation_prompt_tokens: add(
+                self.total.cache_creation_prompt_tokens,
+                d.cache_creation_prompt_tokens,
+            )?,
             server_tool_calls: add(self.total.server_tool_calls, d.server_tool_calls)?,
         };
         Ok(())

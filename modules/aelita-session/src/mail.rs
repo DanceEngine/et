@@ -22,11 +22,31 @@ pub struct MailReceipt {
 
 #[derive(Debug)]
 pub enum SessionMail {
-    Push { prompt: Prompt, follow_up: FollowUpMode, reply: MailReply },
-    Replace { prompt: Prompt, follow_up: FollowUpMode, reply: MailReply },
-    Remove { id: PromptId, at: Timestamp, reply: MailReply },
-    Hold { id: PromptId, at: Timestamp, reply: MailReply },
-    Unhold { id: PromptId, at: Timestamp, reply: MailReply },
+    Push {
+        prompt: Prompt,
+        follow_up: FollowUpMode,
+        reply: MailReply,
+    },
+    Replace {
+        prompt: Prompt,
+        follow_up: FollowUpMode,
+        reply: MailReply,
+    },
+    Remove {
+        id: PromptId,
+        at: Timestamp,
+        reply: MailReply,
+    },
+    Hold {
+        id: PromptId,
+        at: Timestamp,
+        reply: MailReply,
+    },
+    Unhold {
+        id: PromptId,
+        at: Timestamp,
+        reply: MailReply,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]

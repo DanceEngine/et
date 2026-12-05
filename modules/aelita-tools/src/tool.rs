@@ -126,7 +126,9 @@ impl<T: TypedTool> DynTool for TypedToolAdapter<T> {
         &self.schema.value
     }
     fn is_concurrency_safe(&self, raw_arguments: Option<&str>, input: &ToolInput) -> bool {
-        if self.descriptor.exposure.is_hidden() { return false; }
+        if self.descriptor.exposure.is_hidden() {
+            return false;
+        }
         let parsed: Result<T::Input, _> = match raw_arguments {
             Some(raw) => serde_json::from_str(trimmed_raw_json(raw).unwrap_or("{}")),
             None => T::Input::deserialize(&input.0),

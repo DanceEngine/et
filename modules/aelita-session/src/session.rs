@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use aelita_agent_loop::prompt_queue::{FollowUpMode, PromptPendingQueue, QueueRecord, prompt_queue};
+use aelita_agent_loop::prompt_queue::{
+    FollowUpMode, PromptPendingQueue, QueueRecord, prompt_queue,
+};
 use aelita_agent_loop::{ActiveModelConfig, AgentLoopConfig, LoopError, LoopState};
 use aelita_compaction::CompactionState;
 use aelita_compaction::v1::V1CompactionStrategy;
@@ -72,10 +74,25 @@ impl Session {
 
         let meta = SessionMeta::new(identity);
         let ev = Event::SessionInitialized {
-            session_id: meta.identity.id, origin: meta.identity.origin, mode: config.mode.clone(),
-            model_id: config.active_model.window_spec.model_id.clone(), protocol: config.active_model.window_spec.protocol,
+            session_id: meta.identity.id,
+            origin: meta.identity.origin,
+            mode: config.mode.clone(),
+            model_id: config.active_model.window_spec.model_id.clone(),
+            protocol: config.active_model.window_spec.protocol,
         };
-        boot_session(SessionStartSource::Startup, paths, hook_name, meta, Context::new(), true, ev, config, runtime, close_token).await
+        boot_session(
+            SessionStartSource::Startup,
+            paths,
+            hook_name,
+            meta,
+            Context::new(),
+            true,
+            ev,
+            config,
+            runtime,
+            close_token,
+        )
+        .await
     }
 
     pub async fn resume(
@@ -90,18 +107,39 @@ impl Session {
 
         let (context, repair) = repair_context_for_resume(raw_ctx, now_timestamp());
         let ev = Event::SessionResumed {
-            session_id: meta.identity.id, mode: config.mode.clone(),
+            session_id: meta.identity.id,
+            mode: config.mode.clone(),
             model_id: config.active_model.window_spec.model_id.clone(),
         };
-        boot_session(SessionStartSource::Resume, paths, hook_name, meta, context, repair.any_changed(), ev, config, runtime, close_token).await
+        boot_session(
+            SessionStartSource::Resume,
+            paths,
+            hook_name,
+            meta,
+            context,
+            repair.any_changed(),
+            ev,
+            config,
+            runtime,
+            close_token,
+        )
+        .await
     }
 }
 
-fn validate_config_and_hook(config: &SessionConfig, hooks: &HookChain) -> Result<HookName, SessionError> {
-    config.loop_config.validate().map_err(|err| SessionError::InvalidConfig(Box::new(err)))?;
+fn validate_config_and_hook(
+    config: &SessionConfig,
+    hooks: &HookChain,
+) -> Result<HookName, SessionError> {
+    config
+        .loop_config
+        .validate()
+        .map_err(|err| SessionError::InvalidConfig(Box::new(err)))?;
     let raw = hooks.name();
     HookName::try_new(Arc::<str>::from(raw)).map_err(|err| {
-        SessionError::InvalidConfig(Box::new(LoopError::InvalidConfig { detail: format!("invalid hook name `{raw}`: {err}") }))
+        SessionError::InvalidConfig(Box::new(LoopError::InvalidConfig {
+            detail: format!("invalid hook name `{raw}`: {err}"),
+        }))
     })
 }
 
@@ -119,29 +157,46 @@ async fn boot_session(
     close_token: CancellationToken,
 ) -> Result<SessionHandle, SessionError> {
     let mut startup_events = vec![init_event];
-    let hook_res = runtime.hooks.on_session_start(SessionStartContext {
-        session_id: meta.identity.id, origin: meta.identity.origin, source, mode: &config.mode,
-        model_id: &config.active_model.window_spec.model_id, protocol: config.active_model.window_spec.protocol,
-        subagent: None, services: &runtime.services,
-    }).await;
+    let hook_res = runtime
+        .hooks
+        .on_session_start(SessionStartContext {
+            session_id: meta.identity.id,
+            origin: meta.identity.origin,
+            source,
+            mode: &config.mode,
+            model_id: &config.active_model.window_spec.model_id,
+            protocol: config.active_model.window_spec.protocol,
+            subagent: None,
+            services: &runtime.services,
+        })
+        .await;
 
     let outcome = match hook_res {
         Ok(o) => {
             for rec in runtime.hooks.take_failures() {
                 if let Some(hook_point) = rec.point.to_event_hook_point() {
                     startup_events.push(Event::HookFailed {
-                        turn: rec.turn, hook_name: rec.hook_name, hook_point, failure: rec.kind, message: rec.message,
+                        turn: rec.turn,
+                        hook_name: rec.hook_name,
+                        hook_point,
+                        failure: rec.kind,
+                        message: rec.message,
                     });
                 }
             }
             o
         }
         Err(err) => {
-            if err.severity() == HookErrorSeverity::Fatal { return Err(SessionError::StartHookFatal(err)); }
+            if err.severity() == HookErrorSeverity::Fatal {
+                return Err(SessionError::StartHookFatal(err));
+            }
             let _ = runtime.hooks.take_failures();
             startup_events.push(Event::HookFailed {
-                turn: None, hook_name: hook_name.clone(), hook_point: HookPoint::SessionStart,
-                failure: err.failure_kind(), message: Arc::from(err.to_string()),
+                turn: None,
+                hook_name: hook_name.clone(),
+                hook_point: HookPoint::SessionStart,
+                failure: err.failure_kind(),
+                message: Arc::from(err.to_string()),
             });
             SessionStartHookOutcome::default()
         }
@@ -149,7 +204,9 @@ async fn boot_session(
     if let SessionStartAction::Abort { reason } = outcome.action {
         return Err(SessionError::StartAborted { reason });
     }
-    let injected = apply_hook_injections(&mut context, outcome.additional_context, |ev| startup_events.push(ev));
+    let injected = apply_hook_injections(&mut context, outcome.additional_context, |ev| {
+        startup_events.push(ev)
+    });
 
     let mut io_buf = Vec::with_capacity(4096);
     if must_save || injected > 0 {
@@ -162,31 +219,79 @@ async fn boot_session(
     let (command_tx, command_rx) = mpsc::channel(cap.commands.into_inner());
     let (owner_tx, owner_rx) = mpsc::channel::<OwnerCommand>(cap.owner.into_inner());
     let (prompt_tx, prompt_rx) = prompt_queue();
-    if let Some(prompt) = outcome.initial_prompt && let Err(err) = prompt_tx.send(QueueRecord::Push { prompt, follow_up: FollowUpMode::Single }) {
+    if let Some(prompt) = outcome.initial_prompt
+        && let Err(err) = prompt_tx.send(QueueRecord::Push {
+            prompt,
+            follow_up: FollowUpMode::Single,
+        })
+    {
         tracing::warn!(%err, "failed to enqueue session start initial prompt");
     }
 
     let SessionRuntime {
-        tool_registry, tool_runtime, compaction, hooks, permission, sampler,
-        permission_tx, event_tx, services, reconstruction_provider,
+        tool_registry,
+        tool_runtime,
+        compaction,
+        hooks,
+        permission,
+        sampler,
+        permission_tx,
+        event_tx,
+        services,
+        reconstruction_provider,
     } = runtime;
     let mut tool_state = ToolSessionState::new(tool_registry);
     for tool_name in &meta.discovered_tools {
-        tool_state.discovered_tools.insert(Arc::clone(tool_name.as_ref()));
+        tool_state
+            .discovered_tools
+            .insert(Arc::clone(tool_name.as_ref()));
     }
 
     let stop_guard = StopGuard::new(config.loop_config.max_stop_continuations);
-    let loop_state = LoopState { next_turn: meta.next_turn, ..LoopState::default() };
+    let loop_state = LoopState {
+        next_turn: meta.next_turn,
+        ..LoopState::default()
+    };
     let loop_config = SessionLoopConfig {
-        session_id: identity.id, hook_name, capacities: cap, mail_rx, command_rx,
-        owner_rx, prompt_tx, event_tx, close_token: close_token.clone(),
+        session_id: identity.id,
+        hook_name,
+        capacities: cap,
+        mail_rx,
+        command_rx,
+        owner_rx,
+        prompt_tx,
+        event_tx,
+        close_token: close_token.clone(),
     };
     let run_data = Box::new(SessionRunData {
-        paths: Arc::new(paths.clone()), meta, context, config, prompt_rx,
-        pending_queue: PromptPendingQueue::default(), tool_state, compaction_state: CompactionState::default(),
-        stop_guard, loop_state, tool_runtime, compaction, hooks, permission, sampler,
-        permission_tx, services, reconstruction_provider, io_buf,
+        paths: Arc::new(paths.clone()),
+        meta,
+        context,
+        config,
+        prompt_rx,
+        pending_queue: PromptPendingQueue::default(),
+        tool_state,
+        compaction_state: CompactionState::default(),
+        stop_guard,
+        loop_state,
+        tool_runtime,
+        compaction,
+        hooks,
+        permission,
+        sampler,
+        permission_tx,
+        services,
+        reconstruction_provider,
+        io_buf,
     });
     let task = tokio::spawn(run_session_loop(loop_config, startup_events, run_data));
-    Ok(SessionHandle::new(identity, paths, MailHandle { tx: mail_tx }, ControlHandle { tx: command_tx }, owner_tx, close_token, task))
+    Ok(SessionHandle::new(
+        identity,
+        paths,
+        MailHandle { tx: mail_tx },
+        ControlHandle { tx: command_tx },
+        owner_tx,
+        close_token,
+        task,
+    ))
 }

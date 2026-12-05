@@ -1,7 +1,10 @@
 //! OS symbolic link / Windows NTFS junction inspection and Windows `.lnk`
 //! (MS-SHLLINK) binary target resolution.
 
-use crate::{is_path_within_root, is_windows_drive_absolute_path, lexical_normalize_path, paths_lexically_equal};
+use crate::{
+    is_path_within_root, is_windows_drive_absolute_path, lexical_normalize_path,
+    paths_lexically_equal,
+};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::str;
@@ -361,10 +364,7 @@ fn join_lnk_base_and_suffix(base: &str, suffix: Option<&str>) -> String {
 
 fn resolve_lnk_path_relative(raw: &str, lnk_path: &Path) -> PathBuf {
     let raw_path = Path::new(raw);
-    if raw_path.is_absolute()
-        || is_windows_drive_absolute_path(raw)
-        || raw.starts_with(r"\\")
-    {
+    if raw_path.is_absolute() || is_windows_drive_absolute_path(raw) || raw.starts_with(r"\\") {
         return raw_path.to_path_buf();
     }
     match lnk_path.parent() {
@@ -600,10 +600,8 @@ mod tests {
 
     #[test]
     fn parse_windows_lnk_string_data_relative_fallback() {
-        let flags = FLAG_HAS_LINK_TARGET_ID_LIST
-            | FLAG_HAS_NAME
-            | FLAG_HAS_RELATIVE_PATH
-            | FLAG_IS_UNICODE;
+        let flags =
+            FLAG_HAS_LINK_TARGET_ID_LIST | FLAG_HAS_NAME | FLAG_HAS_RELATIVE_PATH | FLAG_IS_UNICODE;
         let mut buf = make_shllink_header(flags);
         // Empty ID list of 2 bytes payload
         buf.extend_from_slice(&2u16.to_le_bytes());
@@ -644,7 +642,10 @@ mod tests {
         let logical = Path::new("/work/repo/a/b/file.txt");
         assert_eq!(
             candidate_link_ancestors(cwd, logical),
-            vec![PathBuf::from("/work/repo/a"), PathBuf::from("/work/repo/a/b")]
+            vec![
+                PathBuf::from("/work/repo/a"),
+                PathBuf::from("/work/repo/a/b")
+            ]
         );
     }
 
@@ -721,8 +722,8 @@ mod tests {
                 target: real_dir,
             }
         );
-        let note = detect_os_link_info(&root, &nested, &target_file, &nested)
-            .expect("disclosure message");
+        let note =
+            detect_os_link_info(&root, &nested, &target_file, &nested).expect("disclosure message");
         assert!(note.contains("Linked path:"));
         assert!(note.contains(&junction.display().to_string()));
     }

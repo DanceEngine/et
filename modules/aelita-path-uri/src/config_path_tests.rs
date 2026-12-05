@@ -124,9 +124,7 @@ fn configuration_paths_reject_ambiguous_or_lossy_denials() {
         r"C:\private\file:stream",
         r"C:\base\a:b\..\private",
     ] {
-        assert!(
-            PathUri::resolve_config_path(input, PathConvention::Windows, None, None).is_err()
-        );
+        assert!(PathUri::resolve_config_path(input, PathConvention::Windows, None, None).is_err());
     }
     let home = PathUri::parse("file:///C:/Users/user").unwrap();
     for input in [

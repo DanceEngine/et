@@ -150,15 +150,18 @@ fn nt_path(path: &Path) -> io::Result<Vec<u16>> {
     };
 
     let mut result: Vec<u16> = OsStr::new(prefix).encode_wide().collect();
-    result.extend(path.as_os_str().encode_wide().skip(source_offset).map(
-        |unit| {
-            if unit == u16::from(b'/') {
-                u16::from(b'\\')
-            } else {
-                unit
-            }
-        },
-    ));
+    result.extend(
+        path.as_os_str()
+            .encode_wide()
+            .skip(source_offset)
+            .map(|unit| {
+                if unit == u16::from(b'/') {
+                    u16::from(b'\\')
+                } else {
+                    unit
+                }
+            }),
+    );
     result.push(0);
     Ok(result)
 }
@@ -410,12 +413,8 @@ fn open_or_create_directory(path: &Path) -> io::Result<()> {
             match open_handle(path, FILE_READ_ATTRIBUTES, FILE_CREATE, FILE_DIRECTORY_FILE) {
                 Ok(_handle) => Ok(()),
                 Err(create_err) if create_err.kind() == ErrorKind::AlreadyExists => {
-                    let _handle = open_handle(
-                        path,
-                        FILE_READ_ATTRIBUTES,
-                        FILE_OPEN,
-                        FILE_DIRECTORY_FILE,
-                    )?;
+                    let _handle =
+                        open_handle(path, FILE_READ_ATTRIBUTES, FILE_OPEN, FILE_DIRECTORY_FILE)?;
                     Ok(())
                 }
                 Err(create_err) => Err(create_err),

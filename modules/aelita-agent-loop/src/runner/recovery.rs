@@ -113,9 +113,21 @@ fn count_images_in_slice(items: &[ConversationItem]) -> usize {
                 .iter()
                 .filter(|p| matches!(p, ToolExecOutput::Image(_)))
                 .count(),
-            ConversationItem::Assistant(a) => a.content.iter().filter(|b| matches!(b, ContentBlock::Image(_))).count()
-                .saturating_add(a.messages_content.as_deref().map_or(0, |bs| bs.iter().filter(|b| matches!(b, MessagesContentBlock::Image(_))).count())),
-            ConversationItem::MessagesPause(p) => p.content.iter().filter(|b| matches!(b, MessagesContentBlock::Image(_))).count(),
+            ConversationItem::Assistant(a) => a
+                .content
+                .iter()
+                .filter(|b| matches!(b, ContentBlock::Image(_)))
+                .count()
+                .saturating_add(a.messages_content.as_deref().map_or(0, |bs| {
+                    bs.iter()
+                        .filter(|b| matches!(b, MessagesContentBlock::Image(_)))
+                        .count()
+                })),
+            ConversationItem::MessagesPause(p) => p
+                .content
+                .iter()
+                .filter(|b| matches!(b, MessagesContentBlock::Image(_)))
+                .count(),
             ConversationItem::ResponsesOutput(h) => count_images_in_slice(&h.items),
             _ => 0,
         })
@@ -533,10 +545,32 @@ pub(crate) async fn handle_turn_failure<
             ),
             failure.dispatched_tools_during_stream,
         );
-        if let Some(a) = try_inject_and_retry(turn, failure.request_id, next_attempt, &mut budget.malformed_tool_retries, deps.config.malformed_tool_retries, SyntheticReason::AutoRecovery, notice, RetryReason::Other, "malformed tool arguments feedback", keep_disable_doom, keep_disable_reasoning, prefire_slot, io.context, obs).await? {
+        if let Some(a) = try_inject_and_retry(
+            turn,
+            failure.request_id,
+            next_attempt,
+            &mut budget.malformed_tool_retries,
+            deps.config.malformed_tool_retries,
+            SyntheticReason::AutoRecovery,
+            notice,
+            RetryReason::Other,
+            "malformed tool arguments feedback",
+            keep_disable_doom,
+            keep_disable_reasoning,
+            prefire_slot,
+            io.context,
+            obs,
+        )
+        .await?
+        {
             return Ok(a);
         }
-        return Ok(fatal_for_mode(failure.mode, current_attempt, failure.classified.error, *turn_usage));
+        return Ok(fatal_for_mode(
+            failure.mode,
+            current_attempt,
+            failure.classified.error,
+            *turn_usage,
+        ));
     }
 
     // 优先级 4：MaxTokens 截断工具参数（含 UnaryFallback，RC-2a）
@@ -544,14 +578,41 @@ pub(crate) async fn handle_turn_failure<
         let max_out = io.active_model.window_spec.max_output_tokens.into_inner();
         let notice = format!(
             "{} Single-response output limit: {max_out} tokens (truncated attempt {} of {}).",
-            aborted_tool_notice(format_args!("Previous response stopped at the max output token limit while generating tool arguments"), failure.dispatched_tools_during_stream),
+            aborted_tool_notice(
+                format_args!(
+                    "Previous response stopped at the max output token limit while generating tool arguments"
+                ),
+                failure.dispatched_tools_during_stream
+            ),
             budget.max_tokens_continuations.saturating_add(1),
             deps.config.max_tokens_continuations,
         );
-        if let Some(a) = try_inject_and_retry(turn, failure.request_id, next_attempt, &mut budget.max_tokens_continuations, deps.config.max_tokens_continuations, SyntheticReason::LengthContinue, notice, RetryReason::StreamIncomplete, "max_tokens truncated tool call", keep_disable_doom, keep_disable_reasoning, prefire_slot, io.context, obs).await? {
+        if let Some(a) = try_inject_and_retry(
+            turn,
+            failure.request_id,
+            next_attempt,
+            &mut budget.max_tokens_continuations,
+            deps.config.max_tokens_continuations,
+            SyntheticReason::LengthContinue,
+            notice,
+            RetryReason::StreamIncomplete,
+            "max_tokens truncated tool call",
+            keep_disable_doom,
+            keep_disable_reasoning,
+            prefire_slot,
+            io.context,
+            obs,
+        )
+        .await?
+        {
             return Ok(a);
         }
-        return Ok(fatal_for_mode(failure.mode, current_attempt, failure.classified.error, *turn_usage));
+        return Ok(fatal_for_mode(
+            failure.mode,
+            current_attempt,
+            failure.classified.error,
+            *turn_usage,
+        ));
     }
 
     // 非流式回退若遇传输/限流/服务端等非自愈错误，双侧归因终态返回

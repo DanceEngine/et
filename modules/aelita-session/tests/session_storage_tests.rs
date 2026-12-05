@@ -262,7 +262,10 @@ async fn s4_atomic_save_load_roundtrip_and_already_exists_guard() {
     assert_eq!(loaded_ctx, ctx);
 
     let exists_err = ensure_session_not_exists(&paths).await.unwrap_err();
-    assert!(matches!(exists_err, SessionStorageError::AlreadyExists { .. }));
+    assert!(matches!(
+        exists_err,
+        SessionStorageError::AlreadyExists { .. }
+    ));
 }
 
 #[test]
@@ -414,12 +417,20 @@ fn s6_build_forked_data_supports_full_context_len_last_turns_and_rejects_invalid
         target_paths: SessionPaths::from_dir(abs_path(&tmp, "fork-owned")),
         range: ForkRange::LastTurns(NonZeroUsize::new(1).unwrap()),
     };
-    let (borrowed_meta, borrowed_ctx) =
-        build_forked_data(&source_meta, &ctx, &owned_req, Timestamp::new(1_700_000_000_505))
-            .unwrap();
-    let (owned_meta, owned_ctx) =
-        build_forked_data_owned(source_meta, ctx, owned_req, Timestamp::new(1_700_000_000_505))
-            .unwrap();
+    let (borrowed_meta, borrowed_ctx) = build_forked_data(
+        &source_meta,
+        &ctx,
+        &owned_req,
+        Timestamp::new(1_700_000_000_505),
+    )
+    .unwrap();
+    let (owned_meta, owned_ctx) = build_forked_data_owned(
+        source_meta,
+        ctx,
+        owned_req,
+        Timestamp::new(1_700_000_000_505),
+    )
+    .unwrap();
     assert_eq!(owned_meta, borrowed_meta);
     assert_eq!(owned_ctx, borrowed_ctx);
 }

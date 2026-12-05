@@ -23,11 +23,20 @@ use crate::mail::{MailReceipt, SessionMail, SessionMailAddr, SessionMailError};
 use crate::paths::SessionPaths;
 use crate::session_loop::{OwnerAddr, OwnerCommand, SessionExit, SessionLoopError};
 
-async fn rpc_call<M, R, E>(tx: &mpsc::Sender<M>, closed: E, make: impl FnOnce(oneshot::Sender<Result<R, E>>) -> M) -> Result<R, E> {
-    let Ok(permit) = tx.reserve().await else { return Err(closed); };
+async fn rpc_call<M, R, E>(
+    tx: &mpsc::Sender<M>,
+    closed: E,
+    make: impl FnOnce(oneshot::Sender<Result<R, E>>) -> M,
+) -> Result<R, E> {
+    let Ok(permit) = tx.reserve().await else {
+        return Err(closed);
+    };
     let (reply, rx) = oneshot::channel();
     permit.send(make(reply));
-    match rx.await { Ok(res) => res, Err(_dropped) => Err(closed) }
+    match rx.await {
+        Ok(res) => res,
+        Err(_dropped) => Err(closed),
+    }
 }
 
 macro_rules! rpc_methods {
@@ -37,7 +46,9 @@ macro_rules! rpc_methods {
 }
 
 #[derive(Debug, Clone)]
-pub struct MailHandle { pub tx: SessionMailAddr }
+pub struct MailHandle {
+    pub tx: SessionMailAddr,
+}
 
 impl MailHandle {
     rpc_methods! { SessionMailError, SessionMailError::Closed;
@@ -50,7 +61,9 @@ impl MailHandle {
 }
 
 #[derive(Debug, Clone)]
-pub struct ControlHandle { pub tx: ControlAddr }
+pub struct ControlHandle {
+    pub tx: ControlAddr,
+}
 
 impl ControlHandle {
     rpc_methods! { SessionControlError, SessionControlError::Closed;
@@ -70,8 +83,10 @@ impl ControlHandle {
 
 #[derive(Debug, Error)]
 pub enum SessionEvictError {
-    #[error("session is busy and cannot be evicted")] Busy(Box<SessionHandle>),
-    #[error(transparent)] Loop(#[from] SessionLoopError),
+    #[error("session is busy and cannot be evicted")]
+    Busy(Box<SessionHandle>),
+    #[error(transparent)]
+    Loop(#[from] SessionLoopError),
 }
 
 pub struct SessionHandle {
@@ -86,21 +101,40 @@ pub struct SessionHandle {
 
 impl Debug for SessionHandle {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SessionHandle").field("identity", &self.identity).field("paths", &self.paths).field("active", &self.control_task.is_some()).finish()
+        f.debug_struct("SessionHandle")
+            .field("identity", &self.identity)
+            .field("paths", &self.paths)
+            .field("active", &self.control_task.is_some())
+            .finish()
     }
 }
 
 impl SessionHandle {
     #[must_use]
     pub(crate) fn new(
-        identity: SessionIdentity, paths: SessionPaths, mail: MailHandle, control: ControlHandle,
-        owner_tx: OwnerAddr, close_token: CancellationToken, control_task: JoinHandle<Result<SessionExit, SessionLoopError>>,
+        identity: SessionIdentity,
+        paths: SessionPaths,
+        mail: MailHandle,
+        control: ControlHandle,
+        owner_tx: OwnerAddr,
+        close_token: CancellationToken,
+        control_task: JoinHandle<Result<SessionExit, SessionLoopError>>,
     ) -> Self {
-        Self { identity, paths, mail, control, owner_tx, close_token, control_task: Some(control_task) }
+        Self {
+            identity,
+            paths,
+            mail,
+            control,
+            owner_tx,
+            close_token,
+            control_task: Some(control_task),
+        }
     }
 
     pub async fn evict(self, reason: SessionEvictReason) -> Result<SessionExit, SessionEvictError> {
-        let Ok(permit) = self.owner_tx.reserve().await else { return self.join().await.map_err(SessionEvictError::Loop); };
+        let Ok(permit) = self.owner_tx.reserve().await else {
+            return self.join().await.map_err(SessionEvictError::Loop);
+        };
         let (reply, rx) = oneshot::channel();
         permit.send(OwnerCommand::Evict { reason, reply });
         match rx.await {
@@ -109,20 +143,41 @@ impl SessionHandle {
         }
     }
 
-    pub async fn close(self, reason: SessionCloseReason, message: Option<Arc<str>>) -> Result<SessionExit, SessionLoopError> {
+    pub async fn close(
+        self,
+        reason: SessionCloseReason,
+        message: Option<Arc<str>>,
+    ) -> Result<SessionExit, SessionLoopError> {
         match self.owner_tx.reserve().await {
-            Ok(permit) => { let (reply, rx) = oneshot::channel(); permit.send(OwnerCommand::Close { reason, message, reply }); let _ack = rx.await; }
+            Ok(permit) => {
+                let (reply, rx) = oneshot::channel();
+                permit.send(OwnerCommand::Close {
+                    reason,
+                    message,
+                    reply,
+                });
+                let _ack = rx.await;
+            }
             Err(_closed) => self.close_token.cancel(),
         }
         self.join().await
     }
 
     pub async fn join(mut self) -> Result<SessionExit, SessionLoopError> {
-        let Some(task) = self.control_task.take() else { return Err(SessionLoopError::OccupancyLost); };
-        match task.await { Ok(res) => res, Err(err) => Err(SessionLoopError::ActiveTaskLost(err)) }
+        let Some(task) = self.control_task.take() else {
+            return Err(SessionLoopError::OccupancyLost);
+        };
+        match task.await {
+            Ok(res) => res,
+            Err(err) => Err(SessionLoopError::ActiveTaskLost(err)),
+        }
     }
 }
 
 impl Drop for SessionHandle {
-    fn drop(&mut self) { if self.control_task.is_some() { self.close_token.cancel(); } }
+    fn drop(&mut self) {
+        if self.control_task.is_some() {
+            self.close_token.cancel();
+        }
+    }
 }

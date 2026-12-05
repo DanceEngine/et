@@ -1,7 +1,9 @@
 //! Resolve filesystem denial paths with the existing URI parser and lexical join.
 //! Reject ambiguous or lossy representations before rendering security constraints.
 
-use crate::{LegacyAppPathString, LegacyAppPathStringError, PathConvention, PathUri, PathUriParseError};
+use crate::{
+    LegacyAppPathString, LegacyAppPathStringError, PathConvention, PathUri, PathUriParseError,
+};
 use aelita_absolute_path::normalize_windows_device_path;
 use std::str;
 
@@ -99,10 +101,7 @@ impl PathUri {
             });
         }
         let bytes = self.decoded_path_bytes();
-        if self.lexical_depth().is_none()
-            || bytes.contains(&0)
-            || str::from_utf8(&bytes).is_err()
-        {
+        if self.lexical_depth().is_none() || bytes.contains(&0) || str::from_utf8(&bytes).is_err() {
             return Err(PathUriParseError::InvalidFileUriPath {
                 path: self.to_string(),
             }

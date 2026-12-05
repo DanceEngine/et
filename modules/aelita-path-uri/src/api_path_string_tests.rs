@@ -306,9 +306,7 @@ fn renders_native_paths_from_shared_cases() {
         let path = PathUri::parse(case.uri).expect("valid file URI");
         let expected = match case.expected {
             RenderExpectation::RoundTrip(rendered) => Ok(LegacyAppPathString(rendered.to_owned())),
-            RenderExpectation::RenderOnly(rendered) => {
-                Ok(LegacyAppPathString(rendered.to_owned()))
-            }
+            RenderExpectation::RenderOnly(rendered) => Ok(LegacyAppPathString(rendered.to_owned())),
             RenderExpectation::Error(ExpectedError::OpaqueFallback) => {
                 Err(LegacyAppPathStringError::OpaqueFallback {
                     path: path.to_string(),

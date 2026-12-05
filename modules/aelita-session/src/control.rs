@@ -32,22 +32,56 @@ pub enum ControlDisposition {
 
 #[derive(Debug)]
 pub enum SessionCommand {
-    Interrupt { reason: TurnInterruptReason, reply: ControlReply },
-    Preempt { prompt_id: PromptId, reply: ControlReply },
-    UpdateInference { source: ConfigSource, patch: Box<InferencePatch>, reply: ControlReply },
-    SwitchModel { source: ConfigSource, next_model: Box<ActiveModelConfig>, reply: ControlReply },
+    Interrupt {
+        reason: TurnInterruptReason,
+        reply: ControlReply,
+    },
+    Preempt {
+        prompt_id: PromptId,
+        reply: ControlReply,
+    },
+    UpdateInference {
+        source: ConfigSource,
+        patch: Box<InferencePatch>,
+        reply: ControlReply,
+    },
+    SwitchModel {
+        source: ConfigSource,
+        next_model: Box<ActiveModelConfig>,
+        reply: ControlReply,
+    },
     SwapToolRegistry {
         next_registry: Arc<ToolRegistry>,
         activated: Vec<ToolName>,
         deactivated: Vec<ToolName>,
         reply: ControlReply,
     },
-    ForceCompact { custom_instructions: Option<Arc<str>>, reply: ControlReply },
-    UpdateLoopConfig { source: ConfigSource, config: Box<AgentLoopConfig>, reply: ControlReply },
-    SetPermissionMode { mode: PermissionMode, reply: ControlReply },
-    SwitchMode { mode: ModeName, reason: Option<Arc<str>>, reply: ControlReply },
-    ResolveDeferred { result: Box<ToolResultItem>, reply: ControlReply },
-    Fork { request: Box<ForkRequest>, reply: ForkReply },
+    ForceCompact {
+        custom_instructions: Option<Arc<str>>,
+        reply: ControlReply,
+    },
+    UpdateLoopConfig {
+        source: ConfigSource,
+        config: Box<AgentLoopConfig>,
+        reply: ControlReply,
+    },
+    SetPermissionMode {
+        mode: PermissionMode,
+        reply: ControlReply,
+    },
+    SwitchMode {
+        mode: ModeName,
+        reason: Option<Arc<str>>,
+        reply: ControlReply,
+    },
+    ResolveDeferred {
+        result: Box<ToolResultItem>,
+        reply: ControlReply,
+    },
+    Fork {
+        request: Box<ForkRequest>,
+        reply: ForkReply,
+    },
 }
 
 #[derive(Debug, Error)]
@@ -63,7 +97,10 @@ pub enum SessionControlError {
     #[error("no pending deferred tool call to resolve")]
     NoDeferredCall,
     #[error("deferred tool call id mismatch: expected `{expected}`, got `{actual}`")]
-    DeferredCallMismatch { expected: ToolCallId, actual: ToolCallId },
+    DeferredCallMismatch {
+        expected: ToolCallId,
+        actual: ToolCallId,
+    },
     #[error("deferred placeholder tool result `{tool_call_id}` not found in context")]
     DeferredPlaceholderNotFound { tool_call_id: ToolCallId },
     #[error("cannot resolve deferred tool call while session is busy")]

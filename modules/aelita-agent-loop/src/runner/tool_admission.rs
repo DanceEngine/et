@@ -411,10 +411,7 @@ impl ToolAdmissionState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn evaluate_permission<
-        H: AgentLoopHook + ?Sized,
-        P: ToolPermission + Send + ?Sized,
-    >(
+    async fn evaluate_permission<H: AgentLoopHook + ?Sized, P: ToolPermission + Send + ?Sized>(
         &mut self,
         view: CallView<'_>,
         exec_call: ToolUse,
@@ -431,7 +428,10 @@ impl ToolAdmissionState {
             cache_control: None,
         });
         let perm_tu = unwrapped_perm_call.as_ref().unwrap_or(&exec_call);
-        let perm_emits_same = env.obs.sender().is_some_and(|tx| env.permission.emits_observation_to(tx));
+        let perm_emits_same = env
+            .obs
+            .sender()
+            .is_some_and(|tx| env.permission.emits_observation_to(tx));
 
         let decision = env
             .permission
@@ -454,7 +454,17 @@ impl ToolAdmissionState {
             }),
             AdmissionDecision::Allow { actor } => {
                 if !perm_emits_same {
-                    env.obs.emit_persistable(Event::ToolPermissionDecided { turn: self.turn, tool_call_id: view.id.clone(), tool_name: view.name.clone(), ordinal: view.ordinal, actor, decision: PermissionDecision::AllowOnce, reason: None }).await?;
+                    env.obs
+                        .emit_persistable(Event::ToolPermissionDecided {
+                            turn: self.turn,
+                            tool_call_id: view.id.clone(),
+                            tool_name: view.name.clone(),
+                            ordinal: view.ordinal,
+                            actor,
+                            decision: PermissionDecision::AllowOnce,
+                            reason: None,
+                        })
+                        .await?;
                 }
                 Ok(SlotPhase::ReadyToDispatch(exec_call))
             }
@@ -563,7 +573,17 @@ impl ToolAdmissionState {
                                 .await;
                         };
                         if !perm_emits_same {
-                            env.obs.emit_persistable(Event::ToolPermissionRequested { turn: self.turn, tool_call_id: view.id.clone(), tool_name: view.name.clone(), ordinal: view.ordinal, input: perm_input.as_ref().unwrap_or(&exec_call.input).clone(), stage: ApprovalStage::HumanApproval, summary: Some(Arc::clone(&prompt.title)) }).await?;
+                            env.obs
+                                .emit_persistable(Event::ToolPermissionRequested {
+                                    turn: self.turn,
+                                    tool_call_id: view.id.clone(),
+                                    tool_name: view.name.clone(),
+                                    ordinal: view.ordinal,
+                                    input: perm_input.as_ref().unwrap_or(&exec_call.input).clone(),
+                                    stage: ApprovalStage::HumanApproval,
+                                    summary: Some(Arc::clone(&prompt.title)),
+                                })
+                                .await?;
                         }
                         let (respond_to, answer_rx) = oneshot::channel::<PermissionAnswer>();
                         let req = PermissionRequest {
@@ -577,17 +597,52 @@ impl ToolAdmissionState {
                         match send_permission_request(perm_tx, req, env).await {
                             Ok(()) => {}
                             Err(Some(reason)) => {
-                                if let Err(err) = env.permission.record_answer(pending, PermissionAnswer::Cancel, env.batch_token).await {
+                                if let Err(err) = env
+                                    .permission
+                                    .record_answer(
+                                        pending,
+                                        PermissionAnswer::Cancel,
+                                        env.batch_token,
+                                    )
+                                    .await
+                                {
                                     tracing::warn!(error = %err, "record_answer(Cancel) failed on permission_tx interrupt");
                                 }
-                                env.obs.emit_persistable(Event::ToolApprovalWithdrawn { turn: self.turn, tool_call_id: view.id.clone(), tool_name: view.name.clone(), ordinal: view.ordinal, reason }).await?;
+                                env.obs
+                                    .emit_persistable(Event::ToolApprovalWithdrawn {
+                                        turn: self.turn,
+                                        tool_call_id: view.id.clone(),
+                                        tool_name: view.name.clone(),
+                                        ordinal: view.ordinal,
+                                        reason,
+                                    })
+                                    .await?;
                                 self.ends_turn_interrupt = Some(reason);
                                 env.batch_token.cancel();
-                                return Ok(SlotPhase::Rejected { status: ToolResultStatus::Cancelled, item: ToolResultItem::deny(view.id.clone(), ToolDenialSource::Cancelled, "approval interrupted before delivery to permission channel") });
+                                return Ok(SlotPhase::Rejected {
+                                    status: ToolResultStatus::Cancelled,
+                                    item: ToolResultItem::deny(
+                                        view.id.clone(),
+                                        ToolDenialSource::Cancelled,
+                                        "approval interrupted before delivery to permission channel",
+                                    ),
+                                });
                             }
                             Err(None) => {
-                                let res = record_answer(pending, PermissionAnswer::Cancel, env).await?;
-                                return self.apply_resolution(view, exec_call, perm_input.as_ref(), PermissionActor::Policy, PermissionDecision::Deny, perm_emits_same, res, env).await;
+                                let res =
+                                    record_answer(pending, PermissionAnswer::Cancel, env).await?;
+                                return self
+                                    .apply_resolution(
+                                        view,
+                                        exec_call,
+                                        perm_input.as_ref(),
+                                        PermissionActor::Policy,
+                                        PermissionDecision::Deny,
+                                        perm_emits_same,
+                                        res,
+                                        env,
+                                    )
+                                    .await;
                             }
                         }
                         let (ask_cancel, slot_ordinal) = (env.ask_token.clone(), view.ordinal);
@@ -632,7 +687,10 @@ impl ToolAdmissionState {
         else {
             return Ok(());
         };
-        let perm_emits_same = env.obs.sender().is_some_and(|tx| env.permission.emits_observation_to(tx));
+        let perm_emits_same = env
+            .obs
+            .sender()
+            .is_some_and(|tx| env.permission.emits_observation_to(tx));
         let decision = match &reply.answer {
             PermissionAnswer::AllowOnce => PermissionDecision::AllowOnce,
             PermissionAnswer::AllowSession { .. } => PermissionDecision::AllowSession,
@@ -670,10 +728,7 @@ impl ToolAdmissionState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn apply_resolution<
-        H: AgentLoopHook + ?Sized,
-        P: ToolPermission + Send + ?Sized,
-    >(
+    async fn apply_resolution<H: AgentLoopHook + ?Sized, P: ToolPermission + Send + ?Sized>(
         &mut self,
         view: CallView<'_>,
         exec_call: ToolUse,
@@ -688,7 +743,17 @@ impl ToolAdmissionState {
         match resolution {
             AnswerResolution::Allowed => {
                 if !perm_emits_same {
-                    env.obs.emit_persistable(Event::ToolPermissionDecided { turn: self.turn, tool_call_id: view.id.clone(), tool_name: view.name.clone(), ordinal: view.ordinal, actor, decision: allow_decision, reason: None }).await?;
+                    env.obs
+                        .emit_persistable(Event::ToolPermissionDecided {
+                            turn: self.turn,
+                            tool_call_id: view.id.clone(),
+                            tool_name: view.name.clone(),
+                            ordinal: view.ordinal,
+                            actor,
+                            decision: allow_decision,
+                            reason: None,
+                        })
+                        .await?;
                 }
                 Ok(SlotPhase::ReadyToDispatch(exec_call))
             }
@@ -804,26 +869,86 @@ impl ToolAdmissionState {
     }
 
     fn is_slot_concurrency_safe(&self, idx: usize) -> bool {
-        self.slots.get(idx).and_then(|s| {
-            let inp = s.effective_input.as_ref().unwrap_or(&s.original_call.input);
-            Some(self.registry.entries.get(s.registry_index?)?.is_concurrency_safe(s.effective_input.is_none().then_some(s.original_call.raw_arguments.as_deref()).flatten(), inp))
-        }).unwrap_or(false)
+        self.slots
+            .get(idx)
+            .and_then(|s| {
+                let inp = s.effective_input.as_ref().unwrap_or(&s.original_call.input);
+                Some(
+                    self.registry
+                        .entries
+                        .get(s.registry_index?)?
+                        .is_concurrency_safe(
+                            s.effective_input
+                                .is_none()
+                                .then_some(s.original_call.raw_arguments.as_deref())
+                                .flatten(),
+                            inp,
+                        ),
+                )
+            })
+            .unwrap_or(false)
     }
 
-    pub(crate) fn pump_dispatches<E: TurnToolExecutor + Unpin>(&mut self, executor: &mut Pin<&mut E>) {
-        if self.ends_turn_interrupt.is_some() { return; }
+    pub(crate) fn pump_dispatches<E: TurnToolExecutor + Unpin>(
+        &mut self,
+        executor: &mut Pin<&mut E>,
+    ) {
+        if self.ends_turn_interrupt.is_some() {
+            return;
+        }
         for idx in self.next_dispatch_slot..self.slots.len() {
-            if !self.slots.get(idx).is_some_and(|s| matches!(s.phase, SlotPhase::ReadyToDispatch(_))) { continue; }
-            let (conc_safe, cur_path) = (self.is_slot_concurrency_safe(idx), self.slots.get(idx).and_then(slot_target_path));
+            if !self
+                .slots
+                .get(idx)
+                .is_some_and(|s| matches!(s.phase, SlotPhase::ReadyToDispatch(_)))
+            {
+                continue;
+            }
+            let (conc_safe, cur_path) = (
+                self.is_slot_concurrency_safe(idx),
+                self.slots.get(idx).and_then(slot_target_path),
+            );
             let blocked = (self.next_dispatch_slot..idx).any(|prev| {
-                let Some(ps) = self.slots.get(prev).filter(|ps| matches!(ps.phase, SlotPhase::PendingApproval | SlotPhase::DeferredCandidate | SlotPhase::ReadyToDispatch(_))) else { return false };
-                !conc_safe || (!self.is_slot_concurrency_safe(prev) && match (slot_target_path(ps), cur_path) { (Some(a), Some(b)) => paths_overlap(a, b), (None, Some(_)) => true, _ => false })
+                let Some(ps) = self.slots.get(prev).filter(|ps| {
+                    matches!(
+                        ps.phase,
+                        SlotPhase::PendingApproval
+                            | SlotPhase::DeferredCandidate
+                            | SlotPhase::ReadyToDispatch(_)
+                    )
+                }) else {
+                    return false;
+                };
+                !conc_safe
+                    || (!self.is_slot_concurrency_safe(prev)
+                        && match (slot_target_path(ps), cur_path) {
+                            (Some(a), Some(b)) => paths_overlap(a, b),
+                            (None, Some(_)) => true,
+                            _ => false,
+                        })
             });
-            if !blocked && let Some(slot) = self.slots.get_mut(idx) && let SlotPhase::ReadyToDispatch(exec_call) = mem::replace(&mut slot.phase, SlotPhase::Dispatched { started_at: Instant::now() }) {
-                self.exec_to_slot.push(idx); self.in_flight_exec = self.in_flight_exec.saturating_add(1); executor.as_mut().push_call(exec_call);
+            if !blocked
+                && let Some(slot) = self.slots.get_mut(idx)
+                && let SlotPhase::ReadyToDispatch(exec_call) = mem::replace(
+                    &mut slot.phase,
+                    SlotPhase::Dispatched {
+                        started_at: Instant::now(),
+                    },
+                )
+            {
+                self.exec_to_slot.push(idx);
+                self.in_flight_exec = self.in_flight_exec.saturating_add(1);
+                executor.as_mut().push_call(exec_call);
             }
         }
-        while self.slots.get(self.next_dispatch_slot).is_some_and(|s| !matches!(s.phase, SlotPhase::PendingApproval | SlotPhase::DeferredCandidate | SlotPhase::ReadyToDispatch(_))) {
+        while self.slots.get(self.next_dispatch_slot).is_some_and(|s| {
+            !matches!(
+                s.phase,
+                SlotPhase::PendingApproval
+                    | SlotPhase::DeferredCandidate
+                    | SlotPhase::ReadyToDispatch(_)
+            )
+        }) {
             self.next_dispatch_slot = self.next_dispatch_slot.saturating_add(1);
         }
     }
@@ -963,14 +1088,7 @@ impl ToolAdmissionState {
                 desc,
             };
             let phase = self
-                .evaluate_permission(
-                    view,
-                    exec_call,
-                    eff_input.as_ref(),
-                    None,
-                    context,
-                    env,
-                )
+                .evaluate_permission(view, exec_call, eff_input.as_ref(), None, context, env)
                 .await?;
             if let Some(slot) = self.slots.get_mut(slot_idx) {
                 slot.phase = phase;
@@ -1525,14 +1643,36 @@ fn settle_slot_for_context(
 }
 
 fn slot_target_path(slot: &ToolSlotRecord) -> Option<&str> {
-    const KEYS: &[&str] = &["path", "file_path", "file", "target", "filename", "dir", "directory", "cwd"];
-    let obj = slot.effective_input.as_ref().unwrap_or(&slot.original_call.input).as_value().as_object()?;
-    KEYS.iter().find_map(|k| obj.get(*k)?.as_str().map(|s| s.trim().trim_start_matches("./").trim_start_matches(".\\")))
+    const KEYS: &[&str] = &[
+        "path",
+        "file_path",
+        "file",
+        "target",
+        "filename",
+        "dir",
+        "directory",
+        "cwd",
+    ];
+    let obj = slot
+        .effective_input
+        .as_ref()
+        .unwrap_or(&slot.original_call.input)
+        .as_value()
+        .as_object()?;
+    KEYS.iter().find_map(|k| {
+        obj.get(*k)?
+            .as_str()
+            .map(|s| s.trim().trim_start_matches("./").trim_start_matches(".\\"))
+    })
 }
 
 fn paths_overlap(a: &str, b: &str) -> bool {
-    fn comps(s: &str) -> impl Iterator<Item = &str> { s.split(['/', '\\']).filter(|c| !c.is_empty() && *c != ".") }
-    if comps(a).any(|c| c == "..") || comps(b).any(|c| c == "..") { return true; }
+    fn comps(s: &str) -> impl Iterator<Item = &str> {
+        s.split(['/', '\\']).filter(|c| !c.is_empty() && *c != ".")
+    }
+    if comps(a).any(|c| c == "..") || comps(b).any(|c| c == "..") {
+        return true;
+    }
     let (mut ia, mut ib) = (comps(a), comps(b));
     loop {
         match (ia.next(), ib.next()) {
@@ -1544,11 +1684,21 @@ fn paths_overlap(a: &str, b: &str) -> bool {
 }
 
 async fn send_permission_request<H: AgentLoopHook + ?Sized, P: ToolPermission + Send + ?Sized>(
-    perm_tx: &PermissionRequestSender, req: PermissionRequest, env: &mut AdmissionEnv<'_, '_, H, P>,
+    perm_tx: &PermissionRequestSender,
+    req: PermissionRequest,
+    env: &mut AdmissionEnv<'_, '_, H, P>,
 ) -> Result<(), Option<TurnInterruptReason>> {
-    if env.turn_token.is_cancelled() { return Err(Some(TurnInterruptReason::UserAbort)); }
-    if env.ask_token.is_cancelled() { return Err(Some(TurnInterruptReason::Cancelled)); }
-    let req = match perm_tx.try_send(req) { Ok(()) => return Ok(()), Err(TrySendError::Closed(_)) => return Err(None), Err(TrySendError::Full(r)) => r };
+    if env.turn_token.is_cancelled() {
+        return Err(Some(TurnInterruptReason::UserAbort));
+    }
+    if env.ask_token.is_cancelled() {
+        return Err(Some(TurnInterruptReason::Cancelled));
+    }
+    let req = match perm_tx.try_send(req) {
+        Ok(()) => return Ok(()),
+        Err(TrySendError::Closed(_)) => return Err(None),
+        Err(TrySendError::Full(r)) => r,
+    };
     loop {
         tokio::select! {
             biased;

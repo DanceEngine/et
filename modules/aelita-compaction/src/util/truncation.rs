@@ -141,9 +141,14 @@ pub fn build_deterministic_fallback_summary(
     }
     let mut start_idx = entries.len();
     for (idx, (role, text, _)) in entries.iter().enumerate().rev() {
-        if kept_comp == Some(idx) { continue; }
+        if kept_comp == Some(idx) {
+            continue;
+        }
         let frame = role.len().saturating_add(5);
-        let (nf, nb) = (frame_sum.saturating_add(frame), min_body.saturating_add(text.len().min(32)));
+        let (nf, nb) = (
+            frame_sum.saturating_add(frame),
+            min_body.saturating_add(text.len().min(32)),
+        );
         if nf.saturating_add(nb) > avail {
             if start_idx == entries.len() && kept_comp.is_none() && frame < avail {
                 (frame_sum, start_idx) = (frame, idx);
@@ -152,8 +157,12 @@ pub fn build_deterministic_fallback_summary(
         }
         (frame_sum, min_body, start_idx) = (nf, nb, idx);
     }
-    let mut surviving: Vec<(&'static str, &str)> = Vec::with_capacity(entries.len().saturating_sub(start_idx).saturating_add(1));
-    if let Some(c) = kept_comp && c < start_idx && let Some((r, t, _)) = entries.get(c) {
+    let mut surviving: Vec<(&'static str, &str)> =
+        Vec::with_capacity(entries.len().saturating_sub(start_idx).saturating_add(1));
+    if let Some(c) = kept_comp
+        && c < start_idx
+        && let Some((r, t, _)) = entries.get(c)
+    {
         surviving.push((*r, t.as_str()));
     }
     if let Some(tail) = entries.get(start_idx..) {

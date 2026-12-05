@@ -203,14 +203,24 @@ pub(crate) fn apply_model_metadata(
         && let Ok(valid) = ContextWindow::try_new(cw32)
     {
         (spec.context_window, profile.context_window) = (valid, cw);
-        if spec.max_output_tokens.into_inner() > cw32 && let Ok(c) = MaxOutputTokens::try_new(cw32) { spec.max_output_tokens = c; }
+        if spec.max_output_tokens.into_inner() > cw32
+            && let Ok(c) = MaxOutputTokens::try_new(cw32)
+        {
+            spec.max_output_tokens = c;
+        }
     }
     if let Some(max_out) = metadata.max_completion_tokens {
         let cw32 = spec.context_window.into_inner();
-        if max_out <= cw32 && let Ok(valid) = MaxOutputTokens::try_new(max_out) {
+        if max_out <= cw32
+            && let Ok(valid) = MaxOutputTokens::try_new(max_out)
+        {
             spec.max_output_tokens = valid;
         } else if max_out > cw32 {
-            tracing::warn!(max_completion_tokens = max_out, context_window = cw32, "ignoring model metadata max_completion_tokens exceeding context_window");
+            tracing::warn!(
+                max_completion_tokens = max_out,
+                context_window = cw32,
+                "ignoring model metadata max_completion_tokens exceeding context_window"
+            );
         }
     }
 }
@@ -219,9 +229,23 @@ pub(crate) fn apply_model_metadata(
 pub(crate) fn response_has_visible_output(resp: &CompletedResponse) -> bool {
     fn has_vis(item: &ConversationItem) -> bool {
         match item {
-            ConversationItem::Assistant(a) => a.content.iter().any(|b| match b { ContentBlock::Text(t) => !t.as_str().trim().is_empty(), ContentBlock::Thinking(_) | ContentBlock::RedactedThinking(_) => false, _ => true })
-                || a.messages_content.as_deref().is_some_and(|n| n.iter().any(|b| match b { MessagesContentBlock::Text(t) => !t.text.trim().is_empty(), MessagesContentBlock::Thinking(_) | MessagesContentBlock::RedactedThinking(_) => false, _ => true })),
-            ConversationItem::BackendToolCall(_) | ConversationItem::MessagesPause(_) | ConversationItem::Compaction(_) => true,
+            ConversationItem::Assistant(a) => {
+                a.content.iter().any(|b| match b {
+                    ContentBlock::Text(t) => !t.as_str().trim().is_empty(),
+                    ContentBlock::Thinking(_) | ContentBlock::RedactedThinking(_) => false,
+                    _ => true,
+                }) || a.messages_content.as_deref().is_some_and(|n| {
+                    n.iter().any(|b| match b {
+                        MessagesContentBlock::Text(t) => !t.text.trim().is_empty(),
+                        MessagesContentBlock::Thinking(_)
+                        | MessagesContentBlock::RedactedThinking(_) => false,
+                        _ => true,
+                    })
+                })
+            }
+            ConversationItem::BackendToolCall(_)
+            | ConversationItem::MessagesPause(_)
+            | ConversationItem::Compaction(_) => true,
             ConversationItem::ResponsesOutput(h) => h.items.iter().any(has_vis),
             _ => false,
         }

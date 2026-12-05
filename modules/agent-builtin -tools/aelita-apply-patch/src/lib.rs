@@ -625,7 +625,10 @@ async fn ensure_not_directory(
         .get_metadata(path, GetMetadataOptions { follow_symlinks })
         .await?;
     if metadata.is_directory {
-        return Err(io::Error::new(ErrorKind::InvalidInput, "path is a directory"));
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "path is a directory",
+        ));
     }
     Ok(())
 }

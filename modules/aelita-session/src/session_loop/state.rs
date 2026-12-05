@@ -19,7 +19,9 @@ use aelita_types::prompt::PromptContent;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::oneshot;
 
-use crate::control::{ControlDisposition, ControlReply, ForkReply, SessionCommand, SessionControlError};
+use crate::control::{
+    ControlDisposition, ControlReply, ForkReply, SessionCommand, SessionControlError,
+};
 use crate::data::{DeferredRecord, ForkRequest, build_forked_data, build_forked_data_owned};
 use crate::mail::{MailReceipt, SessionMail, SessionMailError};
 use crate::paths::SessionPaths;
@@ -42,35 +44,59 @@ pub(super) enum LoopEffect {
 }
 
 fn reply_dropped<T>(sent: Result<(), T>, what: &str) {
-    if sent.is_err() { tracing::debug!("{what} reply receiver dropped"); }
+    if sent.is_err() {
+        tracing::debug!("{what} reply receiver dropped");
+    }
 }
 
-pub(super) fn merge_error(existing: Option<SessionLoopError>, next: SessionLoopError) -> Option<SessionLoopError> {
+pub(super) fn merge_error(
+    existing: Option<SessionLoopError>,
+    next: SessionLoopError,
+) -> Option<SessionLoopError> {
     match existing {
         None => Some(next),
-        Some(SessionLoopError::EventChannelClosed) if matches!(next, SessionLoopError::EventChannelClosed) => {
+        Some(SessionLoopError::EventChannelClosed)
+            if matches!(next, SessionLoopError::EventChannelClosed) =>
+        {
             Some(SessionLoopError::EventChannelClosed)
         }
-        Some(source) => Some(SessionLoopError::Cleanup { source: Box::new(source), cleanup: Box::new(next) }),
+        Some(source) => Some(SessionLoopError::Cleanup {
+            source: Box::new(source),
+            cleanup: Box::new(next),
+        }),
     }
 }
 
 fn has_effective_content(content: &[PromptContent]) -> bool {
-    content.iter().any(|p| !matches!(p, PromptContent::Text(t) if t.as_str().trim().is_empty()))
+    content
+        .iter()
+        .any(|p| !matches!(p, PromptContent::Text(t) if t.as_str().trim().is_empty()))
 }
 
 fn sync_meta_from_idle(data: &mut SessionRunData, usage: &UsageTracker) -> bool {
     data.meta.usage = usage.total;
     data.meta.next_turn = data.loop_state.next_turn;
     let same = data.meta.discovered_tools.len() == data.tool_state.discovered_tools.len()
-        && data.meta.discovered_tools.iter().all(|n| data.tool_state.discovered_tools.contains(n.as_ref()));
-    if same { return false; }
-    data.meta.discovered_tools = data.tool_state.discovered_tools.iter().filter_map(|name| {
-        match ToolName::try_new(Arc::clone(name)) {
+        && data
+            .meta
+            .discovered_tools
+            .iter()
+            .all(|n| data.tool_state.discovered_tools.contains(n.as_ref()));
+    if same {
+        return false;
+    }
+    data.meta.discovered_tools = data
+        .tool_state
+        .discovered_tools
+        .iter()
+        .filter_map(|name| match ToolName::try_new(Arc::clone(name)) {
             Ok(v) => Some(v),
-            Err(err) => { tracing::warn!(tool_name = %name, error = %err, "skipping invalid tool name"); None }
-        }
-    }).collect();
+            Err(err) => {
+                tracing::warn!(tool_name = %name, error = %err, "skipping invalid tool name");
+                None
+            }
+        })
+        .collect();
     true
 }
 
@@ -95,51 +121,100 @@ pub(super) struct LoopDriver {
 }
 
 impl LoopDriver {
-    pub(super) fn try_new(config: SessionLoopConfig, data: Box<SessionRunData>) -> Result<Self, SessionLoopError> {
+    pub(super) fn try_new(
+        config: SessionLoopConfig,
+        data: Box<SessionRunData>,
+    ) -> Result<Self, SessionLoopError> {
         if data.meta.identity.id != config.session_id {
-            return Err(SessionLoopError::InvalidConfig(Box::new(LoopError::InvalidConfig {
-                detail: format!("session_id mismatch: config={} data={}", config.session_id, data.meta.identity.id),
-            })));
+            return Err(SessionLoopError::InvalidConfig(Box::new(
+                LoopError::InvalidConfig {
+                    detail: format!(
+                        "session_id mismatch: config={} data={}",
+                        config.session_id, data.meta.identity.id
+                    ),
+                },
+            )));
         }
-        data.config.loop_config.validate().map_err(|err| SessionLoopError::InvalidConfig(Box::new(err)))?;
+        data.config
+            .loop_config
+            .validate()
+            .map_err(|err| SessionLoopError::InvalidConfig(Box::new(err)))?;
         let (session_id, paths, hook_name, policy_lock, usage) = (
-            config.session_id, Arc::clone(&data.paths), config.hook_name.clone(),
-            data.permission.config.policy_lock, UsageTracker::from_initial(data.meta.usage),
+            config.session_id,
+            Arc::clone(&data.paths),
+            config.hook_name.clone(),
+            data.permission.config.policy_lock,
+            UsageTracker::from_initial(data.meta.usage),
         );
         Ok(Self {
-            session_id, paths, hook_name, policy_lock, occupancy: Some(Occupancy::Idle(data)),
-            deferred_ops: VecDeque::new(), compact_pending: None, usage, pending_preempt: None,
-            disk_dirty: false, deferred_resumed: false, owner_closed: false, commands_closed: false,
-            mail_closed: false, evict_reply: None, close_reply: None, config,
+            session_id,
+            paths,
+            hook_name,
+            policy_lock,
+            occupancy: Some(Occupancy::Idle(data)),
+            deferred_ops: VecDeque::new(),
+            compact_pending: None,
+            usage,
+            pending_preempt: None,
+            disk_dirty: false,
+            deferred_resumed: false,
+            owner_closed: false,
+            commands_closed: false,
+            mail_closed: false,
+            evict_reply: None,
+            close_reply: None,
+            config,
         })
     }
 
-    pub(super) fn has_active_run(&self) -> bool { matches!(self.occupancy, Some(Occupancy::Busy(_))) }
-    pub(super) fn all_inputs_closed(&self) -> bool { self.owner_closed && self.commands_closed && self.mail_closed }
+    pub(super) fn has_active_run(&self) -> bool {
+        matches!(self.occupancy, Some(Occupancy::Busy(_)))
+    }
+    pub(super) fn all_inputs_closed(&self) -> bool {
+        self.owner_closed && self.commands_closed && self.mail_closed
+    }
 
     fn idle(&self) -> Result<&SessionRunData, SessionLoopError> {
-        match &self.occupancy { Some(Occupancy::Idle(d)) => Ok(d), _ => Err(SessionLoopError::OccupancyLost) }
+        match &self.occupancy {
+            Some(Occupancy::Idle(d)) => Ok(d),
+            _ => Err(SessionLoopError::OccupancyLost),
+        }
     }
     fn idle_mut(&mut self) -> Result<&mut SessionRunData, SessionLoopError> {
-        match &mut self.occupancy { Some(Occupancy::Idle(d)) => Ok(d), _ => Err(SessionLoopError::OccupancyLost) }
+        match &mut self.occupancy {
+            Some(Occupancy::Idle(d)) => Ok(d),
+            _ => Err(SessionLoopError::OccupancyLost),
+        }
     }
     pub(super) fn take_idle(&mut self) -> Option<Box<SessionRunData>> {
         match self.occupancy.take() {
             Some(Occupancy::Idle(d)) => Some(d),
-            other => { self.occupancy = other; None }
+            other => {
+                self.occupancy = other;
+                None
+            }
         }
     }
 
     #[inline]
     pub(super) async fn publish_event(&mut self, event: Event) -> Result<(), SessionLoopError> {
-        if let Event::PromptAdded { prompt_id, .. } = &event && self.pending_preempt == Some(*prompt_id) {
+        if let Event::PromptAdded { prompt_id, .. } = &event
+            && self.pending_preempt == Some(*prompt_id)
+        {
             self.pending_preempt = None;
         }
-        let Some(tx) = &self.config.event_tx else { return Ok(()); };
+        let Some(tx) = &self.config.event_tx else {
+            return Ok(());
+        };
         let persistable = event.is_persistable();
-        let rec = SessionEvent { session_id: self.session_id, event };
+        let rec = SessionEvent {
+            session_id: self.session_id,
+            event,
+        };
         if persistable {
-            tx.send(rec).await.map_err(|_closed| SessionLoopError::EventChannelClosed)
+            tx.send(rec)
+                .await
+                .map_err(|_closed| SessionLoopError::EventChannelClosed)
         } else {
             match tx.try_send(rec) {
                 Ok(()) | Err(TrySendError::Full(_)) => Ok(()),
@@ -148,26 +223,47 @@ impl LoopDriver {
         }
     }
 
-    async fn settle_hook<T>(&mut self, point: HookPoint, res: Result<T, HookError>, on_ok: impl FnOnce(T) -> bool) -> Result<bool, SessionLoopError> {
+    async fn settle_hook<T>(
+        &mut self,
+        point: HookPoint,
+        res: Result<T, HookError>,
+        on_ok: impl FnOnce(T) -> bool,
+    ) -> Result<bool, SessionLoopError> {
         match res {
             Ok(outcome) => {
-                let failures = match &mut self.occupancy { Some(Occupancy::Idle(d)) => d.hooks.take_failures(), _ => Vec::new() };
+                let failures = match &mut self.occupancy {
+                    Some(Occupancy::Idle(d)) => d.hooks.take_failures(),
+                    _ => Vec::new(),
+                };
                 for rec in failures {
                     if let Some(hp) = rec.point.to_event_hook_point() {
                         self.publish_event(Event::HookFailed {
-                            turn: rec.turn, hook_name: rec.hook_name, hook_point: hp, failure: rec.kind, message: rec.message,
-                        }).await?;
+                            turn: rec.turn,
+                            hook_name: rec.hook_name,
+                            hook_point: hp,
+                            failure: rec.kind,
+                            message: rec.message,
+                        })
+                        .await?;
                     }
                 }
                 Ok(on_ok(outcome))
             }
             Err(err) => {
-                if let Some(Occupancy::Idle(d)) = &mut self.occupancy { let _ = d.hooks.take_failures(); }
-                if err.severity() == HookErrorSeverity::Fatal { return Err(SessionLoopError::HookFatal(err)); }
+                if let Some(Occupancy::Idle(d)) = &mut self.occupancy {
+                    let _ = d.hooks.take_failures();
+                }
+                if err.severity() == HookErrorSeverity::Fatal {
+                    return Err(SessionLoopError::HookFatal(err));
+                }
                 self.publish_event(Event::HookFailed {
-                    turn: None, hook_name: self.hook_name.clone(), hook_point: point,
-                    failure: err.failure_kind(), message: Arc::from(err.to_string()),
-                }).await?;
+                    turn: None,
+                    hook_name: self.hook_name.clone(),
+                    hook_point: point,
+                    failure: err.failure_kind(),
+                    message: Arc::from(err.to_string()),
+                })
+                .await?;
                 Ok(true)
             }
         }
@@ -175,20 +271,68 @@ impl LoopDriver {
 
     pub(super) fn handle_mail(&mut self, mail: SessionMail) {
         let (prompt_id, kind, record, reply) = match mail {
-            SessionMail::Push { prompt, follow_up, reply } => {
-                if !has_effective_content(&prompt.content) { reply_dropped(reply.send(Err(SessionMailError::EmptyContent)), "mail_push"); return; }
-                (prompt.id, QueueRecordKind::Push, QueueRecord::Push { prompt, follow_up }, reply)
+            SessionMail::Push {
+                prompt,
+                follow_up,
+                reply,
+            } => {
+                if !has_effective_content(&prompt.content) {
+                    reply_dropped(reply.send(Err(SessionMailError::EmptyContent)), "mail_push");
+                    return;
+                }
+                (
+                    prompt.id,
+                    QueueRecordKind::Push,
+                    QueueRecord::Push { prompt, follow_up },
+                    reply,
+                )
             }
-            SessionMail::Replace { prompt, follow_up, reply } => {
-                if !has_effective_content(&prompt.content) { reply_dropped(reply.send(Err(SessionMailError::EmptyContent)), "mail_replace"); return; }
-                (prompt.id, QueueRecordKind::Replace, QueueRecord::Replace { prompt, follow_up }, reply)
+            SessionMail::Replace {
+                prompt,
+                follow_up,
+                reply,
+            } => {
+                if !has_effective_content(&prompt.content) {
+                    reply_dropped(
+                        reply.send(Err(SessionMailError::EmptyContent)),
+                        "mail_replace",
+                    );
+                    return;
+                }
+                (
+                    prompt.id,
+                    QueueRecordKind::Replace,
+                    QueueRecord::Replace { prompt, follow_up },
+                    reply,
+                )
             }
-            SessionMail::Remove { id, at, reply } => (id, QueueRecordKind::Remove, QueueRecord::Remove { id, at }, reply),
-            SessionMail::Hold { id, at, reply } => (id, QueueRecordKind::Hold, QueueRecord::Hold { id, at }, reply),
-            SessionMail::Unhold { id, at, reply } => (id, QueueRecordKind::Unhold, QueueRecord::Unhold { id, at }, reply),
+            SessionMail::Remove { id, at, reply } => (
+                id,
+                QueueRecordKind::Remove,
+                QueueRecord::Remove { id, at },
+                reply,
+            ),
+            SessionMail::Hold { id, at, reply } => (
+                id,
+                QueueRecordKind::Hold,
+                QueueRecord::Hold { id, at },
+                reply,
+            ),
+            SessionMail::Unhold { id, at, reply } => (
+                id,
+                QueueRecordKind::Unhold,
+                QueueRecord::Unhold { id, at },
+                reply,
+            ),
         };
-        let res = self.config.prompt_tx.send(record)
-            .map(|()| MailReceipt { prompt_id, record: kind })
+        let res = self
+            .config
+            .prompt_tx
+            .send(record)
+            .map(|()| MailReceipt {
+                prompt_id,
+                record: kind,
+            })
             .map_err(|_closed| SessionMailError::Closed);
         reply_dropped(reply.send(res), "session_mail");
     }
@@ -196,11 +340,27 @@ impl LoopDriver {
     pub(super) fn handle_owner_command(&mut self, command: OwnerCommand) -> LoopEffect {
         match command {
             OwnerCommand::Evict { reason, reply } => match &self.occupancy {
-                Some(Occupancy::Idle(_)) => { self.evict_reply = Some(reply); LoopEffect::Exit(SessionExitReason::Evicted(reason)) }
-                Some(Occupancy::Busy(_)) => { reply_dropped(reply.send(Err(SessionLoopError::Busy)), "owner_evict"); LoopEffect::Continue }
-                None => { reply_dropped(reply.send(Err(SessionLoopError::OccupancyLost)), "owner_evict"); LoopEffect::Fail(SessionLoopError::OccupancyLost) }
+                Some(Occupancy::Idle(_)) => {
+                    self.evict_reply = Some(reply);
+                    LoopEffect::Exit(SessionExitReason::Evicted(reason))
+                }
+                Some(Occupancy::Busy(_)) => {
+                    reply_dropped(reply.send(Err(SessionLoopError::Busy)), "owner_evict");
+                    LoopEffect::Continue
+                }
+                None => {
+                    reply_dropped(
+                        reply.send(Err(SessionLoopError::OccupancyLost)),
+                        "owner_evict",
+                    );
+                    LoopEffect::Fail(SessionLoopError::OccupancyLost)
+                }
             },
-            OwnerCommand::Close { reason, message, reply } => {
+            OwnerCommand::Close {
+                reason,
+                message,
+                reply,
+            } => {
                 self.close_reply = Some(reply);
                 LoopEffect::Exit(SessionExitReason::Closed { reason, message })
             }
@@ -210,64 +370,173 @@ impl LoopDriver {
     async fn dispatch_deferrable(&mut self, op: DeferredOp, reply: ControlReply) -> LoopEffect {
         match &self.occupancy {
             Some(Occupancy::Idle(_)) => match self.apply_idle_op(op).await {
-                Ok(Ok(changed)) => { reply_dropped(reply.send(Ok(if changed { ControlDisposition::Applied } else { ControlDisposition::NoOp })), "ctrl"); LoopEffect::Continue }
-                Ok(Err(err)) => { reply_dropped(reply.send(Err(err)), "ctrl"); LoopEffect::Continue }
-                Err(err) => { reply_dropped(reply.send(Err(SessionControlError::Closed)), "ctrl"); LoopEffect::Fail(err) }
+                Ok(Ok(changed)) => {
+                    reply_dropped(
+                        reply.send(Ok(if changed {
+                            ControlDisposition::Applied
+                        } else {
+                            ControlDisposition::NoOp
+                        })),
+                        "ctrl",
+                    );
+                    LoopEffect::Continue
+                }
+                Ok(Err(err)) => {
+                    reply_dropped(reply.send(Err(err)), "ctrl");
+                    LoopEffect::Continue
+                }
+                Err(err) => {
+                    reply_dropped(reply.send(Err(SessionControlError::Closed)), "ctrl");
+                    LoopEffect::Fail(err)
+                }
             },
-            Some(Occupancy::Busy(_)) => { self.deferred_ops.push_back(op); reply_dropped(reply.send(Ok(ControlDisposition::Deferred)), "ctrl"); LoopEffect::Continue }
-            None => { reply_dropped(reply.send(Err(SessionControlError::Closed)), "ctrl"); LoopEffect::Continue }
+            Some(Occupancy::Busy(_)) => {
+                self.deferred_ops.push_back(op);
+                reply_dropped(reply.send(Ok(ControlDisposition::Deferred)), "ctrl");
+                LoopEffect::Continue
+            }
+            None => {
+                reply_dropped(reply.send(Err(SessionControlError::Closed)), "ctrl");
+                LoopEffect::Continue
+            }
         }
     }
 
     pub(super) async fn handle_command(&mut self, command: SessionCommand) -> LoopEffect {
-        if !self.has_active_run() && let Err(err) = self.apply_deferred().await {
+        if !self.has_active_run()
+            && let Err(err) = self.apply_deferred().await
+        {
             reply_closed_cmd(command);
             return LoopEffect::Fail(err);
         }
         match command {
             SessionCommand::Interrupt { reason, reply } => match self.cancel_active(reason).await {
-                Ok(changed) => { reply_dropped(reply.send(Ok(if changed { ControlDisposition::Applied } else { ControlDisposition::NoOp })), "interrupt"); LoopEffect::Continue }
-                Err(err) => { reply_dropped(reply.send(Err(SessionControlError::ActiveRunUnavailable)), "interrupt"); LoopEffect::Fail(err) }
+                Ok(changed) => {
+                    reply_dropped(
+                        reply.send(Ok(if changed {
+                            ControlDisposition::Applied
+                        } else {
+                            ControlDisposition::NoOp
+                        })),
+                        "interrupt",
+                    );
+                    LoopEffect::Continue
+                }
+                Err(err) => {
+                    reply_dropped(
+                        reply.send(Err(SessionControlError::ActiveRunUnavailable)),
+                        "interrupt",
+                    );
+                    LoopEffect::Fail(err)
+                }
             },
             SessionCommand::Preempt { prompt_id, reply } => {
                 self.pending_preempt = Some(prompt_id);
                 let res = match &self.occupancy {
                     Some(Occupancy::Idle(_)) => Ok(ControlDisposition::Applied),
                     Some(Occupancy::Busy(a)) => match &a.control_tx {
-                        Some(tx) if tx.send(LoopControlCommand::Preempt { prompt_id }).is_ok() => Ok(ControlDisposition::Forwarded),
+                        Some(tx) if tx.send(LoopControlCommand::Preempt { prompt_id }).is_ok() => {
+                            Ok(ControlDisposition::Forwarded)
+                        }
                         Some(_) => Ok(ControlDisposition::Deferred),
-                        None => { a.cancel.cancel(); Ok(ControlDisposition::Deferred) }
+                        None => {
+                            a.cancel.cancel();
+                            Ok(ControlDisposition::Deferred)
+                        }
                     },
                     None => Err(SessionControlError::Closed),
                 };
                 reply_dropped(reply.send(res), "preempt");
                 LoopEffect::Continue
             }
-            SessionCommand::UpdateInference { source, patch, reply } => self.dispatch_deferrable(DeferredOp::UpdateInference { source, patch }, reply).await,
-            SessionCommand::SwitchModel { source, next_model, reply } => self.dispatch_deferrable(DeferredOp::SwitchModel { source, next_model }, reply).await,
-            SessionCommand::SwapToolRegistry { next_registry, activated, deactivated, reply } => {
-                self.dispatch_deferrable(DeferredOp::SwapToolRegistry { next_registry, activated, deactivated }, reply).await
+            SessionCommand::UpdateInference {
+                source,
+                patch,
+                reply,
+            } => {
+                self.dispatch_deferrable(DeferredOp::UpdateInference { source, patch }, reply)
+                    .await
             }
-            SessionCommand::UpdateLoopConfig { source, config, reply } => {
-                if let Err(err) = config.validate() { reply_dropped(reply.send(Err(SessionControlError::InvalidLoopConfig(err))), "loop_cfg"); return LoopEffect::Continue; }
-                self.dispatch_deferrable(DeferredOp::UpdateLoopConfig { source, config }, reply).await
+            SessionCommand::SwitchModel {
+                source,
+                next_model,
+                reply,
+            } => {
+                self.dispatch_deferrable(DeferredOp::SwitchModel { source, next_model }, reply)
+                    .await
+            }
+            SessionCommand::SwapToolRegistry {
+                next_registry,
+                activated,
+                deactivated,
+                reply,
+            } => {
+                self.dispatch_deferrable(
+                    DeferredOp::SwapToolRegistry {
+                        next_registry,
+                        activated,
+                        deactivated,
+                    },
+                    reply,
+                )
+                .await
+            }
+            SessionCommand::UpdateLoopConfig {
+                source,
+                config,
+                reply,
+            } => {
+                if let Err(err) = config.validate() {
+                    reply_dropped(
+                        reply.send(Err(SessionControlError::InvalidLoopConfig(err))),
+                        "loop_cfg",
+                    );
+                    return LoopEffect::Continue;
+                }
+                self.dispatch_deferrable(DeferredOp::UpdateLoopConfig { source, config }, reply)
+                    .await
             }
             SessionCommand::SetPermissionMode { mode, reply } => {
-                if let Err(err) = self.policy_lock.check_mode(mode) { reply_dropped(reply.send(Err(SessionControlError::Permission(err))), "perm_mode"); return LoopEffect::Continue; }
-                self.dispatch_deferrable(DeferredOp::SetPermissionMode(mode), reply).await
+                if let Err(err) = self.policy_lock.check_mode(mode) {
+                    reply_dropped(
+                        reply.send(Err(SessionControlError::Permission(err))),
+                        "perm_mode",
+                    );
+                    return LoopEffect::Continue;
+                }
+                self.dispatch_deferrable(DeferredOp::SetPermissionMode(mode), reply)
+                    .await
             }
-            SessionCommand::SwitchMode { mode, reason, reply } => self.dispatch_deferrable(DeferredOp::SwitchMode { mode, reason }, reply).await,
-            SessionCommand::ForceCompact { custom_instructions, reply } => {
+            SessionCommand::SwitchMode {
+                mode,
+                reason,
+                reply,
+            } => {
+                self.dispatch_deferrable(DeferredOp::SwitchMode { mode, reason }, reply)
+                    .await
+            }
+            SessionCommand::ForceCompact {
+                custom_instructions,
+                reply,
+            } => {
                 let res = match self.occupancy.as_ref() {
                     Some(Occupancy::Idle(_)) => match self.take_idle() {
                         Some(data) => {
-                            let active = spawn_manual_compaction_run(data, custom_instructions, self.hook_name.clone(), &self.config);
+                            let active = spawn_manual_compaction_run(
+                                data,
+                                custom_instructions,
+                                self.hook_name.clone(),
+                                &self.config,
+                            );
                             self.occupancy = Some(Occupancy::Busy(active));
                             Ok(ControlDisposition::Applied)
                         }
                         None => Err(SessionControlError::Closed),
                     },
-                    Some(Occupancy::Busy(_)) => { self.compact_pending = Some(custom_instructions); Ok(ControlDisposition::Deferred) }
+                    Some(Occupancy::Busy(_)) => {
+                        self.compact_pending = Some(custom_instructions);
+                        Ok(ControlDisposition::Deferred)
+                    }
                     None => Err(SessionControlError::Closed),
                 };
                 reply_dropped(reply.send(res), "force_compact");
@@ -275,19 +544,52 @@ impl LoopDriver {
             }
             SessionCommand::ResolveDeferred { result, reply } => match &self.occupancy {
                 Some(Occupancy::Idle(_)) => match self.apply_idle_resolve_deferred(*result).await {
-                    Ok(Ok(())) => { reply_dropped(reply.send(Ok(ControlDisposition::Applied)), "resolve_deferred"); LoopEffect::Continue }
-                    Ok(Err(err)) => { reply_dropped(reply.send(Err(err)), "resolve_deferred"); LoopEffect::Continue }
-                    Err(err) => { reply_dropped(reply.send(Err(SessionControlError::Closed)), "resolve_deferred"); LoopEffect::Fail(err) }
+                    Ok(Ok(())) => {
+                        reply_dropped(
+                            reply.send(Ok(ControlDisposition::Applied)),
+                            "resolve_deferred",
+                        );
+                        LoopEffect::Continue
+                    }
+                    Ok(Err(err)) => {
+                        reply_dropped(reply.send(Err(err)), "resolve_deferred");
+                        LoopEffect::Continue
+                    }
+                    Err(err) => {
+                        reply_dropped(
+                            reply.send(Err(SessionControlError::Closed)),
+                            "resolve_deferred",
+                        );
+                        LoopEffect::Fail(err)
+                    }
                 },
-                Some(Occupancy::Busy(_)) => { reply_dropped(reply.send(Err(SessionControlError::DeferredBusy)), "resolve_deferred"); LoopEffect::Continue }
-                None => { reply_dropped(reply.send(Err(SessionControlError::Closed)), "resolve_deferred"); LoopEffect::Continue }
+                Some(Occupancy::Busy(_)) => {
+                    reply_dropped(
+                        reply.send(Err(SessionControlError::DeferredBusy)),
+                        "resolve_deferred",
+                    );
+                    LoopEffect::Continue
+                }
+                None => {
+                    reply_dropped(
+                        reply.send(Err(SessionControlError::Closed)),
+                        "resolve_deferred",
+                    );
+                    LoopEffect::Continue
+                }
             },
-            SessionCommand::Fork { request, reply } => { self.handle_fork(*request, reply).await; LoopEffect::Continue }
+            SessionCommand::Fork { request, reply } => {
+                self.handle_fork(*request, reply).await;
+                LoopEffect::Continue
+            }
         }
     }
 
     async fn handle_fork(&mut self, request: ForkRequest, reply: ForkReply) {
-        if request.target_paths.dir == self.paths.dir || request.target_paths.meta == self.paths.meta || request.target_paths.context == self.paths.context {
+        if request.target_paths.dir == self.paths.dir
+            || request.target_paths.meta == self.paths.meta
+            || request.target_paths.context == self.paths.context
+        {
             reply_dropped(reply.send(Err(SessionControlError::ForkSamePaths)), "fork");
             return;
         }
@@ -296,11 +598,19 @@ impl LoopDriver {
                 let res = async {
                     ensure_session_not_exists(&request.target_paths).await?;
                     let _ = sync_meta_from_idle(data, &self.usage);
-                    let (meta, ctx) = build_forked_data(&data.meta, &data.context, &request, now_timestamp())
-                        .map_err(|err| SessionControlError::Fork(Box::new(err)))?;
-                    save_session_atomic_with_buf(&request.target_paths, &meta, &ctx, &mut data.io_buf).await?;
+                    let (meta, ctx) =
+                        build_forked_data(&data.meta, &data.context, &request, now_timestamp())
+                            .map_err(|err| SessionControlError::Fork(Box::new(err)))?;
+                    save_session_atomic_with_buf(
+                        &request.target_paths,
+                        &meta,
+                        &ctx,
+                        &mut data.io_buf,
+                    )
+                    .await?;
                     Ok(request.target_paths)
-                }.await;
+                }
+                .await;
                 reply_dropped(reply.send(res), "fork");
             }
             Some(Occupancy::Busy(_)) => {
@@ -310,11 +620,13 @@ impl LoopDriver {
                         let target = request.target_paths.clone();
                         ensure_session_not_exists(&target).await?;
                         let (disk_meta, disk_ctx) = load_session(&src).await?;
-                        let (meta, ctx) = build_forked_data_owned(disk_meta, disk_ctx, request, now_timestamp())
-                            .map_err(|err| SessionControlError::Fork(Box::new(err)))?;
+                        let (meta, ctx) =
+                            build_forked_data_owned(disk_meta, disk_ctx, request, now_timestamp())
+                                .map_err(|err| SessionControlError::Fork(Box::new(err)))?;
                         save_session_atomic(&target, &meta, &ctx).await?;
                         Ok(target)
-                    }.await;
+                    }
+                    .await;
                     reply_dropped(reply.send(res), "fork");
                 });
             }
@@ -322,86 +634,182 @@ impl LoopDriver {
         }
     }
 
-    async fn apply_config_change(&mut self, source: ConfigSource, changes: Vec<ConfigChange>, mutate: impl FnOnce(&mut SessionRunData)) -> Result<bool, SessionLoopError> {
-        if changes.is_empty() { return Ok(false); }
+    async fn apply_config_change(
+        &mut self,
+        source: ConfigSource,
+        changes: Vec<ConfigChange>,
+        mutate: impl FnOnce(&mut SessionRunData),
+    ) -> Result<bool, SessionLoopError> {
+        if changes.is_empty() {
+            return Ok(false);
+        }
         let sid = self.session_id;
         let res = {
             let d = self.idle_mut()?;
-            d.hooks.on_config_change(ConfigChangeContext { session_id: sid, scope: ConfigScope::Runtime, source, changes: &changes, services: &d.services }).await
+            d.hooks
+                .on_config_change(ConfigChangeContext {
+                    session_id: sid,
+                    scope: ConfigScope::Runtime,
+                    source,
+                    changes: &changes,
+                    services: &d.services,
+                })
+                .await
         };
-        if !self.settle_hook(HookPoint::ConfigChange, res, |o| matches!(o.action, ConfigChangeAction::Allow)).await? { return Ok(false); }
+        if !self
+            .settle_hook(HookPoint::ConfigChange, res, |o| {
+                matches!(o.action, ConfigChangeAction::Allow)
+            })
+            .await?
+        {
+            return Ok(false);
+        }
         mutate(self.idle_mut()?);
-        self.publish_event(Event::SessionConfigChanged { scope: ConfigScope::Runtime, changes }).await?;
+        self.publish_event(Event::SessionConfigChanged {
+            scope: ConfigScope::Runtime,
+            changes,
+        })
+        .await?;
         Ok(true)
     }
 
-    async fn apply_idle_op(&mut self, op: DeferredOp) -> Result<Result<bool, SessionControlError>, SessionLoopError> {
+    async fn apply_idle_op(
+        &mut self,
+        op: DeferredOp,
+    ) -> Result<Result<bool, SessionControlError>, SessionLoopError> {
         match op {
             DeferredOp::UpdateInference { source, patch } => {
                 let changes = diff_inference_patch(&self.idle()?.config.active_model, &patch);
-                self.apply_config_change(source, changes, |d| patch.apply_to(&mut d.config.active_model)).await.map(Ok)
+                self.apply_config_change(source, changes, |d| {
+                    patch.apply_to(&mut d.config.active_model)
+                })
+                .await
+                .map(Ok)
             }
             DeferredOp::SwitchModel { source, next_model } => {
                 let changes = diff_active_model(&self.idle()?.config.active_model, &next_model);
                 self.apply_config_change(source, changes, |d| {
-                    let prev_w = u64::from(d.config.active_model.window_spec.context_window.into_inner());
+                    let prev_w = u64::from(
+                        d.config
+                            .active_model
+                            .window_spec
+                            .context_window
+                            .into_inner(),
+                    );
                     let next_w = u64::from(next_model.window_spec.context_window.into_inner());
                     d.compaction_state.on_model_switched(prev_w, next_w);
                     d.config.active_model = *next_model;
-                }).await.map(Ok)
+                })
+                .await
+                .map(Ok)
             }
             DeferredOp::UpdateLoopConfig { source, config } => {
                 let changes = diff_loop_config(&self.idle()?.config.loop_config, &config);
-                self.apply_config_change(source, changes, |d| d.config.loop_config = *config).await.map(Ok)
+                self.apply_config_change(source, changes, |d| d.config.loop_config = *config)
+                    .await
+                    .map(Ok)
             }
-            DeferredOp::SwapToolRegistry { next_registry, activated, deactivated } => {
+            DeferredOp::SwapToolRegistry {
+                next_registry,
+                activated,
+                deactivated,
+            } => {
                 let sid = self.session_id;
                 let res = {
                     let d = self.idle_mut()?;
-                    d.hooks.on_tools_update(ToolsUpdateContext {
-                        session_id: sid, turn: None, revision: next_registry.revision,
-                        activated: &activated, deactivated: &deactivated, services: &d.services,
-                    }).await
+                    d.hooks
+                        .on_tools_update(ToolsUpdateContext {
+                            session_id: sid,
+                            turn: None,
+                            revision: next_registry.revision,
+                            activated: &activated,
+                            deactivated: &deactivated,
+                            services: &d.services,
+                        })
+                        .await
                 };
-                if !self.settle_hook(HookPoint::ToolsUpdate, res, |o| matches!(o.action, ToolsUpdateAction::Allow)).await? { return Ok(Ok(false)); }
+                if !self
+                    .settle_hook(HookPoint::ToolsUpdate, res, |o| {
+                        matches!(o.action, ToolsUpdateAction::Allow)
+                    })
+                    .await?
+                {
+                    return Ok(Ok(false));
+                }
                 self.idle_mut()?.tool_state.swap_registry(next_registry);
-                self.publish_event(Event::DynamicToolsActivated { turn: None, activated, deactivated }).await?;
+                self.publish_event(Event::DynamicToolsActivated {
+                    turn: None,
+                    activated,
+                    deactivated,
+                })
+                .await?;
                 Ok(Ok(true))
             }
             DeferredOp::SetPermissionMode(mode) => {
                 let d = self.idle_mut()?;
-                if d.permission.mode == mode { return Ok(Ok(false)); }
-                Ok(d.permission.set_mode(mode).map(|()| true).map_err(SessionControlError::Permission))
+                if d.permission.mode == mode {
+                    return Ok(Ok(false));
+                }
+                Ok(d.permission
+                    .set_mode(mode)
+                    .map(|()| true)
+                    .map_err(SessionControlError::Permission))
             }
             DeferredOp::SwitchMode { mode, reason } => {
                 let d = self.idle_mut()?;
-                if d.config.mode == mode { return Ok(Ok(false)); }
+                if d.config.mode == mode {
+                    return Ok(Ok(false));
+                }
                 let prev = d.config.mode.clone();
                 d.config.mode = mode.clone();
-                self.publish_event(Event::ModeChanged { previous_mode: Some(prev), current_mode: mode, reason }).await?;
+                self.publish_event(Event::ModeChanged {
+                    previous_mode: Some(prev),
+                    current_mode: mode,
+                    reason,
+                })
+                .await?;
                 Ok(Ok(true))
             }
         }
     }
 
-    async fn apply_idle_resolve_deferred(&mut self, result: ToolResultItem) -> Result<Result<(), SessionControlError>, SessionLoopError> {
+    async fn apply_idle_resolve_deferred(
+        &mut self,
+        result: ToolResultItem,
+    ) -> Result<Result<(), SessionControlError>, SessionLoopError> {
         let usage = self.usage;
         let data = self.idle_mut()?;
-        let Some(deferred) = &data.meta.deferred_call else { return Ok(Err(SessionControlError::NoDeferredCall)); };
+        let Some(deferred) = &data.meta.deferred_call else {
+            return Ok(Err(SessionControlError::NoDeferredCall));
+        };
         if result.tool_call_id != deferred.tool_call.id {
-            return Ok(Err(SessionControlError::DeferredCallMismatch { expected: deferred.tool_call.id.clone(), actual: result.tool_call_id }));
+            return Ok(Err(SessionControlError::DeferredCallMismatch {
+                expected: deferred.tool_call.id.clone(),
+                actual: result.tool_call_id,
+            }));
         }
         let target_id = deferred.tool_call.id.clone();
-        let Some(slot) = data.context.conversations_mut().iter_mut().rev().find_map(|item| match item {
-            ConversationItem::ToolResult(tr) if tr.tool_call_id == target_id => Some(tr),
-            _ => None,
-        }) else {
-            return Ok(Err(SessionControlError::DeferredPlaceholderNotFound { tool_call_id: target_id }));
+        let Some(slot) = data
+            .context
+            .conversations_mut()
+            .iter_mut()
+            .rev()
+            .find_map(|item| match item {
+                ConversationItem::ToolResult(tr) if tr.tool_call_id == target_id => Some(tr),
+                _ => None,
+            })
+        else {
+            return Ok(Err(SessionControlError::DeferredPlaceholderNotFound {
+                tool_call_id: target_id,
+            }));
         };
         *slot = result;
         data.meta.deferred_call = None;
         let _ = sync_meta_from_idle(data, &usage);
-        if let Err(err) = save_session_atomic_with_buf(&data.paths, &data.meta, &data.context, &mut data.io_buf).await {
+        if let Err(err) =
+            save_session_atomic_with_buf(&data.paths, &data.meta, &data.context, &mut data.io_buf)
+                .await
+        {
             self.disk_dirty = true;
             self.config.close_token.cancel();
             return Err(SessionLoopError::Storage(err));
@@ -412,11 +820,15 @@ impl LoopDriver {
     }
 
     async fn apply_deferred(&mut self) -> Result<(), SessionLoopError> {
-        if !matches!(self.occupancy, Some(Occupancy::Idle(_))) { return Ok(()); }
+        if !matches!(self.occupancy, Some(Occupancy::Idle(_))) {
+            return Ok(());
+        }
         while let Some(op) = self.deferred_ops.pop_front() {
             match self.apply_idle_op(op).await? {
                 Ok(_) => {}
-                Err(SessionControlError::Permission(err)) => return Err(SessionLoopError::Permission(err)),
+                Err(SessionControlError::Permission(err)) => {
+                    return Err(SessionLoopError::Permission(err));
+                }
                 Err(err) => tracing::warn!(%err, "deferred session operation skipped"),
             }
         }
@@ -428,7 +840,12 @@ impl LoopDriver {
         if let Some(instructions) = self.compact_pending.take() {
             let mut data = self.take_idle().ok_or(SessionLoopError::OccupancyLost)?;
             let _ = sync_meta_from_idle(&mut data, &self.usage);
-            let active = spawn_manual_compaction_run(data, instructions, self.hook_name.clone(), &self.config);
+            let active = spawn_manual_compaction_run(
+                data,
+                instructions,
+                self.hook_name.clone(),
+                &self.config,
+            );
             self.occupancy = Some(Occupancy::Busy(active));
             return Ok(());
         }
@@ -454,16 +871,25 @@ impl LoopDriver {
         Ok(())
     }
 
-    pub(super) async fn cancel_active(&mut self, reason: TurnInterruptReason) -> Result<bool, SessionLoopError> {
-        let Some(Occupancy::Busy(active)) = &self.occupancy else { return Ok(false); };
-        if let Some(tx) = &active.control_tx && let Err(err) = tx.send(LoopControlCommand::Interrupt { reason }) {
+    pub(super) async fn cancel_active(
+        &mut self,
+        reason: TurnInterruptReason,
+    ) -> Result<bool, SessionLoopError> {
+        let Some(Occupancy::Busy(active)) = &self.occupancy else {
+            return Ok(false);
+        };
+        if let Some(tx) = &active.control_tx
+            && let Err(err) = tx.send(LoopControlCommand::Interrupt { reason })
+        {
             tracing::debug!(%err, "active loop control channel closed before interrupt");
         }
         active.cancel.cancel();
 
         let mut publish_err = None;
         let completion = loop {
-            let Some(Occupancy::Busy(a)) = &mut self.occupancy else { return Err(SessionLoopError::OccupancyLost); };
+            let Some(Occupancy::Busy(a)) = &mut self.occupancy else {
+                return Err(SessionLoopError::OccupancyLost);
+            };
             if let Some(obs_rx) = a.obs_rx.as_mut() {
                 tokio::select! {
                     biased;
@@ -481,7 +907,9 @@ impl LoopDriver {
             }
         };
 
-        let Some(Occupancy::Busy(active)) = self.occupancy.take() else { return Err(SessionLoopError::OccupancyLost); };
+        let Some(Occupancy::Busy(active)) = self.occupancy.take() else {
+            return Err(SessionLoopError::OccupancyLost);
+        };
         let restore_res = match completion {
             Ok(comp) => self.restore_idle(comp, active.obs_rx).await.map(|()| true),
             Err(join_err) => Err(SessionLoopError::ActiveTaskLost(join_err)),
@@ -489,21 +917,52 @@ impl LoopDriver {
         match (publish_err, restore_res) {
             (None, res) => res,
             (Some(err), Ok(_)) => Err(err),
-            (Some(src), Err(cleanup)) => match merge_error(Some(src), cleanup) { Some(e) => Err(e), None => Ok(true) },
+            (Some(src), Err(cleanup)) => match merge_error(Some(src), cleanup) {
+                Some(e) => Err(e),
+                None => Ok(true),
+            },
         }
     }
 
-    pub(super) async fn restore_idle(&mut self, completion: Box<RunCompletion>, obs_rx: Option<ObservationReceiver>) -> Result<(), SessionLoopError> {
-        let RunCompletion { mut data, outcome, usage_delta, unconsumed_controls, persist_error, usage_overflow, last_persisted } = *completion;
+    pub(super) async fn restore_idle(
+        &mut self,
+        completion: Box<RunCompletion>,
+        obs_rx: Option<ObservationReceiver>,
+    ) -> Result<(), SessionLoopError> {
+        let RunCompletion {
+            mut data,
+            outcome,
+            usage_delta,
+            unconsumed_controls,
+            persist_error,
+            usage_overflow,
+            last_persisted,
+        } = *completion;
         if !unconsumed_controls.is_empty() {
             let mut merged = VecDeque::new();
             for cmd in unconsumed_controls {
                 match cmd {
-                    LoopControlCommand::UpdateInference { source, patch, .. } => merged.push_back(DeferredOp::UpdateInference { source, patch }),
-                    LoopControlCommand::SwitchModel { source, next_model, .. } => merged.push_back(DeferredOp::SwitchModel { source, next_model }),
-                    LoopControlCommand::SwapToolRegistry { next_registry, activated, deactivated } => merged.push_back(DeferredOp::SwapToolRegistry { next_registry, activated, deactivated }),
-                    LoopControlCommand::ForceCompact { custom_instructions } => self.compact_pending = Some(custom_instructions),
-                    LoopControlCommand::Preempt { prompt_id } => self.pending_preempt = Some(prompt_id),
+                    LoopControlCommand::UpdateInference { source, patch, .. } => {
+                        merged.push_back(DeferredOp::UpdateInference { source, patch })
+                    }
+                    LoopControlCommand::SwitchModel {
+                        source, next_model, ..
+                    } => merged.push_back(DeferredOp::SwitchModel { source, next_model }),
+                    LoopControlCommand::SwapToolRegistry {
+                        next_registry,
+                        activated,
+                        deactivated,
+                    } => merged.push_back(DeferredOp::SwapToolRegistry {
+                        next_registry,
+                        activated,
+                        deactivated,
+                    }),
+                    LoopControlCommand::ForceCompact {
+                        custom_instructions,
+                    } => self.compact_pending = Some(custom_instructions),
+                    LoopControlCommand::Preempt { prompt_id } => {
+                        self.pending_preempt = Some(prompt_id)
+                    }
                     LoopControlCommand::Interrupt { .. } => {}
                 }
             }
@@ -512,39 +971,83 @@ impl LoopDriver {
         }
 
         let mut fatal_err = match (persist_error, usage_overflow) {
-            (Some(err), _) => { self.config.close_token.cancel(); Some(SessionLoopError::Storage(err)) }
-            (None, true) => { self.config.close_token.cancel(); Some(SessionLoopError::UsageOverflow(UsageOverflowError)) }
+            (Some(err), _) => {
+                self.config.close_token.cancel();
+                Some(SessionLoopError::Storage(err))
+            }
+            (None, true) => {
+                self.config.close_token.cancel();
+                Some(SessionLoopError::UsageOverflow(UsageOverflowError))
+            }
             (None, false) => None,
         };
 
         let had_deferred = data.meta.deferred_call.is_some();
-        let clean_converged = matches!(&outcome, RunOutcome::AgentLoop(Ok(LoopEnd::Natural | LoopEnd::MaxTurnsReached | LoopEnd::ToolStopped | LoopEnd::ModelStopped { .. })));
+        let clean_converged = matches!(
+            &outcome,
+            RunOutcome::AgentLoop(Ok(LoopEnd::Natural
+                | LoopEnd::MaxTurnsReached
+                | LoopEnd::ToolStopped
+                | LoopEnd::ModelStopped { .. }))
+        );
         match outcome {
-            RunOutcome::AgentLoop(Ok(LoopEnd::Deferred(s))) => data.meta.deferred_call = Some(DeferredRecord::from(*s)),
+            RunOutcome::AgentLoop(Ok(LoopEnd::Deferred(s))) => {
+                data.meta.deferred_call = Some(DeferredRecord::from(*s))
+            }
             RunOutcome::AgentLoop(Ok(_)) => data.meta.deferred_call = None,
-            RunOutcome::AgentLoop(Err(err)) => { data.meta.deferred_call = None; tracing::warn!(session_id = %self.session_id, error = %err, "agent loop error"); }
-            RunOutcome::ManualCompactionHookFatal(err) => fatal_err = merge_error(fatal_err, SessionLoopError::HookFatal(err)),
-            RunOutcome::ManualCompaction(Ok(o)) => tracing::debug!(session_id = %self.session_id, kind = ?o.kind, before = o.before_tokens, after = o.after_tokens, "manual compaction ok"),
-            RunOutcome::ManualCompaction(Err(err)) => tracing::warn!(session_id = %self.session_id, error = %err, "manual compaction err"),
-            RunOutcome::ManualCompactionSkipped => tracing::debug!(session_id = %self.session_id, "manual compaction skipped"),
-            RunOutcome::ManualCompactionHookAborted(reason) => tracing::info!(session_id = %self.session_id, %reason, "manual compaction aborted"),
+            RunOutcome::AgentLoop(Err(err)) => {
+                data.meta.deferred_call = None;
+                tracing::warn!(session_id = %self.session_id, error = %err, "agent loop error");
+            }
+            RunOutcome::ManualCompactionHookFatal(err) => {
+                fatal_err = merge_error(fatal_err, SessionLoopError::HookFatal(err))
+            }
+            RunOutcome::ManualCompaction(Ok(o)) => {
+                tracing::debug!(session_id = %self.session_id, kind = ?o.kind, before = o.before_tokens, after = o.after_tokens, "manual compaction ok")
+            }
+            RunOutcome::ManualCompaction(Err(err)) => {
+                tracing::warn!(session_id = %self.session_id, error = %err, "manual compaction err")
+            }
+            RunOutcome::ManualCompactionSkipped => {
+                tracing::debug!(session_id = %self.session_id, "manual compaction skipped")
+            }
+            RunOutcome::ManualCompactionHookAborted(reason) => {
+                tracing::info!(session_id = %self.session_id, %reason, "manual compaction aborted")
+            }
         }
 
-        if let Some(id) = self.pending_preempt && data.pending_queue.consumed.contains(&id) { self.pending_preempt = None; }
+        if let Some(id) = self.pending_preempt
+            && data.pending_queue.consumed.contains(&id)
+        {
+            self.pending_preempt = None;
+        }
         if !usage_overflow && let Err(err) = self.usage.merge(&usage_delta) {
             self.config.close_token.cancel();
             fatal_err = merge_error(fatal_err, SessionLoopError::UsageOverflow(err));
         }
 
         let discovered_changed = sync_meta_from_idle(&mut data, &self.usage);
-        let already_persisted = clean_converged && (had_deferred == data.meta.deferred_call.is_some()) && !discovered_changed
-            && last_persisted == Some(PersistedSnapshot { usage: data.meta.usage, next_turn: data.meta.next_turn, context_len: data.context.len() });
+        let already_persisted = clean_converged
+            && (had_deferred == data.meta.deferred_call.is_some())
+            && !discovered_changed
+            && last_persisted
+                == Some(PersistedSnapshot {
+                    usage: data.meta.usage,
+                    next_turn: data.meta.next_turn,
+                    context_len: data.context.len(),
+                });
 
-        if matches!(fatal_err, Some(SessionLoopError::Storage(_) | SessionLoopError::UsageOverflow(_))) {
+        if matches!(
+            fatal_err,
+            Some(SessionLoopError::Storage(_) | SessionLoopError::UsageOverflow(_))
+        ) {
             self.disk_dirty = true;
         } else if already_persisted {
             self.disk_dirty = false;
-        } else if let Err(err) = save_session_atomic_with_buf(&data.paths, &data.meta, &data.context, &mut data.io_buf).await {
+        } else if let Err(err) =
+            save_session_atomic_with_buf(&data.paths, &data.meta, &data.context, &mut data.io_buf)
+                .await
+        {
             self.disk_dirty = true;
             self.config.close_token.cancel();
             fatal_err = merge_error(fatal_err, SessionLoopError::Storage(err));
@@ -561,46 +1064,100 @@ impl LoopDriver {
                 }
             }
         }
-        match fatal_err { Some(err) => Err(err), None => Ok(()) }
+        match fatal_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
-    pub(super) async fn finish(&mut self, exit_reason: &SessionExitReason, prior_storage_failure: bool) -> Result<(), SessionLoopError> {
+    pub(super) async fn finish(
+        &mut self,
+        exit_reason: &SessionExitReason,
+        prior_storage_failure: bool,
+    ) -> Result<(), SessionLoopError> {
         let mut finish_err = None;
         match exit_reason {
             SessionExitReason::Evicted(reason) => {
-                if let Err(err) = self.publish_event(Event::SessionEvicted { session_id: self.session_id, reason: *reason }).await { finish_err = merge_error(finish_err, err); }
-                if let Some(reply) = self.evict_reply.take() { reply_dropped(reply.send(Ok(())), "evict"); }
+                if let Err(err) = self
+                    .publish_event(Event::SessionEvicted {
+                        session_id: self.session_id,
+                        reason: *reason,
+                    })
+                    .await
+                {
+                    finish_err = merge_error(finish_err, err);
+                }
+                if let Some(reply) = self.evict_reply.take() {
+                    reply_dropped(reply.send(Ok(())), "evict");
+                }
             }
             SessionExitReason::Closed { reason, message } => {
                 let sid = self.session_id;
                 let hook_res = match &mut self.occupancy {
-                    Some(Occupancy::Idle(d)) => Some(d.hooks.on_session_end(SessionEndContext { session_id: sid, reason: *reason, message: message.as_deref(), services: &d.services }).await),
+                    Some(Occupancy::Idle(d)) => Some(
+                        d.hooks
+                            .on_session_end(SessionEndContext {
+                                session_id: sid,
+                                reason: *reason,
+                                message: message.as_deref(),
+                                services: &d.services,
+                            })
+                            .await,
+                    ),
                     _ => None,
                 };
-                if let Some(res) = hook_res && let Err(err) = self.settle_hook(HookPoint::SessionEnd, res, |_| true).await {
+                if let Some(res) = hook_res
+                    && let Err(err) = self.settle_hook(HookPoint::SessionEnd, res, |_| true).await
+                {
                     finish_err = merge_error(finish_err, err);
                 }
-                if self.disk_dirty && !prior_storage_failure && let Some(Occupancy::Idle(d)) = &mut self.occupancy {
+                if self.disk_dirty
+                    && !prior_storage_failure
+                    && let Some(Occupancy::Idle(d)) = &mut self.occupancy
+                {
                     let _ = sync_meta_from_idle(d, &self.usage);
-                    if let Err(err) = save_session_atomic_with_buf(&d.paths, &d.meta, &d.context, &mut d.io_buf).await {
+                    if let Err(err) =
+                        save_session_atomic_with_buf(&d.paths, &d.meta, &d.context, &mut d.io_buf)
+                            .await
+                    {
                         finish_err = merge_error(finish_err, SessionLoopError::Storage(err));
-                    } else { self.disk_dirty = false; }
+                    } else {
+                        self.disk_dirty = false;
+                    }
                 }
-                if let Err(err) = self.publish_event(Event::SessionClosed { session_id: sid, reason: *reason, message: message.clone() }).await {
+                if let Err(err) = self
+                    .publish_event(Event::SessionClosed {
+                        session_id: sid,
+                        reason: *reason,
+                        message: message.clone(),
+                    })
+                    .await
+                {
                     finish_err = merge_error(finish_err, err);
                 }
-                if let Some(reply) = self.close_reply.take() { reply_dropped(reply.send(()), "close"); }
+                if let Some(reply) = self.close_reply.take() {
+                    reply_dropped(reply.send(()), "close");
+                }
             }
         }
-        if let Some(reply) = self.evict_reply.take() { reply_dropped(reply.send(Err(SessionLoopError::OccupancyLost)), "evict"); }
-        if let Some(reply) = self.close_reply.take() { reply_dropped(reply.send(()), "close"); }
-        match finish_err { Some(err) => Err(err), None => Ok(()) }
+        if let Some(reply) = self.evict_reply.take() {
+            reply_dropped(reply.send(Err(SessionLoopError::OccupancyLost)), "evict");
+        }
+        if let Some(reply) = self.close_reply.take() {
+            reply_dropped(reply.send(()), "close");
+        }
+        match finish_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 }
 
 fn reply_closed_cmd(command: SessionCommand) {
     match command {
-        SessionCommand::Fork { reply, .. } => reply_dropped(reply.send(Err(SessionControlError::Closed)), "fork"),
+        SessionCommand::Fork { reply, .. } => {
+            reply_dropped(reply.send(Err(SessionControlError::Closed)), "fork")
+        }
         SessionCommand::Interrupt { reply, .. }
         | SessionCommand::Preempt { reply, .. }
         | SessionCommand::UpdateInference { reply, .. }
@@ -610,6 +1167,8 @@ fn reply_closed_cmd(command: SessionCommand) {
         | SessionCommand::UpdateLoopConfig { reply, .. }
         | SessionCommand::SetPermissionMode { reply, .. }
         | SessionCommand::SwitchMode { reply, .. }
-        | SessionCommand::ResolveDeferred { reply, .. } => reply_dropped(reply.send(Err(SessionControlError::Closed)), "cmd"),
+        | SessionCommand::ResolveDeferred { reply, .. } => {
+            reply_dropped(reply.send(Err(SessionControlError::Closed)), "cmd")
+        }
     }
 }

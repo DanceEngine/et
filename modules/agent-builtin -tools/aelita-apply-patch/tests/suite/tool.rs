@@ -268,7 +268,10 @@ fn test_apply_patch_cli_rejects_missing_file_delete() -> anyhow::Result<()> {
         "*** Begin Patch\n*** Delete File: missing.txt\n*** End Patch",
     )?;
     assert_ne!(run.exit_code, 0);
-    assert_eq!(run.stderr, format!("Failed to delete file {missing_path}\n"));
+    assert_eq!(
+        run.stderr,
+        format!("Failed to delete file {missing_path}\n")
+    );
 
     Ok(())
 }
@@ -369,7 +372,10 @@ fn test_apply_patch_cli_delete_directory_fails() -> anyhow::Result<()> {
         "*** Begin Patch\n*** Delete File: dir\n*** End Patch",
     )?;
     assert_ne!(run.exit_code, 0);
-    assert_eq!(run.stderr, format!("Failed to delete file {expected_dir}\n"));
+    assert_eq!(
+        run.stderr,
+        format!("Failed to delete file {expected_dir}\n")
+    );
 
     Ok(())
 }

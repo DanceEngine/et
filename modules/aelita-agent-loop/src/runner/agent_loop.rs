@@ -172,15 +172,35 @@ where
             services: &deps.services,
         })
         .await;
-    let start_out = handle_hook_result(start_res, &scratch.hook_name, CoreHookPoint::LoopStart, None, io.loop_state.total_usage, obs).await?;
-    let _applied = apply_hook_injections(io.context, None, start_out.additional_context, &mut scratch.dedup_keys, obs).await?;
+    let start_out = handle_hook_result(
+        start_res,
+        &scratch.hook_name,
+        CoreHookPoint::LoopStart,
+        None,
+        io.loop_state.total_usage,
+        obs,
+    )
+    .await?;
+    let _applied = apply_hook_injections(
+        io.context,
+        None,
+        start_out.additional_context,
+        &mut scratch.dedup_keys,
+        obs,
+    )
+    .await?;
 
     let (mut prefire_slot, mut pending_force_compact): (
         Option<PrefireSlot>,
         Option<Option<Arc<str>>>,
     ) = (None, None);
     let (mut budget, mut pending_turn_prompts) = (RecoveryBudget::default(), Vec::new());
-    let (mut is_first_iteration, mut stop_continuation_count, mut loop_disable_reasoning, mut disable_reasoning_rejected) = (true, 0_u32, false, false);
+    let (
+        mut is_first_iteration,
+        mut stop_continuation_count,
+        mut loop_disable_reasoning,
+        mut disable_reasoning_rejected,
+    ) = (true, 0_u32, false, false);
 
     'outer: loop {
         if obs.is_closed() {
@@ -308,30 +328,79 @@ where
             newly_claimed.extend(claim_steering(io.pending_queue));
         }
         if !newly_claimed.is_empty()
-            && let Some(reason) = ingest_claimed_prompts(io.loop_state.next_turn, newly_claimed, &mut pending_turn_prompts, scratch, deps, io, obs).await?
+            && let Some(reason) = ingest_claimed_prompts(
+                io.loop_state.next_turn,
+                newly_claimed,
+                &mut pending_turn_prompts,
+                scratch,
+                deps,
+                io,
+                obs,
+            )
+            .await?
         {
             return Ok(LoopEnd::HookStopped { reason });
         }
-        if is_first_iteration && pending_turn_prompts.is_empty() && !has_pending_history_to_continue(io.context) {
-            match drain_queued_prompts(true, false, &mut pending_turn_prompts, scratch, deps, io, obs).await? {
+        if is_first_iteration
+            && pending_turn_prompts.is_empty()
+            && !has_pending_history_to_continue(io.context)
+        {
+            match drain_queued_prompts(
+                true,
+                false,
+                &mut pending_turn_prompts,
+                scratch,
+                deps,
+                io,
+                obs,
+            )
+            .await?
+            {
                 QueueStep::Accepted => {}
                 QueueStep::End(end) => return Ok(end),
                 QueueStep::Empty => {
                     if let Some(custom_instructions) = pending_force_compact.take() {
                         let mut compact_usage = TurnUsage::default();
                         let step_res = run_compaction_step(
-                            CompactionStepParams { trigger: CompactionTrigger::Manual, turn: None, model_override: None, require_portable_summary: false, custom_instructions: custom_instructions.as_deref(), is_blocked: false, emergency_truncate_only: false, cancel: deps.cancel.child_token(), prefire_slot: prefire_slot.take() },
-                            &mut compact_usage, scratch, deps, io, obs,
-                        ).await;
+                            CompactionStepParams {
+                                trigger: CompactionTrigger::Manual,
+                                turn: None,
+                                model_override: None,
+                                require_portable_summary: false,
+                                custom_instructions: custom_instructions.as_deref(),
+                                is_blocked: false,
+                                emergency_truncate_only: false,
+                                cancel: deps.cancel.child_token(),
+                                prefire_slot: prefire_slot.take(),
+                            },
+                            &mut compact_usage,
+                            scratch,
+                            deps,
+                            io,
+                            obs,
+                        )
+                        .await;
                         io.loop_state.total_usage += compact_usage.total();
                         match step_res? {
-                            CompactionStepResult::Compacted => io.loop_state.context_compacted = true,
-                            CompactionStepResult::HookAborted(reason) => return Ok(LoopEnd::HookStopped { reason }),
-                            CompactionStepResult::Interrupted(reason) if scratch.preempt_target.is_none() => return Ok(LoopEnd::Interrupted { reason }),
+                            CompactionStepResult::Compacted => {
+                                io.loop_state.context_compacted = true
+                            }
+                            CompactionStepResult::HookAborted(reason) => {
+                                return Ok(LoopEnd::HookStopped { reason });
+                            }
+                            CompactionStepResult::Interrupted(reason)
+                                if scratch.preempt_target.is_none() =>
+                            {
+                                return Ok(LoopEnd::Interrupted { reason });
+                            }
                             CompactionStepResult::Interrupted(_) => continue 'outer,
-                            CompactionStepResult::Skipped | CompactionStepResult::NonFatalFailed => {}
+                            CompactionStepResult::Skipped
+                            | CompactionStepResult::NonFatalFailed => {}
                         }
-                        if !scratch.deferred_controls.is_empty() || scratch.preempt_target.is_some() || deps.cancel.is_cancelled() {
+                        if !scratch.deferred_controls.is_empty()
+                            || scratch.preempt_target.is_some()
+                            || deps.cancel.is_cancelled()
+                        {
                             continue 'outer;
                         }
                     }
@@ -364,13 +433,41 @@ where
             })
             .await;
         pending_turn_prompts.clear();
-        let ts_action = match handle_hook_result(ts_res, &scratch.hook_name, CoreHookPoint::TurnStart, Some(turn), io.loop_state.total_usage, obs).await {
-            Ok(out) => apply_hook_injections(io.context, Some(turn), out.additional_context, &mut scratch.dedup_keys, obs).await.map(|_| out.action),
+        let ts_action = match handle_hook_result(
+            ts_res,
+            &scratch.hook_name,
+            CoreHookPoint::TurnStart,
+            Some(turn),
+            io.loop_state.total_usage,
+            obs,
+        )
+        .await
+        {
+            Ok(out) => apply_hook_injections(
+                io.context,
+                Some(turn),
+                out.additional_context,
+                &mut scratch.dedup_keys,
+                obs,
+            )
+            .await
+            .map(|_| out.action),
             Err(err) => Err(err),
         };
         let ts_action = match ts_action {
             Ok(a) => a,
-            Err(err) => return Err(handle_turn_fatal(turn, err, TurnUsage::default(), false, elapsed_ms(turn_wall_start), io, obs).await),
+            Err(err) => {
+                return Err(handle_turn_fatal(
+                    turn,
+                    err,
+                    TurnUsage::default(),
+                    false,
+                    elapsed_ms(turn_wall_start),
+                    io,
+                    obs,
+                )
+                .await);
+            }
         };
         if let TurnStartAction::Abort { reason } = ts_action {
             advance_turn_ledger(io.loop_state, TurnUsage::default(), false);
@@ -430,13 +527,37 @@ where
                     tstate.context_compacted |= recovery_compacted;
                     break (tstate, reasoning_starved);
                 }
-                Ok(TurnOutcome::ReasoningStarvedRetry { prefire_slot: next_slot }) => {
+                Ok(TurnOutcome::ReasoningStarvedRetry {
+                    prefire_slot: next_slot,
+                }) => {
                     if disable_reasoning_rejected {
                         prefire_slot = next_slot;
-                        break (finish_starved_turn(turn, turn_usage, recovery_compacted, io.context.len(), elapsed_ms(turn_wall_start), obs).await?, true);
+                        break (
+                            finish_starved_turn(
+                                turn,
+                                turn_usage,
+                                recovery_compacted,
+                                io.context.len(),
+                                elapsed_ms(turn_wall_start),
+                                obs,
+                            )
+                            .await?,
+                            true,
+                        );
                     }
-                    (prefire_slot, sampling_mode, loop_disable_reasoning, force_disable_reasoning, attempt) =
-                        (next_slot, SamplingMode::Stream, true, true, attempt.saturating_add(1));
+                    (
+                        prefire_slot,
+                        sampling_mode,
+                        loop_disable_reasoning,
+                        force_disable_reasoning,
+                        attempt,
+                    ) = (
+                        next_slot,
+                        SamplingMode::Stream,
+                        true,
+                        true,
+                        attempt.saturating_add(1),
+                    );
                     continue;
                 }
                 Ok(TurnOutcome::Deferred(sus)) => {
@@ -479,9 +600,26 @@ where
                     failure,
                     prefire_slot: next_slot,
                 }) => {
-                    if failure.force_disable_reasoning && failure.classified.error.kind == ModelErrorKind::BadRequest {
-                        (disable_reasoning_rejected, loop_disable_reasoning, prefire_slot) = (true, false, next_slot);
-                        break (finish_starved_turn(turn, turn_usage, recovery_compacted, io.context.len(), elapsed_ms(turn_wall_start), obs).await?, true);
+                    if failure.force_disable_reasoning
+                        && failure.classified.error.kind == ModelErrorKind::BadRequest
+                    {
+                        (
+                            disable_reasoning_rejected,
+                            loop_disable_reasoning,
+                            prefire_slot,
+                        ) = (true, false, next_slot);
+                        break (
+                            finish_starved_turn(
+                                turn,
+                                turn_usage,
+                                recovery_compacted,
+                                io.context.len(),
+                                elapsed_ms(turn_wall_start),
+                                obs,
+                            )
+                            .await?,
+                            true,
+                        );
                     }
                     match handle_turn_failure(
                         turn,
@@ -617,12 +755,17 @@ where
             return Ok(LoopEnd::HookStopped { reason });
         }
 
-        let at_max_turns = deps.config.max_turns.is_some_and(|max| io.loop_state.turn_count >= max);
+        let at_max_turns = deps
+            .config
+            .max_turns
+            .is_some_and(|max| io.loop_state.turn_count >= max);
 
         // 收敛与续跑判定矩阵
         if completed_turn.stop_reason == Some(StopReason::PauseTurn) {
             if budget.pause_turn_continuations < deps.config.pause_turn_continuations {
-                if at_max_turns { return Ok(LoopEnd::MaxTurnsReached); }
+                if at_max_turns {
+                    return Ok(LoopEnd::MaxTurnsReached);
+                }
                 budget.pause_turn_continuations = budget.pause_turn_continuations.saturating_add(1);
                 continue 'outer;
             }
@@ -632,8 +775,12 @@ where
         }
         if completed_turn.stop_reason == Some(StopReason::MaxTokens) && !completed_turn.has_tool_use
         {
-            if !reasoning_starved && budget.max_tokens_continuations < deps.config.max_tokens_continuations {
-                if at_max_turns { return Ok(LoopEnd::MaxTurnsReached); }
+            if !reasoning_starved
+                && budget.max_tokens_continuations < deps.config.max_tokens_continuations
+            {
+                if at_max_turns {
+                    return Ok(LoopEnd::MaxTurnsReached);
+                }
                 budget.max_tokens_continuations = budget.max_tokens_continuations.saturating_add(1);
                 push_factual_injection(io.context, Some(turn), SyntheticReason::LengthContinue, "Previous response stopped at the max output token limit. Continue from where it stopped.", obs).await?;
                 continue 'outer;
@@ -642,12 +789,28 @@ where
                 budget.max_tokens_continuations = 0;
                 continue 'outer;
             }
-            match drain_queued_prompts(true, at_max_turns, &mut pending_turn_prompts, scratch, deps, io, obs).await? {
-                QueueStep::Accepted => { (budget.max_tokens_continuations, stop_continuation_count) = (0, 0); continue 'outer; }
+            match drain_queued_prompts(
+                true,
+                at_max_turns,
+                &mut pending_turn_prompts,
+                scratch,
+                deps,
+                io,
+                obs,
+            )
+            .await?
+            {
+                QueueStep::Accepted => {
+                    (budget.max_tokens_continuations, stop_continuation_count) = (0, 0);
+                    continue 'outer;
+                }
                 QueueStep::End(end) => return Ok(end),
                 QueueStep::Empty => {
-                    io.loop_state.final_output_index = compute_final_output_index(io.context, completed_turn.assistant_range);
-                    return Ok(LoopEnd::ModelStopped { reason: Some(StopReason::MaxTokens) });
+                    io.loop_state.final_output_index =
+                        compute_final_output_index(io.context, completed_turn.assistant_range);
+                    return Ok(LoopEnd::ModelStopped {
+                        reason: Some(StopReason::MaxTokens),
+                    });
                 }
             }
         }
@@ -657,8 +820,21 @@ where
         if completed_turn.has_tool_use || has_turn_end_followups {
             continue 'outer;
         }
-        match drain_queued_prompts(false, at_max_turns, &mut pending_turn_prompts, scratch, deps, io, obs).await? {
-            QueueStep::Accepted => { stop_continuation_count = 0; continue 'outer; }
+        match drain_queued_prompts(
+            false,
+            at_max_turns,
+            &mut pending_turn_prompts,
+            scratch,
+            deps,
+            io,
+            obs,
+        )
+        .await?
+        {
+            QueueStep::Accepted => {
+                stop_continuation_count = 0;
+                continue 'outer;
+            }
             QueueStep::End(end) => return Ok(end),
             QueueStep::Empty => {}
         }
@@ -670,8 +846,21 @@ where
                 reason: completed_turn.stop_reason,
             });
         }
-        match drain_queued_prompts(true, at_max_turns, &mut pending_turn_prompts, scratch, deps, io, obs).await? {
-            QueueStep::Accepted => { stop_continuation_count = 0; continue 'outer; }
+        match drain_queued_prompts(
+            true,
+            at_max_turns,
+            &mut pending_turn_prompts,
+            scratch,
+            deps,
+            io,
+            obs,
+        )
+        .await?
+        {
+            QueueStep::Accepted => {
+                stop_continuation_count = 0;
+                continue 'outer;
+            }
             QueueStep::End(end) => return Ok(end),
             QueueStep::Empty => {}
         }
@@ -710,7 +899,9 @@ where
             deps.config.max_stop_continuations,
         ) {
             StopHookAction::Continue { feedback } => {
-                if at_max_turns { return Ok(LoopEnd::MaxTurnsReached); }
+                if at_max_turns {
+                    return Ok(LoopEnd::MaxTurnsReached);
+                }
                 let _applied = apply_hook_injections(
                     io.context,
                     Some(turn),
@@ -865,11 +1056,15 @@ async fn apply_model_switch<
         io.loop_state.total_usage += switch_usage.total();
         match final_step? {
             CompactionStepResult::Compacted => io.loop_state.context_compacted = true,
-            CompactionStepResult::HookAborted(reason) => return Ok(Some(LoopEnd::HookStopped { reason })),
+            CompactionStepResult::HookAborted(reason) => {
+                return Ok(Some(LoopEnd::HookStopped { reason }));
+            }
             CompactionStepResult::Interrupted(reason) if scratch.preempt_target.is_none() => {
                 return Ok(Some(LoopEnd::Interrupted { reason }));
             }
-            CompactionStepResult::Interrupted(_) | CompactionStepResult::Skipped | CompactionStepResult::NonFatalFailed => {}
+            CompactionStepResult::Interrupted(_)
+            | CompactionStepResult::Skipped
+            | CompactionStepResult::NonFatalFailed => {}
         }
     }
     let (prev_cw, next_cw) = (
@@ -887,24 +1082,62 @@ async fn apply_model_switch<
     Ok(None)
 }
 
-enum QueueStep { Accepted, Empty, End(LoopEnd) }
+enum QueueStep {
+    Accepted,
+    Empty,
+    End(LoopEnd),
+}
 
-async fn drain_queued_prompts<R: ToolRuntime, C: CompactionStrategy + ?Sized, H: AgentLoopHook + ?Sized, P: ToolPermission + Send + ?Sized>(
-    allow_follow_up: bool, at_max_turns: bool, pending_turn_prompts: &mut Vec<Prompt>, scratch: &mut LoopScratch, deps: &mut LoopDeps<'_, R, C, H, P>, io: &mut LoopIo<'_>, obs: &mut ObservationDispatcher<'_>,
+async fn drain_queued_prompts<
+    R: ToolRuntime,
+    C: CompactionStrategy + ?Sized,
+    H: AgentLoopHook + ?Sized,
+    P: ToolPermission + Send + ?Sized,
+>(
+    allow_follow_up: bool,
+    at_max_turns: bool,
+    pending_turn_prompts: &mut Vec<Prompt>,
+    scratch: &mut LoopScratch,
+    deps: &mut LoopDeps<'_, R, C, H, P>,
+    io: &mut LoopIo<'_>,
+    obs: &mut ObservationDispatcher<'_>,
 ) -> Result<QueueStep, LoopError> {
     loop {
         let _drops = drain_and_reduce(io.prompt_rx, io.pending_queue);
         let has_steering = has_unheld_delivery(io.pending_queue, Delivery::Steering);
-        let has_follow_up = allow_follow_up && has_unheld_delivery(io.pending_queue, Delivery::FollowUp);
-        if !has_steering && !has_follow_up { return Ok(QueueStep::Empty); }
-        if at_max_turns { return Ok(QueueStep::End(LoopEnd::MaxTurnsReached)); }
-        let claimed = if has_steering { claim_steering(io.pending_queue) } else { claim_follow_up(io.pending_queue) };
-        if claimed.is_empty() { return Ok(QueueStep::Empty); }
+        let has_follow_up =
+            allow_follow_up && has_unheld_delivery(io.pending_queue, Delivery::FollowUp);
+        if !has_steering && !has_follow_up {
+            return Ok(QueueStep::Empty);
+        }
+        if at_max_turns {
+            return Ok(QueueStep::End(LoopEnd::MaxTurnsReached));
+        }
+        let claimed = if has_steering {
+            claim_steering(io.pending_queue)
+        } else {
+            claim_follow_up(io.pending_queue)
+        };
+        if claimed.is_empty() {
+            return Ok(QueueStep::Empty);
+        }
         let before = pending_turn_prompts.len();
-        if let Some(reason) = ingest_claimed_prompts(io.loop_state.next_turn, claimed, pending_turn_prompts, scratch, deps, io, obs).await? {
+        if let Some(reason) = ingest_claimed_prompts(
+            io.loop_state.next_turn,
+            claimed,
+            pending_turn_prompts,
+            scratch,
+            deps,
+            io,
+            obs,
+        )
+        .await?
+        {
             return Ok(QueueStep::End(LoopEnd::HookStopped { reason }));
         }
-        if pending_turn_prompts.len() > before { return Ok(QueueStep::Accepted); }
+        if pending_turn_prompts.len() > before {
+            return Ok(QueueStep::Accepted);
+        }
     }
 }
 
@@ -1073,7 +1306,9 @@ async fn handle_turn_fatal(
 
 #[must_use]
 fn turn_failed_error(err: &LoopError) -> Option<ModelError> {
-    if let Some(m) = err.model_error() { return Some(m.clone()); }
+    if let Some(m) = err.model_error() {
+        return Some(m.clone());
+    }
     let (kind, code) = match err {
         LoopError::ObservationClosed(_) => return None,
         LoopError::SamplerUnavailable { .. } => (ModelErrorKind::Network, "sampler_unavailable"),
@@ -1082,9 +1317,17 @@ fn turn_failed_error(err: &LoopError) -> Option<ModelError> {
         LoopError::Serialization { .. } => (ModelErrorKind::BadRequest, "serialization_error"),
         LoopError::Compaction { .. } => (ModelErrorKind::BadRequest, "compaction_error"),
         LoopError::InvalidConfig { .. } => (ModelErrorKind::BadRequest, "invalid_config"),
-        LoopError::Model { .. } | LoopError::RetryExhausted { .. } => (ModelErrorKind::ServerError, "model_error"),
+        LoopError::Model { .. } | LoopError::RetryExhausted { .. } => {
+            (ModelErrorKind::ServerError, "model_error")
+        }
     };
-    Some(ModelError { kind, http_status: None, provider_code: Some(code.to_owned()), retry_after_ms: None, message: err.to_string() })
+    Some(ModelError {
+        kind,
+        http_status: None,
+        provider_code: Some(code.to_owned()),
+        retry_after_ms: None,
+        message: err.to_string(),
+    })
 }
 
 fn advance_turn_ledger(loop_state: &mut LoopState, turn_usage: TurnUsage, context_compacted: bool) {
@@ -1157,15 +1400,31 @@ fn has_unheld_delivery(queue: &PromptPendingQueue, delivery: Delivery) -> bool {
 
 #[must_use]
 fn has_pending_history_to_continue(context: &Context) -> bool {
-    context.conversations().iter().rev().find_map(|item| match item {
-        ConversationItem::User(u) if matches!(
-            u.synthetic_reason,
-            SyntheticReason::SystemReminder | SyntheticReason::ProjectInstructions | SyntheticReason::SessionPrefix
-                | SyntheticReason::CompactionMeta | SyntheticReason::WorkingDirectorySwitch | SyntheticReason::GoalSummary | SyntheticReason::Primary
-        ) => None,
-        ConversationItem::User(_) | ConversationItem::ToolResult(_) | ConversationItem::MessagesPause(_) => Some(true),
-        _ => Some(false),
-    }).unwrap_or(false)
+    context
+        .conversations()
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            ConversationItem::User(u)
+                if matches!(
+                    u.synthetic_reason,
+                    SyntheticReason::SystemReminder
+                        | SyntheticReason::ProjectInstructions
+                        | SyntheticReason::SessionPrefix
+                        | SyntheticReason::CompactionMeta
+                        | SyntheticReason::WorkingDirectorySwitch
+                        | SyntheticReason::GoalSummary
+                        | SyntheticReason::Primary
+                ) =>
+            {
+                None
+            }
+            ConversationItem::User(_)
+            | ConversationItem::ToolResult(_)
+            | ConversationItem::MessagesPause(_) => Some(true),
+            _ => Some(false),
+        })
+        .unwrap_or(false)
 }
 
 #[must_use]
