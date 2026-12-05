@@ -26,7 +26,8 @@ use crate::data::{DeferredRecord, ForkRequest, build_forked_data, build_forked_d
 use crate::mail::{MailReceipt, SessionMail, SessionMailError};
 use crate::paths::SessionPaths;
 use crate::storage::{
-    ensure_session_not_exists, load_session, save_session_atomic, save_session_atomic_with_buf,
+    SessionStorageError, ensure_session_not_exists, load_session, save_session_atomic,
+    save_session_atomic_with_buf,
 };
 
 use super::diff::{diff_active_model, diff_inference_patch, diff_loop_config};
@@ -67,10 +68,14 @@ pub(super) fn merge_error(
     }
 }
 
-fn has_effective_content(content: &[PromptContent]) -> bool {
+pub(crate) fn has_effective_content(content: &[PromptContent]) -> bool {
     content
         .iter()
         .any(|p| !matches!(p, PromptContent::Text(t) if t.as_str().trim().is_empty()))
+}
+
+fn same_paths(a: &SessionPaths, b: &SessionPaths) -> bool {
+    a.dir == b.dir || a.meta == b.meta || a.context == b.context
 }
 
 fn sync_meta_from_idle(data: &mut SessionRunData, usage: &UsageTracker) -> bool {
@@ -78,10 +83,10 @@ fn sync_meta_from_idle(data: &mut SessionRunData, usage: &UsageTracker) -> bool 
     data.meta.next_turn = data.loop_state.next_turn;
     let same = data.meta.discovered_tools.len() == data.tool_state.discovered_tools.len()
         && data
-            .meta
+            .tool_state
             .discovered_tools
             .iter()
-            .all(|n| data.tool_state.discovered_tools.contains(n.as_ref()));
+            .all(|n| data.meta.discovered_tools.iter().any(|m| m.as_ref() == n));
     if same {
         return false;
     }
@@ -117,6 +122,7 @@ pub(super) struct LoopDriver {
     pub(super) mail_closed: bool,
     pub(super) evict_reply: Option<oneshot::Sender<Result<(), SessionLoopError>>>,
     pub(super) close_reply: Option<oneshot::Sender<()>>,
+    pub(super) in_flight_forks: Vec<(SessionPaths, oneshot::Receiver<()>)>,
     pub(super) config: SessionLoopConfig,
 }
 
@@ -163,6 +169,7 @@ impl LoopDriver {
             mail_closed: false,
             evict_reply: None,
             close_reply: None,
+            in_flight_forks: Vec::new(),
             config,
         })
     }
@@ -431,15 +438,21 @@ impl LoopDriver {
                 }
             },
             SessionCommand::Preempt { prompt_id, reply } => {
-                self.pending_preempt = Some(prompt_id);
                 let res = match &self.occupancy {
-                    Some(Occupancy::Idle(_)) => Ok(ControlDisposition::Applied),
+                    Some(Occupancy::Idle(_)) => {
+                        self.pending_preempt = Some(prompt_id);
+                        Ok(ControlDisposition::Applied)
+                    }
                     Some(Occupancy::Busy(a)) => match &a.control_tx {
                         Some(tx) if tx.send(LoopControlCommand::Preempt { prompt_id }).is_ok() => {
                             Ok(ControlDisposition::Forwarded)
                         }
-                        Some(_) => Ok(ControlDisposition::Deferred),
+                        Some(_) => {
+                            self.pending_preempt = Some(prompt_id);
+                            Ok(ControlDisposition::Deferred)
+                        }
                         None => {
+                            self.pending_preempt = Some(prompt_id);
                             a.cancel.cancel();
                             Ok(ControlDisposition::Deferred)
                         }
@@ -521,7 +534,8 @@ impl LoopDriver {
             } => {
                 let res = match self.occupancy.as_ref() {
                     Some(Occupancy::Idle(_)) => match self.take_idle() {
-                        Some(data) => {
+                        Some(mut data) => {
+                            let _ = sync_meta_from_idle(&mut data, &self.usage);
                             let active = spawn_manual_compaction_run(
                                 data,
                                 custom_instructions,
@@ -586,11 +600,26 @@ impl LoopDriver {
     }
 
     async fn handle_fork(&mut self, request: ForkRequest, reply: ForkReply) {
-        if request.target_paths.dir == self.paths.dir
-            || request.target_paths.meta == self.paths.meta
-            || request.target_paths.context == self.paths.context
-        {
+        if same_paths(&request.target_paths, &self.paths) {
             reply_dropped(reply.send(Err(SessionControlError::ForkSamePaths)), "fork");
+            return;
+        }
+        self.in_flight_forks.retain_mut(|(_, rx)| {
+            matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty))
+        });
+        if self
+            .in_flight_forks
+            .iter()
+            .any(|(p, _)| same_paths(p, &request.target_paths))
+        {
+            reply_dropped(
+                reply.send(Err(SessionControlError::Storage(
+                    SessionStorageError::AlreadyExists {
+                        path: request.target_paths.meta.to_path_buf(),
+                    },
+                ))),
+                "fork",
+            );
             return;
         }
         match &mut self.occupancy {
@@ -615,6 +644,9 @@ impl LoopDriver {
             }
             Some(Occupancy::Busy(_)) => {
                 let src = Arc::clone(&self.paths);
+                let (done_tx, done_rx) = oneshot::channel();
+                self.in_flight_forks
+                    .push((request.target_paths.clone(), done_rx));
                 tokio::spawn(async move {
                     let res = async {
                         let target = request.target_paths.clone();
@@ -627,6 +659,7 @@ impl LoopDriver {
                         Ok(target)
                     }
                     .await;
+                    drop(done_tx);
                     reply_dropped(reply.send(res), "fork");
                 });
             }
@@ -658,7 +691,8 @@ impl LoopDriver {
         };
         if !self
             .settle_hook(HookPoint::ConfigChange, res, |o| {
-                matches!(o.action, ConfigChangeAction::Allow)
+                source == ConfigSource::ManagedPolicy
+                    || matches!(o.action, ConfigChangeAction::Allow)
             })
             .await?
         {
@@ -697,6 +731,7 @@ impl LoopDriver {
                             .into_inner(),
                     );
                     let next_w = u64::from(next_model.window_spec.context_window.into_inner());
+                    d.compaction_state.guard.on_model_http_200();
                     d.compaction_state.on_model_switched(prev_w, next_w);
                     d.config.active_model = *next_model;
                 })
@@ -863,9 +898,10 @@ impl LoopDriver {
         };
         if should_start {
             self.deferred_resumed = false;
+            let preempt = self.pending_preempt.take();
             let mut data = self.take_idle().ok_or(SessionLoopError::OccupancyLost)?;
             let _ = sync_meta_from_idle(&mut data, &self.usage);
-            let active = spawn_agent_loop_run(data, self.pending_preempt, &self.config);
+            let active = spawn_agent_loop_run(data, preempt, &self.config);
             self.occupancy = Some(Occupancy::Busy(active));
         }
         Ok(())
@@ -940,6 +976,7 @@ impl LoopDriver {
         } = *completion;
         if !unconsumed_controls.is_empty() {
             let mut merged = VecDeque::new();
+            let (mut unconsumed_compact, mut unconsumed_preempt) = (None, None);
             for cmd in unconsumed_controls {
                 match cmd {
                     LoopControlCommand::UpdateInference { source, patch, .. } => {
@@ -959,17 +996,24 @@ impl LoopDriver {
                     }),
                     LoopControlCommand::ForceCompact {
                         custom_instructions,
-                    } => self.compact_pending = Some(custom_instructions),
+                    } => unconsumed_compact = Some(custom_instructions),
                     LoopControlCommand::Preempt { prompt_id } => {
-                        self.pending_preempt = Some(prompt_id)
+                        unconsumed_preempt = Some(prompt_id)
                     }
                     LoopControlCommand::Interrupt { .. } => {}
                 }
+            }
+            if self.compact_pending.is_none() {
+                self.compact_pending = unconsumed_compact;
+            }
+            if self.pending_preempt.is_none() {
+                self.pending_preempt = unconsumed_preempt;
             }
             merged.append(&mut self.deferred_ops);
             self.deferred_ops = merged;
         }
 
+        let had_persist_err = persist_error.is_some();
         let mut fatal_err = match (persist_error, usage_overflow) {
             (Some(err), _) => {
                 self.config.close_token.cancel();
@@ -990,17 +1034,26 @@ impl LoopDriver {
                 | LoopEnd::ToolStopped
                 | LoopEnd::ModelStopped { .. }))
         );
+        let mut hook_fatal = false;
         match outcome {
             RunOutcome::AgentLoop(Ok(LoopEnd::Deferred(s))) => {
                 data.meta.deferred_call = Some(DeferredRecord::from(*s))
             }
             RunOutcome::AgentLoop(Ok(_)) => data.meta.deferred_call = None,
+            RunOutcome::AgentLoop(Err(LoopError::HookFatal { source, .. })) if !had_persist_err => {
+                data.meta.deferred_call = None;
+                hook_fatal = true;
+                self.config.close_token.cancel();
+                fatal_err = merge_error(fatal_err, SessionLoopError::HookFatal(source));
+            }
             RunOutcome::AgentLoop(Err(err)) => {
                 data.meta.deferred_call = None;
                 tracing::warn!(session_id = %self.session_id, error = %err, "agent loop error");
             }
             RunOutcome::ManualCompactionHookFatal(err) => {
-                fatal_err = merge_error(fatal_err, SessionLoopError::HookFatal(err))
+                hook_fatal = true;
+                self.config.close_token.cancel();
+                fatal_err = merge_error(fatal_err, SessionLoopError::HookFatal(err));
             }
             RunOutcome::ManualCompaction(Ok(o)) => {
                 tracing::debug!(session_id = %self.session_id, kind = ?o.kind, before = o.before_tokens, after = o.after_tokens, "manual compaction ok")
@@ -1015,6 +1068,12 @@ impl LoopDriver {
                 tracing::info!(session_id = %self.session_id, %reason, "manual compaction aborted")
             }
         }
+        let hook_failures = if had_persist_err || hook_fatal {
+            let _ = data.hooks.take_failures();
+            Vec::new()
+        } else {
+            data.hooks.take_failures()
+        };
 
         if let Some(id) = self.pending_preempt
             && data.pending_queue.consumed.contains(&id)
@@ -1062,6 +1121,22 @@ impl LoopDriver {
                     self.config.close_token.cancel();
                     fatal_err = merge_error(fatal_err, err);
                 }
+            }
+        }
+        for rec in hook_failures {
+            if let Some(hp) = rec.point.to_event_hook_point()
+                && let Err(err) = self
+                    .publish_event(Event::HookFailed {
+                        turn: rec.turn,
+                        hook_name: rec.hook_name,
+                        hook_point: hp,
+                        failure: rec.kind,
+                        message: rec.message,
+                    })
+                    .await
+            {
+                self.config.close_token.cancel();
+                fatal_err = merge_error(fatal_err, err);
             }
         }
         match fatal_err {

@@ -28,7 +28,8 @@ use crate::handle::{ControlHandle, MailHandle, SessionHandle};
 use crate::paths::SessionPaths;
 use crate::session_loop::{
     OwnerCommand, ReconstructionProvider, SessionChannelCapacities, SessionEventSender,
-    SessionLoopConfig, SessionRunData, apply_hook_injections, now_timestamp, run_session_loop,
+    SessionLoopConfig, SessionRunData, apply_hook_injections, has_effective_content, now_timestamp,
+    run_session_loop,
 };
 use crate::storage::{ensure_session_not_exists, load_session, save_session_atomic_with_buf};
 
@@ -220,6 +221,7 @@ async fn boot_session(
     let (owner_tx, owner_rx) = mpsc::channel::<OwnerCommand>(cap.owner.into_inner());
     let (prompt_tx, prompt_rx) = prompt_queue();
     if let Some(prompt) = outcome.initial_prompt
+        && has_effective_content(&prompt.content)
         && let Err(err) = prompt_tx.send(QueueRecord::Push {
             prompt,
             follow_up: FollowUpMode::Single,
@@ -242,9 +244,7 @@ async fn boot_session(
     } = runtime;
     let mut tool_state = ToolSessionState::new(tool_registry);
     for tool_name in &meta.discovered_tools {
-        tool_state
-            .discovered_tools
-            .insert(Arc::clone(tool_name.as_ref()));
+        let _ = tool_state.mark_discovered(Arc::clone(tool_name.as_ref()));
     }
 
     let stop_guard = StopGuard::new(config.loop_config.max_stop_continuations);

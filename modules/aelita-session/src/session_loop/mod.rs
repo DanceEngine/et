@@ -18,6 +18,7 @@ use crate::control::SessionCommand;
 use crate::mail::SessionMail;
 
 pub(crate) use run::{apply_hook_injections, now_timestamp};
+pub(crate) use state::has_effective_content;
 pub(crate) use types::{OwnerAddr, OwnerCommand, SessionLoopConfig, SessionRunData};
 pub use types::{
     ReconstructionProvider, SessionChannelCapacities, SessionEvent, SessionEventSender,
@@ -41,6 +42,16 @@ enum Wake {
     Observation(Option<Event>),
     Completed(Result<Box<RunCompletion>, JoinError>),
     CloseToken,
+}
+
+fn skip_final_persist(err: Option<&SessionLoopError>) -> bool {
+    match err {
+        Some(SessionLoopError::Storage(_) | SessionLoopError::UsageOverflow(_)) => true,
+        Some(SessionLoopError::Cleanup { source, cleanup }) => {
+            skip_final_persist(Some(source)) || skip_final_persist(Some(cleanup))
+        }
+        _ => false,
+    }
 }
 
 fn fatal_exit(
@@ -90,14 +101,19 @@ pub(crate) async fn run_session_loop(
                         LoopEffect::Fail(err) => break 'control fatal_exit(err, &mut last_error),
                     }
                 }
-                if state.config.close_token.is_cancelled() || state.all_inputs_closed() {
+                if state.config.close_token.is_cancelled() {
                     break 'control HOST_SHUTDOWN;
                 }
-                if let Err(err) = state.apply_and_decide().await {
-                    break 'control fatal_exit(err, &mut last_error);
-                }
-                if state.all_inputs_closed() && !state.has_active_run() {
-                    break 'control HOST_SHUTDOWN;
+                if !state.has_active_run() {
+                    if state.all_inputs_closed() {
+                        break 'control HOST_SHUTDOWN;
+                    }
+                    if let Err(err) = state.apply_and_decide().await {
+                        break 'control fatal_exit(err, &mut last_error);
+                    }
+                    if state.all_inputs_closed() && !state.has_active_run() {
+                        break 'control HOST_SHUTDOWN;
+                    }
                 }
             } else if state.config.close_token.is_cancelled() {
                 break 'control HOST_SHUTDOWN;
@@ -200,8 +216,8 @@ pub(crate) async fn run_session_loop(
     if let Err(err) = state.cancel_active(TurnInterruptReason::Cancelled).await {
         last_error = merge_error(last_error, err);
     }
-    let prior_storage = matches!(last_error, Some(SessionLoopError::Storage(_)));
-    if let Err(err) = state.finish(&exit_reason, prior_storage).await {
+    let skip_persist = skip_final_persist(last_error.as_ref());
+    if let Err(err) = state.finish(&exit_reason, skip_persist).await {
         last_error = merge_error(last_error, err);
     }
 
