@@ -1,10 +1,12 @@
 [workspace]
 members = [
+    "modules/aelita-absolute-path",
     "modules/aelita-agent-loop",
     "modules/aelita-compaction",
     "modules/aelita-events",
     "modules/aelita-permission",
     "modules/aelita-hooks",
+    "modules/aelita-path-uri",
     "modules/aelita-protocol",
     "modules/aelita-protocol-serialization",
     "modules/aelita-sampler",
@@ -17,6 +19,7 @@ members = [
     "modules/cordis-rs/crates/cordis-core",
     "modules/cordis-rs/crates/cordis-timer",
     "modules/cordis-rs/crates/cordis-loader",
+    "modules/agent-builtin -tools/aelita-apply-patch",
 ]
 
 
@@ -205,9 +208,12 @@ documented = "0.9.2"
 objc2 = "0.6.5"
 
 
+aelita-absolute-path = { path = "modules/aelita-absolute-path" }
+aelita-apply-patch = { path = "modules/agent-builtin -tools/aelita-apply-patch" }
 aelita-compaction = { path = "modules/aelita-compaction" }
 aelita-events = { path = "modules/aelita-events" }
 aelita-hooks = { path = "modules/aelita-hooks" }
+aelita-path-uri = { path = "modules/aelita-path-uri" }
 aelita-permission = { path = "modules/aelita-permission" }
 aelita-protocol = { path = "modules/aelita-protocol" }
 aelita-protocol-serialization = { path = "modules/aelita-protocol-serialization" }

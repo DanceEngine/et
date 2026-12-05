@@ -1,0 +1,25 @@
+[package]
+name = "aelita-path-uri"
+version = "0.1.0"
+edition.workspace = true
+description = "Cross-platform typed file: path URIs and lexical path operations for Aelita"
+
+[lib]
+doctest = false
+
+[lints]
+workspace = true
+
+[dependencies]
+aelita-absolute-path = { workspace = true }
+base64 = { workspace = true }
+schemars = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+thiserror = { workspace = true }
+ts-rs = { workspace = true, features = ["no-serde-warnings"] }
+url = { workspace = true }
+urlencoding = { workspace = true }
+
+[dev-dependencies]
+pretty_assertions = { workspace = true }
+serde_json = { workspace = true }

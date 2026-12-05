@@ -1,0 +1,36 @@
+[package]
+name = "aelita-apply-patch"
+version = "0.1.0"
+edition.workspace = true
+description = "Apply-patch parser, verifier, and filesystem executor for Aelita"
+
+[lib]
+name = "aelita_apply_patch"
+path = "src/lib.rs"
+doctest = false
+
+# not use
+# [[bin]]
+# name = "apply_patch"
+# path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+aelita-absolute-path = { workspace = true }
+aelita-path-uri = { workspace = true }
+anyhow = { workspace = true }
+similar = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["fs", "macros", "rt"] }
+tokio-util = { workspace = true }
+tree-sitter = { workspace = true }
+tree-sitter-bash = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+pretty_assertions = { workspace = true }
+tempfile = { workspace = true }
