@@ -107,7 +107,7 @@ pub fn build_deterministic_fallback_summary(
             .0
             .to_owned();
     }
-    let entries: Vec<(&'static str, String)> = items
+    let entries: Vec<(&'static str, String, bool)> = items
         .iter()
         .filter_map(|item| {
             let raw = item.text_content();
@@ -119,7 +119,7 @@ pub fn build_deterministic_fallback_summary(
                 Cow::Owned(s) => s,
                 Cow::Borrowed(s) => s.to_owned(),
             };
-            Some((role_label(item.role()), safe))
+            Some((role_label(item.role()), safe, item.is_compaction()))
         })
         .collect();
     if entries.is_empty() {
@@ -129,27 +129,39 @@ pub fn build_deterministic_fallback_summary(
     }
 
     let avail = max_bytes.saturating_sub(header_len);
-    let (mut start_idx, mut frame_sum, mut min_body) = (entries.len(), 0_usize, 0_usize);
-    for (idx, (role, text)) in entries.iter().enumerate().rev() {
+    let (mut frame_sum, mut min_body) = (0_usize, 0_usize);
+    let mut kept_comp: Option<usize> = None;
+    if let Some(idx) = entries.iter().rposition(|(_, _, is_comp)| *is_comp)
+        && let Some((role, text, _)) = entries.get(idx)
+    {
+        let (nf, nb) = (role.len().saturating_add(5), text.len().min(32));
+        if nf.saturating_add(nb) <= avail {
+            (frame_sum, min_body, kept_comp) = (nf, nb, Some(idx));
+        }
+    }
+    let mut start_idx = entries.len();
+    for (idx, (role, text, _)) in entries.iter().enumerate().rev() {
+        if kept_comp == Some(idx) { continue; }
         let frame = role.len().saturating_add(5);
-        let (nf, nb) = (
-            frame_sum.saturating_add(frame),
-            min_body.saturating_add(text.len().min(32)),
-        );
+        let (nf, nb) = (frame_sum.saturating_add(frame), min_body.saturating_add(text.len().min(32)));
         if nf.saturating_add(nb) > avail {
-            if start_idx == entries.len() && frame < avail {
-                frame_sum = frame;
-                start_idx = idx;
+            if start_idx == entries.len() && kept_comp.is_none() && frame < avail {
+                (frame_sum, start_idx) = (frame, idx);
             }
             break;
         }
-        frame_sum = nf;
-        min_body = nb;
-        start_idx = idx;
+        (frame_sum, min_body, start_idx) = (nf, nb, idx);
     }
-    let Some(surviving) = entries.get(start_idx..).filter(|s| !s.is_empty()) else {
+    let mut surviving: Vec<(&'static str, &str)> = Vec::with_capacity(entries.len().saturating_sub(start_idx).saturating_add(1));
+    if let Some(c) = kept_comp && c < start_idx && let Some((r, t, _)) = entries.get(c) {
+        surviving.push((*r, t.as_str()));
+    }
+    if let Some(tail) = entries.get(start_idx..) {
+        surviving.extend(tail.iter().map(|(r, t, _)| (*r, t.as_str())));
+    }
+    if surviving.is_empty() {
         return DETERMINISTIC_FALLBACK_HEADER.trim_end().to_owned();
-    };
+    }
     let lengths: Vec<usize> = surviving.iter().map(|(_, t)| t.len()).collect();
     let budgets = allocate_fair_budgets(&lengths, avail.saturating_sub(frame_sum));
     let mut out = String::with_capacity(max_bytes.min(64 * 1024));

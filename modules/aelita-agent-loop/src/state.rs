@@ -165,6 +165,9 @@ pub fn compute_final_output_index(context: &Context, range: Range<usize>) -> Opt
 #[must_use]
 pub fn extract_last_assistant_text(context: &Context, range: Range<usize>) -> Option<String> {
     rfind_assistant(context, range, |_, a| {
+        if a.phase.is_some_and(AssistantPhase::is_nonterminal) {
+            return None;
+        }
         let text = a.text_content();
         (!text.trim().is_empty()).then_some(text)
     })

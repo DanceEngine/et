@@ -105,6 +105,10 @@ impl ToolProgressSink {
         let Some(tx) = self.observation.as_ref() else {
             return;
         };
+        let max_cap = tx.max_capacity();
+        if max_cap > 1 && tx.capacity() <= max_cap / 2 {
+            return;
+        }
         drop(tx.try_send(Event::ToolCallProgress {
             turn: self.turn,
             tool_call_id: self.tool_call_id.clone(),

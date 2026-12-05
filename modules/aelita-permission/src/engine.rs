@@ -368,6 +368,7 @@ impl PermissionEngine {
         req: &PermissionCheckRequest<'_>,
         mut analysis: ToolAnalysis,
         extra_reasons: Vec<(Arc<str>, Arc<str>)>,
+        hook_allow_forbidden: bool,
     ) -> AdmissionDecision {
         if let Some(hook_reason) = req.hook_ask {
             analysis
@@ -375,6 +376,11 @@ impl PermissionEngine {
                 .push((Arc::from("PreToolUse Hook"), Arc::from(hook_reason)));
         }
         analysis.reasons.extend(extra_reasons);
+
+        let hook_allow_forbidden = hook_allow_forbidden
+            || analysis.force_human_only
+            || req.hook_ask.is_some()
+            || req.descriptor.is_some_and(|d| d.requires_user_interaction);
 
         let offers: SmallVec<[GrantOffer; 2]> = match analysis.grant_offers {
             Some(offers) => offers,
@@ -418,6 +424,7 @@ impl PermissionEngine {
                 tool_call_id: req.tool_use.id.clone(),
                 tool_name: req.tool_use.name.clone(),
                 grant_offers: signed_offers,
+                hook_allow_forbidden,
             },
             prompt: Box::new(PermissionPrompt {
                 title,
@@ -437,7 +444,7 @@ impl PermissionEngine {
         title: &'static str,
         detail: impl Into<Arc<str>>,
     ) -> AdmissionDecision {
-        self.build_ask_decision(req, analysis, vec![(Arc::from(title), detail.into())])
+        self.build_ask_decision(req, analysis, vec![(Arc::from(title), detail.into())], true)
     }
 
     async fn run_auto_review(
@@ -511,7 +518,7 @@ impl PermissionEngine {
                             Arc::from("Denial threshold reached; circuit breaker tripped"),
                         ));
                     }
-                    self.build_ask_decision(req, analysis, extra)
+                    self.build_ask_decision(req, analysis, extra, true)
                 }
             },
             Err(err) => {
@@ -608,7 +615,7 @@ impl ToolPermission for PermissionEngine {
             } else {
                 Vec::new()
             };
-            return self.build_ask_decision(&req, analysis, extra);
+            return self.build_ask_decision(&req, analysis, extra, true);
         }
 
         let is_read_only = analysis.effective_is_read_only(req.descriptor);
@@ -638,7 +645,7 @@ impl ToolPermission for PermissionEngine {
                     Some(r) => vec![(Arc::from("Policy"), r)],
                     None => Vec::new(),
                 };
-                return self.build_ask_decision(&req, analysis, extra);
+                return self.build_ask_decision(&req, analysis, extra, false);
             }
             Some(RuleAction::Allow) => {
                 let decision = match summary.layer {
@@ -691,7 +698,7 @@ impl ToolPermission for PermissionEngine {
             ),
             PermissionMode::Auto => self.run_auto_review(&req, analysis).await,
             PermissionMode::Default | PermissionMode::AcceptEdits | PermissionMode::Bypass => {
-                self.build_ask_decision(&req, analysis, Vec::new())
+                self.build_ask_decision(&req, analysis, Vec::new(), false)
             }
         }
     }
@@ -780,6 +787,12 @@ impl ToolPermission for PermissionEngine {
             },
         );
         Ok(res)
+    }
+
+    fn emits_observation_to(&self, obs: &Observation) -> bool {
+        self.observation
+            .as_ref()
+            .is_some_and(|own| own.same_channel(obs))
     }
 }
 

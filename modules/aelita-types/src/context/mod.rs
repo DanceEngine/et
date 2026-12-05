@@ -254,6 +254,7 @@ fn strip_images_recursive(
                 }
             }
             ConversationItem::ToolResult(res) => {
+                let before_count = collector.count;
                 res.content.retain(|part| match part {
                     ToolExecOutput::Image(img) if matcher.matches(&img.source) => {
                         collector.record_source(&img.source);
@@ -261,6 +262,10 @@ fn strip_images_recursive(
                     }
                     _ => true,
                 });
+                if collector.count > before_count && res.content.is_empty() {
+                    res.content
+                        .push(ToolExecOutput::text(collector.placeholder(), None));
+                }
             }
             ConversationItem::Assistant(asst) => {
                 asst.content.retain(|b| match b {

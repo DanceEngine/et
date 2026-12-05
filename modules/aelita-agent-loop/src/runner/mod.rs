@@ -8,6 +8,7 @@ mod sampling;
 mod tool_admission;
 
 use crate::{
+    config::ActiveModelConfig,
     control::LoopControlCommand,
     deps::{LoopDeps, LoopIo},
     error::LoopError,
@@ -16,7 +17,7 @@ use crate::{
 };
 use aelita_compaction::{
     CompactionStrategy, OwnedCompactionSystemPrompt, OwnedCompactionTools,
-    util::token::estimate_items_tokens,
+    OwnedCompactionTransport, util::token::estimate_items_tokens,
 };
 use aelita_events::{Event, TurnInterruptReason};
 use aelita_hooks::{
@@ -272,20 +273,33 @@ async fn push_synthetic_prompt(
     Ok(())
 }
 
+#[must_use]
+pub(crate) fn owned_compaction_transport_for(m: &ActiveModelConfig) -> OwnedCompactionTransport {
+    OwnedCompactionTransport { request_path: Some(Arc::from(m.request_path.as_str())), extra_headers: m.extra_headers.clone(), sampler_options: Some(m.sampler_options.clone()) }
+}
+
+fn has_effective_prompt_content(content: &[PromptContent]) -> bool {
+    content.iter().any(|p| match p { PromptContent::Text(t) => !t.as_str().trim().is_empty(), _ => true })
+}
+
 pub(crate) async fn apply_hook_injections(
     context: &mut Context,
     turn: Option<TurnIndex>,
     injections: impl IntoIterator<Item = HookContextInjection>,
     dedup_keys: &mut AHashSet<Arc<str>>,
     obs: &mut ObservationDispatcher<'_>,
-) -> Result<(), LoopError> {
+) -> Result<usize, LoopError> {
+    let mut applied = 0_usize;
     for inj in injections {
-        if inj.content.is_empty() || inj.dedup_key.is_some_and(|k| !dedup_keys.insert(k)) {
+        if !has_effective_prompt_content(&inj.content)
+            || inj.dedup_key.is_some_and(|k| !dedup_keys.insert(k))
+        {
             continue;
         }
         push_synthetic_prompt(context, turn, inj.reason, inj.tag, inj.content, obs).await?;
+        applied = applied.saturating_add(1);
     }
-    Ok(())
+    Ok(applied)
 }
 
 pub(crate) async fn push_factual_injection(

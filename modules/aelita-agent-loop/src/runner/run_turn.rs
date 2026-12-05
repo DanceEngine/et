@@ -3,20 +3,21 @@
 use crate::{
     classifier::{
         ClassifiedModelError, classify_empty_response, classify_malformed_tool_arguments,
-        classify_transport_error, map_sampler_retry_reason,
+        classify_transport_error, classify_transport_error_for_mode, map_sampler_retry_reason,
     },
     config::ActiveModelConfig,
-    control::LoopControlCommand,
+    control::{LoopControlCommand, LoopControlReceiver},
     deps::{LoopDeps, LoopIo},
     error::LoopError,
     runner::{
         ActiveCompactionTools, LoopScratch, apply_hook_injections, elapsed_ms, handle_hook_result,
         handle_inflight_control, handle_observe_hook_result, now_timestamp,
         observation::ObservationDispatcher,
+        owned_compaction_transport_for,
         sampling::{
             MalformedToolCheck, SamplingMode, TurnAttemptFailure, apply_model_metadata,
             build_sampler_request, inspect_malformed_tool_use, is_completely_empty_response,
-            response_has_reasoning, serialize_turn_request,
+            response_has_reasoning, response_has_visible_output, serialize_turn_request,
         },
         saturating_u32, saturating_u32_from_u64,
         tool_admission::{
@@ -26,9 +27,11 @@ use crate::{
     state::{DeferredSuspension, TurnState, TurnUsage},
 };
 use aelita_compaction::{
-    CompactionCarryover, CompactionError, CompactionRequest, CompactionStrategy, ModelWindowSpec,
-    NativeCompactionCapability, OwnedCompactionSystemPrompt, OwnedCompactionTools, PrefireRequest,
-    WindowLevel, util::guard::SuppressionState, v1::PrefireSlot,
+    CompactionCarryover, CompactionError, CompactionRequest, CompactionState, CompactionStrategy,
+    CompactionTransport, ModelWindowSpec, NativeCompactionCapability, OwnedCompactionSystemPrompt,
+    OwnedCompactionTools, PrefireRequest, WindowLevel, WindowStatus,
+    util::{guard::SuppressionState, token::{estimate_item_tokens, estimate_items_tokens}},
+    v1::PrefireSlot,
 };
 use aelita_events::{
     CancelReason, CompactionKind, CompactionTrigger, Event, ModelError, RetrySource,
@@ -40,22 +43,21 @@ use aelita_hooks::{
     StreamEventContext,
 };
 use aelita_permission::ToolPermission;
-use aelita_sampler::{CompletedResponse, Endpoint, SamplerEvent, TransportError};
-use aelita_tools::{
-    NativeDeferredCapability, ServiceMap, ToolRuntime, TurnExecContext, TurnToolExecutor,
-    TurnToolExecutorExt,
-};
+use aelita_protocol_serialization::ReasoningConfig;
+use aelita_sampler::{CompletedResponse, SamplerEvent, SamplerMailAddr, TransportError};
+use aelita_tools::{ServiceMap, ToolRuntime, TurnExecContext, TurnToolExecutor, TurnToolExecutorExt};
 use aelita_types::{
-    basic_types::ToolUse,
+    anthropic::MessagesContentBlock,
+    basic_types::{ContentBlock, ToolUse},
     context::{Context, ConversationItem},
     id::{
-        DurationMs, HookName, ModelId, ProviderMessageId, RequestId, ResponseId, SessionId,
-        TokenCount, ToolCallId, ToolName, TurnIndex,
+        DurationMs, HookName, ModelId, PromptId, ProviderMessageId, RequestId, ResponseId,
+        SessionId, TokenCount, ToolCallId, ToolName, TurnIndex,
     },
     protocol::{ApiProtocol, ModelStreamDelta, StopReason, Usage},
 };
 use smallvec::SmallVec;
-use std::{ops::Range, pin::Pin, sync::Arc, time::Instant};
+use std::{collections::VecDeque, future::Future, ops::Range, pin::Pin, sync::Arc, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) struct TurnRunParams {
@@ -64,6 +66,7 @@ pub(crate) struct TurnRunParams {
     pub(crate) request_kind: ModelRequestKind,
     pub(crate) sampling_mode: SamplingMode,
     pub(crate) disable_doom_loop_abort: bool,
+    pub(crate) force_disable_reasoning: bool,
     pub(crate) force_compact: Option<Option<Arc<str>>>,
     pub(crate) prefire_slot: Option<PrefireSlot>,
 }
@@ -71,12 +74,11 @@ pub(crate) struct TurnRunParams {
 pub(crate) struct CompactionStepParams<'a> {
     pub(crate) trigger: CompactionTrigger,
     pub(crate) turn: Option<TurnIndex>,
-    pub(crate) model_spec: &'a ModelWindowSpec,
-    pub(crate) endpoint: &'a Arc<Endpoint>,
-    pub(crate) deferred_capability: NativeDeferredCapability,
+    pub(crate) model_override: Option<&'a ActiveModelConfig>,
     pub(crate) require_portable_summary: bool,
     pub(crate) custom_instructions: Option<&'a str>,
     pub(crate) is_blocked: bool,
+    pub(crate) emergency_truncate_only: bool,
     pub(crate) cancel: CancellationToken,
     pub(crate) prefire_slot: Option<PrefireSlot>,
 }
@@ -84,6 +86,10 @@ pub(crate) struct CompactionStepParams<'a> {
 pub(crate) enum TurnOutcome {
     Completed {
         state: Box<TurnState>,
+        prefire_slot: Option<PrefireSlot>,
+        reasoning_starved: bool,
+    },
+    ReasoningStarvedRetry {
         prefire_slot: Option<PrefireSlot>,
     },
     Deferred(Box<DeferredSuspension>),
@@ -105,6 +111,7 @@ pub(crate) enum CompactionStepResult {
     Compacted,
     Skipped,
     HookAborted(Arc<str>),
+    Interrupted(TurnInterruptReason),
     NonFatalFailed,
 }
 
@@ -114,6 +121,7 @@ enum StreamLoopExit {
         error: Box<TransportError>,
         received_usage: Option<Usage>,
     },
+    Fatal(LoopError),
     ChannelClosed,
     Interrupted(TurnInterruptReason),
 }
@@ -126,6 +134,7 @@ struct RequestMeta {
     request_kind: ModelRequestKind,
     sampling_mode: SamplingMode,
     disable_doom_loop_abort: bool,
+    force_disable_reasoning: bool,
     turn_start: Instant,
     req_start: Instant,
 }
@@ -153,13 +162,23 @@ pub(crate) async fn run_compaction_step<
     io: &mut LoopIo<'_>,
     obs: &mut ObservationDispatcher<'_>,
 ) -> Result<CompactionStepResult, LoopError> {
-    let status = deps
-        .compaction
-        .evaluate(io.context, io.compaction_state, step.model_spec);
-    let strategy_kind = if step.require_portable_summary {
+    if step.cancel.is_cancelled() { return Ok(CompactionStepResult::Interrupted(TurnInterruptReason::UserAbort)); }
+    while let Ok(cmd) = io.control_rx.try_recv() {
+        if let Some(r) = handle_inflight_control(Some(cmd), &mut false, &mut scratch.deferred_controls, &mut scratch.preempt_target) {
+            return Ok(CompactionStepResult::Interrupted(r));
+        }
+    }
+
+    let model: &ActiveModelConfig = step.model_override.unwrap_or(&*io.active_model);
+    let model_spec = &model.window_spec;
+    let transport = CompactionTransport { request_path: Some(model.request_path.as_str()), extra_headers: &model.extra_headers, sampler_options: Some(&model.sampler_options) };
+    let status = deps.compaction.evaluate(io.context, io.compaction_state, model_spec);
+    let strategy_kind = if step.emergency_truncate_only {
+        CompactionKind::Truncation
+    } else if step.require_portable_summary {
         CompactionKind::Summary
     } else {
-        default_compaction_kind(step.model_spec)
+        default_compaction_kind(model_spec)
     };
     let before_tokens = TokenCount::new(saturating_u32_from_u64(status.active_tokens));
 
@@ -202,7 +221,7 @@ pub(crate) async fn run_compaction_step<
     })
     .await?;
 
-    let active_tools = ActiveCompactionTools::from_session(io.tool_state, step.deferred_capability);
+    let active_tools = ActiveCompactionTools::from_session(io.tool_state, model.tool_profile.deferred_capability);
     let active_dynamic_tools: Vec<ToolName> = io
         .tool_state
         .discovered_tools
@@ -232,11 +251,13 @@ pub(crate) async fn run_compaction_step<
         cwd_generation,
     };
     let reconstruction = deps.reconstruction_provider.map(|p| p(io.context));
+    let compact_now = now_timestamp();
+    let compact_cancel = step.cancel.child_token();
 
-    let req = CompactionRequest {
+    let make_req = |cancel_tok: CancellationToken| CompactionRequest {
         trigger: step.trigger,
-        model: step.model_spec,
-        endpoint: step.endpoint,
+        model: model_spec,
+        endpoint: &model.endpoint,
         system_prompt: scratch
             .frozen_system_prompt
             .as_ref()
@@ -245,33 +266,49 @@ pub(crate) async fn run_compaction_step<
         custom_instructions: effective_instr,
         carryover: (!carryover.is_empty()).then_some(&carryover),
         reconstruction: reconstruction.as_ref(),
-        now: now_timestamp(),
-        cancel: step.cancel,
+        now: compact_now,
+        cancel: cancel_tok,
         require_portable_summary: step.require_portable_summary,
     };
 
     let compact_start = Instant::now();
-    let prefire_hit = match step.prefire_slot {
-        Some(slot) if !step.require_portable_summary && effective_instr.is_none() => {
-            deps.compaction
-                .try_install_prefire(io.context, io.compaction_state, slot, &req)
-                .await
+    let (mut interrupt_reason, mut control_closed, mut step_usage) = (None, false, Usage::default());
+    let compact_res = if step.emergency_truncate_only {
+        let req = make_req(compact_cancel.clone());
+        deps.compaction.deterministic_truncate(io.context, io.compaction_state, &req)
+    } else {
+        let req = make_req(compact_cancel.clone());
+        let prefire_hit = match step.prefire_slot {
+            Some(slot) if !step.require_portable_summary && effective_instr.is_none() => {
+                await_with_control(deps.compaction.try_install_prefire(io.context, io.compaction_state, slot, &req), io.control_rx, &mut control_closed, &mut scratch.deferred_controls, &mut scratch.preempt_target, &compact_cancel, &mut interrupt_reason).await
+            }
+            _ => None,
+        };
+        match prefire_hit {
+            Some(o) => { step_usage += o.usage; Ok(o) }
+            None if interrupt_reason.is_some() || compact_cancel.is_cancelled() => Err(CompactionError::Cancelled),
+            None => match await_with_control(deps.compaction.compact_with_options(io.context, io.compaction_state, req, &transport, &mut step_usage), io.control_rx, &mut control_closed, &mut scratch.deferred_controls, &mut scratch.preempt_target, &compact_cancel, &mut interrupt_reason).await {
+                Err(err @ (CompactionError::RapidRefillThrashing { .. } | CompactionError::Suppressed { .. }))
+                    if (step.is_blocked || step.trigger == CompactionTrigger::ContextOverflow) && !matches!(err, CompactionError::Suppressed { state: SuppressionState::SuppressedAuth }) && interrupt_reason.is_none() && !compact_cancel.is_cancelled() =>
+                {
+                    tracing::warn!(error = %err, "auto-compaction guard tripped at blocked/overflow level; falling back to deterministic truncation");
+                    let fallback_req = make_req(compact_cancel.clone());
+                    match deps.compaction.deterministic_truncate(io.context, io.compaction_state, &fallback_req) {
+                        Ok(o) => Ok(o),
+                        Err(trunc_err) => { tracing::warn!(error = %trunc_err, "deterministic truncation fallback failed"); Err(err) }
+                    }
+                }
+                other => other,
+            },
         }
-        _ => None,
     };
 
-    let compact_res = match prefire_hit {
-        Some(o) => Ok(o),
-        None => {
-            deps.compaction
-                .compact(io.context, io.compaction_state, req)
-                .await
-        }
-    };
+    turn_usage.compaction += step_usage;
+
     match compact_res {
         Ok(outcome) => {
             scratch.token_est_cache.invalidate();
-            turn_usage.compaction += outcome.usage;
+            scratch.dedup_keys.clear();
             let compacted_items = saturating_u32(outcome.replaced_items.len());
             let (before_tok, after_tok) = (
                 TokenCount::new(saturating_u32_from_u64(outcome.before_tokens)),
@@ -315,7 +352,7 @@ pub(crate) async fn run_compaction_step<
                 obs,
             )
             .await?;
-            apply_hook_injections(
+            let _applied = apply_hook_injections(
                 io.context,
                 step.turn,
                 post_out.additional_context,
@@ -323,19 +360,19 @@ pub(crate) async fn run_compaction_step<
                 obs,
             )
             .await?;
+            if let Some(reason) = interrupt_reason {
+                scratch.deferred_controls.push_front(LoopControlCommand::Interrupt { reason });
+            }
             Ok(CompactionStepResult::Compacted)
         }
-        Err(CompactionError::Cancelled) => {
+        Err(err) if matches!(err, CompactionError::Cancelled) || interrupt_reason.is_some() || compact_cancel.is_cancelled() => {
             obs.emit_persistable(Event::CompactionCancelled {
                 turn: step.turn,
                 strategy: strategy_kind,
                 duration_ms: elapsed_ms(compact_start),
             })
             .await?;
-            Err(LoopError::Compaction {
-                source: Box::new(CompactionError::Cancelled),
-                received_usage: turn_usage.total(),
-            })
+            Ok(CompactionStepResult::Interrupted(interrupt_reason.unwrap_or(TurnInterruptReason::UserAbort)))
         }
         Err(err) => {
             let model_error = match &err {
@@ -359,8 +396,7 @@ pub(crate) async fn run_compaction_step<
                     err,
                     CompactionError::Suppressed {
                         state: SuppressionState::SuppressedAuth
-                    } | CompactionError::RapidRefillThrashing { .. }
-                        | CompactionError::Cancelled
+                    }
                 );
             if must_abort {
                 Err(LoopError::Compaction {
@@ -387,6 +423,7 @@ async fn try_turn_compaction<
     stop_reason: Option<StopReason>,
     custom_instructions: Option<&str>,
     is_blocked: bool,
+    emergency_truncate_only: bool,
     turn_token: &CancellationToken,
     turn_start: Instant,
     prefire_slot: Option<PrefireSlot>,
@@ -397,20 +434,15 @@ async fn try_turn_compaction<
     io: &mut LoopIo<'_>,
     obs: &mut ObservationDispatcher<'_>,
 ) -> Result<Option<TurnOutcome>, LoopError> {
-    let (model_spec, endpoint) = (
-        io.active_model.window_spec.clone(),
-        Arc::clone(&io.active_model.endpoint),
-    );
     match run_compaction_step(
         CompactionStepParams {
             trigger,
             turn: Some(turn),
-            model_spec: &model_spec,
-            endpoint: &endpoint,
-            deferred_capability: io.active_model.tool_profile.deferred_capability,
+            model_override: None,
             require_portable_summary: false,
             custom_instructions,
             is_blocked,
+            emergency_truncate_only,
             cancel: turn_token.child_token(),
             prefire_slot,
         },
@@ -424,7 +456,11 @@ async fn try_turn_compaction<
     {
         CompactionStepResult::Compacted => {
             *context_compacted = true;
-            Ok(None)
+            let interrupted = match scratch.deferred_controls.front() {
+                Some(LoopControlCommand::Interrupt { reason }) => { let r = *reason; let _ = scratch.deferred_controls.pop_front(); Some(r) }
+                _ => turn_token.is_cancelled().then_some(TurnInterruptReason::UserAbort),
+            };
+            Ok(interrupted.map(|reason| TurnOutcome::Interrupted { reason, duration_ms: elapsed_ms(turn_start) }))
         }
         CompactionStepResult::HookAborted(reason) => Ok(Some(
             finish_hook_stopped_turn(
@@ -438,6 +474,10 @@ async fn try_turn_compaction<
             )
             .await?,
         )),
+        CompactionStepResult::Interrupted(reason) => Ok(Some(TurnOutcome::Interrupted {
+            reason,
+            duration_ms: elapsed_ms(turn_start),
+        })),
         CompactionStepResult::Skipped | CompactionStepResult::NonFatalFailed => Ok(None),
     }
 }
@@ -445,6 +485,7 @@ async fn try_turn_compaction<
 pub(crate) async fn run_turn<R, C, H, P>(
     params: TurnRunParams,
     turn_usage: &mut TurnUsage,
+    turn_context_compacted: &mut bool,
     scratch: &mut LoopScratch,
     deps: &mut LoopDeps<'_, R, C, H, P>,
     io: &mut LoopIo<'_>,
@@ -484,7 +525,7 @@ where
         }
     }
 
-    let (mut context_compacted, mut prefire_slot) = (false, params.prefire_slot);
+    let mut prefire_slot = params.prefire_slot;
 
     // Step 1: 水位评估、PrefireSlot 后台预压缩与主动/手动压缩
     let window_status = deps.compaction.evaluate(
@@ -502,7 +543,8 @@ where
             io.tool_state,
             io.active_model.tool_profile.deferred_capability,
         );
-        match deps.compaction.try_start_prefire(
+        let prefire_transport = owned_compaction_transport_for(io.active_model);
+        match deps.compaction.try_start_prefire_with_transport(
             io.context,
             io.compaction_state,
             PrefireRequest {
@@ -512,6 +554,7 @@ where
                 tools,
                 now: now_timestamp(),
             },
+            prefire_transport,
         ) {
             Ok(Some(slot)) => prefire_slot = Some(slot),
             Ok(None) => {}
@@ -521,20 +564,29 @@ where
         }
     }
 
-    if params.force_compact.is_some() || window_status.level >= WindowLevel::Compact {
+    if params.force_compact.is_some()
+        || (!*turn_context_compacted
+            && window_status.level >= WindowLevel::Compact
+            && !should_skip_redundant_auto_compact(io.context, io.compaction_state, &window_status, &io.active_model.window_spec))
+    {
         let is_blocked = window_status.level == WindowLevel::Blocked;
-        let allowed = if params.force_compact.is_some() {
-            true
+        let (allowed, emergency_truncate_only) = if params.force_compact.is_some() {
+            (true, false)
         } else {
             match io.compaction_state.guard.check_auto_allowed() {
-                Ok(()) => true,
-                Err(err) if is_blocked => {
+                Ok(()) => (true, false),
+                Err(
+                    err @ CompactionError::Suppressed {
+                        state: SuppressionState::SuppressedAuth,
+                    },
+                ) if is_blocked => {
                     return Err(LoopError::Compaction {
                         source: Box::new(err),
                         received_usage: turn_usage.total(),
                     });
                 }
-                Err(_) => false,
+                Err(_) if is_blocked => (true, true),
+                Err(_) => (false, false),
             }
         };
         if allowed {
@@ -550,10 +602,11 @@ where
                 None,
                 instr,
                 is_blocked,
+                emergency_truncate_only,
                 &turn_token,
                 turn_start,
                 slot,
-                &mut context_compacted,
+                turn_context_compacted,
                 turn_usage,
                 scratch,
                 deps,
@@ -601,7 +654,7 @@ where
             None,
             *turn_usage,
             elapsed_ms(turn_start),
-            context_compacted,
+            *turn_context_compacted,
             reason,
             obs,
         )
@@ -629,6 +682,7 @@ where
                     deps.system_prompt,
                     &plan,
                     params.sampling_mode.is_stream(),
+                    params.force_disable_reasoning,
                     &mut scratch.body_capacity_hint,
                 )?;
             }
@@ -663,6 +717,7 @@ where
         request_kind: params.request_kind,
         sampling_mode: params.sampling_mode,
         disable_doom_loop_abort: params.disable_doom_loop_abort,
+        force_disable_reasoning: params.force_disable_reasoning,
         turn_start,
         req_start: Instant::now(),
     };
@@ -711,6 +766,7 @@ where
         });
     }
 
+    let has_active_tools = !io.tool_state.active_registry.entries.is_empty();
     let mut admission = ToolAdmissionState::new(
         deps.session_id,
         meta.turn,
@@ -735,8 +791,13 @@ where
                 permission: &mut *deps.permission,
                 permission_tx: deps.permission_tx,
                 obs: &mut *obs,
+                turn_token: &turn_token,
                 batch_token: &batch_token,
                 ask_token: &ask_token,
+                control_rx: &mut *io.control_rx,
+                control_closed: &mut control_closed,
+                deferred_controls: &mut scratch.deferred_controls,
+                preempt_target: &mut scratch.preempt_target,
                 received_usage: turn_usage.total(),
             }
         };
@@ -756,6 +817,7 @@ where
         tokio::pin!(executor);
 
         // Step 4: 流式消费 + 并发三层工具准入
+        macro_rules! tri { ($e:expr) => { match $e { Ok(v) => v, Err(e) => break StreamLoopExit::Fatal(e) } }; }
         let stream_exit = loop {
             tokio::select! {
                 biased;
@@ -771,10 +833,10 @@ where
                     let Some(ev) = maybe_ev else { break StreamLoopExit::ChannelClosed; };
                     match ev {
                         SamplerEvent::StreamStarted { status, queue_wait_ms, response_headers_ms, attempt, .. } => {
-                            obs.emit_persistable(Event::ModelResponseOpened {
+                            tri!(obs.emit_persistable(Event::ModelResponseOpened {
                                 turn: meta.turn, request_id, status, attempt: attempt.into_inner(),
                                 queue_wait_ms, response_headers_ms, provider_message_id: None, model_id: None,
-                            }).await?;
+                            }).await);
                         }
                         SamplerEvent::ModelMetadata { metadata, .. } => {
                             apply_model_metadata(&mut io.active_model.window_spec, &mut io.active_model.tool_profile, &metadata);
@@ -786,7 +848,7 @@ where
                         SamplerEvent::FirstToken { .. } => {
                             let ttft = elapsed_ms(meta.req_start);
                             ttft_ms = Some(ttft);
-                            obs.emit_persistable(Event::ModelFirstToken { turn: meta.turn, request_id, ttft_ms: ttft }).await?;
+                            tri!(obs.emit_persistable(Event::ModelFirstToken { turn: meta.turn, request_id, ttft_ms: ttft }).await);
                         }
                         SamplerEvent::ChannelToken { .. } | SamplerEvent::ToolCallDelta { .. }
                         | SamplerEvent::BackendToolCallStarted { .. } | SamplerEvent::BackendToolCallCompleted { .. } => {
@@ -806,17 +868,12 @@ where
                                 if obs.is_enabled() {
                                     obs.emit_transient(Event::ModelStreamDelta { turn: meta.turn, request_id, chunk_index, delta });
                                 }
-                                handle_hook_result::<()>(hook_res, &scratch.hook_name, CoreHookPoint::StreamEvent, Some(meta.turn), turn_usage.total(), obs).await?;
+                                tri!(handle_hook_result::<()>(hook_res, &scratch.hook_name, CoreHookPoint::StreamEvent, Some(meta.turn), turn_usage.total(), obs).await);
                             }
                         }
                         SamplerEvent::ToolCallCompleted { tool_use, .. } => if deps.config.enable_streaming_tool_dispatch {
-                            let res = {
-                                let mut env = adm_env!();
-                                admission.admit_tool_call(tool_use, io.context, &mut executor, &mut env).await
-                            };
-                            if let Err(err) = res {
-                                return discard_stream_on_fatal(err, &request_token, &ask_token, &batch_token, admission, &mut executor, deps.permission, obs).await;
-                            }
+                            let res = { let mut env = adm_env!(); admission.admit_tool_call(tool_use, io.context, &mut executor, &mut env).await };
+                            tri!(res);
                             if let Some(reason) = admission.ends_turn_interrupt {
                                 interrupt_reason = Some(reason);
                                 turn_token.cancel();
@@ -825,29 +882,27 @@ where
                         },
                         SamplerEvent::UsageReported { usage, .. } => latest_partial_usage = Some(usage),
                         SamplerEvent::Retrying { attempt, max_attempts, delay_ms, reason, .. } => {
-                            obs.emit_persistable(Event::ModelRequestRetrying {
+                            tri!(obs.emit_persistable(Event::ModelRequestRetrying {
                                 turn: meta.turn, request_id, source: RetrySource::Transport, reason: map_sampler_retry_reason(reason),
                                 attempt: attempt.into_inner(), max_attempts: max_attempts.into_inner(), delay_ms, message: None,
-                            }).await?;
+                            }).await);
                         }
                         SamplerEvent::RawSse { event, data, frame_index, .. } => if deps.config.emit_raw_frames {
                             obs.emit_transient(Event::ModelRawFrame { turn: meta.turn, request_id, event: event.map(Arc::from), data, frame_index });
                         },
+                        SamplerEvent::RawBody { data, .. } => if deps.config.emit_raw_frames {
+                            obs.emit_transient(Event::ModelRawFrame { turn: meta.turn, request_id, event: None, data, frame_index: 1 });
+                        },
                         SamplerEvent::ReasoningCompleted { .. } | SamplerEvent::DoomLoopSignals { .. }
-                        | SamplerEvent::RawBody { .. } | SamplerEvent::RawEnded { .. } => {}
+                        | SamplerEvent::RawEnded { .. } => {}
                         SamplerEvent::Completed { response, .. } => break StreamLoopExit::Completed(response),
                         SamplerEvent::Failed { error, received_usage, .. } => break StreamLoopExit::Failed { error, received_usage },
                     }
                 }
                 Some(ask_res) = admission.ask_join_set.join_next(), if !admission.ask_join_set.is_empty() => match ask_res {
                     Ok(reply) => {
-                        let res = {
-                            let mut env = adm_env!();
-                            admission.handle_ask_reply(reply, &mut executor, &mut env).await
-                        };
-                        if let Err(err) = res {
-                            return discard_stream_on_fatal(err, &request_token, &ask_token, &batch_token, admission, &mut executor, deps.permission, obs).await;
-                        }
+                        let res = { let mut env = adm_env!(); admission.handle_ask_reply(reply, &mut executor, &mut env).await };
+                        tri!(res);
                         if let Some(reason) = admission.ends_turn_interrupt {
                             interrupt_reason = Some(reason);
                             turn_token.cancel();
@@ -872,6 +927,12 @@ where
                 if let Some(u) = resp_usage {
                     turn_usage.sampling += u;
                 }
+                let (completion_tokens, reasoning_tokens) = resp_usage.map_or((0, 0), |u| (u.completion_tokens, u.reasoning_tokens));
+                let empty_resp = is_completely_empty_response(&response);
+                let buffered_max_tokens_empty = response.stop_reason == Some(StopReason::MaxTokens) && completion_tokens > 0 && empty_resp;
+                let server_buffered_tool_cut = response.stop_reason == Some(StopReason::MaxTokens) && has_active_tools
+                    && response.tool_uses().next().is_none() && response.malformed_tool_calls.is_empty() && reasoning_tokens == 0 && !response_has_reasoning(&response)
+                    && (buffered_max_tokens_empty || (completion_tokens >= 64 && (response_visible_bytes(&response) as u64) < completion_tokens));
 
                 let malformed_or_empty = inspect_malformed_tool_use(&response)
                     .map(|c| match c {
@@ -884,7 +945,11 @@ where
                         }
                     })
                     .or_else(|| {
-                        is_completely_empty_response(&response).then(classify_empty_response)
+                        if server_buffered_tool_cut {
+                            Some(classify_transport_error(&TransportError::MaxTokensTruncation, Instant::now()))
+                        } else {
+                            (!buffered_max_tokens_empty && empty_resp).then(classify_empty_response)
+                        }
                     });
                 if let Some(classified) = malformed_or_empty {
                     return abort_recoverable(
@@ -958,6 +1023,19 @@ where
                     obs,
                 )
                 .await?;
+                if response.stop_reason == Some(StopReason::MaxTokens)
+                    && !response_has_visible_output(&response)
+                    && (response_has_reasoning(&response) || reasoning_tokens > 0 || completion_tokens > 0)
+                {
+                    request_token.cancel();
+                    admission.withdraw_pending_asks(TurnInterruptReason::Cancelled, false, &ask_token, &batch_token, deps.permission, obs).await?;
+                    executor.as_mut().discard_stream().await;
+                    if !meta.force_disable_reasoning && io.active_model.reasoning_config != Some(ReasoningConfig::Disabled) {
+                        return Ok(TurnOutcome::ReasoningStarvedRetry { prefire_slot });
+                    }
+                    let state = finish_starved_turn(meta.turn, *turn_usage, *turn_context_compacted, io.context.len(), elapsed_ms(meta.turn_start), obs).await?;
+                    return Ok(TurnOutcome::Completed { state: Box::new(state), prefire_slot, reasoning_starved: true });
+                }
                 response
             }
             StreamLoopExit::Failed {
@@ -996,7 +1074,7 @@ where
                         | TransportError::EvictedFromQueue
                 );
                 let outcome = abort_recoverable(
-                    classify_transport_error(&error, Instant::now()),
+                    classify_transport_error_for_mode(&error, !meta.sampling_mode.is_stream(), Instant::now()),
                     partial,
                     None,
                     prefire_slot,
@@ -1021,6 +1099,10 @@ where
                 }
                 return Ok(outcome);
             }
+            StreamLoopExit::Fatal(err) => {
+                if let Some(u) = latest_partial_usage { turn_usage.sampling += u; }
+                return discard_stream_on_fatal(err, latest_partial_usage, meta, (&request_token, &ask_token, &batch_token), *turn_usage, &scratch.hook_name, admission, &mut executor, deps.sampler, deps.hooks, deps.permission, &deps.services, io.active_model, obs).await;
+            }
             StreamLoopExit::ChannelClosed => {
                 let err = TransportError::IncompleteStream {
                     frames_delivered: stream_chunk_index,
@@ -1030,7 +1112,7 @@ where
                     turn_usage.sampling += u;
                 }
                 return abort_recoverable(
-                    classify_transport_error(&err, Instant::now()),
+                    classify_transport_error_for_mode(&err, !meta.sampling_mode.is_stream(), Instant::now()),
                     latest_partial_usage,
                     None,
                     prefire_slot,
@@ -1088,16 +1170,13 @@ where
         let includes_reasoning = resp_usage.is_some_and(|u| u.reasoning_tokens > 0)
             || response_has_reasoning(&completed_response);
 
+        let mut response_items = completed_response.into_items();
+        deduplicate_response_tool_call_ids(&mut response_items);
         let (mut ordered_ids, mut unadmitted): (SmallVec<[ToolCallId; 4]>, SmallVec<[ToolUse; 4]>) =
             (SmallVec::new(), SmallVec::new());
-        for tu in completed_response.tool_uses() {
-            ordered_ids.push(tu.id.clone());
-            if !admission.contains_call_id(&tu.id) {
-                unadmitted.push(tu.clone());
-            }
-        }
+        collect_unique_tool_uses(&response_items, &admission, &mut ordered_ids, &mut unadmitted);
         let assistant_start = io.context.len();
-        io.context.extend(completed_response.into_items());
+        io.context.extend(response_items);
         let assistant_range: Range<usize> = assistant_start..io.context.len();
 
         let post_est = scratch.token_est_cache.estimate(
@@ -1105,8 +1184,12 @@ where
             io.compaction_state.context_version,
             io.active_model.window_spec.effective_bytes_per_token(),
         );
+        let anchor_usage = resp_usage.map(|mut u| {
+            if io.active_model.window_spec.protocol == ApiProtocol::OpenAiChatCompletions && u.reasoning_tokens > 0 { (u.completion_tokens, u.total_tokens) = (u.completion_tokens.saturating_sub(u.reasoning_tokens), u.total_tokens.saturating_sub(u.reasoning_tokens)); }
+            u
+        });
         io.compaction_state.on_model_response_ok(
-            resp_usage.as_ref(),
+            anchor_usage.as_ref(),
             io.context.len(),
             post_est,
             includes_reasoning,
@@ -1194,6 +1277,7 @@ where
                 .await;
             }
 
+            admission.pump_dispatches(&mut executor);
             let mut stream_finished = false;
             while !admission.ask_join_set.is_empty() || admission.in_flight_exec > 0 {
                 if !stream_finished && admission.ask_join_set.is_empty() {
@@ -1303,7 +1387,7 @@ where
                 stop_reason,
                 *turn_usage,
                 elapsed_ms(turn_start),
-                context_compacted,
+                *turn_context_compacted,
                 reason,
                 obs,
             )
@@ -1314,7 +1398,11 @@ where
             io.compaction_state,
             &io.active_model.window_spec,
         );
-        if post_status.level >= WindowLevel::Blocked && io.compaction_state.guard.is_auto_allowed()
+        let post_guard = io.compaction_state.guard.check_auto_allowed();
+        if !*turn_context_compacted
+            && post_status.level >= WindowLevel::Blocked
+            && !should_skip_redundant_auto_compact(io.context, io.compaction_state, &post_status, &io.active_model.window_spec)
+            && !matches!(post_guard, Err(CompactionError::Suppressed { state: SuppressionState::SuppressedAuth }))
         {
             let slot = prefire_slot;
             prefire_slot = None;
@@ -1324,10 +1412,11 @@ where
                 stop_reason,
                 None,
                 true,
+                post_guard.is_err(),
                 &turn_token,
                 turn_start,
                 slot,
-                &mut context_compacted,
+                turn_context_compacted,
                 turn_usage,
                 scratch,
                 deps,
@@ -1354,7 +1443,7 @@ where
             turn: meta.turn,
             usage: *turn_usage,
             has_tool_use,
-            context_compacted,
+            context_compacted: *turn_context_compacted,
             stop_reason,
             response_complete,
             tools_signal_stop,
@@ -1362,6 +1451,7 @@ where
             duration_ms: dur,
         }),
         prefire_slot,
+        reasoning_starved: false,
     })
 }
 
@@ -1413,17 +1503,18 @@ async fn emit_after_request<H: AgentLoopHook + ?Sized>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn discard_stream_on_fatal<P: ToolPermission + Send + ?Sized, E: TurnToolExecutor + Unpin>(
-    err: LoopError,
-    request_token: &CancellationToken,
-    ask_token: &CancellationToken,
-    batch_token: &CancellationToken,
-    mut admission: ToolAdmissionState,
-    executor: &mut Pin<&mut E>,
-    permission: &mut P,
-    obs: &mut ObservationDispatcher<'_>,
+async fn discard_stream_on_fatal<H: AgentLoopHook + ?Sized, P: ToolPermission + Send + ?Sized, E: TurnToolExecutor + Unpin>(
+    err: LoopError, partial_usage: Option<Usage>, meta: RequestMeta, tokens: (&CancellationToken, &CancellationToken, &CancellationToken),
+    turn_usage: TurnUsage, hook_name: &HookName, mut admission: ToolAdmissionState, executor: &mut Pin<&mut E>,
+    sampler: &SamplerMailAddr, hooks: &mut H, permission: &mut P, services: &Arc<ServiceMap>, active_model: &ActiveModelConfig, obs: &mut ObservationDispatcher<'_>,
 ) -> Result<TurnOutcome, LoopError> {
+    let ((request_token, ask_token, batch_token), req_dur) = (tokens, elapsed_ms(meta.req_start));
     request_token.cancel();
+    if let Err(cancel_err) = sampler.try_cancel(meta.request_id) { tracing::debug!(error = %cancel_err, request_id = %meta.request_id, "sampler try_cancel skipped during stream fatal"); }
+    obs.emit_best_effort(Event::ModelRequestCancelled { turn: meta.turn, request_id: meta.request_id, reason: CancelReason::Other, partial_usage, duration_ms: req_dur }, "failed to emit ModelRequestCancelled during stream fatal").await;
+    if let Err(after_err) = emit_after_request(&meta, ModelRequestStatus::Cancelled, None, &active_model.window_spec.model_id, active_model.window_spec.protocol, None, partial_usage.as_ref(), None, req_dur, turn_usage.total(), hook_name, hooks, services, obs).await {
+        tracing::warn!(error = %after_err, "on_after_request failed during mid-stream fatal cleanup");
+    }
     if let Err(e) = admission
         .withdraw_pending_asks(
             TurnInterruptReason::Cancelled,
@@ -1565,6 +1656,7 @@ async fn abort_recoverable<
         obs,
     )
     .await?;
+    let dispatched_tools_during_stream = admission.dispatched_tool_count();
     request_token.cancel();
     admission
         .withdraw_pending_asks(
@@ -1584,6 +1676,8 @@ async fn abort_recoverable<
             sampling_usage: partial_usage,
             mode: meta.sampling_mode,
             disable_doom_loop_abort: meta.disable_doom_loop_abort,
+            force_disable_reasoning: meta.force_disable_reasoning,
+            dispatched_tools_during_stream,
             duration_ms: elapsed_ms(meta.turn_start),
         }),
         prefire_slot,
@@ -1689,4 +1783,85 @@ async fn finish_hook_stopped_turn(
         reason,
         context_compacted,
     })
+}
+
+pub(crate) async fn finish_starved_turn(turn: TurnIndex, usage: TurnUsage, context_compacted: bool, cur_len: usize, duration_ms: DurationMs, obs: &mut ObservationDispatcher<'_>) -> Result<TurnState, LoopError> {
+    obs.emit_persistable(Event::TurnFinished { turn, stop_reason: Some(StopReason::MaxTokens), usage: Some(usage.total()), duration_ms }).await?;
+    Ok(TurnState { turn, usage, has_tool_use: false, context_compacted, stop_reason: Some(StopReason::MaxTokens), response_complete: false, tools_signal_stop: false, assistant_range: cur_len..cur_len, duration_ms })
+}
+
+async fn await_with_control<T>(fut: impl Future<Output = T>, control_rx: &mut LoopControlReceiver, control_closed: &mut bool, deferred: &mut VecDeque<LoopControlCommand>, preempt: &mut Option<PromptId>, cancel: &CancellationToken, interrupt_reason: &mut Option<TurnInterruptReason>) -> T {
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            biased;
+            res = &mut fut => return res,
+            cmd = control_rx.recv(), if !*control_closed => if let Some(r) = handle_inflight_control(cmd, control_closed, deferred, preempt) { *interrupt_reason = Some(r); cancel.cancel(); },
+        }
+    }
+}
+
+fn deduplicate_response_tool_call_ids(items: &mut [ConversationItem]) {
+    fn has_dup<'a>(items: &'a [ConversationItem], s: &mut SmallVec<[&'a str; 8]>, m: &mut SmallVec<[&'a str; 8]>) -> bool {
+        items.iter().any(|item| match item {
+            ConversationItem::Assistant(a) => a.content.iter().any(|b| matches!(b, ContentBlock::ToolUse(tu) if { let id = tu.id.as_str(); let d = s.contains(&id); if !d { s.push(id); } d }))
+                || a.messages_content.as_deref().is_some_and(|bs| bs.iter().any(|b| matches!(b, MessagesContentBlock::ToolUse(tu) if { let id = tu.id.as_str(); let d = m.contains(&id); if !d { m.push(id); } d }))),
+            ConversationItem::ResponsesOutput(h) => has_dup(&h.items, s, m),
+            _ => false,
+        })
+    }
+    if !has_dup(items, &mut SmallVec::new(), &mut SmallVec::new()) { return; }
+    fn strip(items: &mut [ConversationItem], s: &mut SmallVec<[ToolCallId; 8]>, m: &mut SmallVec<[String; 8]>) {
+        for item in items {
+            if let ConversationItem::Assistant(a) = item {
+                a.content.retain(|b| match b {
+                    ContentBlock::ToolUse(tu) if s.contains(&tu.id) => { tracing::warn!(tool_call_id = %tu.id, tool_name = %tu.name, "dropping duplicate ToolCallId from assistant response"); false }
+                    ContentBlock::ToolUse(tu) => { s.push(tu.id.clone()); true }
+                    _ => true,
+                });
+                if let Some(bs) = a.messages_content.as_mut() {
+                    *bs = Arc::from(bs.iter().filter(|b| match b { MessagesContentBlock::ToolUse(tu) if m.iter().any(|x| x == &tu.id) => false, MessagesContentBlock::ToolUse(tu) => { m.push(tu.id.clone()); true } _ => true }).cloned().collect::<Vec<_>>());
+                }
+            } else if let ConversationItem::ResponsesOutput(h) = item { strip(&mut h.items, s, m); }
+        }
+    }
+    strip(items, &mut SmallVec::new(), &mut SmallVec::new());
+}
+
+fn should_skip_redundant_auto_compact(ctx: &Context, state: &CompactionState, s: &WindowStatus, m: &ModelWindowSpec) -> bool {
+    if state.compaction_count == 0 || s.active_tokens >= u64::from(m.context_window.into_inner()) { return false; }
+    let Some(tail) = ctx.conversations().iter().rposition(ConversationItem::is_compaction).and_then(|i| ctx.conversations().get(i + 1..)) else { return false };
+    let (bpt, mut tok) = (m.effective_bytes_per_token(), estimate_items_tokens(tail, m.effective_bytes_per_token()));
+    if m.protocol == ApiProtocol::OpenAiChatCompletions {
+        tok = tok.saturating_sub(tail.iter().map(|it| match it {
+            ConversationItem::Assistant(a) => a.content.iter().map(|b| match b { ContentBlock::Thinking(t) => t.as_str().len() as u64, ContentBlock::RedactedThinking(r) => r.data.len() as u64, _ => 0 }).sum::<u64>() / bpt.max(1),
+            ConversationItem::Reasoning(_) => estimate_item_tokens(it, bpt),
+            _ => 0,
+        }).sum());
+    }
+    tok < (s.hard_effective_window / 4).max(1)
+}
+
+fn response_visible_bytes(resp: &CompletedResponse) -> usize {
+    fn count(i: &ConversationItem) -> usize {
+        match i {
+            ConversationItem::Assistant(a) => a.content.iter().map(|b| match b { ContentBlock::Text(t) => t.as_str().trim().len(), _ => 0 }).sum::<usize>() + a.messages_content.as_deref().map_or(0, |bs| bs.iter().map(|b| match b { MessagesContentBlock::Text(t) => t.text.trim().len(), _ => 0 }).sum::<usize>()),
+            ConversationItem::ResponsesOutput(h) => h.items.iter().map(count).sum(),
+            _ => 0,
+        }
+    }
+    resp.items.iter().map(count).sum()
+}
+
+fn collect_unique_tool_uses(items: &[ConversationItem], admission: &ToolAdmissionState, ordered_ids: &mut SmallVec<[ToolCallId; 4]>, unadmitted: &mut SmallVec<[ToolUse; 4]>) {
+    for item in items {
+        match item {
+            ConversationItem::Assistant(a) => for tu in a.tool_uses() {
+                ordered_ids.push(tu.id.clone());
+                if !admission.contains_call_id(&tu.id) { unadmitted.push(tu.clone()); }
+            },
+            ConversationItem::ResponsesOutput(h) => collect_unique_tool_uses(&h.items, admission, ordered_ids, unadmitted),
+            _ => {}
+        }
+    }
 }

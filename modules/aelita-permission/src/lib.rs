@@ -13,7 +13,7 @@ pub mod rule;
 pub mod store;
 pub mod subagent;
 
-use aelita_events::PermissionActor;
+use aelita_events::{Observation, PermissionActor};
 use aelita_tools::{ServiceMap, ToolDescriptor};
 use aelita_types::{
     basic_types::ToolUse,
@@ -95,6 +95,14 @@ pub struct PendingAsk {
     pub tool_call_id: ToolCallId,
     pub tool_name: ToolName,
     pub(crate) grant_offers: Vec<(GrantOffer, bool)>,
+    pub(crate) hook_allow_forbidden: bool,
+}
+
+impl PendingAsk {
+    #[must_use]
+    pub const fn forbids_hook_allow(&self) -> bool {
+        self.hook_allow_forbidden
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,4 +174,7 @@ pub trait ToolPermission {
         answer: PermissionAnswer,
         cancel: &CancellationToken,
     ) -> impl Future<Output = Result<AnswerResolution, ToolPermissionError>> + Send;
+    fn emits_observation_to(&self, _obs: &Observation) -> bool {
+        false
+    }
 }

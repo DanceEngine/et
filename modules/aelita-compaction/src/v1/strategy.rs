@@ -21,7 +21,7 @@ use aelita_types::context::{
 };
 use aelita_types::id::{CompactionSummaryText, DurationMs, MaxOutputTokens, Timestamp, TokenCount};
 use aelita_types::openai::responses::{CompactItem, OutputItem};
-use aelita_types::protocol::{ApiProtocol, ReasoningEffort, Usage};
+use aelita_types::protocol::{ApiProtocol, ReasoningEffort, StopReason, Usage};
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use tokio::sync::{mpsc, oneshot};
@@ -32,9 +32,9 @@ use crate::error::CompactionError;
 use crate::reconstruct::{ContextReconstructor, DefaultContextReconstructor};
 use crate::strategy::CompactionStrategy;
 use crate::types::{
-    CompactionOutcome, CompactionRequest, CompactionState, ModelSwitchAction, ModelWindowSpec,
-    NativeCompactionCapability, OwnedCompactionSystemPrompt, OwnedCompactionTools, PrefireRequest,
-    ProjectedContext, WindowLevel, WindowStatus,
+    CompactionOutcome, CompactionRequest, CompactionState, CompactionTransport, ModelSwitchAction,
+    ModelWindowSpec, NativeCompactionCapability, OwnedCompactionSystemPrompt, OwnedCompactionTools,
+    OwnedCompactionTransport, PrefireRequest, ProjectedContext, WindowLevel, WindowStatus,
 };
 use crate::util::fingerprint::fingerprint_items;
 use crate::util::grouping::{repair_tool_pairs, synthetic_compaction_user};
@@ -52,7 +52,7 @@ use crate::v1::VERSION;
 use crate::v1::assemble::{
     AssembleParams, assemble_compacted_context, is_retained_leading_prefix, reconstruct_or_fallback,
 };
-use crate::v1::config::{LadderStage, V1Config};
+use crate::v1::config::{LadderStage, TailRetention, V1Config};
 use crate::v1::ladder::{
     can_serialize_verbatim_in_place, make_summary_prompt_item, prepare_fitted_input,
     prepare_lossy_input, prepare_verbatim_input,
@@ -76,6 +76,11 @@ pub const V1_SUPPORTED_KINDS: &[CompactionKind] = &[
 const RETRY_DELAY_SECS: u64 = 3;
 const DEFAULT_DETERMINISTIC_FALLBACK_MIN_BYTES: usize = 20_000;
 const DEFAULT_DETERMINISTIC_FALLBACK_MAX_BYTES: usize = 400_000;
+const MIN_FALLBACK_SUMMARY_BYTES: u64 = 512;
+const MIN_TAIL_RETENTION_CAP_TOKENS: u64 = 256;
+const MIN_SUMMARY_ROI_RESERVE_TOKENS: u64 = 384;
+const MIN_REASONING_SUMMARY_RESERVE_TOKENS: u64 = 1_024;
+const PREFIRE_MIN_PREFIX_DIVISOR: u64 = 3;
 const DEFAULT_COMPACTION_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const DEFAULT_COMPACTION_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
 const ANTHROPIC_VERSION_HEADER: (&str, &str) = ("anthropic-version", "2023-06-01");
@@ -164,6 +169,10 @@ impl V1CompactionStrategy {
         state: &CompactionState,
         request: PrefireRequest<'_>,
     ) -> Result<Option<PrefireSlot>, CompactionError> {
+        self.try_start_prefire_with_transport(ctx, state, request, OwnedCompactionTransport::default())
+    }
+
+    pub fn try_start_prefire_with_transport(&self, ctx: &Context, state: &CompactionState, request: PrefireRequest<'_>, transport: OwnedCompactionTransport) -> Result<Option<PrefireSlot>, CompactionError> {
         let PrefireRequest {
             model,
             endpoint,
@@ -198,6 +207,7 @@ impl V1CompactionStrategy {
             return Ok(None);
         };
         let pre_tokens = estimate_items_tokens(prefix_slice, bpt);
+        if pre_tokens.saturating_mul(PREFIRE_MIN_PREFIX_DIVISOR) < status.active_tokens { return Ok(None); }
         let meta = PrefireMeta {
             context_version: state.context_version,
             prefix_len,
@@ -235,14 +245,15 @@ impl V1CompactionStrategy {
                 cancel: task_cancel,
                 require_portable_summary: false,
             };
+            let (borrowed_transport, mut usage) = (transport.as_borrowed(), Usage::default());
             let res = strategy
-                .generate_compaction_item(&mut prefix_ctx, &req, pre_tokens, deadline)
+                .generate_compaction_item(&mut prefix_ctx, &req, &borrowed_transport, pre_tokens, deadline, &mut usage)
                 .await
                 .map(|g| PrefireReady {
                     kind: g.kind,
                     compaction_item: g.item,
                     summary: g.summary,
-                    usage: g.usage,
+                    usage,
                 });
             if let Err(_unsent) = tx.send(res) {
                 tracing::debug!("prefire receiver dropped before background compaction completed");
@@ -264,7 +275,7 @@ impl V1CompactionStrategy {
             return None;
         }
         let (meta, ready) = slot
-            .take_ready(Duration::from_millis(self.config.prefire.wait_timeout_ms))
+            .take_ready(Duration::from_millis(self.config.prefire.wait_timeout_ms), &request.cancel)
             .await?;
         if request.cancel.is_cancelled()
             || (request.require_portable_summary && ready.compaction_item.text_summary().is_none())
@@ -364,6 +375,8 @@ impl V1CompactionStrategy {
         ctx: &mut Context,
         state: &mut CompactionState,
         request: CompactionRequest<'_>,
+        transport: &CompactionTransport<'_>,
+        usage_out: &mut Usage,
     ) -> Result<CompactionOutcome, CompactionError> {
         if request.cancel.is_cancelled() {
             return Err(CompactionError::Cancelled);
@@ -413,7 +426,7 @@ impl V1CompactionStrategy {
 
         let deadline = self.config.wall_clock_budget().map(|d| started_at + d);
         let generated = match self
-            .generate_compaction_item(ctx, &request, before_tokens, deadline)
+            .generate_compaction_item(ctx, &request, transport, before_tokens, deadline, usage_out)
             .await
         {
             Ok(out) => out,
@@ -425,10 +438,15 @@ impl V1CompactionStrategy {
             }
         };
 
+        let eff_win = u64::from(request.model.context_window.into_inner()).saturating_sub(u64::from(request.model.max_output_tokens.into_inner()).min(self.config.output_reserve_cap));
+        let tail_retention = match self.config.tail_retention {
+            TailRetention::RecentTurns { max_tokens } if eff_win > 0 => TailRetention::RecentTurns { max_tokens: max_tokens.min((eff_win / 4).max(MIN_TAIL_RETENTION_CAP_TOKENS)) },
+            other => other,
+        };
         let assembled = assemble_compacted_context(AssembleParams {
             original: ctx.conversations(),
             compaction_item: generated.item,
-            tail_retention: self.config.tail_retention,
+            tail_retention,
             sampled_through_len: state.tracker.sampled_through_len,
             trigger: request.trigger,
             carryover: request.carryover,
@@ -442,7 +460,10 @@ impl V1CompactionStrategy {
         let projected_after = reseed_tokens_after_compaction(
             new_base_estimate,
             before_tokens,
-            state.tracker.anchor.map_or(0, |a| a.estimate_at_anchor),
+            state.tracker.anchor.map_or(0, |a| {
+                a.estimate_at_anchor
+                    .saturating_add(before_tokens.saturating_sub(a.reported_tokens))
+            }),
         );
 
         if is_overflow
@@ -487,14 +508,36 @@ impl V1CompactionStrategy {
         ))
     }
 
+    pub fn deterministic_truncate_in_place(&self, ctx: &mut Context, state: &mut CompactionState, request: &CompactionRequest<'_>) -> Result<CompactionOutcome, CompactionError> {
+        self.config.validate()?;
+        if ctx.is_empty() { return Err(CompactionError::NotCompactable { reason: "context is empty" }); }
+        let (started_at, cw, bpt) = (Instant::now(), u64::from(request.model.context_window.into_inner()), request.model.effective_bytes_per_token());
+        let before_tokens = estimate_active_tokens(ctx.conversations(), &state.tracker, bpt);
+        let generated = make_summary_generated(CompactionKind::Truncation, build_fallback_summary_text(ctx.conversations(), cw, bpt)?, request.now, before_tokens);
+        let run = |tail_retention, compaction_item| {
+            let a = assemble_compacted_context(AssembleParams { original: ctx.conversations(), compaction_item, tail_retention, sampled_through_len: state.tracker.sampled_through_len, trigger: request.trigger, carryover: request.carryover, reconstruction_snapshot: request.reconstruction, reconstructor: self.reconstructor.as_ref(), bytes_per_token: bpt, now: request.now, tail_unseen_by_summary: false });
+            let est = estimate_items_tokens(&a.items, bpt);
+            (a, est)
+        };
+        let (assembled, new_base_estimate) = match self.config.tail_retention {
+            TailRetention::LastHumanOnly => run(TailRetention::LastHumanOnly, generated.item),
+            TailRetention::RecentTurns { max_tokens } => {
+                let first = run(TailRetention::RecentTurns { max_tokens: max_tokens.min((cw / 4).max(MIN_FALLBACK_SUMMARY_BYTES)) }, generated.item.clone());
+                if first.1 >= before_tokens { run(TailRetention::LastHumanOnly, generated.item) } else { first }
+            }
+        };
+        Ok(commit_assembled_context(ctx, state, request, CommitParams { new_items: assembled.items, new_base_estimate, before_tokens, unsampled_tail_span: assembled.unsampled_tail_span, retained_tail_items: assembled.retained_tail_items, reconstructed_items: assembled.reconstructed_items, used_reconstruction_fallback: assembled.used_reconstruction_fallback, kind: generated.kind, summary: generated.summary, usage: Usage::default(), overflow_pass_after: Some(0), started_at }))
+    }
+
     async fn generate_compaction_item(
         &self,
         ctx: &mut Context,
         request: &CompactionRequest<'_>,
+        transport: &CompactionTransport<'_>,
         before_tokens: u64,
         deadline: Option<Instant>,
+        total_usage: &mut Usage,
     ) -> Result<GeneratedCompaction, CompactionError> {
-        let mut total_usage = Usage::default();
         if !request.require_portable_summary {
             let native = match (request.model.protocol, request.model.native_compaction) {
                 (ApiProtocol::OpenAiResponses, NativeCompactionCapability::ResponsesTrigger) => {
@@ -502,10 +545,11 @@ impl V1CompactionStrategy {
                         .try_native_compaction(
                             ctx,
                             request,
+                            transport,
                             RequestMode::CompactTrigger,
                             true,
                             deadline,
-                            &mut total_usage,
+                            total_usage,
                         )
                         .await?
                     {
@@ -514,10 +558,11 @@ impl V1CompactionStrategy {
                             self.try_native_compaction(
                                 ctx,
                                 request,
+                                transport,
                                 RequestMode::Compact,
                                 false,
                                 deadline,
-                                &mut total_usage,
+                                total_usage,
                             )
                             .await?
                         }
@@ -527,10 +572,11 @@ impl V1CompactionStrategy {
                     self.try_native_compaction(
                         ctx,
                         request,
+                        transport,
                         RequestMode::Compact,
                         false,
                         deadline,
-                        &mut total_usage,
+                        total_usage,
                     )
                     .await?
                 }
@@ -538,31 +584,32 @@ impl V1CompactionStrategy {
                     self.try_native_compaction(
                         ctx,
                         request,
+                        transport,
                         RequestMode::Compact,
                         true,
                         deadline,
-                        &mut total_usage,
+                        total_usage,
                     )
                     .await?
                 }
                 _ => None,
             };
             if let Some(mut res) = native {
-                res.usage = total_usage;
+                res.usage = *total_usage;
                 return Ok(res);
             }
         }
-        let mut res = self
-            .run_local_summary_ladder(ctx, request, before_tokens, deadline, &mut total_usage)
-            .await?;
-        res.usage = total_usage;
+        let mut res = self.run_local_summary_ladder(ctx, request, transport, before_tokens, deadline, total_usage).await?;
+        res.usage = *total_usage;
         Ok(res)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn try_native_compaction(
         &self,
         ctx: &Context,
         request: &CompactionRequest<'_>,
+        transport: &CompactionTransport<'_>,
         mode: RequestMode<'_>,
         include_tools: bool,
         deadline: Option<Instant>,
@@ -582,17 +629,13 @@ impl V1CompactionStrategy {
             request.model.max_output_tokens,
             tools_cfg,
             mode,
+            false,
         )?;
         let resp = match self
-            .send_serialized_call(body, request, mode, deadline)
+            .send_serialized_call(body, request, transport, mode, deadline, total_usage)
             .await
         {
-            Ok(r) => {
-                if let Some(u) = r.usage {
-                    *total_usage += u;
-                }
-                r
-            }
+            Ok(r) => r,
             Err(CompactionError::Model(e))
                 if matches!(
                     e.kind,
@@ -685,6 +728,7 @@ impl V1CompactionStrategy {
         &self,
         ctx: &mut Context,
         request: &CompactionRequest<'_>,
+        transport: &CompactionTransport<'_>,
         before_tokens: u64,
         deadline: Option<Instant>,
         total_usage: &mut Usage,
@@ -693,10 +737,10 @@ impl V1CompactionStrategy {
             u64::from(request.model.context_window.into_inner()),
             request.model.effective_bytes_per_token(),
         );
-        let summary_reserve = self
-            .config
-            .summary_reserve_tokens
-            .min(u64::from(request.model.max_output_tokens.into_inner()));
+        let model_max_out = u64::from(request.model.max_output_tokens.into_inner());
+        let roi_cap = if self.reasoning == Some(ReasoningConfig::Disabled) { (before_tokens / 4).max(MIN_SUMMARY_ROI_RESERVE_TOKENS) } else { self.config.summary_reserve_tokens };
+        let desired_reserve = self.config.summary_reserve_tokens.min(cw / 2).min(roi_cap).max(1);
+        let summary_reserve = model_max_out.max(MIN_REASONING_SUMMARY_RESERVE_TOKENS).min(desired_reserve);
         let fitted_budget = cw
             .saturating_sub(summary_reserve)
             .saturating_sub(request.system_prompt.map_or(0, |s| s.estimated_tokens(bpt)))
@@ -709,8 +753,6 @@ impl V1CompactionStrategy {
             .any(ConversationItem::is_compaction);
         let has_reconstruction = request.reconstruction.is_some_and(|s| !s.is_empty());
         let already_omitted = has_omitted_tool_placeholder(ctx.conversations());
-        let summary_max_out =
-            resolve_summary_max_output(summary_reserve, request.model.max_output_tokens);
         let stages: &[LadderStage] = if before_tokens > fitted_budget {
             &[LadderStage::VerbatimFitted, LadderStage::Lossy]
         } else {
@@ -724,9 +766,13 @@ impl V1CompactionStrategy {
             .tools
             .filter(|t| t.defs.tool_len() > 0)
             .map(|t| t.defs);
-        let mut last_overflow = false;
+        let mut fallback_eligible = false;
+        let mut skip_fitted = false;
 
         for &stage in stages {
+            if stage == LadderStage::VerbatimFitted && skip_fitted {
+                continue;
+            }
             if request.cancel.is_cancelled() {
                 return Err(CompactionError::Cancelled);
             }
@@ -746,21 +792,12 @@ impl V1CompactionStrategy {
                 .then_some(active_tools)
                 .flatten()
                 .map(ToolsConfig::from_custom);
-            let body = if stage == LadderStage::Verbatim
+            let owned_input = if stage == LadderStage::Verbatim
                 && can_serialize_verbatim_in_place(ctx.conversations(), request.model.protocol)
             {
-                ctx.push(make_summary_prompt_item(&prompt, request.now));
-                let res = self.serialize_compaction_body(
-                    ctx,
-                    request,
-                    summary_max_out,
-                    tools_cfg,
-                    RequestMode::Standard,
-                );
-                let _popped = ctx.pop();
-                res?
+                None
             } else {
-                let input_ctx = match stage {
+                Some(match stage {
                     LadderStage::Verbatim => prepare_verbatim_input(
                         ctx.conversations(),
                         request.model.protocol,
@@ -784,20 +821,11 @@ impl V1CompactionStrategy {
                             request.now,
                         )
                     }
-                };
-                self.serialize_compaction_body(
-                    &input_ctx,
-                    request,
-                    summary_max_out,
-                    tools_cfg,
-                    RequestMode::Standard,
-                )?
+                })
             };
 
-            match self
-                .sample_and_clean_summary(&body, request, deadline, total_usage)
-                .await
-            {
+            let mut cur_reserve = summary_reserve;
+            match self.sample_stage_summary(ctx, owned_input.as_ref(), &prompt, tools_cfg, request, transport, &mut cur_reserve, desired_reserve, model_max_out, deadline, total_usage).await {
                 Ok(summary_text) => {
                     return Ok(make_summary_generated(
                         CompactionKind::Summary,
@@ -809,25 +837,19 @@ impl V1CompactionStrategy {
                 Err(CompactionError::Model(e))
                     if classify_model_error(&e) == CompactionFailureClass::SizeOrSchema =>
                 {
-                    last_overflow = true
+                    fallback_eligible = true;
+                }
+                Err(CompactionError::InvalidSummary { reason }) => {
+                    fallback_eligible = true;
+                    if !stage_has_tools || reason.contains("output budget") { break; }
+                    if stage == LadderStage::Verbatim && before_tokens <= fitted_budget { skip_fitted = true; }
                 }
                 Err(e) => return Err(e),
             }
         }
 
-        if last_overflow {
-            let max_bytes = (cw.saturating_mul(2) / 100).saturating_mul(bpt).clamp(
-                DEFAULT_DETERMINISTIC_FALLBACK_MIN_BYTES as u64,
-                DEFAULT_DETERMINISTIC_FALLBACK_MAX_BYTES as u64,
-            ) as usize;
-            let fallback = build_deterministic_fallback_summary(ctx.conversations(), max_bytes);
-            let summary_text =
-                CompactionSummaryText::try_new(Arc::<str>::from(fallback)).map_err(|err| {
-                    tracing::warn!(error = %err, "deterministic fallback summary rejected");
-                    CompactionError::InvalidSummary {
-                        reason: "deterministic fallback summary is empty",
-                    }
-                })?;
+        if fallback_eligible {
+            let summary_text = build_fallback_summary_text(ctx.conversations(), cw, bpt)?;
             return Ok(make_summary_generated(
                 CompactionKind::Truncation,
                 summary_text,
@@ -840,14 +862,23 @@ impl V1CompactionStrategy {
         })
     }
 
-    async fn sample_and_clean_summary(
+    #[allow(clippy::too_many_arguments)]
+    async fn sample_stage_summary(
         &self,
-        body: &Bytes,
+        ctx: &mut Context,
+        owned_input: Option<&Context>,
+        prompt: &str,
+        tools_cfg: Option<ToolsConfig<'_>>,
         request: &CompactionRequest<'_>,
+        transport: &CompactionTransport<'_>,
+        cur_reserve: &mut u64,
+        desired_reserve: u64,
+        model_max_out: u64,
         deadline: Option<Instant>,
         total_usage: &mut Usage,
     ) -> Result<CompactionSummaryText, CompactionError> {
-        let (max_attempts, mut attempt) = (self.config.max_summary_attempts.max(1), 1_u32);
+        let (max_attempts, mut attempt, mut disable_reasoning, mut disable_rejected, mut max_reserve) =
+            (self.config.max_summary_attempts.max(1), 1_u32, self.reasoning.is_none(), false, desired_reserve);
         loop {
             if request.cancel.is_cancelled() {
                 return Err(CompactionError::Cancelled);
@@ -858,16 +889,19 @@ impl V1CompactionStrategy {
                     "compaction wall-clock budget exceeded",
                 ));
             }
-            let resp = match self
-                .send_serialized_call(body.clone(), request, RequestMode::Standard, deadline)
-                .await
-            {
-                Ok(r) => {
-                    if let Some(u) = r.usage {
-                        *total_usage += u;
-                    }
-                    r
-                }
+            let max_out = resolve_summary_max_output(*cur_reserve, request.model.max_output_tokens);
+            let body = if let Some(input_ctx) = owned_input {
+                self.serialize_compaction_body(input_ctx, request, max_out, tools_cfg, RequestMode::Standard, disable_reasoning)?
+            } else {
+                ctx.push(make_summary_prompt_item(prompt, request.now));
+                let res = self.serialize_compaction_body(ctx, request, max_out, tools_cfg, RequestMode::Standard, disable_reasoning);
+                let _popped = ctx.pop();
+                res?
+            };
+            let resp = match self.send_serialized_call(body, request, transport, RequestMode::Standard, deadline, total_usage).await {
+                Ok(r) => r,
+                Err(CompactionError::Model(err)) if err.kind == ModelErrorKind::BadRequest && disable_reasoning => { (disable_reasoning, disable_rejected) = (false, true); continue; }
+                Err(CompactionError::Model(err)) if err.kind == ModelErrorKind::BadRequest && *cur_reserve > model_max_out => { (*cur_reserve, max_reserve) = (model_max_out, model_max_out); continue; }
                 Err(CompactionError::Model(err)) => match classify_model_error(&err) {
                     CompactionFailureClass::Transient | CompactionFailureClass::RateLimit
                         if attempt < max_attempts =>
@@ -896,6 +930,14 @@ impl V1CompactionStrategy {
                     );
                 }
                 Err(_err) if attempt < max_attempts => {
+                    if resp.stop_reason == Some(StopReason::MaxTokens) || resp.usage.is_some_and(|u| u.reasoning_tokens > 0) {
+                        let mut adjusted = false;
+                        if !disable_reasoning && !disable_rejected && self.reasoning != Some(ReasoningConfig::Disabled) { (disable_reasoning, adjusted) = (true, true); }
+                        if *cur_reserve < max_reserve { (*cur_reserve, adjusted) = (cur_reserve.saturating_mul(2).min(max_reserve), true); }
+                        if !adjusted { return Err(CompactionError::InvalidSummary { reason: "compaction summary exhausted output budget during reasoning" }); }
+                        attempt = attempt.saturating_add(1);
+                        continue;
+                    }
                     sleep_before_retry(
                         Duration::from_secs(RETRY_DELAY_SECS),
                         deadline,
@@ -904,7 +946,9 @@ impl V1CompactionStrategy {
                     .await?;
                     attempt = attempt.saturating_add(1);
                 }
-                Err(err) => return Err(err),
+                Err(err) => return Err(if resp.stop_reason == Some(StopReason::MaxTokens) {
+                    CompactionError::InvalidSummary { reason: "compaction summary exhausted output budget" }
+                } else { err }),
             }
         }
     }
@@ -916,12 +960,13 @@ impl V1CompactionStrategy {
         max_out: MaxOutputTokens,
         tools_cfg: Option<ToolsConfig<'_>>,
         mode: RequestMode<'_>,
+        force_disable_reasoning: bool,
     ) -> Result<Bytes, CompactionError> {
         let mut inf = InferenceConfig::new(&request.model.model_id, max_out)
             .with_stream(self.stream)
             .with_endpoint_url(&request.model.endpoint_url);
         if matches!(mode, RequestMode::Standard)
-            && let Some(r) = self.reasoning
+            && let Some(r) = if force_disable_reasoning { Some(ReasoningConfig::Disabled) } else { self.reasoning }
         {
             inf = inf.with_reasoning(r);
         }
@@ -944,39 +989,38 @@ impl V1CompactionStrategy {
         &self,
         body: Bytes,
         request: &CompactionRequest<'_>,
+        transport: &CompactionTransport<'_>,
         mode: RequestMode<'_>,
         deadline: Option<Instant>,
+        total_usage: &mut Usage,
     ) -> Result<CompletedResponse, CompactionError> {
-        let (path, mut headers) = route_for_protocol(request.model.protocol, mode);
-        headers.extend(self.extra_headers.iter().cloned());
-        let (tx, mut rx) = mpsc::channel(256);
-        let idle_timeout = deadline.map_or(DEFAULT_COMPACTION_IDLE_TIMEOUT, |dl| {
-            dl.saturating_duration_since(Instant::now())
-                .max(Duration::from_secs(1))
-        });
-        let options = RequestOptions {
-            response_mode: if self.stream {
-                ResponseMode::SseStream
-            } else {
-                ResponseMode::UnaryBytes
-            },
-            decode: ResponseDecode::Protocol(ProtocolDecodeContext {
-                protocol: request.model.protocol,
-                model_id: request.model.model_id.clone(),
-                reasoning_effort: ReasoningEffort::None,
-            }),
-            timeouts: TimeoutConfig {
-                connect_timeout: Duration::from_secs(10),
-                idle_timeout,
-            },
-            cancel_token: Some(request.cancel.clone()),
-            ..RequestOptions::default()
+        let (default_path, mut headers) = route_for_protocol(request.model.protocol, mode);
+        let path = match transport.request_path {
+            Some(c) if request.model.protocol == ApiProtocol::OpenAiResponses && matches!(mode, RequestMode::Compact) && !c.ends_with("/compact") => format!("{}/compact", c.trim_end_matches('/')),
+            Some(c) => c.to_owned(),
+            None => default_path.to_owned(),
         };
+        headers.extend(self.extra_headers.iter().cloned());
+        headers.extend(transport.extra_headers.iter().map(|(k, v)| (k.as_ref().to_owned(), v.as_ref().to_owned())));
+        let (tx, mut rx) = mpsc::channel(256);
+        let mut options = transport.sampler_options.cloned().unwrap_or_else(|| RequestOptions {
+            timeouts: TimeoutConfig { connect_timeout: Duration::from_secs(10), idle_timeout: DEFAULT_COMPACTION_IDLE_TIMEOUT },
+            ..RequestOptions::default()
+        });
+        if let Some(dl) = deadline { options.timeouts.idle_timeout = options.timeouts.idle_timeout.min(dl.saturating_duration_since(Instant::now()).max(Duration::from_secs(1))); }
+        options.response_mode = if self.stream { ResponseMode::SseStream } else { ResponseMode::UnaryBytes };
+        options.decode = ResponseDecode::Protocol(ProtocolDecodeContext {
+            protocol: request.model.protocol,
+            model_id: request.model.model_id.clone(),
+            reasoning_effort: ReasoningEffort::None,
+        });
+        options.cancel_token = Some(request.cancel.clone());
+        options.emit_raw_frames = false;
         let sampler_req = SamplerRequest::with_options(
             RequestId::now_v7(),
             Arc::clone(request.endpoint),
             HttpRequestSpec {
-                path: path.to_owned(),
+                path,
                 headers,
                 body,
             },
@@ -991,20 +1035,21 @@ impl V1CompactionStrategy {
         let wait_dur = deadline.map_or(DEFAULT_COMPACTION_WAIT_TIMEOUT, |dl| {
             dl.saturating_duration_since(Instant::now())
         });
-        match timeout(wait_dur, async {
-            while let Some(ev) = rx.recv().await {
-                match ev {
-                    SamplerEvent::Completed { response, .. } => return Ok(*response),
-                    SamplerEvent::Failed { error, .. } => {
-                        return Err(transport_error_to_compaction_error(*error));
+        let mut partial_usage: Option<Usage> = None;
+        let res = match timeout(wait_dur, async {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = request.cancel.cancelled() => return Err(CompactionError::Cancelled),
+                    ev = rx.recv() => match ev {
+                        Some(SamplerEvent::UsageReported { usage, .. }) => partial_usage = Some(usage),
+                        Some(SamplerEvent::Completed { response, .. }) => { partial_usage = response.usage.or(partial_usage); return Ok(*response); }
+                        Some(SamplerEvent::Failed { error, received_usage, .. }) => { partial_usage = received_usage.or(partial_usage); return Err(transport_error_to_compaction_error(*error)); }
+                        Some(_) => {}
+                        None => return Err(simple_model_err(ModelErrorKind::StreamIncomplete, "sampler channel closed without terminal event")),
                     }
-                    _ => {}
                 }
             }
-            Err(simple_model_err(
-                ModelErrorKind::StreamIncomplete,
-                "sampler channel closed without terminal event",
-            ))
         })
         .await
         {
@@ -1013,7 +1058,9 @@ impl V1CompactionStrategy {
                 ModelErrorKind::Timeout,
                 "compaction request timed out",
             )),
-        }
+        };
+        if let Some(u) = partial_usage { *total_usage += u; }
+        res
     }
 }
 
@@ -1065,7 +1112,13 @@ impl CompactionStrategy for V1CompactionStrategy {
         state: &'a mut CompactionState,
         request: CompactionRequest<'a>,
     ) -> BoxFuture<'a, Result<CompactionOutcome, CompactionError>> {
-        Box::pin(self.execute_compact(ctx, state, request))
+        Box::pin(async move { self.execute_compact(ctx, state, request, &CompactionTransport::default(), &mut Usage::default()).await })
+    }
+    fn compact_with_options<'a>(&'a self, ctx: &'a mut Context, state: &'a mut CompactionState, request: CompactionRequest<'a>, transport: &'a CompactionTransport<'a>, usage_out: &'a mut Usage) -> BoxFuture<'a, Result<CompactionOutcome, CompactionError>> {
+        Box::pin(self.execute_compact(ctx, state, request, transport, usage_out))
+    }
+    fn deterministic_truncate(&self, ctx: &mut Context, state: &mut CompactionState, request: &CompactionRequest<'_>) -> Result<CompactionOutcome, CompactionError> {
+        self.deterministic_truncate_in_place(ctx, state, request)
     }
     fn evaluate_model_switch(
         &self,
@@ -1083,6 +1136,9 @@ impl CompactionStrategy for V1CompactionStrategy {
         request: PrefireRequest<'_>,
     ) -> Result<Option<PrefireSlot>, CompactionError> {
         Self::try_start_prefire(self, ctx, state, request)
+    }
+    fn try_start_prefire_with_transport(&self, ctx: &Context, state: &CompactionState, request: PrefireRequest<'_>, transport: OwnedCompactionTransport) -> Result<Option<PrefireSlot>, CompactionError> {
+        Self::try_start_prefire_with_transport(self, ctx, state, request, transport)
     }
     fn try_install_prefire<'a>(
         &'a self,
@@ -1297,7 +1353,7 @@ fn transport_error_to_compaction_error(err: TransportError) -> CompactionError {
                 401 => ModelErrorKind::Authentication,
                 402 => ModelErrorKind::BillingOrQuota,
                 403 => ModelErrorKind::PermissionDenied,
-                404 => ModelErrorKind::ModelNotFound,
+                404 => if is_route_not_found_404(error_code.as_deref(), &msg) { ModelErrorKind::BadRequest } else { ModelErrorKind::ModelNotFound },
                 413 => ModelErrorKind::ContextOverflow,
                 429 => ModelErrorKind::RateLimited,
                 503 | 529 => ModelErrorKind::Overloaded,
@@ -1405,4 +1461,23 @@ fn looks_like_context_overflow(text: &str) -> bool {
     ]
     .iter()
     .any(|n| lower.contains(n))
+}
+
+fn build_fallback_summary_text(items: &[ConversationItem], cw: u64, bpt: u64) -> Result<CompactionSummaryText, CompactionError> {
+    let min_b = (DEFAULT_DETERMINISTIC_FALLBACK_MIN_BYTES as u64).min((cw / 4).saturating_mul(bpt).max(MIN_FALLBACK_SUMMARY_BYTES));
+    let max_bytes = (cw.saturating_mul(2) / 100).saturating_mul(bpt).clamp(min_b, DEFAULT_DETERMINISTIC_FALLBACK_MAX_BYTES as u64) as usize;
+    CompactionSummaryText::try_new(Arc::<str>::from(build_deterministic_fallback_summary(items, max_bytes))).map_err(|err| {
+        tracing::warn!(error = %err, "deterministic fallback summary rejected");
+        CompactionError::InvalidSummary { reason: "deterministic fallback summary is empty" }
+    })
+}
+
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+    n.is_empty() || h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn is_route_not_found_404(code: Option<&ApiErrorCode>, body: &str) -> bool {
+    const PATS: &[&str] = &["invalid url", "cannot post", "cannot get", "page not found", "route not found", "endpoint not found", "unknown endpoint", "unknown path", "no route", "<html>", "<!doctype html"];
+    !code.is_some_and(|c| c.as_str().eq_ignore_ascii_case("model_not_found")) && !contains_ascii_ci(body, "model") && PATS.iter().any(|p| contains_ascii_ci(body, p))
 }

@@ -49,9 +49,12 @@ pub(crate) struct TurnAttemptFailure {
     pub(crate) sampling_usage: Option<Usage>,
     pub(crate) mode: SamplingMode,
     pub(crate) disable_doom_loop_abort: bool,
+    pub(crate) force_disable_reasoning: bool,
+    pub(crate) dispatched_tools_during_stream: usize,
     pub(crate) duration_ms: DurationMs,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn serialize_turn_request<D: ToolDefSource>(
     context: &Context,
     projected: ProjectedContext<'_>,
@@ -59,6 +62,7 @@ pub(crate) fn serialize_turn_request<D: ToolDefSource>(
     system_prompt: Option<&SystemPrompt>,
     plan: &TurnToolPlan<'_, D>,
     stream: bool,
+    force_disable_reasoning: bool,
     body_capacity_hint: &mut usize,
 ) -> Result<Bytes, LoopError> {
     let owned_projected = match projected.items {
@@ -110,10 +114,14 @@ pub(crate) fn serialize_turn_request<D: ToolDefSource>(
             })
         })
         .transpose()?;
-    let reasoning = active_model.reasoning_config.or_else(|| {
-        (active_model.reasoning_effort != ReasoningEffort::None)
-            .then(|| ReasoningConfig::from_effort(active_model.reasoning_effort, None))
-    });
+    let reasoning = if force_disable_reasoning {
+        Some(ReasoningConfig::Disabled)
+    } else {
+        active_model.reasoning_config.or_else(|| {
+            (active_model.reasoning_effort != ReasoningEffort::None)
+                .then(|| ReasoningConfig::from_effort(active_model.reasoning_effort, None))
+        })
+    };
 
     let mut inference = InferenceConfig::new(
         &active_model.window_spec.model_id,
@@ -169,6 +177,7 @@ pub(crate) fn build_sampler_request(
         reasoning_effort: active_model.reasoning_effort,
     });
     options.cancel_token = Some(request_token);
+    options.emit_raw_frames = config.emit_raw_frames;
     if disable_doom_loop_abort {
         options.doom_loop = None;
     }
@@ -193,14 +202,31 @@ pub(crate) fn apply_model_metadata(
         && let Ok(cw32) = u32::try_from(cw)
         && let Ok(valid) = ContextWindow::try_new(cw32)
     {
-        spec.context_window = valid;
-        profile.context_window = cw;
+        (spec.context_window, profile.context_window) = (valid, cw);
+        if spec.max_output_tokens.into_inner() > cw32 && let Ok(c) = MaxOutputTokens::try_new(cw32) { spec.max_output_tokens = c; }
     }
-    if let Some(max_out) = metadata.max_completion_tokens
-        && let Ok(valid) = MaxOutputTokens::try_new(max_out)
-    {
-        spec.max_output_tokens = valid;
+    if let Some(max_out) = metadata.max_completion_tokens {
+        let cw32 = spec.context_window.into_inner();
+        if max_out <= cw32 && let Ok(valid) = MaxOutputTokens::try_new(max_out) {
+            spec.max_output_tokens = valid;
+        } else if max_out > cw32 {
+            tracing::warn!(max_completion_tokens = max_out, context_window = cw32, "ignoring model metadata max_completion_tokens exceeding context_window");
+        }
     }
+}
+
+#[must_use]
+pub(crate) fn response_has_visible_output(resp: &CompletedResponse) -> bool {
+    fn has_vis(item: &ConversationItem) -> bool {
+        match item {
+            ConversationItem::Assistant(a) => a.content.iter().any(|b| match b { ContentBlock::Text(t) => !t.as_str().trim().is_empty(), ContentBlock::Thinking(_) | ContentBlock::RedactedThinking(_) => false, _ => true })
+                || a.messages_content.as_deref().is_some_and(|n| n.iter().any(|b| match b { MessagesContentBlock::Text(t) => !t.text.trim().is_empty(), MessagesContentBlock::Thinking(_) | MessagesContentBlock::RedactedThinking(_) => false, _ => true })),
+            ConversationItem::BackendToolCall(_) | ConversationItem::MessagesPause(_) | ConversationItem::Compaction(_) => true,
+            ConversationItem::ResponsesOutput(h) => h.items.iter().any(has_vis),
+            _ => false,
+        }
+    }
+    resp.items.iter().any(has_vis)
 }
 
 #[must_use]

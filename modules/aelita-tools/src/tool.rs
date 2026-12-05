@@ -78,6 +78,9 @@ pub trait DynTool: Send + Sync + Debug {
     fn descriptor(&self) -> &ToolDescriptor;
     fn raw_schema_json(&self) -> &str;
     fn schema_value(&self) -> &Value;
+    fn is_concurrency_safe(&self, _raw_arguments: Option<&str>, _input: &ToolInput) -> bool {
+        false
+    }
     fn prepare(
         self: Arc<Self>,
         raw_arguments: Option<&str>,
@@ -121,6 +124,14 @@ impl<T: TypedTool> DynTool for TypedToolAdapter<T> {
     #[inline]
     fn schema_value(&self) -> &Value {
         &self.schema.value
+    }
+    fn is_concurrency_safe(&self, raw_arguments: Option<&str>, input: &ToolInput) -> bool {
+        if self.descriptor.exposure.is_hidden() { return false; }
+        let parsed: Result<T::Input, _> = match raw_arguments {
+            Some(raw) => serde_json::from_str(trimmed_raw_json(raw).unwrap_or("{}")),
+            None => T::Input::deserialize(&input.0),
+        };
+        parsed.is_ok_and(|p| self.tool.concurrency_safe(&p))
     }
 
     fn prepare(
@@ -200,6 +211,10 @@ impl DynTool for JsonSchemaDynTool {
     #[inline]
     fn schema_value(&self) -> &Value {
         &self.schema.value
+    }
+    #[inline]
+    fn is_concurrency_safe(&self, _raw_arguments: Option<&str>, _input: &ToolInput) -> bool {
+        !self.descriptor.exposure.is_hidden() && self.concurrency_safe
     }
 
     fn prepare(

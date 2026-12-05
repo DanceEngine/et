@@ -124,6 +124,7 @@ struct TaskRunner {
     retry_policy: RetryPolicy,
     latency: LatencyTracker,
     detector: Option<DoomLoopDetector>,
+    emit_raw_frames: bool,
 }
 
 pub(crate) async fn run_request_task(ctx: TaskContext) {
@@ -147,6 +148,7 @@ pub(crate) async fn run_request_task(ctx: TaskContext) {
         retry_policy: options.retry_policy.unwrap_or(ctx.default_retry_policy),
         latency: LatencyTracker::new(queue_wait_ms),
         detector: options.doom_loop.map(DoomLoopDetector::new),
+        emit_raw_frames: options.emit_raw_frames,
     };
     if let Some(cause) = runner.check_cancelled() {
         runner.emit_cancelled(cause, None, None);
@@ -865,6 +867,17 @@ impl TaskRunner {
                 .await;
             }
             ResponseDecode::Protocol(ctx) => {
+                if self.emit_raw_frames
+                    && let Some(c) = self
+                        .send_event(SamplerEvent::RawBody {
+                            request_id: self.request_id,
+                            data: bytes.clone(),
+                        })
+                        .await
+                {
+                    self.emit_cancelled(c, None, Some(metrics));
+                    return;
+                }
                 match ProtocolStreamDecoder::decode_unary(&ctx, started_at, &bytes) {
                     Ok(parts) => {
                         if let Some(usage) = parts.usage
@@ -905,6 +918,7 @@ impl TaskRunner {
         let mut sse = pin!(Some(SseStream::new(response.bytes_stream())));
         let mut idle = pin!(sleep_until(TokioInstant::now() + self.idle_timeout));
         let mut frames: u64 = 0;
+        let mut raw_frame_index: u64 = 0;
         let mut mode = match decode {
             ResponseDecode::Raw => SseMode::Raw(classifier),
             ResponseDecode::Protocol(ctx) => {
@@ -1067,6 +1081,13 @@ impl TaskRunner {
                                 }
                                 let usage = next.received_usage();
                                 mode = SseMode::Protocol(next);
+                                if self.emit_raw_frames {
+                                    raw_frame_index = raw_frame_index.saturating_add(1);
+                                    if !self.send_events([SamplerEvent::RawSse { request_id: self.request_id, event: frame.event, data: frame.data, frame_index: raw_frame_index }], usage).await {
+                                        sse.set(None);
+                                        return;
+                                    }
+                                }
                                 if !self.send_events(events, usage).await {
                                     sse.set(None);
                                     return;
@@ -1074,6 +1095,12 @@ impl TaskRunner {
                             }
                             StreamStep::Terminal(term) => {
                                 sse.set(None);
+                                if self.emit_raw_frames {
+                                    raw_frame_index = raw_frame_index.saturating_add(1);
+                                    if !self.send_events([SamplerEvent::RawSse { request_id: self.request_id, event: frame.event, data: frame.data, frame_index: raw_frame_index }], term.received_usage).await {
+                                        return;
+                                    }
+                                }
                                 if let Some((_, sigs)) = deferred_abort
                                     && !sigs.is_empty()
                                     && !self

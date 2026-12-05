@@ -84,6 +84,7 @@ pub struct RequestOptions {
     pub doom_loop: Option<DoomLoopConfig>,
     pub cancel_token: Option<CancellationToken>,
     pub raw_frame_classifier: Option<FrameClassifier>,
+    pub emit_raw_frames: bool,
 }
 
 impl RequestOptions {
@@ -111,6 +112,7 @@ impl Debug for RequestOptions {
                 "has_raw_frame_classifier",
                 &self.raw_frame_classifier.is_some(),
             )
+            .field("emit_raw_frames", &self.emit_raw_frames)
             .finish()
     }
 }

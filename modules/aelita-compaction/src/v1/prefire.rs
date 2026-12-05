@@ -91,12 +91,17 @@ impl PrefireSlot {
     pub(crate) async fn take_ready(
         self,
         wait_timeout: Duration,
+        external_cancel: &CancellationToken,
     ) -> Option<(PrefireMeta, PrefireReady)> {
         let Self {
             meta,
             mut rx,
             cancel,
         } = self;
+        if external_cancel.is_cancelled() {
+            drop(cancel);
+            return None;
+        }
         let outcome = if wait_timeout.is_zero() {
             match rx.try_recv() {
                 Ok(res) => Some(res),
@@ -110,13 +115,20 @@ impl PrefireSlot {
                 }
             }
         } else {
-            match timeout(wait_timeout, &mut rx).await {
-                Ok(Ok(res)) => Some(res),
-                Ok(Err(err)) => {
-                    tracing::warn!(error = %err, prefix_len = meta.prefix_len, "background prefire sender dropped");
+            tokio::select! {
+                biased;
+                () = external_cancel.cancelled() => {
+                    drop(cancel);
                     return None;
                 }
-                Err(_elapsed) => None,
+                res = timeout(wait_timeout, &mut rx) => match res {
+                    Ok(Ok(inner)) => Some(inner),
+                    Ok(Err(err)) => {
+                        tracing::warn!(error = %err, prefix_len = meta.prefix_len, "background prefire sender dropped");
+                        return None;
+                    }
+                    Err(_elapsed) => None,
+                }
             }
         };
         match outcome {

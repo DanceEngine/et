@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use aelita_events::{CompactionKind, CompactionTrigger};
 use aelita_protocol_serialization::ToolDefSource;
-use aelita_sampler::Endpoint;
+use aelita_sampler::{Endpoint, RequestOptions};
 use aelita_token_estimation::BYTES_PER_TOKEN;
 use aelita_types::context::ConversationItem;
 use aelita_types::id::{
@@ -170,7 +170,10 @@ impl TokenTracker {
         new_base_estimate: u64,
         pre_compaction_total: u64,
     ) {
-        let estimate_at_last = self.anchor.map_or(0, |a| a.estimate_at_anchor);
+        let estimate_at_last = self.anchor.map_or(0, |a| {
+            a.estimate_at_anchor
+                .saturating_add(pre_compaction_total.saturating_sub(a.reported_tokens))
+        });
         let reseeded = reseed_tokens_after_compaction(
             new_base_estimate,
             pre_compaction_total,
@@ -405,6 +408,27 @@ impl OwnedCompactionTools {
     #[must_use]
     pub fn as_borrowed(&self) -> CompactionTools<'_> {
         CompactionTools::with_precomputed_bytes(self.defs.as_ref(), self.precomputed_wire_bytes)
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct CompactionTransport<'a> {
+    pub request_path: Option<&'a str>,
+    pub extra_headers: &'a [(Arc<str>, Arc<str>)],
+    pub sampler_options: Option<&'a RequestOptions>,
+}
+
+#[derive(Debug, Default)]
+pub struct OwnedCompactionTransport {
+    pub request_path: Option<Arc<str>>,
+    pub extra_headers: Vec<(Arc<str>, Arc<str>)>,
+    pub sampler_options: Option<RequestOptions>,
+}
+
+impl OwnedCompactionTransport {
+    #[must_use]
+    pub fn as_borrowed(&self) -> CompactionTransport<'_> {
+        CompactionTransport { request_path: self.request_path.as_deref(), extra_headers: &self.extra_headers, sampler_options: self.sampler_options.as_ref() }
     }
 }
 

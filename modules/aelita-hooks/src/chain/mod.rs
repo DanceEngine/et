@@ -92,6 +92,7 @@ pub struct HookChain {
     pub(super) point_index: Option<Box<[SmallVec<[u16; 4]>; 26]>>,
     pub(super) needs_purge: bool,
     pub stop_guard: StopGuard,
+    explicit_max_continuations: Option<u32>,
     pub(super) observation: Option<Observation>,
     pub(super) failures: Vec<HookFailureRecord>,
 }
@@ -123,6 +124,7 @@ impl HookChain {
             point_index: None,
             needs_purge: false,
             stop_guard: StopGuard::new(DEFAULT_MAX_STOP_CONTINUATIONS),
+            explicit_max_continuations: None,
             observation: None,
             failures: Vec::new(),
         }
@@ -145,6 +147,7 @@ impl HookChain {
     #[must_use]
     pub fn with_max_stop_continuations(mut self, max_continuations: u32) -> Self {
         self.stop_guard.max_continuations = max_continuations;
+        self.explicit_max_continuations = Some(max_continuations);
         self
     }
     #[must_use]
@@ -436,10 +439,17 @@ macro_rules! delegate_stop_points {
                 let _claimed = self.stop_guard.try_claim_turn_end(turn, TurnEndClaim::Stop);
                 return HookFuture::ok(StopHookOutcome::default());
             }
+            let guard_cap = match self.explicit_max_continuations {
+                Some(explicit) => explicit.min(self.stop_guard.max_continuations),
+                None if self.stop_guard.max_continuations != DEFAULT_MAX_STOP_CONTINUATIONS => {
+                    self.stop_guard.max_continuations
+                }
+                None => ctx.max_continuations,
+            };
             let eff = $ctx_ty {
                 stop_hook_active: ctx.stop_hook_active || self.stop_guard.stop_hook_active(),
                 continuation_count: ctx.continuation_count.max(self.stop_guard.continuation_count),
-                max_continuations: ctx.max_continuations.min(self.stop_guard.max_continuations),
+                max_continuations: ctx.max_continuations.min(guard_cap),
                 ..ctx
             };
             self.exec_stop(CoreHookPoint::$point, turn, (eff.continuation_count, eff.max_continuations), eff, |h, c| h.$method(c))
@@ -504,9 +514,6 @@ impl AgentLoopHook for HookChain {
         }
         self.stop_guard.begin_turn(ctx.turn);
         if !self.has_subscribers(CoreHookPoint::TurnError) {
-            let _claimed = self
-                .stop_guard
-                .try_claim_turn_end(ctx.turn, TurnEndClaim::TurnError);
             return HookFuture::ok(TurnErrorHookAction::Pass);
         }
         self.exec_turn_error(ctx)

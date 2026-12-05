@@ -197,10 +197,7 @@ impl HookChain {
                 Ok(FoldStep::Continue)
             },
             move |action, sg| {
-                if matches!(
-                    action,
-                    TurnErrorHookAction::Pass | TurnErrorHookAction::Abort { .. }
-                ) {
+                if matches!(action, TurnErrorHookAction::Abort { .. }) {
                     let _claimed = sg.try_claim_turn_end(turn, TurnEndClaim::TurnError);
                 }
                 Ok(action)

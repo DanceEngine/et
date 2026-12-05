@@ -28,7 +28,8 @@ use aelita_hooks::{AgentLoopHook, CoreHookPoint, TurnErrorContext, TurnErrorHook
 use aelita_permission::ToolPermission;
 use aelita_tools::ToolRuntime;
 use aelita_types::{
-    basic_types::ToolExecOutput,
+    anthropic::MessagesContentBlock,
+    basic_types::{ContentBlock, ToolExecOutput},
     context::{Context, ConversationItem, SyntheticReason},
     id::{DurationMs, PromptId, RequestId, TurnIndex},
     prompt::PromptContent,
@@ -36,6 +37,7 @@ use aelita_types::{
 };
 use std::{
     collections::VecDeque,
+    fmt::Arguments,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -79,6 +81,7 @@ pub(crate) enum RecoveryAction {
     Retry {
         sampling_mode: SamplingMode,
         disable_doom_loop_abort: bool,
+        force_disable_reasoning: bool,
         next_attempt: u32,
         prefire_slot: Option<PrefireSlot>,
     },
@@ -110,6 +113,9 @@ fn count_images_in_slice(items: &[ConversationItem]) -> usize {
                 .iter()
                 .filter(|p| matches!(p, ToolExecOutput::Image(_)))
                 .count(),
+            ConversationItem::Assistant(a) => a.content.iter().filter(|b| matches!(b, ContentBlock::Image(_))).count()
+                .saturating_add(a.messages_content.as_deref().map_or(0, |bs| bs.iter().filter(|b| matches!(b, MessagesContentBlock::Image(_))).count())),
+            ConversationItem::MessagesPause(p) => p.content.iter().filter(|b| matches!(b, MessagesContentBlock::Image(_))).count(),
             ConversationItem::ResponsesOutput(h) => count_images_in_slice(&h.items),
             _ => 0,
         })
@@ -118,14 +124,14 @@ fn count_images_in_slice(items: &[ConversationItem]) -> usize {
 
 fn fatal_for_mode(
     mode: SamplingMode,
-    total_retry_attempts: u32,
+    executed_attempts: u32,
     error: ModelError,
     turn_usage: TurnUsage,
 ) -> RecoveryAction {
     match mode {
         SamplingMode::UnaryFallback { last_stream_error } => {
             RecoveryAction::Fatal(LoopError::RetryExhausted {
-                attempts: total_retry_attempts.saturating_add(1),
+                attempts: executed_attempts,
                 last_error: last_stream_error,
                 fallback_error: Some(Box::new(error)),
                 received_usage: turn_usage.total(),
@@ -174,6 +180,7 @@ async fn try_inject_and_retry(
     retry_reason: RetryReason,
     retry_msg: &'static str,
     disable_doom_loop_abort: bool,
+    force_disable_reasoning: bool,
     prefire_slot: Option<PrefireSlot>,
     context: &mut Context,
     obs: &mut ObservationDispatcher<'_>,
@@ -197,6 +204,7 @@ async fn try_inject_and_retry(
     Ok(Some(RecoveryAction::Retry {
         sampling_mode: SamplingMode::Stream,
         disable_doom_loop_abort,
+        force_disable_reasoning,
         next_attempt,
         prefire_slot,
     }))
@@ -219,20 +227,15 @@ async fn compact_for_recovery<
     io: &mut LoopIo<'_>,
     obs: &mut ObservationDispatcher<'_>,
 ) -> Result<CompactionStepResult, LoopError> {
-    let (model_spec, endpoint) = (
-        io.active_model.window_spec.clone(),
-        Arc::clone(&io.active_model.endpoint),
-    );
     run_compaction_step(
         CompactionStepParams {
             trigger,
             turn: Some(turn),
-            model_spec: &model_spec,
-            endpoint: &endpoint,
-            deferred_capability: io.active_model.tool_profile.deferred_capability,
+            model_override: None,
             require_portable_summary: false,
             custom_instructions: None,
             is_blocked,
+            emergency_truncate_only: false,
             cancel: deps.cancel.child_token(),
             prefire_slot,
         },
@@ -265,9 +268,10 @@ pub(crate) async fn handle_turn_failure<
     io: &mut LoopIo<'_>,
     obs: &mut ObservationDispatcher<'_>,
 ) -> Result<RecoveryAction, LoopError> {
-    let (next_attempt, keep_disable_doom) = (
+    let (next_attempt, keep_disable_doom, keep_disable_reasoning) = (
         current_attempt.saturating_add(1),
         failure.disable_doom_loop_abort,
+        failure.force_disable_reasoning,
     );
 
     let hook_res = deps
@@ -298,7 +302,7 @@ pub(crate) async fn handle_turn_failure<
             if budget.hook_error_retries >= MAX_HOOK_ERROR_RETRIES {
                 return Ok(fatal_for_mode(
                     failure.mode,
-                    budget.total_retry_attempts,
+                    current_attempt,
                     failure.classified.error,
                     *turn_usage,
                 ));
@@ -332,6 +336,7 @@ pub(crate) async fn handle_turn_failure<
             return Ok(RecoveryAction::Retry {
                 sampling_mode: SamplingMode::Stream,
                 disable_doom_loop_abort: keep_disable_doom,
+                force_disable_reasoning: keep_disable_reasoning,
                 next_attempt,
                 prefire_slot,
             });
@@ -340,7 +345,7 @@ pub(crate) async fn handle_turn_failure<
             if budget.hook_error_retries >= MAX_HOOK_ERROR_RETRIES {
                 return Ok(fatal_for_mode(
                     failure.mode,
-                    budget.total_retry_attempts,
+                    current_attempt,
                     failure.classified.error,
                     *turn_usage,
                 ));
@@ -365,6 +370,7 @@ pub(crate) async fn handle_turn_failure<
                         RecoveryAction::Retry {
                             sampling_mode: SamplingMode::Stream,
                             disable_doom_loop_abort: keep_disable_doom,
+                            force_disable_reasoning: keep_disable_reasoning,
                             next_attempt,
                             prefire_slot: None,
                         }
@@ -372,10 +378,13 @@ pub(crate) async fn handle_turn_failure<
                     CompactionStepResult::HookAborted(reason) => {
                         RecoveryAction::HookAborted { reason }
                     }
+                    CompactionStepResult::Interrupted(reason) => {
+                        RecoveryAction::Interrupted { reason }
+                    }
                     CompactionStepResult::Skipped | CompactionStepResult::NonFatalFailed => {
                         fatal_for_mode(
                             failure.mode,
-                            budget.total_retry_attempts,
+                            current_attempt,
                             failure.classified.error,
                             *turn_usage,
                         )
@@ -436,6 +445,7 @@ pub(crate) async fn handle_turn_failure<
                 return Ok(RecoveryAction::Retry {
                     sampling_mode: SamplingMode::Stream,
                     disable_doom_loop_abort: keep_disable_doom,
+                    force_disable_reasoning: keep_disable_reasoning,
                     next_attempt,
                     prefire_slot: None,
                 });
@@ -445,7 +455,7 @@ pub(crate) async fn handle_turn_failure<
             escalated.kind = ModelErrorKind::BadRequest;
             return Ok(fatal_for_mode(
                 failure.mode,
-                budget.total_retry_attempts,
+                current_attempt,
                 escalated,
                 *turn_usage,
             ));
@@ -461,7 +471,7 @@ pub(crate) async fn handle_turn_failure<
         if budget.overflow_compact_passes >= deps.config.max_overflow_compact_passes {
             return Ok(fatal_for_mode(
                 failure.mode,
-                budget.total_retry_attempts,
+                current_attempt,
                 failure.classified.error,
                 *turn_usage,
             ));
@@ -496,15 +506,17 @@ pub(crate) async fn handle_turn_failure<
                 Ok(RecoveryAction::Retry {
                     sampling_mode: SamplingMode::Stream,
                     disable_doom_loop_abort: keep_disable_doom,
+                    force_disable_reasoning: keep_disable_reasoning,
                     next_attempt,
                     prefire_slot: None,
                 })
             }
             CompactionStepResult::HookAborted(reason) => Ok(RecoveryAction::HookAborted { reason }),
+            CompactionStepResult::Interrupted(reason) => Ok(RecoveryAction::Interrupted { reason }),
             CompactionStepResult::Skipped | CompactionStepResult::NonFatalFailed => {
                 Ok(fatal_for_mode(
                     failure.mode,
-                    budget.total_retry_attempts,
+                    current_attempt,
                     failure.classified.error,
                     *turn_usage,
                 ))
@@ -514,54 +526,38 @@ pub(crate) async fn handle_turn_failure<
 
     // 优先级 3：畸形工具参数自纠（含 UnaryFallback，RC-2a）
     if hint == RecoveryHint::MalformedToolArguments {
-        let notice = format!(
-            "Previous response contained invalid JSON tool arguments ({}); no tools were executed.",
-            failure.classified.error.message
+        let notice = aborted_tool_notice(
+            format_args!(
+                "Previous response contained invalid JSON tool arguments ({})",
+                failure.classified.error.message
+            ),
+            failure.dispatched_tools_during_stream,
         );
-        if let Some(a) = try_inject_and_retry(
-            turn,
-            failure.request_id,
-            next_attempt,
-            &mut budget.malformed_tool_retries,
-            deps.config.malformed_tool_retries,
-            SyntheticReason::AutoRecovery,
-            notice,
-            RetryReason::Other,
-            "malformed tool arguments feedback",
-            keep_disable_doom,
-            prefire_slot,
-            io.context,
-            obs,
-        )
-        .await?
-        {
+        if let Some(a) = try_inject_and_retry(turn, failure.request_id, next_attempt, &mut budget.malformed_tool_retries, deps.config.malformed_tool_retries, SyntheticReason::AutoRecovery, notice, RetryReason::Other, "malformed tool arguments feedback", keep_disable_doom, keep_disable_reasoning, prefire_slot, io.context, obs).await? {
             return Ok(a);
         }
-        return Ok(fatal_for_mode(
-            failure.mode,
-            budget.total_retry_attempts,
-            failure.classified.error,
-            *turn_usage,
-        ));
+        return Ok(fatal_for_mode(failure.mode, current_attempt, failure.classified.error, *turn_usage));
     }
 
     // 优先级 4：MaxTokens 截断工具参数（含 UnaryFallback，RC-2a）
     if hint == RecoveryHint::MaxTokensToolCut {
-        if let Some(a) = try_inject_and_retry(turn, failure.request_id, next_attempt, &mut budget.max_tokens_continuations, deps.config.max_tokens_continuations, SyntheticReason::LengthContinue, "Previous response stopped at the max output token limit while generating tool arguments; no tools were executed.", RetryReason::StreamIncomplete, "max_tokens truncated tool call", keep_disable_doom, prefire_slot, io.context, obs).await? {
+        let max_out = io.active_model.window_spec.max_output_tokens.into_inner();
+        let notice = format!(
+            "{} Single-response output limit: {max_out} tokens (truncated attempt {} of {}).",
+            aborted_tool_notice(format_args!("Previous response stopped at the max output token limit while generating tool arguments"), failure.dispatched_tools_during_stream),
+            budget.max_tokens_continuations.saturating_add(1),
+            deps.config.max_tokens_continuations,
+        );
+        if let Some(a) = try_inject_and_retry(turn, failure.request_id, next_attempt, &mut budget.max_tokens_continuations, deps.config.max_tokens_continuations, SyntheticReason::LengthContinue, notice, RetryReason::StreamIncomplete, "max_tokens truncated tool call", keep_disable_doom, keep_disable_reasoning, prefire_slot, io.context, obs).await? {
             return Ok(a);
         }
-        return Ok(fatal_for_mode(
-            failure.mode,
-            budget.total_retry_attempts,
-            failure.classified.error,
-            *turn_usage,
-        ));
+        return Ok(fatal_for_mode(failure.mode, current_attempt, failure.classified.error, *turn_usage));
     }
 
     // 非流式回退若遇传输/限流/服务端等非自愈错误，双侧归因终态返回
     if let SamplingMode::UnaryFallback { last_stream_error } = failure.mode {
         return Ok(RecoveryAction::Fatal(LoopError::RetryExhausted {
-            attempts: budget.total_retry_attempts.saturating_add(1),
+            attempts: current_attempt,
             last_error: last_stream_error,
             fallback_error: Some(Box::new(failure.classified.error)),
             received_usage: turn_usage.total(),
@@ -583,6 +579,7 @@ pub(crate) async fn handle_turn_failure<
             RetryReason::StreamIncomplete,
             "doom loop recovery resample",
             next_disable,
+            keep_disable_reasoning,
             prefire_slot,
             io.context,
             obs,
@@ -644,6 +641,7 @@ pub(crate) async fn handle_turn_failure<
             return Ok(RecoveryAction::Retry {
                 sampling_mode: SamplingMode::Stream,
                 disable_doom_loop_abort: keep_disable_doom,
+                force_disable_reasoning: keep_disable_reasoning,
                 next_attempt,
                 prefire_slot,
             });
@@ -683,12 +681,13 @@ pub(crate) async fn handle_turn_failure<
                     last_stream_error: Box::new(failure.classified.error),
                 },
                 disable_doom_loop_abort: keep_disable_doom,
+                force_disable_reasoning: keep_disable_reasoning,
                 next_attempt,
                 prefire_slot,
             });
         }
         return Ok(RecoveryAction::Fatal(LoopError::RetryExhausted {
-            attempts: budget.total_retry_attempts,
+            attempts: current_attempt,
             last_error: Box::new(failure.classified.error),
             fallback_error: None,
             received_usage: turn_usage.total(),
@@ -744,5 +743,15 @@ async fn sleep_cancellable(
             }
             () = &mut timer => return None,
         }
+    }
+}
+
+fn aborted_tool_notice(prefix: Arguments<'_>, dispatched: usize) -> String {
+    if dispatched == 0 {
+        format!("{prefix}; no tools were executed.")
+    } else {
+        format!(
+            "{prefix}; {dispatched} earlier tool call(s) had already been dispatched during streaming and their outputs were discarded when this response was aborted."
+        )
     }
 }

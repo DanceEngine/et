@@ -24,6 +24,10 @@ impl<'a> ObservationDispatcher<'a> {
         self.tx.is_some()
     }
     #[must_use]
+    pub(crate) const fn sender(&self) -> Option<&'a Observation> {
+        self.tx
+    }
+    #[must_use]
     pub(crate) fn clone_sender(&self) -> Option<Observation> {
         self.tx.cloned()
     }
@@ -53,6 +57,15 @@ impl<'a> ObservationDispatcher<'a> {
         let Some(tx) = self.tx else {
             return;
         };
+        let max_cap = tx.max_capacity();
+        if max_cap > 1 && tx.capacity() <= max_cap / 2 {
+            self.dropped_transient = self.dropped_transient.saturating_add(1);
+            tracing::debug!(
+                dropped_transient = self.dropped_transient,
+                "transient observation event dropped to preserve persistable headroom"
+            );
+            return;
+        }
         match tx.try_send(event) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
