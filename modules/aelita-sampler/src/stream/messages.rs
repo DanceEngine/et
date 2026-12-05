@@ -765,8 +765,9 @@ impl MessagesDecoder {
                         }
                     }
                 }
-                if let (Some(id), Some(name)) =
-                    (parse_tool_call_id(&block.id), parse_tool_name(&block.name))
+                if block.input.is_object()
+                    && let (Some(id), Some(name)) =
+                        (parse_tool_call_id(&block.id), parse_tool_name(&block.name))
                 {
                     let mut tool_use = ToolUse::new(id, name, ToolInput::new(block.input.clone()));
                     if had_delta {
@@ -1355,6 +1356,7 @@ fn finalize_messages_response(
 
     Ok(CompletedParts {
         items,
+        malformed_tool_calls: Vec::new(),
         usage,
         stop_reason: unified_stop_reason,
         stop_message,

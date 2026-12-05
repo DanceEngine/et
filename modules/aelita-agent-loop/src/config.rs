@@ -5,14 +5,15 @@ use std::sync::Arc;
 use aelita_compaction::ModelWindowSpec;
 use aelita_hooks::DEFAULT_MAX_STOP_CONTINUATIONS;
 use aelita_protocol_serialization::{
-    ConfigError, HostedTool, OutputFormat, ReasoningConfig, SchemaName, ServiceTier, Temperature,
-    TextVerbosity, TopP,
+    ConfigError, HostedTool, OutputFormat, ReasoningConfig, SchemaName, ServiceTier, StopSequences,
+    Temperature, TextVerbosity, TopP,
 };
 use aelita_sampler::{Endpoint, RequestOptions};
 use aelita_tools::ToolModelProfile;
 use aelita_types::id::ContainerId;
 use aelita_types::protocol::ReasoningEffort;
-use serde::{Deserialize, Serialize};
+use serde::de::Error as DeError;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::error::LoopError;
@@ -151,6 +152,93 @@ impl OwnedHostedTool {
     }
 }
 
+/// 构造期校验的合法结构化输出 Schema 名称（`1..=64` ASCII 字母/数字/`_`/`-`，杜绝非法串混入配置）。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct OwnedSchemaName(Arc<str>);
+
+impl OwnedSchemaName {
+    pub fn try_new(raw: impl Into<Arc<str>>) -> Result<Self, ConfigError> {
+        let arc: Arc<str> = raw.into();
+        let _validated = SchemaName::try_new(arc.as_ref())?;
+        Ok(Self(arc))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_ref()
+    }
+
+    pub fn try_as_borrowed(&self) -> Result<SchemaName<'_>, ConfigError> {
+        SchemaName::try_new(self.0.as_ref())
+    }
+}
+
+impl<'de> Deserialize<'de> for OwnedSchemaName {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Arc::<str>::deserialize(deserializer)?;
+        Self::try_new(raw).map_err(DeError::custom)
+    }
+}
+
+/// 构造期校验的非空白目标协议请求路径（如 `"/v1/messages"`）。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct RequestPath(Arc<str>);
+
+impl RequestPath {
+    pub fn try_new(raw: impl Into<Arc<str>>) -> Result<Self, LoopError> {
+        let arc: Arc<str> = raw.into();
+        if arc.trim().is_empty() {
+            return Err(LoopError::InvalidConfig {
+                detail: "active_model.request_path must not be blank".to_owned(),
+            });
+        }
+        Ok(Self(arc))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_ref()
+    }
+}
+
+impl<'de> Deserialize<'de> for RequestPath {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Arc::<str>::deserialize(deserializer)?;
+        Self::try_new(raw).map_err(DeError::custom)
+    }
+}
+
+/// 构造期校验的非空停止序列集合（每项均非空；无停止序列时以 `Option::None` 表达）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct OwnedStopSequences(Box<[Arc<str>]>);
+
+impl OwnedStopSequences {
+    pub fn try_new(sequences: impl Into<Vec<Arc<str>>>) -> Result<Self, ConfigError> {
+        let vec: Vec<Arc<str>> = sequences.into();
+        let _validated = StopSequences::try_from_arcs(&vec)?;
+        Ok(Self(vec.into_boxed_slice()))
+    }
+
+    #[must_use]
+    pub fn as_slice(&self) -> &[Arc<str>] {
+        &self.0
+    }
+
+    pub fn try_as_borrowed(&self) -> Result<StopSequences<'_>, ConfigError> {
+        StopSequences::try_from_arcs(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for OwnedStopSequences {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let vec = Vec::<Arc<str>>::deserialize(deserializer)?;
+        Self::try_new(vec).map_err(DeError::custom)
+    }
+}
+
 /// 跨协议结构化输出约束的所有权封装（序列化时零拷贝投影为 [`OutputFormat`]）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -158,7 +246,7 @@ pub enum OwnedOutputFormat {
     Text,
     JsonObject,
     JsonSchema {
-        name: Arc<str>,
+        name: OwnedSchemaName,
         description: Option<Arc<str>>,
         schema: Value,
         strict: bool,
@@ -176,7 +264,7 @@ impl OwnedOutputFormat {
                 schema,
                 strict,
             } => Ok(OutputFormat::JsonSchema {
-                name: SchemaName::try_new(name.as_ref())?,
+                name: name.try_as_borrowed()?,
                 description: description.as_deref(),
                 schema,
                 strict: *strict,
@@ -185,7 +273,7 @@ impl OwnedOutputFormat {
     }
 }
 
-/// 当前生效的模型、协议、端点与推理参数快照（仅在 Turn 边界原子替换）。
+/// 当前生效的模型、协议、端点与推理参数快照（仅在 Turn 边界原子替换；各路径/停止序列/Schema 名称均由构造期强类型守卫）。
 #[derive(Debug)]
 pub struct ActiveModelConfig {
     /// 窗口大小、协议、端点、原生压缩与视觉能力画像（直通 `aelita-compaction`）。
@@ -194,8 +282,8 @@ pub struct ActiveModelConfig {
     pub tool_profile: ToolModelProfile,
     /// 网络采样与当轮压缩共用端点（URL、动态凭据源、鉴权方案、可选 mTLS，直通 `aelita-sampler` 与 `CompactionRequest`）。
     pub endpoint: Arc<Endpoint>,
-    /// 目标协议请求相对路径（如 `"/v1/messages"`、`"/v1/responses"`、`"/v1/chat/completions"`）。
-    pub request_path: Arc<str>,
+    /// 目标协议请求相对路径（构造期已校验非空，如 `"/v1/messages"`）。
+    pub request_path: RequestPath,
     /// 额外非认证固定请求头（如协议版本头、beta 头）。
     pub extra_headers: Vec<(Arc<str>, Arc<str>)>,
     /// 基础采样选项（超时、压缩策略、传输层重试策略、Doom-Loop 检测配置）。
@@ -216,30 +304,6 @@ pub struct ActiveModelConfig {
     pub hosted_tools: Vec<OwnedHostedTool>,
     /// 结构化输出约束（如有）。
     pub output_format: Option<OwnedOutputFormat>,
-    /// 停止序列（如有）。
-    pub stop_sequences: Vec<Arc<str>>,
-}
-
-impl ActiveModelConfig {
-    /// 校验当前模型配置快照合法性（路径非空、停止序列无空串、结构化输出 Schema 名称合法）。
-    pub fn validate(&self) -> Result<(), LoopError> {
-        if self.request_path.trim().is_empty() {
-            return Err(LoopError::InvalidConfig {
-                detail: "active_model.request_path must not be blank".to_owned(),
-            });
-        }
-        if self.stop_sequences.iter().any(|s| s.is_empty()) {
-            return Err(LoopError::InvalidConfig {
-                detail: "active_model.stop_sequences must not contain empty strings".to_owned(),
-            });
-        }
-        if let Some(format) = self.output_format.as_ref()
-            && let Err(err) = format.try_as_borrowed()
-        {
-            return Err(LoopError::InvalidConfig {
-                detail: format!("active_model.output_format invalid: {err}"),
-            });
-        }
-        Ok(())
-    }
+    /// 停止序列（`None` 表示不设置；非空性与元素非空均由 [`OwnedStopSequences`] 构造期保证）。
+    pub stop_sequences: Option<OwnedStopSequences>,
 }

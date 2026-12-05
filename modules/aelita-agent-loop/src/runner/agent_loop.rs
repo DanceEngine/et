@@ -21,7 +21,7 @@ use aelita_hooks::{
 use aelita_permission::ToolPermission;
 use aelita_tools::ToolRuntime;
 use aelita_types::context::{Context, ConversationItem, InputSource, SyntheticReason, UserItem};
-use aelita_types::id::{DurationMs, TurnIndex};
+use aelita_types::id::{DurationMs, HookName, TurnIndex};
 use aelita_types::prompt::{Delivery, Prompt, PromptSource};
 use aelita_types::protocol::StopReason;
 
@@ -60,9 +60,9 @@ where
     H: AgentLoopHook + ?Sized,
     P: ToolPermission + Send + ?Sized,
 {
-    // 入口一次性配置收敛校验（C3）
+    // 入口一次性配置收敛校验（C3；ActiveModelConfig 各强类型字段已于构造期校验，系统提示词字节规模一次性冻结）
     deps.config.validate()?;
-    io.active_model.validate()?;
+    let mut scratch = LoopScratch::try_new(deps.hooks.name(), deps.system_prompt)?;
 
     let loop_start = Instant::now();
     io.stop_guard.max_continuations = deps.config.max_stop_continuations;
@@ -78,8 +78,7 @@ where
     })
     .await?;
 
-    // 栈上单所有权运行态（退出或切模时按值丢弃 prefire_slot 自动取消后台预压缩）
-    let mut scratch = LoopScratch::new();
+    // 栈上单所有权线性运行态（退出或切模时按值丢弃 prefire_slot 自动取消后台预压缩）
     let mut prefire_slot: Option<PrefireSlot> = None;
 
     // hooks.on_loop_start -> 尾部去重 Delta 注入
@@ -98,7 +97,7 @@ where
         .await;
     let loop_start_outcome = handle_hook_result(
         loop_start_res,
-        deps.hooks.name(),
+        &scratch.hook_name,
         CoreHookPoint::LoopStart,
         None,
         io.loop_state.total_usage,
@@ -178,7 +177,7 @@ where
                         .await;
                     let outcome = match handle_hook_result(
                         cfg_res,
-                        deps.hooks.name(),
+                        &scratch.hook_name,
                         CoreHookPoint::ConfigChange,
                         Some(io.loop_state.next_turn),
                         io.loop_state.total_usage,
@@ -193,9 +192,6 @@ where
                         || matches!(outcome.action, ConfigChangeAction::Allow);
                     if allowed {
                         patch.apply_to(io.active_model);
-                        if let Err(err) = io.active_model.validate() {
-                            break 'outer Err(err);
-                        }
                         if let Err(err) = obs
                             .emit_persistable(Event::SessionConfigChanged {
                                 scope: ConfigScope::Runtime,
@@ -212,9 +208,6 @@ where
                     changes,
                     next_model,
                 } => {
-                    if let Err(err) = next_model.validate() {
-                        break 'outer Err(err);
-                    }
                     let cfg_res = deps
                         .hooks
                         .on_config_change(ConfigChangeContext {
@@ -227,7 +220,7 @@ where
                         .await;
                     let outcome = match handle_hook_result(
                         cfg_res,
-                        deps.hooks.name(),
+                        &scratch.hook_name,
                         CoreHookPoint::ConfigChange,
                         Some(io.loop_state.next_turn),
                         io.loop_state.total_usage,
@@ -260,6 +253,10 @@ where
                                     turn: Some(io.loop_state.next_turn),
                                     model_spec: &prev_spec,
                                     endpoint: &prev_endpoint,
+                                    deferred_capability: io
+                                        .active_model
+                                        .tool_profile
+                                        .deferred_capability,
                                     require_portable_summary: true,
                                     custom_instructions: None,
                                     is_blocked: false,
@@ -290,6 +287,9 @@ where
                                             turn: Some(io.loop_state.next_turn),
                                             model_spec: &next_model.window_spec,
                                             endpoint: &next_model.endpoint,
+                                            deferred_capability: next_model
+                                                .tool_profile
+                                                .deferred_capability,
                                             require_portable_summary: true,
                                             custom_instructions: None,
                                             is_blocked: false,
@@ -360,7 +360,7 @@ where
                         .await;
                     let outcome = match handle_hook_result(
                         tools_res,
-                        deps.hooks.name(),
+                        &scratch.hook_name,
                         CoreHookPoint::ToolsUpdate,
                         Some(io.loop_state.next_turn),
                         io.loop_state.total_usage,
@@ -476,7 +476,7 @@ where
 
         let turn_start_outcome = match handle_hook_result(
             turn_start_res,
-            deps.hooks.name(),
+            &scratch.hook_name,
             CoreHookPoint::TurnStart,
             Some(turn),
             io.loop_state.total_usage,
@@ -585,10 +585,13 @@ where
                 }) => {
                     advance_turn_ledger(io.loop_state, turn_usage, recovery_compacted);
                     if let Err(err) = report_turn_interrupt(
-                        turn,
-                        reason,
-                        turn_usage,
-                        duration_ms,
+                        InterruptReport {
+                            turn,
+                            reason,
+                            turn_usage,
+                            duration_ms,
+                            hook_name: &scratch.hook_name,
+                        },
                         &mut deps,
                         &mut io,
                         &mut obs,
@@ -656,10 +659,13 @@ where
                         Ok(RecoveryAction::Interrupted { reason }) => {
                             advance_turn_ledger(io.loop_state, turn_usage, recovery_compacted);
                             if let Err(err) = report_turn_interrupt(
-                                turn,
-                                reason,
-                                turn_usage,
-                                elapsed_ms(turn_wall_start),
+                                InterruptReport {
+                                    turn,
+                                    reason,
+                                    turn_usage,
+                                    duration_ms: elapsed_ms(turn_wall_start),
+                                    hook_name: &scratch.hook_name,
+                                },
                                 &mut deps,
                                 &mut io,
                                 &mut obs,
@@ -735,7 +741,7 @@ where
             .await;
         let turn_end_outcome = match handle_hook_result(
             turn_end_res,
-            deps.hooks.name(),
+            &scratch.hook_name,
             CoreHookPoint::TurnEnd,
             Some(turn),
             io.loop_state.total_usage,
@@ -873,7 +879,7 @@ where
             .await;
         let stop_outcome = match handle_hook_result(
             stop_res,
-            deps.hooks.name(),
+            &scratch.hook_name,
             CoreHookPoint::BeforeStop,
             Some(turn),
             io.loop_state.total_usage,
@@ -977,7 +983,7 @@ where
         .await;
     let loop_end_handled = handle_observe_hook_result(
         loop_end_res,
-        deps.hooks.name(),
+        &scratch.hook_name,
         CoreHookPoint::LoopEnd,
         None,
         io.loop_state.total_usage,
@@ -1082,7 +1088,7 @@ where
                     .await;
                 let outcome = handle_hook_result(
                     res,
-                    deps.hooks.name(),
+                    &scratch.hook_name,
                     CoreHookPoint::UserPromptSubmit,
                     Some(turn),
                     io.loop_state.total_usage,
@@ -1165,11 +1171,16 @@ fn advance_turn_ledger(
     loop_state.context_compacted |= context_compacted;
 }
 
-async fn report_turn_interrupt<R, C, H, P>(
+struct InterruptReport<'a> {
     turn: TurnIndex,
     reason: TurnInterruptReason,
     turn_usage: TurnUsage,
     duration_ms: DurationMs,
+    hook_name: &'a HookName,
+}
+
+async fn report_turn_interrupt<R, C, H, P>(
+    report: InterruptReport<'_>,
     deps: &mut LoopDeps<'_, R, C, H, P>,
     io: &mut LoopIo<'_>,
     obs: &mut ObservationDispatcher<'_>,
@@ -1180,6 +1191,13 @@ where
     H: AgentLoopHook + ?Sized,
     P: ToolPermission + Send + ?Sized,
 {
+    let InterruptReport {
+        turn,
+        reason,
+        turn_usage,
+        duration_ms,
+        hook_name,
+    } = report;
     if !io
         .stop_guard
         .try_claim_turn_end(turn, TurnEndClaim::TurnInterrupt)
@@ -1201,7 +1219,7 @@ where
         .await;
     handle_observe_hook_result(
         res,
-        deps.hooks.name(),
+        hook_name,
         CoreHookPoint::TurnInterrupt,
         Some(turn),
         io.loop_state.total_usage,

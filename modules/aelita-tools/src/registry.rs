@@ -3,6 +3,7 @@
 use std::sync::{Arc, LazyLock};
 
 use aelita_protocol_serialization::{CacheControl, ToolDefSource, ToolDefinition};
+use aelita_token_estimation::BYTES_PER_TOKEN;
 use aelita_types::id::ToolName;
 use ahash::{AHashMap, AHashSet};
 use indexmap::IndexMap;
@@ -85,6 +86,20 @@ pub struct ToolRegistry {
     /// 所有工具预编码后的紧凑合法 UTF-8 JSON Schema 拼接在同一块连续只读内存中。
     schema_arena: Box<str>,
     schema_spans: Box<[ArenaSpan]>,
+    /// 每个工具在冻结期一次性计算的线缆文本字节数（`name + description + raw_schema_json`），O(1) 查表。
+    tool_wire_bytes: Box<[u32]>,
+    /// 冻结的静态直发（`ToolExposure::Direct`）工具下标表，构建期一次性生成。
+    pub static_tool_indices: Box<[u32]>,
+    /// 全部静态直发（`Direct`）工具冻结总字节数（构建期一次性预计算，运行期 O(1) 读取）。
+    pub static_wire_bytes: u64,
+    /// 全部静态直发（`Direct`）工具按默认 `BYTES_PER_TOKEN` 预计算的 token 占用（O(1) 读取）。
+    pub static_estimated_tokens: u64,
+    /// 全部动态延迟（`Deferred`）工具冻结总字节数（构建期一次性预计算，与静态工具严格隔离）。
+    pub dynamic_wire_bytes: u64,
+    /// 全部动态延迟（`Deferred`）工具按默认 `BYTES_PER_TOKEN` 预计算的 token 占用。
+    pub dynamic_estimated_tokens: u64,
+    /// 是否存在至少一个动态延迟（`Deferred`）工具（构建期冻结，O(1) 读取）。
+    pub has_deferred: bool,
     /// 快速哈希索引（`Arc<str>: Borrow<str>` 支持按 `&str` 零分配 O(1) 查表）。
     name_index: AHashMap<Arc<str>, u32>,
     alias_index: AHashMap<Arc<str>, u32>,
@@ -132,6 +147,37 @@ impl ToolRegistry {
         self.schema_arena.get(start..end)
     }
 
+    /// O(1) 读取指定下标工具在冻结期预计算的字节规模（`name + description + raw_schema_json`）。
+    #[inline]
+    #[must_use]
+    pub fn tool_wire_bytes_at(&self, index: usize) -> Option<u32> {
+        self.tool_wire_bytes.get(index).copied()
+    }
+
+    /// O(1) 计算指定下标工具在给定 `bytes_per_token` 下的预估 token 占用。
+    #[inline]
+    #[must_use]
+    pub fn tool_estimated_tokens_at(&self, index: usize, bytes_per_token: u64) -> Option<u64> {
+        let bpt = if bytes_per_token == 0 {
+            BYTES_PER_TOKEN
+        } else {
+            bytes_per_token
+        };
+        self.tool_wire_bytes_at(index).map(|b| u64::from(b) / bpt)
+    }
+
+    /// O(1) 计算全部静态直发（`Direct`）工具在给定 `bytes_per_token` 下的预估 token 占用。
+    #[inline]
+    #[must_use]
+    pub const fn static_estimated_tokens_for(&self, bytes_per_token: u64) -> u64 {
+        let bpt = if bytes_per_token == 0 {
+            BYTES_PER_TOKEN
+        } else {
+            bytes_per_token
+        };
+        self.static_wire_bytes / bpt
+    }
+
     #[inline]
     #[must_use]
     pub fn len(&self) -> usize {
@@ -144,12 +190,11 @@ impl ToolRegistry {
         self.entries.is_empty()
     }
 
-    /// 是否存在至少一个延迟加载（`Deferred`）工具。
+    /// 是否存在至少一个延迟加载（`Deferred`）工具（构建期预计算，O(1) 读取）。
+    #[inline]
     #[must_use]
-    pub fn has_deferred_tools(&self) -> bool {
-        self.entries
-            .iter()
-            .any(|tool| tool.descriptor().exposure.is_deferred())
+    pub const fn has_deferred_tools(&self) -> bool {
+        self.has_deferred
     }
 }
 
@@ -303,6 +348,11 @@ impl ToolRegistryBuilder {
 
         let mut arena_buf = String::with_capacity(total_schema_bytes);
         let mut spans = Vec::with_capacity(accepted.len());
+        let mut tool_wire_bytes = Vec::with_capacity(accepted.len());
+        let mut static_tool_indices = Vec::new();
+        let mut static_wire_bytes: u64 = 0;
+        let mut dynamic_wire_bytes: u64 = 0;
+        let mut has_deferred = false;
         let mut name_index = AHashMap::with_capacity(accepted.len());
         let mut alias_index = AHashMap::new();
         let mut namespace_groups: IndexMap<Arc<str>, SmallVec<[u32; 8]>> = IndexMap::new();
@@ -323,6 +373,21 @@ impl ToolRegistryBuilder {
             spans.push(ArenaSpan { offset, len });
 
             let desc = tool.descriptor();
+            let entry_bytes_u64 = (desc.name.as_str().len() as u64)
+                .saturating_add(desc.description.len() as u64)
+                .saturating_add(raw_json.len() as u64);
+            let Ok(entry_bytes) = u32::try_from(entry_bytes_u64) else {
+                return Err(ToolRegistryError::ArenaOverflow);
+            };
+            tool_wire_bytes.push(entry_bytes);
+            if desc.exposure.is_direct() {
+                static_tool_indices.push(idx);
+                static_wire_bytes = static_wire_bytes.saturating_add(entry_bytes_u64);
+            } else if desc.exposure.is_deferred() {
+                has_deferred = true;
+                dynamic_wire_bytes = dynamic_wire_bytes.saturating_add(entry_bytes_u64);
+            }
+
             let name_key = Arc::clone(desc.name.as_ref());
             let _prev = name_index.insert(name_key, idx);
 
@@ -382,6 +447,13 @@ impl ToolRegistryBuilder {
             entries: accepted.into_boxed_slice(),
             schema_arena: arena_buf.into_boxed_str(),
             schema_spans: spans.into_boxed_slice(),
+            tool_wire_bytes: tool_wire_bytes.into_boxed_slice(),
+            static_tool_indices: static_tool_indices.into_boxed_slice(),
+            static_wire_bytes,
+            static_estimated_tokens: static_wire_bytes / BYTES_PER_TOKEN,
+            dynamic_wire_bytes,
+            dynamic_estimated_tokens: dynamic_wire_bytes / BYTES_PER_TOKEN,
+            has_deferred,
             name_index,
             alias_index,
             namespace_groups,

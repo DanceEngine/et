@@ -27,6 +27,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 aelita-tool-executor = { workspace = true }
+aelita-tool-search = { workspace = true }
 tokio = { workspace = true, features = [
     "rt",
     "rt-multi-thread",

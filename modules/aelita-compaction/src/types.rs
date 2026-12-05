@@ -4,9 +4,9 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use aelita_events::{CompactionKind, CompactionTrigger};
+use aelita_protocol_serialization::ToolDefSource;
 use aelita_sampler::Endpoint;
 use aelita_token_estimation::BYTES_PER_TOKEN;
-use aelita_types::basic_types::ToolSpec;
 use aelita_types::context::ConversationItem;
 use aelita_types::id::{
     CompactionSummaryText, ContextWindow, DurationMs, EndpointUrl, MaxOutputTokens, ModelId,
@@ -372,6 +372,141 @@ impl CompactionCarryover {
     }
 }
 
+/// 冻结系统提示词视图与预计算字节规模（启动期一次性统计，压缩热路径 O(1) 换算 token）。
+#[derive(Debug, Clone, Copy)]
+pub struct CompactionSystemPrompt<'a> {
+    pub prompt: &'a SystemPrompt,
+    pub precomputed_wire_bytes: u64,
+}
+
+impl<'a> CompactionSystemPrompt<'a> {
+    #[must_use]
+    pub fn from_frozen(prompt: &'a SystemPrompt) -> Self {
+        let bytes = prompt
+            .segments
+            .iter()
+            .fold(0_u64, |acc, seg| acc.saturating_add(seg.content.len() as u64));
+        Self {
+            prompt,
+            precomputed_wire_bytes: bytes,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_precomputed_bytes(
+        prompt: &'a SystemPrompt,
+        precomputed_wire_bytes: u64,
+    ) -> Self {
+        Self {
+            prompt,
+            precomputed_wire_bytes,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn estimated_tokens(&self, bytes_per_token: u64) -> u64 {
+        let bpt = if bytes_per_token == 0 {
+            BYTES_PER_TOKEN
+        } else {
+            bytes_per_token
+        };
+        self.precomputed_wire_bytes / bpt
+    }
+}
+
+/// 供后台预压缩异步任务持有的冻结系统提示词与预计算字节规模（`Clone` 仅 O(1) `Arc` 引用计数递增）。
+#[derive(Debug, Clone)]
+pub struct OwnedCompactionSystemPrompt {
+    pub prompt: Arc<SystemPrompt>,
+    pub precomputed_wire_bytes: u64,
+}
+
+impl OwnedCompactionSystemPrompt {
+    #[must_use]
+    pub fn from_frozen(prompt: Arc<SystemPrompt>) -> Self {
+        let bytes = prompt
+            .segments
+            .iter()
+            .fold(0_u64, |acc, seg| acc.saturating_add(seg.content.len() as u64));
+        Self {
+            prompt,
+            precomputed_wire_bytes: bytes,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn as_borrowed(&self) -> CompactionSystemPrompt<'_> {
+        CompactionSystemPrompt {
+            prompt: self.prompt.as_ref(),
+            precomputed_wire_bytes: self.precomputed_wire_bytes,
+        }
+    }
+}
+
+/// 压缩请求携带的冻结工具定义视图与预计算字节规模（仅含静态 + 已激活动态工具，热路径 O(1) 换算 token，绝不重复扫描）。
+#[derive(Debug, Clone, Copy)]
+pub struct CompactionTools<'a> {
+    pub defs: &'a dyn ToolDefSource,
+    pub precomputed_wire_bytes: u64,
+}
+
+impl<'a> CompactionTools<'a> {
+    #[inline]
+    #[must_use]
+    pub const fn with_precomputed_bytes(
+        defs: &'a dyn ToolDefSource,
+        precomputed_wire_bytes: u64,
+    ) -> Self {
+        Self {
+            defs,
+            precomputed_wire_bytes,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn estimated_tokens(&self, bytes_per_token: u64) -> u64 {
+        let bpt = if bytes_per_token == 0 {
+            BYTES_PER_TOKEN
+        } else {
+            bytes_per_token
+        };
+        self.precomputed_wire_bytes / bpt
+    }
+}
+
+/// 供后台预压缩异步任务持有的冻结工具集与预计算字节规模。
+#[derive(Debug, Clone)]
+pub struct OwnedCompactionTools {
+    pub defs: Arc<dyn ToolDefSource>,
+    pub precomputed_wire_bytes: u64,
+}
+
+impl OwnedCompactionTools {
+    #[inline]
+    #[must_use]
+    pub fn as_borrowed(&self) -> CompactionTools<'_> {
+        CompactionTools {
+            defs: self.defs.as_ref(),
+            precomputed_wire_bytes: self.precomputed_wire_bytes,
+        }
+    }
+}
+
+/// 投机后台预压缩起飞入参（直通零拷贝 `ToolDefSource` 与冻结预计算字节账本）。
+#[derive(Debug)]
+pub struct PrefireRequest<'a> {
+    pub model: &'a ModelWindowSpec,
+    /// 本次后台预压缩的目标网络端点（随当前激活模型动态传入）。
+    pub endpoint: Arc<Endpoint>,
+    pub system_prompt: Option<OwnedCompactionSystemPrompt>,
+    pub tools: Option<OwnedCompactionTools>,
+    pub now: Timestamp,
+}
+
 /// 单次压缩执行入参。
 #[derive(Debug)]
 pub struct CompactionRequest<'a> {
@@ -379,8 +514,10 @@ pub struct CompactionRequest<'a> {
     pub model: &'a ModelWindowSpec,
     /// 本次压缩请求的目标网络端点（随当前激活模型动态传入，避免切模后打往旧端点）。
     pub endpoint: &'a Arc<Endpoint>,
-    pub system_prompt: Option<&'a SystemPrompt>,
-    pub tools: &'a [ToolSpec],
+    /// 冻结系统提示词与启动期预计算字节规模（压缩预算 O(1) 读取）。
+    pub system_prompt: Option<CompactionSystemPrompt<'a>>,
+    /// 冻结活跃工具定义视图（静态 + 已激活动态工具）与预计算字节规模（压缩预算 O(1) 读取）。
+    pub tools: Option<CompactionTools<'a>>,
     pub custom_instructions: Option<&'a str>,
     pub carryover: Option<&'a CompactionCarryover>,
     /// 可选的压缩后上下文重建状态快照（近期文件、Skills、Plan、后台任务、Handback 等）。

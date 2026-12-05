@@ -21,8 +21,10 @@ pub use reconstruct::{
 pub use strategy::CompactionStrategy;
 pub use types::{
     CompactionCarryover, CompactionOutcome, CompactionRequest, CompactionState,
-    DEFAULT_ANTHROPIC_MAX_REQUEST_BYTES, DEFAULT_OPENAI_MAX_REQUEST_BYTES, ModelSwitchAction,
-    ModelSwitchReason, ModelWindowSpec, NativeCompactionCapability, ProjectedContext,
-    ThresholdScope, TokenTracker, UsageAnchor, WindowLevel, WindowStatus,
+    CompactionSystemPrompt, CompactionTools, DEFAULT_ANTHROPIC_MAX_REQUEST_BYTES,
+    DEFAULT_OPENAI_MAX_REQUEST_BYTES, ModelSwitchAction, ModelSwitchReason, ModelWindowSpec,
+    NativeCompactionCapability, OwnedCompactionSystemPrompt, OwnedCompactionTools,
+    PrefireRequest, ProjectedContext, ThresholdScope, TokenTracker, UsageAnchor, WindowLevel,
+    WindowStatus,
 };
 pub use version::{CompactionVersion, StrategyDescriptor};

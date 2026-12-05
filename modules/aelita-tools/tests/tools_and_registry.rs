@@ -400,3 +400,107 @@ fn transitive_defs_preserved_and_raw_json_strict_validation_enforced() {
         "strict: true over RawJson must still validate Anthropic strict schema constraints"
     );
 }
+
+#[test]
+fn registry_precomputes_static_and_dynamic_tool_budgets_and_tracks_discovered_o1() {
+    let handler: aelita_tools::RawToolHandler =
+        Arc::new(|_, _| Box::pin(async { Ok(ToolOutput::ok_text("ok")) }));
+
+    let static_tool = JsonSchemaDynTool::try_new(
+        ToolDescriptor::core(
+            ToolName::try_new(Arc::<str>::from("read_file")).unwrap(),
+            "Read a local file",
+            ToolKind::Read,
+        ),
+        json!({"type":"object","properties":{"path":{"type":"string"}}}),
+        SchemaPrepareConfig::default(),
+        true,
+        Arc::clone(&handler),
+    )
+    .unwrap();
+    let expected_static_bytes = ("read_file".len()
+        + "Read a local file".len()
+        + static_tool.raw_schema_json().len()) as u64;
+
+    let deferred_desc = ToolDescriptor::deferred(
+        ToolName::try_new(Arc::<str>::from("mcp__db__query")).unwrap(),
+        "Execute a SQL query against analytics warehouse",
+        ToolSource::Mcp {
+            server: Arc::from("db"),
+        },
+        ToolKind::Read,
+    );
+    let dynamic_tool = JsonSchemaDynTool::try_new(
+        deferred_desc,
+        json!({"type":"object","properties":{"sql":{"type":"string"},"limit":{"type":"integer"}}}),
+        SchemaPrepareConfig::default(),
+        true,
+        Arc::clone(&handler),
+    )
+    .unwrap();
+    let expected_dynamic_bytes = ("mcp__db__query".len()
+        + "Execute a SQL query against analytics warehouse".len()
+        + dynamic_tool.raw_schema_json().len()) as u64;
+
+    let mut hidden_desc = ToolDescriptor::core(
+        ToolName::try_new(Arc::<str>::from("internal_hidden")).unwrap(),
+        "Hidden internal tool that must never count",
+        ToolKind::Other,
+    );
+    hidden_desc.exposure = ToolExposure::Hidden;
+    let hidden_tool = JsonSchemaDynTool::try_new(
+        hidden_desc,
+        json!({"type":"object"}),
+        SchemaPrepareConfig::default(),
+        true,
+        handler,
+    )
+    .unwrap();
+
+    let mut builder = ToolRegistryBuilder::new();
+    builder.register_core_dyn(Arc::new(static_tool));
+    builder.register_core_dyn(Arc::new(hidden_tool));
+    builder.register_external(Arc::new(dynamic_tool));
+    let reg = Arc::new(builder.build().unwrap());
+
+    assert_eq!(reg.static_tool_indices.len(), 1);
+    assert_eq!(reg.static_wire_bytes, expected_static_bytes);
+    assert_eq!(reg.static_estimated_tokens, expected_static_bytes / 4);
+    assert_eq!(reg.dynamic_wire_bytes, expected_dynamic_bytes);
+    assert_eq!(reg.dynamic_estimated_tokens, expected_dynamic_bytes / 4);
+    assert!(reg.has_deferred_tools());
+
+    let mut state = aelita_tools::ToolSessionState::new(Arc::clone(&reg));
+    // 未发现任何动态工具时，三种能力档位均只计入静态工具字节数（绝不虚计未发现的动态工具）
+    assert_eq!(
+        state.active_tools_wire_bytes(aelita_tools::NativeDeferredCapability::None),
+        expected_static_bytes
+    );
+    assert_eq!(
+        state.active_tools_wire_bytes(aelita_tools::NativeDeferredCapability::AnthropicDeferLoading),
+        expected_static_bytes
+    );
+
+    // 发现动态工具后：Universal / Responses 模式仍只计静态工具；AnthropicDeferLoading O(1) 增量计入已发现动态工具
+    assert!(state.mark_discovered(Arc::<str>::from("mcp__db__query")));
+    assert_eq!(state.discovered_dynamic_wire_bytes, expected_dynamic_bytes);
+    assert_eq!(
+        state.active_tools_wire_bytes(aelita_tools::NativeDeferredCapability::None),
+        expected_static_bytes
+    );
+    assert_eq!(
+        state.active_tools_wire_bytes(aelita_tools::NativeDeferredCapability::ResponsesToolSearch),
+        expected_static_bytes
+    );
+    assert_eq!(
+        state.active_tools_wire_bytes(aelita_tools::NativeDeferredCapability::AnthropicDeferLoading),
+        expected_static_bytes + expected_dynamic_bytes
+    );
+    assert_eq!(
+        state.active_tools_estimated_tokens(
+            aelita_tools::NativeDeferredCapability::AnthropicDeferLoading,
+            4,
+        ),
+        (expected_static_bytes + expected_dynamic_bytes) / 4
+    );
+}

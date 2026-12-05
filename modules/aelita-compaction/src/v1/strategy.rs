@@ -10,18 +10,17 @@ use aelita_protocol_serialization::{
     serialize_request_bytes,
 };
 use aelita_sampler::{
-    ApiErrorCode, CompletedResponse, Endpoint, HttpRequestSpec, ProtocolDecodeContext, RequestId,
+    ApiErrorCode, CompletedResponse, HttpRequestSpec, ProtocolDecodeContext, RequestId,
     RequestOptions, ResponseDecode, ResponseMode, SamplerEvent, SamplerMailAddr, SamplerRequest,
     TimeoutConfig, TransportError,
 };
 use aelita_types::anthropic::MessagesContentBlock;
-use aelita_types::basic_types::{ToolExecOutput, ToolSpec};
+use aelita_types::basic_types::ToolExecOutput;
 use aelita_types::context::{
     CompactionItem, CompactionOrigin, Context, ConversationItem, NativeCompaction, SyntheticReason,
 };
-use aelita_types::id::{CompactionSummaryText, DurationMs, MaxOutputTokens, Timestamp, TokenCount};
+use aelita_types::id::{CompactionSummaryText, DurationMs, MaxOutputTokens, TokenCount};
 use aelita_types::openai::responses::{CompactItem, OutputItem};
-use aelita_types::prompt::SystemPrompt;
 use aelita_types::protocol::{ApiProtocol, ReasoningEffort, Usage};
 use bytes::Bytes;
 use futures::future::BoxFuture;
@@ -36,7 +35,8 @@ use crate::reconstruct::{
 use crate::strategy::CompactionStrategy;
 use crate::types::{
     CompactionOutcome, CompactionRequest, CompactionState, ModelSwitchAction, ModelWindowSpec,
-    NativeCompactionCapability, ProjectedContext, WindowLevel, WindowStatus,
+    NativeCompactionCapability, OwnedCompactionSystemPrompt, OwnedCompactionTools,
+    PrefireRequest, ProjectedContext, WindowLevel, WindowStatus,
 };
 use crate::util::fingerprint::fingerprint_items;
 use crate::util::grouping::{repair_tool_pairs, synthetic_compaction_user};
@@ -46,8 +46,8 @@ use crate::util::projection::{
 };
 use crate::util::summary::clean_compaction_summary;
 use crate::util::token::{
-    estimate_active_tokens, estimate_items_tokens, estimate_tool_specs_tokens,
-    evaluate_window_status, reseed_tokens_after_compaction,
+    estimate_active_tokens, estimate_items_tokens, evaluate_window_status,
+    reseed_tokens_after_compaction,
 };
 use crate::util::truncation::build_deterministic_fallback_summary;
 use crate::v1::VERSION;
@@ -171,17 +171,19 @@ impl V1CompactionStrategy {
     /// 配置非法按 C2 严重错误直接返回 `Err(CompactionError::InvalidConfig)`；
     /// 正常未达水位、已抑制或不可切分返回 `Ok(None)`。
     /// 返回的 [`PrefireSlot`] 由调用方单任务独占持有，`Drop` 时自动取消在飞请求。
-    #[allow(clippy::too_many_arguments)]
     pub fn try_start_prefire(
         &self,
         ctx: &Context,
         state: &CompactionState,
-        model: &ModelWindowSpec,
-        endpoint: Arc<Endpoint>,
-        system_prompt: Option<Arc<SystemPrompt>>,
-        tools: Arc<[ToolSpec]>,
-        now: Timestamp,
+        request: PrefireRequest<'_>,
     ) -> Result<Option<PrefireSlot>, CompactionError> {
+        let PrefireRequest {
+            model,
+            endpoint,
+            system_prompt,
+            tools,
+            now,
+        } = request;
         self.config.validate()?;
         if !self.config.enabled
             || !self.config.prefire.enabled
@@ -235,8 +237,10 @@ impl V1CompactionStrategy {
                 trigger: CompactionTrigger::ThresholdReached,
                 model: &owned_model,
                 endpoint: &endpoint,
-                system_prompt: system_prompt.as_deref(),
-                tools: &tools,
+                system_prompt: system_prompt
+                    .as_ref()
+                    .map(OwnedCompactionSystemPrompt::as_borrowed),
+                tools: tools.as_ref().map(OwnedCompactionTools::as_borrowed),
                 custom_instructions: None,
                 carryover: None,
                 reconstruction: None,
@@ -673,8 +677,14 @@ impl V1CompactionStrategy {
         total_usage: &mut Usage,
     ) -> Result<Option<GeneratedCompaction>, CompactionError> {
         let max_out = request.model.max_output_tokens;
-        let use_tools = matches!(mode, RequestMode::CompactTrigger) && !request.tools.is_empty();
-        let tools_cfg = use_tools.then(|| ToolsConfig::from_custom(&request.tools));
+        let tools_cfg = if matches!(mode, RequestMode::CompactTrigger) {
+            request
+                .tools
+                .filter(|t| t.defs.tool_len() > 0)
+                .map(|t| ToolsConfig::from_custom(t.defs))
+        } else {
+            None
+        };
         let body = self.serialize_compaction_body(ctx, request, max_out, tools_cfg, mode)?;
         let resp = match self
             .send_serialized_call(body, request, mode, deadline)
@@ -742,8 +752,10 @@ impl V1CompactionStrategy {
         total_usage: &mut Usage,
     ) -> Result<Option<GeneratedCompaction>, CompactionError> {
         let max_out = request.model.max_output_tokens;
-        let tools_cfg =
-            (!request.tools.is_empty()).then(|| ToolsConfig::from_custom(&request.tools));
+        let tools_cfg = request
+            .tools
+            .filter(|t| t.defs.tool_len() > 0)
+            .map(|t| ToolsConfig::from_custom(t.defs));
         let body =
             self.serialize_compaction_body(ctx, request, max_out, tools_cfg, RequestMode::Compact)?;
         let resp = match self
@@ -833,13 +845,21 @@ impl V1CompactionStrategy {
     ) -> Result<GeneratedCompaction, CompactionError> {
         let cw = u64::from(request.model.context_window.into_inner());
         let bpt = request.model.effective_bytes_per_token();
-        let tool_tokens = estimate_tool_specs_tokens(request.tools, bpt);
+        let tool_tokens = match request.tools {
+            Some(tools) => tools.estimated_tokens(bpt),
+            None => 0,
+        };
+        let system_prompt_tokens = match request.system_prompt {
+            Some(sys) => sys.estimated_tokens(bpt),
+            None => 0,
+        };
         let summary_reserve = self
             .config
             .summary_reserve_tokens
             .min(u64::from(request.model.max_output_tokens.into_inner()));
         let fitted_budget = cw
             .saturating_sub(summary_reserve)
+            .saturating_sub(system_prompt_tokens)
             .saturating_sub(tool_tokens)
             .max(1_024);
         let lossy_budget = (cw.saturating_mul(7) / 10).max(1_024);
@@ -895,7 +915,11 @@ impl V1CompactionStrategy {
                 return Err(CompactionError::Cancelled);
             }
 
-            let stage_has_tools = !request.tools.is_empty()
+            let active_tools = request
+                .tools
+                .filter(|t| t.defs.tool_len() > 0)
+                .map(|t| t.defs);
+            let stage_has_tools = active_tools.is_some()
                 && !matches!(
                     stage,
                     LadderStage::Lossy | LadderStage::DeterministicTruncation
@@ -919,8 +943,11 @@ impl V1CompactionStrategy {
             // Stage 1 `Verbatim` 在历史合法时直接原地 push -> 零拷贝序列化 -> pop，零 `ConversationItem` 克隆。
             let serialized_body = match stage {
                 LadderStage::Verbatim => {
-                    let tools_cfg =
-                        stage_has_tools.then(|| ToolsConfig::from_custom(&request.tools));
+                    let tools_cfg = if stage_has_tools {
+                        active_tools.map(ToolsConfig::from_custom)
+                    } else {
+                        None
+                    };
                     if can_serialize_verbatim_in_place(ctx.conversations(), request.model.protocol)
                     {
                         ctx.push(make_summary_prompt_item(&summary_prompt, request.now));
@@ -950,8 +977,11 @@ impl V1CompactionStrategy {
                     }
                 }
                 LadderStage::VerbatimFitted => {
-                    let tools_cfg =
-                        stage_has_tools.then(|| ToolsConfig::from_custom(&request.tools));
+                    let tools_cfg = if stage_has_tools {
+                        active_tools.map(ToolsConfig::from_custom)
+                    } else {
+                        None
+                    };
                     let input_ctx = prepare_fitted_input(
                         ctx.conversations(),
                         request.model.protocol,
@@ -1158,7 +1188,7 @@ impl V1CompactionStrategy {
             inf = inf.with_reasoning(reasoning);
         }
         if let Some(sys) = request.system_prompt {
-            inf = inf.with_system(sys);
+            inf = inf.with_system(sys.prompt);
         }
         if let Some(tools) = tools_cfg {
             inf = inf.with_tools(tools);
@@ -1336,22 +1366,9 @@ impl CompactionStrategy for V1CompactionStrategy {
         &self,
         ctx: &Context,
         state: &CompactionState,
-        model: &ModelWindowSpec,
-        endpoint: Arc<Endpoint>,
-        system_prompt: Option<Arc<SystemPrompt>>,
-        tools: Arc<[ToolSpec]>,
-        now: Timestamp,
+        request: PrefireRequest<'_>,
     ) -> Result<Option<PrefireSlot>, CompactionError> {
-        V1CompactionStrategy::try_start_prefire(
-            self,
-            ctx,
-            state,
-            model,
-            endpoint,
-            system_prompt,
-            tools,
-            now,
-        )
+        V1CompactionStrategy::try_start_prefire(self, ctx, state, request)
     }
 
     fn try_install_prefire<'a>(

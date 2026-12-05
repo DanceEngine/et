@@ -13,7 +13,9 @@ use aelita_types::id::{ContainerId, MaxOutputTokens, PromptId, ToolName};
 use aelita_types::protocol::ReasoningEffort;
 use tokio::sync::mpsc;
 
-use crate::config::{ActiveModelConfig, OwnedHostedTool, OwnedOutputFormat};
+use crate::config::{
+    ActiveModelConfig, OwnedHostedTool, OwnedOutputFormat, OwnedStopSequences,
+};
 
 /// 推理参数局部热更新补丁（不切换模型、协议或端点）。
 #[derive(Debug, Default)]
@@ -31,7 +33,7 @@ pub struct InferencePatch {
     pub container_id: Option<Option<ContainerId>>,
     pub hosted_tools: Option<Vec<OwnedHostedTool>>,
     pub output_format: Option<Option<OwnedOutputFormat>>,
-    pub stop_sequences: Option<Vec<Arc<str>>>,
+    pub stop_sequences: Option<Option<OwnedStopSequences>>,
     pub sampler_options: Option<RequestOptions>,
 }
 

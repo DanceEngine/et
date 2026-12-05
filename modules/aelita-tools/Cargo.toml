@@ -7,6 +7,7 @@ description = "Zero-copy trait-based tool abstractions, pre-encoded schema arena
 [dependencies]
 aelita-events = { workspace = true }
 aelita-protocol-serialization = { workspace = true }
+aelita-token-estimation = { workspace = true }
 aelita-types = { workspace = true }
 ahash = { workspace = true }
 futures = { workspace = true }

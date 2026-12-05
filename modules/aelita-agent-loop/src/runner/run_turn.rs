@@ -10,7 +10,8 @@ use aelita_compaction::util::token::estimate_items_tokens;
 use aelita_compaction::v1::PrefireSlot;
 use aelita_compaction::{
     CompactionCarryover, CompactionError, CompactionRequest, CompactionStrategy, ModelWindowSpec,
-    NativeCompactionCapability, WindowLevel,
+    NativeCompactionCapability, OwnedCompactionSystemPrompt, OwnedCompactionTools, PrefireRequest,
+    WindowLevel,
 };
 use aelita_events::{
     CancelReason, CompactionKind, CompactionTrigger, Event, RetrySource, TurnInterruptReason,
@@ -23,13 +24,14 @@ use aelita_hooks::{
 use aelita_permission::ToolPermission;
 use aelita_sampler::{CompletedResponse, Endpoint, SamplerEvent, TransportError};
 use aelita_tools::{
-    ToolRuntime, TurnExecContext, TurnToolExecutor, TurnToolExecutorExt,
+    NativeDeferredCapability, ToolRuntime, TurnExecContext, TurnToolExecutor,
+    TurnToolExecutorExt,
 };
-use aelita_types::basic_types::{ToolSpec, ToolUse};
+use aelita_types::basic_types::ToolUse;
 use aelita_types::context::{Context, ConversationItem};
 use aelita_types::id::{
-    DurationMs, ModelId, ProviderMessageId, RequestId, ResponseId, TokenCount, ToolCallId,
-    ToolName, TurnIndex,
+    DurationMs, HookName, ModelId, ProviderMessageId, RequestId, ResponseId, TokenCount,
+    ToolCallId, ToolName, TurnIndex,
 };
 use aelita_types::protocol::{ModelStreamDelta, StopReason, Usage};
 use smallvec::SmallVec;
@@ -53,9 +55,8 @@ use crate::runner::tool_admission::{
     AdmissionEnv, AssistantCommitState, FinalizeEnv, SalvageEnv, ToolAdmissionState,
 };
 use crate::runner::{
-    LoopScratch, apply_hook_injections, clone_system_prompt_arc, collect_tool_specs, elapsed_ms,
-    handle_hook_result, handle_observe_hook_result, now_timestamp, saturating_u32,
-    saturating_u32_from_u64,
+    ActiveCompactionTools, LoopScratch, apply_hook_injections, elapsed_ms, handle_hook_result,
+    handle_observe_hook_result, now_timestamp, saturating_u32, saturating_u32_from_u64,
 };
 use crate::state::{DeferredSuspension, TurnState, TurnUsage};
 
@@ -81,6 +82,7 @@ pub(crate) struct CompactionStepParams<'a> {
     pub(crate) turn: Option<TurnIndex>,
     pub(crate) model_spec: &'a ModelWindowSpec,
     pub(crate) endpoint: &'a Arc<Endpoint>,
+    pub(crate) deferred_capability: NativeDeferredCapability,
     pub(crate) require_portable_summary: bool,
     pub(crate) custom_instructions: Option<&'a str>,
     pub(crate) is_blocked: bool,
@@ -152,6 +154,15 @@ struct StreamAttemptCtx<'a> {
     telemetry: RequestTelemetry,
     tokens: &'a TurnTokens,
     turn_usage: &'a TurnUsage,
+    hook_name: &'a HookName,
+}
+
+struct StreamDeltaMeta<'a> {
+    turn: TurnIndex,
+    request_id: RequestId,
+    chunk_index: u64,
+    received_usage: Usage,
+    hook_name: &'a HookName,
 }
 
 struct RecoverableFailureMeta {
@@ -230,7 +241,7 @@ where
         .await;
     let pre_outcome = handle_hook_result(
         pre_res,
-        deps.hooks.name(),
+        &scratch.hook_name,
         CoreHookPoint::BeforeCompact,
         step.turn,
         turn_usage.total(),
@@ -254,19 +265,24 @@ where
     })
     .await?;
 
-    let tools = collect_tool_specs(&io.tool_state.active_registry);
+    let active_tools =
+        ActiveCompactionTools::from_session(io.tool_state, step.deferred_capability);
     let mut active_dynamic_tools: Vec<ToolName> =
         Vec::with_capacity(io.tool_state.discovered_tools.len());
     for name in &io.tool_state.discovered_tools {
-        match ToolName::try_new(Arc::clone(name)) {
-            Ok(valid) => active_dynamic_tools.push(valid),
-            Err(err) => {
-                tracing::warn!(
-                    raw_name = %name,
-                    error = %err,
-                    "ignoring invalid discovered tool name in compaction carryover"
-                );
-            }
+        let resolved = io
+            .tool_state
+            .active_registry
+            .find_by_str(name.as_ref())
+            .map(|tool| tool.descriptor().name.clone())
+            .or_else(|| {
+                io.tool_state
+                    .departed_schemas
+                    .get(name.as_ref())
+                    .map(|departed| departed.name.clone())
+            });
+        if let Some(valid) = resolved {
+            active_dynamic_tools.push(valid);
         }
     }
     let cwd_generation = io
@@ -286,8 +302,11 @@ where
         trigger: step.trigger,
         model: step.model_spec,
         endpoint: step.endpoint,
-        system_prompt: deps.system_prompt,
-        tools: &tools,
+        system_prompt: scratch
+            .frozen_system_prompt
+            .as_ref()
+            .map(OwnedCompactionSystemPrompt::as_borrowed),
+        tools: active_tools.as_ref().map(OwnedCompactionTools::as_borrowed),
         custom_instructions: effective_instructions,
         carryover: (!carryover.is_empty()).then_some(&carryover),
         reconstruction: reconstruction.as_ref(),
@@ -360,7 +379,7 @@ where
                 .await;
             let post_outcome = handle_hook_result(
                 post_res,
-                deps.hooks.name(),
+                &scratch.hook_name,
                 CoreHookPoint::AfterCompact,
                 step.turn,
                 turn_usage.total(),
@@ -496,17 +515,20 @@ where
         && params.force_compact.is_none()
         && io.compaction_state.guard.is_auto_allowed()
     {
-        let tools_arc: Arc<[ToolSpec]> =
-            Arc::from(collect_tool_specs(&io.tool_state.active_registry));
-        let sp_arc = clone_system_prompt_arc(deps.system_prompt);
+        let tools = ActiveCompactionTools::from_session(
+            io.tool_state,
+            io.active_model.tool_profile.deferred_capability,
+        );
         match deps.compaction.try_start_prefire(
             io.context,
             io.compaction_state,
-            &io.active_model.window_spec,
-            Arc::clone(&io.active_model.endpoint),
-            sp_arc,
-            tools_arc,
-            now_timestamp(),
+            PrefireRequest {
+                model: &io.active_model.window_spec,
+                endpoint: Arc::clone(&io.active_model.endpoint),
+                system_prompt: scratch.frozen_system_prompt.clone(),
+                tools,
+                now: now_timestamp(),
+            },
         ) {
             Ok(Some(slot)) => {
                 prefire_slot = Some(slot);
@@ -552,6 +574,7 @@ where
                     turn: Some(params.turn),
                     model_spec: &model_spec,
                     endpoint: &endpoint,
+                    deferred_capability: io.active_model.tool_profile.deferred_capability,
                     require_portable_summary: false,
                     custom_instructions,
                     is_blocked,
@@ -606,7 +629,7 @@ where
         .await;
     let before_req_outcome = handle_hook_result(
         before_req_res,
-        deps.hooks.name(),
+        &scratch.hook_name,
         CoreHookPoint::BeforeRequest,
         Some(params.turn),
         turn_usage.total(),
@@ -744,7 +767,7 @@ where
             .await;
         handle_observe_hook_result(
             after_res,
-            deps.hooks.name(),
+            &scratch.hook_name,
             CoreHookPoint::AfterRequest,
             Some(params.turn),
             turn_usage.total(),
@@ -882,11 +905,14 @@ where
                                 stream_chunk_index = stream_chunk_index.saturating_add(1);
                                 dispatch_stream_delta(
                                     deps,
-                                    params.turn,
-                                    request_id,
-                                    idx,
+                                    StreamDeltaMeta {
+                                        turn: params.turn,
+                                        request_id,
+                                        chunk_index: idx,
+                                        received_usage: turn_usage.total(),
+                                        hook_name: &scratch.hook_name,
+                                    },
                                     delta,
-                                    turn_usage.total(),
                                     obs,
                                 )
                                 .await?;
@@ -896,6 +922,7 @@ where
                             if deps.config.enable_streaming_tool_dispatch {
                                 let mut env = AdmissionEnv {
                                     hooks: deps.hooks,
+                                    hook_name: &scratch.hook_name,
                                     permission: deps.permission,
                                     permission_tx: deps.permission_tx,
                                     obs,
@@ -988,6 +1015,7 @@ where
                         Ok(reply) => {
                             let mut env = AdmissionEnv {
                                 hooks: deps.hooks,
+                                hook_name: &scratch.hook_name,
                                 permission: deps.permission,
                                 permission_tx: deps.permission_tx,
                                 obs,
@@ -1037,16 +1065,28 @@ where
                     turn_usage.sampling += u;
                 }
 
-                // 精确二分：彻底空包 -> 绝不写 Context，走 discard_stream + StreamIncomplete 重试
-                if is_completely_empty_response(&response) {
+                // 优先 O(1) 读取解码器单遍解析产出的畸形/截断工具调用记录（必须在空包判断之前，
+                // 避免仅含截断/畸形工具调用、items 为空的响应被误判为彻底空包）
+                let malformed_classified =
+                    inspect_malformed_tool_use(&response).map(|check| match check {
+                        MalformedToolCheck::MaxTokensTruncated => classify_transport_error(
+                            &TransportError::MaxTokensTruncation,
+                            Instant::now(),
+                        ),
+                        MalformedToolCheck::MalformedArguments { tool_name, detail } => {
+                            classify_malformed_tool_arguments(tool_name, detail)
+                        }
+                    });
+                if let Some(classified) = malformed_classified {
                     let ctx = StreamAttemptCtx {
                         telemetry,
                         tokens: &tokens,
                         turn_usage,
+                        hook_name: &scratch.hook_name,
                     };
                     return abort_recoverable_attempt(
                         RecoverableFailureMeta {
-                            classified: classify_empty_response(),
+                            classified,
                             partial_usage: resp_usage,
                             stop_reason: response.stop_reason,
                             prefire_slot,
@@ -1061,37 +1101,17 @@ where
                     .await;
                 }
 
-                // 校验是否含残缺/畸形工具参数（覆盖 MaxTokens 工具参数截断与非截断 JSON 畸形，绝不写入残缺 ToolUse）
-                let malformed_classified = match admission.malformed_tool_error.as_ref() {
-                    Some((tool_name, detail)) => {
-                        if response.stop_reason == Some(StopReason::MaxTokens) {
-                            Some(classify_transport_error(
-                                &TransportError::MaxTokensTruncation,
-                                Instant::now(),
-                            ))
-                        } else {
-                            Some(classify_malformed_tool_arguments(tool_name, detail))
-                        }
-                    }
-                    None => inspect_malformed_tool_use(&response).map(|check| match check {
-                        MalformedToolCheck::MaxTokensTruncated => classify_transport_error(
-                            &TransportError::MaxTokensTruncation,
-                            Instant::now(),
-                        ),
-                        MalformedToolCheck::MalformedArguments { tool_name, detail } => {
-                            classify_malformed_tool_arguments(&tool_name, &detail)
-                        }
-                    }),
-                };
-                if let Some(classified) = malformed_classified {
+                // 精确二分：彻底空包 -> 绝不写 Context，走 discard_stream + StreamIncomplete 重试
+                if is_completely_empty_response(&response) {
                     let ctx = StreamAttemptCtx {
                         telemetry,
                         tokens: &tokens,
                         turn_usage,
+                        hook_name: &scratch.hook_name,
                     };
                     return abort_recoverable_attempt(
                         RecoverableFailureMeta {
-                            classified,
+                            classified: classify_empty_response(),
                             partial_usage: resp_usage,
                             stop_reason: response.stop_reason,
                             prefire_slot,
@@ -1171,7 +1191,7 @@ where
                     .await;
                 handle_observe_hook_result(
                     after_res,
-                    deps.hooks.name(),
+                    &scratch.hook_name,
                     CoreHookPoint::AfterRequest,
                     Some(params.turn),
                     turn_usage.total(),
@@ -1195,6 +1215,7 @@ where
                         telemetry,
                         tokens: &tokens,
                         turn_usage,
+                        hook_name: &scratch.hook_name,
                     };
                     return finish_interrupted_stream(
                         InterruptedStreamMeta {
@@ -1223,6 +1244,7 @@ where
                     telemetry,
                     tokens: &tokens,
                     turn_usage,
+                    hook_name: &scratch.hook_name,
                 };
                 let outcome = abort_recoverable_attempt(
                     RecoverableFailureMeta {
@@ -1259,6 +1281,7 @@ where
                     telemetry,
                     tokens: &tokens,
                     turn_usage,
+                    hook_name: &scratch.hook_name,
                 };
                 return abort_recoverable_attempt(
                     RecoverableFailureMeta {
@@ -1288,6 +1311,7 @@ where
                     telemetry,
                     tokens: &tokens,
                     turn_usage,
+                    hook_name: &scratch.hook_name,
                 };
                 return finish_interrupted_stream(
                     InterruptedStreamMeta {
@@ -1351,6 +1375,7 @@ where
             for tu in unadmitted_tools {
                 let mut env = AdmissionEnv {
                     hooks: deps.hooks,
+                    hook_name: &scratch.hook_name,
                     permission: deps.permission,
                     permission_tx: deps.permission_tx,
                     obs,
@@ -1407,6 +1432,7 @@ where
             {
                 let mut env = AdmissionEnv {
                     hooks: deps.hooks,
+                    hook_name: &scratch.hook_name,
                     permission: deps.permission,
                     permission_tx: deps.permission_tx,
                     obs,
@@ -1513,6 +1539,7 @@ where
                             Ok(reply) => {
                                 let mut env = AdmissionEnv {
                                     hooks: deps.hooks,
+                                    hook_name: &scratch.hook_name,
                                     permission: deps.permission,
                                     permission_tx: deps.permission_tx,
                                     obs,
@@ -1579,6 +1606,7 @@ where
         let mut finalize_env = FinalizeEnv {
             context: io.context,
             hooks: deps.hooks,
+            hook_name: &scratch.hook_name,
             obs,
             dedup_keys: &mut scratch.dedup_keys,
             received_usage: turn_usage.total(),
@@ -1635,6 +1663,7 @@ where
                     turn: Some(params.turn),
                     model_spec: &model_spec,
                     endpoint: &endpoint,
+                    deferred_capability: io.active_model.tool_profile.deferred_capability,
                     require_portable_summary: false,
                     custom_instructions: None,
                     is_blocked: true,
@@ -1697,11 +1726,8 @@ where
 /// 零克隆流式增量转发：先以只读引用通知 `on_stream_event`，再按值移入 `obs.emit_transient`。
 async fn dispatch_stream_delta<R, C, H, P>(
     deps: &mut LoopDeps<'_, R, C, H, P>,
-    turn: TurnIndex,
-    request_id: RequestId,
-    chunk_index: u64,
+    meta: StreamDeltaMeta<'_>,
     delta: ModelStreamDelta,
-    received_usage: Usage,
     obs: &mut ObservationDispatcher<'_>,
 ) -> Result<(), LoopError>
 where
@@ -1710,6 +1736,13 @@ where
     H: AgentLoopHook + ?Sized,
     P: ToolPermission + Send + ?Sized,
 {
+    let StreamDeltaMeta {
+        turn,
+        request_id,
+        chunk_index,
+        received_usage,
+        hook_name,
+    } = meta;
     let hook_res = deps
         .hooks
         .on_stream_event(StreamEventContext {
@@ -1731,7 +1764,7 @@ where
     }
     handle_hook_result::<()>(
         hook_res,
-        deps.hooks.name(),
+        hook_name,
         CoreHookPoint::StreamEvent,
         Some(turn),
         received_usage,
@@ -1768,6 +1801,7 @@ where
         telemetry,
         tokens,
         turn_usage,
+        hook_name,
     } = ctx;
     let req_dur = elapsed_ms(telemetry.req_start);
     obs.emit_persistable(Event::ModelRequestFailed {
@@ -1800,7 +1834,7 @@ where
         .await;
     handle_observe_hook_result(
         after_res,
-        deps.hooks.name(),
+        hook_name,
         CoreHookPoint::AfterRequest,
         Some(telemetry.turn),
         turn_usage.total(),
@@ -1861,6 +1895,7 @@ where
         telemetry,
         tokens,
         turn_usage,
+        hook_name,
     } = ctx;
     let (active_model, context) = model_and_context;
     let req_dur = elapsed_ms(telemetry.req_start);
@@ -1894,7 +1929,7 @@ where
         .await;
     handle_observe_hook_result(
         after_res,
-        deps.hooks.name(),
+        hook_name,
         CoreHookPoint::AfterRequest,
         Some(telemetry.turn),
         turn_usage.total(),

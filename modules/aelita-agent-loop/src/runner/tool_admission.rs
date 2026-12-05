@@ -31,7 +31,7 @@ use aelita_types::context::{
     UserItem,
 };
 use aelita_types::id::{
-    DurationMs, ModelId, PromptId, ResponseId, SessionId, ToolCallId, ToolName, TurnIndex,
+    DurationMs, HookName, ModelId, PromptId, ResponseId, SessionId, ToolCallId, ToolName, TurnIndex,
 };
 use aelita_types::prompt::{Delivery, Prompt, PromptContent, PromptSource, TrustLevel};
 use aelita_types::protocol::{ReasoningEffort, Usage};
@@ -42,7 +42,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::LoopError;
 use crate::runner::observation::ObservationDispatcher;
-use crate::runner::sampling::validate_tool_raw_arguments;
 use crate::runner::{
     apply_hook_injections, elapsed_ms, handle_hook_result, now_timestamp, saturating_u32,
 };
@@ -103,6 +102,7 @@ pub(crate) struct BatchSettlement {
 /// 准入阶段借用环境。
 pub(crate) struct AdmissionEnv<'a, 'obs, H: AgentLoopHook + ?Sized, P: ToolPermission + ?Sized> {
     pub(crate) hooks: &'a mut H,
+    pub(crate) hook_name: &'a HookName,
     pub(crate) permission: &'a mut P,
     pub(crate) permission_tx: Option<&'a PermissionRequestSender>,
     pub(crate) obs: &'a mut ObservationDispatcher<'obs>,
@@ -115,6 +115,7 @@ pub(crate) struct AdmissionEnv<'a, 'obs, H: AgentLoopHook + ?Sized, P: ToolPermi
 pub(crate) struct FinalizeEnv<'a, 'obs, H: AgentLoopHook + ?Sized> {
     pub(crate) context: &'a mut Context,
     pub(crate) hooks: &'a mut H,
+    pub(crate) hook_name: &'a HookName,
     pub(crate) obs: &'a mut ObservationDispatcher<'obs>,
     pub(crate) dedup_keys: &'a mut AHashSet<Arc<str>>,
     pub(crate) received_usage: Usage,
@@ -187,7 +188,6 @@ pub(crate) struct ToolAdmissionState {
     deferred_injections: Vec<HookContextInjection>,
     deferred_followup_items: Vec<UserItem>,
     pub(crate) ends_turn_interrupt: Option<TurnInterruptReason>,
-    pub(crate) malformed_tool_error: Option<(String, String)>,
     any_denied: bool,
 }
 
@@ -212,7 +212,6 @@ impl ToolAdmissionState {
             deferred_injections: Vec::new(),
             deferred_followup_items: Vec::new(),
             ends_turn_interrupt: None,
-            malformed_tool_error: None,
             any_denied: false,
         }
     }
@@ -251,14 +250,6 @@ impl ToolAdmissionState {
         E: TurnToolExecutor + Unpin,
     {
         if self.contains_call_id(&tool_use.id) {
-            return Ok(());
-        }
-
-        // 绝不执行参数 JSON 畸形的工具调用（§8.1）
-        if let Some(detail) = validate_tool_raw_arguments(tool_use.raw_arguments.as_deref()) {
-            if self.malformed_tool_error.is_none() {
-                self.malformed_tool_error = Some((tool_use.name.as_str().to_owned(), detail));
-            }
             return Ok(());
         }
 
@@ -331,7 +322,7 @@ impl ToolAdmissionState {
             .await;
         let pre_outcome = handle_hook_result(
             pre_res,
-            env.hooks.name(),
+            env.hook_name,
             CoreHookPoint::PreToolUse,
             Some(self.turn),
             env.received_usage,
@@ -555,7 +546,7 @@ impl ToolAdmissionState {
                         .await;
                     let outcome = handle_hook_result(
                         perm_hook_res,
-                        env.hooks.name(),
+                        env.hook_name,
                         CoreHookPoint::PermissionRequest,
                         Some(self.turn),
                         env.received_usage,
@@ -980,7 +971,7 @@ impl ToolAdmissionState {
             .await;
         let outcome = handle_hook_result(
             res,
-            env.hooks.name(),
+            env.hook_name,
             CoreHookPoint::ToolCallDeny,
             Some(self.turn),
             env.received_usage,
@@ -1315,7 +1306,7 @@ impl ToolAdmissionState {
                     .await;
                 let outcome = handle_hook_result(
                     post_res,
-                    env.hooks.name(),
+                    env.hook_name,
                     CoreHookPoint::PostToolUse,
                     Some(self.turn),
                     env.received_usage,
@@ -1331,7 +1322,7 @@ impl ToolAdmissionState {
                         Err(err) => {
                             handle_hook_result::<()>(
                                 Err(err),
-                                env.hooks.name(),
+                                env.hook_name,
                                 CoreHookPoint::PostToolUse,
                                 Some(self.turn),
                                 env.received_usage,
@@ -1395,7 +1386,7 @@ impl ToolAdmissionState {
                     .await;
                 let outcome = handle_hook_result(
                     fail_res,
-                    env.hooks.name(),
+                    env.hook_name,
                     CoreHookPoint::PostToolUseFailure,
                     Some(self.turn),
                     env.received_usage,
@@ -1445,7 +1436,7 @@ impl ToolAdmissionState {
             .await;
         let batch_outcome = handle_hook_result(
             batch_res,
-            env.hooks.name(),
+            env.hook_name,
             CoreHookPoint::PostToolBatch,
             Some(self.turn),
             env.received_usage,

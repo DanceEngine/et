@@ -30,11 +30,21 @@ pub enum SamplingChannel {
     Narration,
 }
 
+/// 工具调用参数未通过协议解码器单遍 JSON 对象解析的强类型诊断记录（下游无需二次反序列化）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MalformedToolCall {
+    pub tool_call_id: ToolCallId,
+    pub tool_name: ToolName,
+    pub detail: Arc<str>,
+}
+
 /// `ResponseDecode::Protocol` 模式下成功终态载荷。
 #[derive(Debug)]
 pub struct CompletedResponse {
     /// 可直接无拷贝移入 `aelita_types::context::Context` 的统一会话条目列表。
     pub items: Vec<ConversationItem>,
+    /// 本轮解码期检出的参数 JSON 残缺或非对象工具调用（绝不以空 `{}` 伪造入 `items`）。
+    pub malformed_tool_calls: Vec<MalformedToolCall>,
     /// 本轮跨协议归一化真实用量。
     pub usage: Option<Usage>,
     /// 统一停止原因。

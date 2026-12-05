@@ -22,7 +22,8 @@ pub use config::{
     DEFAULT_MAX_TOKENS_CONTINUATIONS, DEFAULT_MAX_TURNS, DEFAULT_OVERLOADED_MAX_RETRIES,
     DEFAULT_PAUSE_TURN_CONTINUATIONS, DEFAULT_RETRY_BASE_DELAY_MS,
     DEFAULT_SAMPLER_EVENT_CHANNEL_CAPACITY, DEFAULT_STREAM_MAX_RETRIES, MAX_RETRY_AFTER_WAIT_MS,
-    MAX_RETRY_BACKOFF_MS, OwnedHostedTool, OwnedOutputFormat,
+    MAX_RETRY_BACKOFF_MS, OwnedHostedTool, OwnedOutputFormat, OwnedSchemaName, OwnedStopSequences,
+    RequestPath,
 };
 pub use control::{
     InferencePatch, LoopControlCommand, LoopControlReceiver, LoopControlSender,

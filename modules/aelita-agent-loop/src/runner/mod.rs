@@ -12,20 +12,24 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use aelita_compaction::CompactionStrategy;
+use aelita_compaction::{
+    CompactionStrategy, OwnedCompactionSystemPrompt, OwnedCompactionTools,
+};
 use aelita_events::Event;
 use aelita_hooks::{
     AgentLoopHook, CoreHookPoint, HookContextInjection, HookError, HookErrorSeverity,
 };
 use aelita_permission::ToolPermission;
-use aelita_tools::{ToolRegistry, ToolRuntime};
-use aelita_types::basic_types::ToolSpec;
+use aelita_protocol_serialization::{ToolDefSource, ToolDefinition};
+use aelita_tools::{
+    DepartedToolSchema, DynTool, NativeDeferredCapability, ProjectedSlotSource, ToolRegistry,
+    ToolRuntime, ToolSessionState,
+};
 use aelita_types::context::{Context, ConversationItem, InputSource, SyntheticReason, UserItem};
 use aelita_types::id::{DurationMs, HookName, PromptId, Timestamp, TurnIndex};
 use aelita_types::prompt::{Delivery, Prompt, PromptContent, PromptSource, SystemPrompt, TrustLevel};
 use aelita_types::protocol::Usage;
 use ahash::AHashSet;
-use serde_json::Value;
 
 use crate::control::LoopControlCommand;
 use crate::deps::{LoopDeps, LoopIo};
@@ -35,6 +39,10 @@ use crate::state::LoopEnd;
 
 /// 主循环单所有权栈上暂存区（退出时自动随栈析构释放）。
 pub(crate) struct LoopScratch {
+    /// 入口一次性校验收敛后的强类型 Hook 名称（运行期零重复校验、零占位回退）。
+    pub(crate) hook_name: HookName,
+    /// 启动期一次性冻结并预计算字节规模的系统提示词（供压缩与后台预压缩 O(1) 复用）。
+    pub(crate) frozen_system_prompt: Option<OwnedCompactionSystemPrompt>,
     pub(crate) deferred_controls: VecDeque<LoopControlCommand>,
     pub(crate) preempt_target: Option<PromptId>,
     pub(crate) dedup_keys: AHashSet<Arc<str>>,
@@ -42,14 +50,28 @@ pub(crate) struct LoopScratch {
 }
 
 impl LoopScratch {
-    #[must_use]
-    pub(crate) fn new() -> Self {
-        Self {
+    pub(crate) fn try_new(
+        raw_hook_name: &str,
+        system_prompt: Option<&SystemPrompt>,
+    ) -> Result<Self, LoopError> {
+        let hook_name = HookName::try_new(Arc::<str>::from(raw_hook_name)).map_err(|err| {
+            LoopError::InvalidConfig {
+                detail: format!("invalid hook name `{raw_hook_name}`: {err}"),
+            }
+        })?;
+        let frozen_system_prompt = system_prompt.map(|sp| {
+            OwnedCompactionSystemPrompt::from_frozen(Arc::new(SystemPrompt::new(Arc::clone(
+                &sp.segments,
+            ))))
+        });
+        Ok(Self {
+            hook_name,
+            frozen_system_prompt,
             deferred_controls: VecDeque::new(),
             preempt_target: None,
             dedup_keys: AHashSet::new(),
             body_capacity_hint: 16 * 1024,
-        }
+        })
     }
 }
 
@@ -118,7 +140,7 @@ pub(crate) fn elapsed_ms(start: Instant) -> DurationMs {
 /// - 非致命错误显式发射 `Event::HookFailed` 留痕并回落默认值，绝不静默吞错。
 pub(crate) async fn handle_hook_result<T: Default>(
     result: Result<T, HookError>,
-    hook_name: &str,
+    hook_name: &HookName,
     point: CoreHookPoint,
     turn: Option<TurnIndex>,
     received_usage: Usage,
@@ -134,27 +156,14 @@ pub(crate) async fn handle_hook_result<T: Default>(
                 });
             }
             if let Some(event_point) = point.to_event_hook_point() {
-                let name = match HookName::try_new(Arc::<str>::from(hook_name)) {
-                    Ok(valid) => Ok(valid),
-                    Err(name_err) => {
-                        tracing::warn!(
-                            %name_err,
-                            raw_name = hook_name,
-                            "hook returned invalid blank name; substituting fallback identifier for HookFailed event"
-                        );
-                        HookName::try_new(Arc::<str>::from("unnamed_hook"))
-                    }
-                };
-                if let Ok(hook_name) = name {
-                    obs.emit_persistable(Event::HookFailed {
-                        turn,
-                        hook_name,
-                        hook_point: event_point,
-                        failure: err.failure_kind(),
-                        message: Arc::from(err.to_string()),
-                    })
-                    .await?;
-                }
+                obs.emit_persistable(Event::HookFailed {
+                    turn,
+                    hook_name: hook_name.clone(),
+                    hook_point: event_point,
+                    failure: err.failure_kind(),
+                    message: Arc::from(err.to_string()),
+                })
+                .await?;
             }
             Ok(T::default())
         }
@@ -164,7 +173,7 @@ pub(crate) async fn handle_hook_result<T: Default>(
 /// 处置仅观测型 Hook 调用结果（无业务决策载荷返回；`Fatal` 立即向上传播，非致命经 `Event::HookFailed` 留痕）。
 pub(crate) async fn handle_observe_hook_result<T>(
     result: Result<T, HookError>,
-    hook_name: &str,
+    hook_name: &HookName,
     point: CoreHookPoint,
     turn: Option<TurnIndex>,
     received_usage: Usage,
@@ -264,46 +273,164 @@ pub(crate) async fn push_factual_injection(
     Ok(())
 }
 
-/// 冷路径辅助：从不可变 `ToolRegistry` 提取非隐藏工具的 `ToolSpec` 列表（仅压缩/预压缩调用）。
-#[must_use]
-pub(crate) fn collect_tool_specs(registry: &ToolRegistry) -> Vec<ToolSpec> {
-    let mut specs = Vec::with_capacity(registry.entries.len());
-    for (idx, entry) in registry.entries.iter().enumerate() {
-        let desc = entry.descriptor();
-        if desc.exposure.is_hidden() {
-            continue;
-        }
-        let Some(raw) = registry.raw_schema_at(idx) else {
-            tracing::warn!(
-                tool_name = %desc.name,
-                "missing pre-encoded tool schema while collecting ToolSpec"
-            );
-            continue;
-        };
-        let parameters = match serde_json::from_str::<Value>(raw) {
-            Ok(value) => value,
-            Err(err) => {
-                tracing::warn!(
-                    tool_name = %desc.name,
-                    error = %err,
-                    "failed to parse pre-encoded tool schema while collecting ToolSpec"
-                );
-                continue;
-            }
-        };
-        specs.push(ToolSpec {
-            name: desc.name.clone(),
-            description: Some(Arc::clone(&desc.description)),
-            parameters,
-        });
-    }
-    specs
+#[derive(Debug)]
+enum ActiveToolEntry {
+    Registry {
+        index: usize,
+        entry: Arc<dyn DynTool>,
+        strict: bool,
+        defer_loading: bool,
+    },
+    Departed(DepartedToolSchema),
 }
 
-/// O(1) 引用计数浅拷贝 `SystemPrompt` 段落切片包装为 `Arc<SystemPrompt>`（供 `try_start_prefire` 后台任务持有）。
-#[must_use]
-pub(crate) fn clone_system_prompt_arc(
-    system_prompt: Option<&SystemPrompt>,
-) -> Option<Arc<SystemPrompt>> {
-    system_prompt.map(|sp| Arc::new(SystemPrompt::new(Arc::clone(&sp.segments))))
+/// 静态直发 + 仅已激活动态工具的零拷贝只读 `ToolDefSource` 视图：
+/// - 严格隔离未发现的 `Deferred` 动态工具，不将其混入压缩请求或 token 预算；
+/// - 直接借用 `ToolRegistry.schema_arena` 预编码 UTF-8 JSON（`ToolSchemaRef::RawJson`）；
+/// - 配套字节规模直接取自 `ToolRegistry` / `ToolSessionState` 冻结预计算值（O(1)，零重复扫描）。
+#[derive(Debug)]
+pub(crate) struct ActiveCompactionTools {
+    registry: Arc<ToolRegistry>,
+    first: ActiveToolEntry,
+    tail: Box<[ActiveToolEntry]>,
+}
+
+impl ActiveCompactionTools {
+    #[must_use]
+    pub(crate) fn from_session(
+        tool_state: &ToolSessionState,
+        capability: NativeDeferredCapability,
+    ) -> Option<OwnedCompactionTools> {
+        let registry = Arc::clone(&tool_state.active_registry);
+        let precomputed_wire_bytes = tool_state.active_tools_wire_bytes(capability);
+        let mut entries: Vec<ActiveToolEntry> = Vec::new();
+
+        if let Some(key) = tool_state.cached_plan_key
+            && key.registry_revision == registry.revision
+            && key.deferred_capability == capability
+        {
+            entries.reserve(tool_state.cached_slots.len());
+            for slot in &tool_state.cached_slots {
+                match slot.source {
+                    ProjectedSlotSource::Registry(raw_idx) => {
+                        let idx = raw_idx as usize;
+                        if let Some(entry) = registry.entries.get(idx) {
+                            entries.push(ActiveToolEntry::Registry {
+                                index: idx,
+                                entry: Arc::clone(entry),
+                                strict: slot.strict,
+                                defer_loading: slot.defer_loading == Some(true),
+                            });
+                        }
+                    }
+                    ProjectedSlotSource::Departed(dep_idx) => {
+                        if let Some((_, departed)) =
+                            tool_state.departed_schemas.get_index(dep_idx as usize)
+                        {
+                            entries.push(ActiveToolEntry::Departed(departed.clone()));
+                        }
+                    }
+                }
+            }
+        } else {
+            entries.reserve(registry.static_tool_indices.len());
+            for &raw_idx in &registry.static_tool_indices {
+                let idx = raw_idx as usize;
+                if let Some(entry) = registry.entries.get(idx) {
+                    entries.push(ActiveToolEntry::Registry {
+                        index: idx,
+                        entry: Arc::clone(entry),
+                        strict: false,
+                        defer_loading: false,
+                    });
+                }
+            }
+            if capability == NativeDeferredCapability::AnthropicDeferLoading {
+                for name in &tool_state.discovered_tools {
+                    if let Some(idx) = registry.find_index_by_str(name.as_ref()) {
+                        if let Some(entry) = registry.entries.get(idx)
+                            && entry.descriptor().exposure.is_deferred()
+                        {
+                            entries.push(ActiveToolEntry::Registry {
+                                index: idx,
+                                entry: Arc::clone(entry),
+                                strict: false,
+                                defer_loading: true,
+                            });
+                        }
+                    } else if let Some(departed) = tool_state.departed_schemas.get(name.as_ref()) {
+                        entries.push(ActiveToolEntry::Departed(departed.clone()));
+                    }
+                }
+            }
+        }
+
+        let mut iter = entries.into_iter();
+        let first = iter.next()?;
+        let tail: Box<[ActiveToolEntry]> = iter.collect();
+        let defs = Arc::new(Self {
+            registry,
+            first,
+            tail,
+        });
+        Some(OwnedCompactionTools {
+            defs,
+            precomputed_wire_bytes,
+        })
+    }
+
+    #[inline]
+    fn definition_for<'a>(&'a self, entry: &'a ActiveToolEntry) -> ToolDefinition<'a> {
+        match entry {
+            ActiveToolEntry::Registry {
+                index,
+                entry,
+                strict,
+                defer_loading,
+            } => {
+                let desc = entry.descriptor();
+                let raw_schema = match self.registry.raw_schema_at(*index) {
+                    Some(raw) => raw,
+                    None => entry.raw_schema_json(),
+                };
+                let mut def = ToolDefinition::from_raw_schema(
+                    &desc.name,
+                    Some(desc.description.as_ref()),
+                    raw_schema,
+                );
+                if *strict {
+                    def = def.with_strict(true);
+                }
+                if *defer_loading {
+                    def = def.with_defer_loading(true);
+                }
+                def
+            }
+            ActiveToolEntry::Departed(departed) => ToolDefinition::from_raw_schema(
+                &departed.name,
+                Some(departed.description.as_ref()),
+                departed.raw_schema_json.as_ref(),
+            )
+            .with_defer_loading(true),
+        }
+    }
+}
+
+impl ToolDefSource for ActiveCompactionTools {
+    #[inline]
+    fn tool_len(&self) -> usize {
+        1_usize.saturating_add(self.tail.len())
+    }
+
+    #[inline]
+    fn tool_at(&self, index: usize) -> ToolDefinition<'_> {
+        let entry = match index
+            .checked_sub(1)
+            .and_then(|tail_pos| self.tail.get(tail_pos))
+        {
+            Some(found) => found,
+            None => &self.first,
+        };
+        self.definition_for(entry)
+    }
 }

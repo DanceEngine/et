@@ -11,6 +11,7 @@ use aelita_events::Observation;
 use aelita_protocol_serialization::{
     ApiProtocol, ConfigError, HostedTool, ToolChoice, ToolDefSource, ToolsConfig,
 };
+use aelita_token_estimation::BYTES_PER_TOKEN;
 use aelita_types::basic_types::ToolUse;
 use aelita_types::context::{Context, ToolResultItem, UserItem};
 use aelita_types::id::{ModelId, SessionId, ToolCallId, ToolName, TurnIndex};
@@ -159,6 +160,10 @@ pub struct ToolSessionState {
     /// 投影槽位缓存键（命中时 `plan_turn` 0 次堆分配直接借用 `cached_slots`）。
     pub cached_plan_key: Option<PlanCacheKey>,
     pub cached_slots: Vec<ProjectedToolSlot>,
+    /// 与 `cached_slots` 严格同步的预计算可见工具总字节数（静态 + 已激活动态工具；重建槽位时一次性累加，运行期 O(1) 读取）。
+    pub cached_projected_wire_bytes: u64,
+    /// 已通过 Tool Search 激活的动态延迟工具累计字节数（`mark_discovered` / `swap_registry` 增量维护，运行期 O(1) 读取）。
+    pub discovered_dynamic_wire_bytes: u64,
     /// 绑定 `registry.revision` 的只读检索引擎缓存（类型擦除避免 crate 循环依赖，单所有权零锁）。
     pub search_index_cache: Option<(u64, Arc<dyn Any + Send + Sync>)>,
 }
@@ -175,23 +180,94 @@ impl ToolSessionState {
             content_replacements: ContentReplacementState::default(),
             cached_plan_key: None,
             cached_slots: Vec::new(),
+            cached_projected_wire_bytes: 0,
+            discovered_dynamic_wire_bytes: 0,
             search_index_cache: None,
         }
     }
 
-    /// 零锁替换工具注册表快照（仅影响后续新 Turn，不干扰正在运行的 Turn）。
+    /// 零锁替换工具注册表快照（仅影响后续新 Turn，不干扰正在运行的 Turn），并同步刷新已激活延迟工具字节账本。
     pub fn swap_registry(&mut self, next: Arc<ToolRegistry>) {
         self.active_registry = next;
         self.cached_plan_key = None;
+        self.cached_projected_wire_bytes = 0;
+        self.recompute_discovered_dynamic_wire_bytes();
     }
 
-    /// 记录通过 Tool Search 发现的延迟工具并置投影缓存失效。
+    /// 记录通过 Tool Search 发现的延迟工具、增量更新动态工具字节账本并置投影缓存失效。
     pub fn mark_discovered(&mut self, tool_name: Arc<str>) -> bool {
-        let inserted = self.discovered_tools.insert(tool_name);
+        let inserted = self.discovered_tools.insert(Arc::clone(&tool_name));
         if inserted {
+            if let Some(idx) = self.active_registry.find_index_by_str(tool_name.as_ref())
+                && let Some(tool) = self.active_registry.entries.get(idx)
+                && tool.descriptor().exposure.is_deferred()
+                && let Some(bytes) = self.active_registry.tool_wire_bytes_at(idx)
+            {
+                self.discovered_dynamic_wire_bytes = self
+                    .discovered_dynamic_wire_bytes
+                    .saturating_add(u64::from(bytes));
+            } else if let Some(departed) = self.departed_schemas.get(tool_name.as_ref()) {
+                self.discovered_dynamic_wire_bytes = self
+                    .discovered_dynamic_wire_bytes
+                    .saturating_add(departed.wire_bytes);
+            }
             self.cached_plan_key = None;
         }
         inserted
+    }
+
+    fn recompute_discovered_dynamic_wire_bytes(&mut self) {
+        let mut total: u64 = 0;
+        for name in &self.discovered_tools {
+            if let Some(idx) = self.active_registry.find_index_by_str(name.as_ref()) {
+                if let Some(tool) = self.active_registry.entries.get(idx)
+                    && tool.descriptor().exposure.is_deferred()
+                    && let Some(bytes) = self.active_registry.tool_wire_bytes_at(idx)
+                {
+                    total = total.saturating_add(u64::from(bytes));
+                }
+            } else if let Some(departed) = self.departed_schemas.get(name.as_ref()) {
+                total = total.saturating_add(departed.wire_bytes);
+            }
+        }
+        self.discovered_dynamic_wire_bytes = total;
+    }
+
+    /// O(1) 返回当前模型实际下发工具集（静态工具 + 仅已激活动态工具）的预计算字节规模（零遍历、零重算）。
+    #[inline]
+    #[must_use]
+    pub fn active_tools_wire_bytes(&self, capability: NativeDeferredCapability) -> u64 {
+        if let Some(key) = self.cached_plan_key
+            && key.registry_revision == self.active_registry.revision
+            && key.deferred_capability == capability
+        {
+            return self.cached_projected_wire_bytes;
+        }
+        match capability {
+            NativeDeferredCapability::None | NativeDeferredCapability::ResponsesToolSearch => {
+                self.active_registry.static_wire_bytes
+            }
+            NativeDeferredCapability::AnthropicDeferLoading => self
+                .active_registry
+                .static_wire_bytes
+                .saturating_add(self.discovered_dynamic_wire_bytes),
+        }
+    }
+
+    /// O(1) 计算当前模型实际下发工具集（静态 + 仅已激活动态工具）的预估 token 占用。
+    #[inline]
+    #[must_use]
+    pub fn active_tools_estimated_tokens(
+        &self,
+        capability: NativeDeferredCapability,
+        bytes_per_token: u64,
+    ) -> u64 {
+        let bpt = if bytes_per_token == 0 {
+            BYTES_PER_TOKEN
+        } else {
+            bytes_per_token
+        };
+        self.active_tools_wire_bytes(capability) / bpt
     }
 
     /// 写入离场延迟工具 Schema 缓存，超限时淘汰最旧条目。
@@ -216,6 +292,8 @@ impl ToolSessionState {
             content_replacements: self.content_replacements.clone(),
             cached_plan_key: None,
             cached_slots: Vec::new(),
+            cached_projected_wire_bytes: 0,
+            discovered_dynamic_wire_bytes: self.discovered_dynamic_wire_bytes,
             search_index_cache: self
                 .search_index_cache
                 .as_ref()
@@ -235,12 +313,30 @@ impl ToolSessionState {
     }
 }
 
-/// 离场延迟工具的历史 Schema 留存条目。
+/// 离场延迟工具的历史 Schema 留存条目（构造期一次性冻结 `wire_bytes`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DepartedToolSchema {
     pub name: ToolName,
     pub description: Arc<str>,
     pub raw_schema_json: Arc<str>,
+    /// 冻结的线缆字节规模（`name + description + raw_schema_json`），O(1) 读取。
+    #[serde(default)]
+    pub wire_bytes: u64,
+}
+
+impl DepartedToolSchema {
+    #[must_use]
+    pub fn new(name: ToolName, description: Arc<str>, raw_schema_json: Arc<str>) -> Self {
+        let wire_bytes = (name.as_str().len() as u64)
+            .saturating_add(description.len() as u64)
+            .saturating_add(raw_schema_json.len() as u64);
+        Self {
+            name,
+            description,
+            raw_schema_json,
+            wire_bytes,
+        }
+    }
 }
 
 /// 投影槽位缓存键（涵盖全部影响投影输出的维度，避免误命中）。

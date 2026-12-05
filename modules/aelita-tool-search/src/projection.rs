@@ -110,6 +110,7 @@ fn rebuild_projected_slots(
 ) {
     let registry = Arc::clone(&state.active_registry);
     state.cached_slots.clear();
+    let mut projected_wire_bytes: u64 = 0;
 
     // Anthropic 原生延迟模式：首轮锁存初始内联集合，晚到达工具强制走延迟路径保 KV Cache。
     if mode == NativeDeferredCapability::AnthropicDeferLoading
@@ -139,11 +140,11 @@ fn rebuild_projected_slots(
                     .unwrap_or_else(|| tool.raw_schema_json());
                 to_record.push((
                     Arc::clone(name),
-                    DepartedToolSchema {
-                        name: desc.name.clone(),
-                        description: Arc::clone(&desc.description),
-                        raw_schema_json: Arc::<str>::from(raw),
-                    },
+                    DepartedToolSchema::new(
+                        desc.name.clone(),
+                        Arc::clone(&desc.description),
+                        Arc::<str>::from(raw),
+                    ),
                 ));
             }
         }
@@ -173,6 +174,11 @@ fn rebuild_projected_slots(
 
         let strict = desc.strict_schema && supports_strict_schema;
 
+        let entry_bytes = match registry.tool_wire_bytes_at(raw_idx) {
+            Some(bytes) => u64::from(bytes),
+            None => 0,
+        };
+
         match mode {
             NativeDeferredCapability::None | NativeDeferredCapability::ResponsesToolSearch => {
                 // 延迟工具永不进入顶层 tools[]，前缀 100% 字节级稳定。
@@ -180,6 +186,7 @@ fn rebuild_projected_slots(
                     state
                         .cached_slots
                         .push(ProjectedToolSlot::from_registry(entry_index, strict, None));
+                    projected_wire_bytes = projected_wire_bytes.saturating_add(entry_bytes);
                 }
             }
             NativeDeferredCapability::AnthropicDeferLoading => {
@@ -191,6 +198,7 @@ fn rebuild_projected_slots(
                     state
                         .cached_slots
                         .push(ProjectedToolSlot::from_registry(entry_index, strict, None));
+                    projected_wire_bytes = projected_wire_bytes.saturating_add(entry_bytes);
                 } else if state.discovered_tools.contains(desc.name.as_str()) {
                     // 已发现的延迟工具（含晚到达工具）以 `defer_loading: true` 附带发送。
                     state.cached_slots.push(ProjectedToolSlot::from_registry(
@@ -198,6 +206,7 @@ fn rebuild_projected_slots(
                         strict,
                         Some(true),
                     ));
+                    projected_wire_bytes = projected_wire_bytes.saturating_add(entry_bytes);
                 }
             }
         }
@@ -207,15 +216,19 @@ fn rebuild_projected_slots(
     if mode == NativeDeferredCapability::AnthropicDeferLoading {
         for name in &state.discovered_tools {
             if registry.find_index_by_str(name.as_ref()).is_none()
-                && let Some(dep_idx) = state.departed_schemas.get_index_of(name.as_ref())
+                && let Some((dep_idx, _, departed)) = state.departed_schemas.get_full(name.as_ref())
                 && let Ok(dep_u32) = u32::try_from(dep_idx)
             {
                 state
                     .cached_slots
                     .push(ProjectedToolSlot::from_departed(dep_u32));
+                projected_wire_bytes =
+                    projected_wire_bytes.saturating_add(departed.wire_bytes);
             }
         }
     }
+
+    state.cached_projected_wire_bytes = projected_wire_bytes;
 
     if cfg.cache_last_tool_ephemeral
         && let Some(last) = state.cached_slots.last_mut()

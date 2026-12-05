@@ -21,11 +21,10 @@ use aelita_types::openai::responses::{
 };
 use aelita_types::protocol::{AssistantPhase, ReasoningEffort};
 use serde::Deserialize;
-use serde::de::IgnoredAny;
 use serde_json::Value;
 
 use crate::error::{ApiErrorCode, TransportError, is_recoverable_stream_error};
-use crate::event::{SamplerEvent, SamplingChannel, StopReason, Usage};
+use crate::event::{MalformedToolCall, SamplerEvent, SamplingChannel, StopReason, Usage};
 use crate::request::ProtocolDecodeContext;
 use crate::stream::convert_responses::{convert_proto_output_item, convert_proto_reasoning};
 use crate::stream::metadata::{
@@ -365,6 +364,8 @@ pub(crate) struct ResponsesDecoder {
     frames_seen: u64,
     tool_index_by_output: HashMap<u32, u32>,
     next_tool_index: u32,
+    /// `OutputItemDone` 单遍解析后的函数调用参数缓存（终态 `finalize_responses_output` 直接移出，零重复解析）。
+    parsed_tool_inputs: HashMap<ToolCallId, ToolInput>,
     completed_reasoning: BTreeMap<u32, TypesReasoningItem>,
     refusal: String,
     last_usage: Option<Usage>,
@@ -388,6 +389,7 @@ impl ResponsesDecoder {
             frames_seen: 0,
             tool_index_by_output: HashMap::new(),
             next_tool_index: 0,
+            parsed_tool_inputs: HashMap::new(),
             completed_reasoning: BTreeMap::new(),
             refusal: String::new(),
             last_usage: None,
@@ -589,7 +591,10 @@ impl ResponsesDecoder {
                             && val.is_object()
                         {
                             let tool_index = self.tool_index_for(output_index);
-                            let tool_use = ToolUse::new(call_id, name, ToolInput::new(val))
+                            let input = ToolInput::new(val);
+                            self.parsed_tool_inputs
+                                .insert(call_id.clone(), input.clone());
+                            let tool_use = ToolUse::new(call_id, name, input)
                                 .with_raw_arguments(raw);
                             events.push(SamplerEvent::ToolCallCompleted {
                                 request_id: self.request_id,
@@ -803,6 +808,7 @@ impl ResponsesDecoder {
             response_id,
             received_at,
             message_chunks_emitted,
+            parsed_tool_inputs,
             completed_reasoning,
             refusal,
             mut last_usage,
@@ -828,6 +834,7 @@ impl ResponsesDecoder {
             response,
             expected_status,
             &extras,
+            parsed_tool_inputs,
             completed_reasoning,
             &refusal,
             &ctx,
@@ -904,6 +911,7 @@ pub(crate) fn decode_unary(
         response,
         status,
         &extras,
+        HashMap::new(),
         BTreeMap::new(),
         "",
         ctx,
@@ -924,6 +932,7 @@ fn finalize_responses_output(
     mut response: Response,
     status: ResponseStatus,
     extras: &ResponsesUsageExtras,
+    mut parsed_tool_inputs: HashMap<ToolCallId, ToolInput>,
     completed_reasoning: BTreeMap<u32, TypesReasoningItem>,
     streamed_refusal: &str,
     ctx: &ProtocolDecodeContext,
@@ -998,14 +1007,27 @@ fn finalize_responses_output(
                     let call_id_str = call_id.as_deref().unwrap_or("");
                     let name_str = name.as_deref().unwrap_or("");
                     let args_str = arguments.as_deref().unwrap_or("");
-                    if call_id_str.trim().is_empty()
-                        || name_str.trim().is_empty()
-                        || call_status
+                    let parsed_call_id = parse_tool_call_id(call_id_str);
+                    let valid_call = if let (Some(cid), Some(_name)) =
+                        (parsed_call_id.as_ref(), parse_tool_name(name_str))
+                        && !call_status
                             .as_deref()
                             .is_some_and(|value| value != "completed")
-                        || !args_str.trim_start().starts_with('{')
-                        || serde_json::from_str::<IgnoredAny>(args_str).is_err()
                     {
+                        if parsed_tool_inputs.contains_key(cid) {
+                            true
+                        } else if let Ok(val) = serde_json::from_str::<Value>(args_str)
+                            && val.is_object()
+                        {
+                            parsed_tool_inputs.insert(cid.clone(), ToolInput::new(val));
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !valid_call {
                         return Err(TransportError::ProtocolDecode {
                             detail: format!(
                                 "invalid function call `{name_str}` (`{call_id_str}`) in completed Responses output"
@@ -1121,6 +1143,7 @@ fn finalize_responses_output(
     let mut pending_assistant_blocks: Vec<ContentBlock> = Vec::new();
     let mut pending_phase: Option<AssistantPhase> = None;
     let mut saw_refusal_block = false;
+    let mut malformed_tool_calls: Vec<MalformedToolCall> = Vec::new();
 
     let build_assistant = |content: Vec<ContentBlock>, phase: Option<AssistantPhase>| {
         let mut assistant = AssistantItem::new(
@@ -1181,13 +1204,36 @@ fn finalize_responses_output(
                     fc.call_id.as_deref().and_then(parse_tool_call_id),
                     fc.name.as_deref().and_then(parse_tool_name),
                 ) {
-                    let raw_args = fc.arguments.as_deref().unwrap_or("");
-                    let input = ToolInput::from_json_str_or_empty(raw_args);
-                    let mut tool_use = ToolUse::new(call_id, name, input);
-                    if !raw_args.is_empty() {
-                        tool_use = tool_use.with_raw_arguments(raw_args);
+                    let cached_input = parsed_tool_inputs.remove(&call_id);
+                    let parsed = match cached_input {
+                        Some(input) => Ok(input),
+                        None => match fc.arguments.as_deref() {
+                            Some(raw) => match serde_json::from_str::<Value>(raw) {
+                                Ok(val) if val.is_object() => Ok(ToolInput::new(val)),
+                                Ok(_) => Err(Arc::from("function call arguments JSON must be an object")),
+                                Err(err) => Err(Arc::from(err.to_string())),
+                            },
+                            None => Err(Arc::from("missing function call arguments")),
+                        },
+                    };
+                    match parsed {
+                        Ok(input) => {
+                            let mut tool_use = ToolUse::new(call_id, name, input);
+                            if let Some(raw_args) = fc.arguments.as_deref()
+                                && !raw_args.is_empty()
+                            {
+                                tool_use = tool_use.with_raw_arguments(raw_args);
+                            }
+                            pending_assistant_blocks.push(ContentBlock::ToolUse(tool_use));
+                        }
+                        Err(detail) => {
+                            malformed_tool_calls.push(MalformedToolCall {
+                                tool_call_id: call_id,
+                                tool_name: name,
+                                detail,
+                            });
+                        }
                     }
-                    pending_assistant_blocks.push(ContentBlock::ToolUse(tool_use));
                 }
             }
             other => {
@@ -1225,6 +1271,7 @@ fn finalize_responses_output(
 
     Ok(CompletedParts {
         items,
+        malformed_tool_calls,
         usage,
         stop_reason,
         stop_message,

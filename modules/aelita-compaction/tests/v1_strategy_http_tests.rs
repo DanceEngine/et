@@ -12,8 +12,8 @@ use aelita_compaction::v1::{
 use aelita_compaction::{
     CompactionCarryover, CompactionError, CompactionRequest, CompactionState, CompactionStrategy,
     CompactionVersion, ContextReconstructor, DefaultContextReconstructor, ModelWindowSpec,
-    NativeCompactionCapability, ReconstructionInput, ReconstructionOutput, ReconstructionSnapshot,
-    RestoredFile, RestoredHandback, RestoredPlan,
+    NativeCompactionCapability, PrefireRequest, ReconstructionInput, ReconstructionOutput,
+    ReconstructionSnapshot, RestoredFile, RestoredHandback, RestoredPlan,
 };
 use aelita_events::{CompactionKind, CompactionTrigger};
 use aelita_sampler::{
@@ -226,7 +226,7 @@ async fn v1_strategy_real_http_summary_cleans_tags_and_preserves_unsampled_mail(
                 model: &model,
                 endpoint: &endpoint,
                 system_prompt: None,
-                tools: &[],
+                tools: None,
                 custom_instructions: Some("Preserve port numbers verbatim"),
                 carryover: None,
                 reconstruction: None,
@@ -331,7 +331,7 @@ async fn v1_strategy_steps_down_four_stage_ladder_on_http_413_to_deterministic_f
                 model: &model,
                 endpoint: &endpoint,
                 system_prompt: None,
-                tools: &[],
+                tools: None,
                 custom_instructions: None,
                 carryover: None,
                 reconstruction: None,
@@ -412,7 +412,7 @@ async fn v1_strategy_responses_v2_native_compaction_sends_compaction_trigger() {
                 model: &model,
                 endpoint: &endpoint,
                 system_prompt: None,
-                tools: &[],
+                tools: None,
                 custom_instructions: None,
                 carryover: None,
                 reconstruction: None,
@@ -539,7 +539,7 @@ async fn v1_strategy_reconstructs_context_and_falls_back_on_reconstructor_error(
                 model: &model,
                 endpoint: &endpoint,
                 system_prompt: None,
-                tools: &[],
+                tools: None,
                 custom_instructions: None,
                 carryover: Some(&carryover),
                 reconstruction: Some(&snapshot),
@@ -581,7 +581,7 @@ async fn v1_strategy_reconstructs_context_and_falls_back_on_reconstructor_error(
                 model: &model,
                 endpoint: &endpoint,
                 system_prompt: None,
-                tools: &[],
+                tools: None,
                 custom_instructions: None,
                 carryover: Some(&carryover),
                 reconstruction: Some(&snapshot),
@@ -673,11 +673,13 @@ async fn v1_strategy_zero_lock_prefire_splices_live_suffix_and_rejects_stale_slo
         invalid_cfg_strat.try_start_prefire(
             &ctx,
             &state,
-            &model,
-            Arc::clone(&endpoint),
-            None,
-            Arc::from([]),
-            Timestamp::new(1_700_000_000_599),
+            PrefireRequest {
+                model: &model,
+                endpoint: Arc::clone(&endpoint),
+                system_prompt: None,
+                tools: None,
+                now: Timestamp::new(1_700_000_000_599),
+            },
         ),
         Err(CompactionError::InvalidConfig { .. })
     ));
@@ -686,11 +688,13 @@ async fn v1_strategy_zero_lock_prefire_splices_live_suffix_and_rejects_stale_slo
         .try_start_prefire(
             &ctx,
             &state,
-            &model,
-            Arc::clone(&endpoint),
-            None,
-            Arc::from([]),
-            Timestamp::new(1_700_000_000_600),
+            PrefireRequest {
+                model: &model,
+                endpoint: Arc::clone(&endpoint),
+                system_prompt: None,
+                tools: None,
+                now: Timestamp::new(1_700_000_000_600),
+            },
         )
         .unwrap()
         .expect("must start prefire at Prefire window level");
@@ -704,7 +708,7 @@ async fn v1_strategy_zero_lock_prefire_splices_live_suffix_and_rejects_stale_slo
         model: &model,
         endpoint: &endpoint,
         system_prompt: None,
-        tools: &[],
+        tools: None,
         custom_instructions: None,
         carryover: None,
         reconstruction: None,
@@ -744,11 +748,13 @@ async fn v1_strategy_zero_lock_prefire_splices_live_suffix_and_rejects_stale_slo
         .try_start_prefire(
             &stale_ctx,
             &stale_state,
-            &model,
-            Arc::clone(&endpoint),
-            None,
-            Arc::from([]),
-            Timestamp::new(1_700_000_000_700),
+            PrefireRequest {
+                model: &model,
+                endpoint: Arc::clone(&endpoint),
+                system_prompt: None,
+                tools: None,
+                now: Timestamp::new(1_700_000_000_700),
+            },
         )
         .unwrap()
         .unwrap();
@@ -758,7 +764,7 @@ async fn v1_strategy_zero_lock_prefire_splices_live_suffix_and_rejects_stale_slo
         model: &model,
         endpoint: &endpoint,
         system_prompt: None,
-        tools: &[],
+        tools: None,
         custom_instructions: None,
         carryover: None,
         reconstruction: None,
@@ -884,7 +890,7 @@ async fn v1_strategy_overflow_convergence_incompatible_native_and_responses_v1_f
                 model: &chat_model,
                 endpoint: &endpoint,
                 system_prompt: None,
-                tools: &[],
+                tools: None,
                 custom_instructions: None,
                 carryover: None,
                 reconstruction: None,
@@ -920,7 +926,7 @@ async fn v1_strategy_overflow_convergence_incompatible_native_and_responses_v1_f
                 model: &chat_model,
                 endpoint: &endpoint,
                 system_prompt: None,
-                tools: &[],
+                tools: None,
                 custom_instructions: None,
                 carryover: None,
                 reconstruction: None,
@@ -955,7 +961,7 @@ async fn v1_strategy_overflow_convergence_incompatible_native_and_responses_v1_f
                 model: &resp_model,
                 endpoint: &endpoint,
                 system_prompt: None,
-                tools: &[],
+                tools: None,
                 custom_instructions: None,
                 carryover: None,
                 reconstruction: None,

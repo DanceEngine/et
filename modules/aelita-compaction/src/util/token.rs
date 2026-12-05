@@ -2,6 +2,7 @@
 
 use std::io::{self, Write};
 
+use aelita_protocol_serialization::{ToolDefSource, ToolSchemaRef};
 use aelita_token_estimation::{
     BYTES_PER_TOKEN, IMAGE_TOKEN_ESTIMATE, estimate_image_tokens, estimate_tokens, free_tokens,
     usage_percentage_u8,
@@ -464,22 +465,39 @@ pub fn estimate_items_tokens(items: &[ConversationItem], bytes_per_token: u64) -
     })
 }
 
-/// 零堆分配估算工具定义集合的 token 占用。
+/// 零堆分配估算工具定义源的 token 占用（`ToolSchemaRef::RawJson` 直接 O(1) 读取字节长）。
 #[must_use]
-pub fn estimate_tool_specs_tokens(tools: &[ToolSpec], bytes_per_token: u64) -> u64 {
+pub fn estimate_tool_defs_tokens(
+    tools: Option<&dyn ToolDefSource>,
+    bytes_per_token: u64,
+) -> u64 {
+    let Some(source) = tools else {
+        return 0;
+    };
     let bpt = if bytes_per_token == 0 {
         BYTES_PER_TOKEN
     } else {
         bytes_per_token
     };
-    tools.iter().fold(0_u64, |acc, spec| {
-        let mut bytes = spec.name.as_str().len() as u64;
-        if let Some(desc) = spec.description.as_deref() {
+    (0..source.tool_len()).fold(0_u64, |acc, idx| {
+        let def = source.tool_at(idx);
+        let mut bytes = def.name.as_str().len() as u64;
+        if let Some(desc) = def.description {
             bytes = bytes.saturating_add(desc.len() as u64);
         }
-        bytes = bytes.saturating_add(json_encoded_byte_len(&spec.parameters));
+        let schema_bytes = match def.parameters {
+            ToolSchemaRef::RawJson(raw) => raw.len() as u64,
+            ToolSchemaRef::Value(val) => json_encoded_byte_len(val),
+        };
+        bytes = bytes.saturating_add(schema_bytes);
         acc.saturating_add(bytes / bpt)
     })
+}
+
+/// 零堆分配估算工具定义集合的 token 占用。
+#[must_use]
+pub fn estimate_tool_specs_tokens(tools: &[ToolSpec], bytes_per_token: u64) -> u64 {
+    estimate_tool_defs_tokens(Some(&tools), bytes_per_token)
 }
 
 /// 结合实测 `UsageAnchor` 与锚点后新增条目估算，零堆分配计算当前活跃上下文总 token。

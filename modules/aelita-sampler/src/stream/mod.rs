@@ -13,7 +13,7 @@ use aelita_types::protocol::ApiProtocol;
 
 use crate::doom_loop::DoomLoopSignal;
 use crate::error::TransportError;
-use crate::event::{CompletedResponse, SamplerEvent, StopReason, Usage};
+use crate::event::{CompletedResponse, MalformedToolCall, SamplerEvent, StopReason, Usage};
 use crate::metrics::InferenceLatencyStats;
 use crate::request::ProtocolDecodeContext;
 use crate::types::RequestId;
@@ -23,6 +23,7 @@ pub use metadata::{extract_model_metadata, parse_error_code};
 /// 成功终态在挂载延迟指标与 Doom-Loop 信号前的中间归并结果。
 pub(crate) struct CompletedParts {
     pub(crate) items: Vec<ConversationItem>,
+    pub(crate) malformed_tool_calls: Vec<MalformedToolCall>,
     pub(crate) usage: Option<Usage>,
     pub(crate) stop_reason: Option<StopReason>,
     pub(crate) stop_message: Option<String>,
@@ -39,6 +40,7 @@ impl CompletedParts {
     ) -> CompletedResponse {
         CompletedResponse {
             items: self.items,
+            malformed_tool_calls: self.malformed_tool_calls,
             usage: self.usage,
             stop_reason: self.stop_reason,
             stop_message: self.stop_message,
@@ -419,6 +421,8 @@ mod tool_call_completed_tests {
         match term {
             Some(StreamTerminal::Completed(parts)) => {
                 assert_eq!(parts.stop_reason, Some(StopReason::MaxTokens));
+                assert_eq!(parts.malformed_tool_calls.len(), 1);
+                assert_eq!(parts.malformed_tool_calls[0].tool_name.as_str(), "write");
             }
             _ => panic!("expected Completed with StopReason::MaxTokens"),
         }

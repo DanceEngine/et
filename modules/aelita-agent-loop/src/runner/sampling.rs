@@ -6,8 +6,8 @@ use std::sync::Arc;
 use aelita_compaction::{ModelWindowSpec, ProjectedContext};
 use aelita_events::ModelError;
 use aelita_protocol_serialization::{
-    HostedTool, InferenceConfig, ReasoningConfig, SerializationRequest, StopSequences,
-    ToolDefSource, ToolsConfig, serialize_request_into,
+    HostedTool, InferenceConfig, ReasoningConfig, SerializationRequest, ToolDefSource, ToolsConfig,
+    serialize_request_into,
 };
 use aelita_sampler::{
     CompletedResponse, HttpRequestSpec, ProtocolDecodeContext, RequestOptions, ResponseDecode,
@@ -17,11 +17,10 @@ use aelita_tools::{ToolModelProfile, TurnToolPlan};
 use aelita_types::anthropic::MessagesContentBlock;
 use aelita_types::basic_types::ContentBlock;
 use aelita_types::context::{Context, ConversationItem};
-use aelita_types::id::{ContextWindow, DurationMs, MaxOutputTokens, RequestId};
+use aelita_types::id::{ContextWindow, DurationMs, MaxOutputTokens, RequestId, ToolName};
 use aelita_types::prompt::SystemPrompt;
 use aelita_types::protocol::{ReasoningEffort, StopReason, Usage};
 use bytes::Bytes;
-use serde::de::IgnoredAny;
 use smallvec::SmallVec;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -106,16 +105,13 @@ pub(crate) fn serialize_turn_request<D: ToolDefSource>(
         None
     };
 
-    let stop_sequences = if active_model.stop_sequences.is_empty() {
-        None
-    } else {
-        Some(
-            StopSequences::try_from_arcs(&active_model.stop_sequences).map_err(|err| {
-                LoopError::InvalidConfig {
-                    detail: format!("invalid stop_sequences: {err}"),
-                }
-            })?,
-        )
+    let stop_sequences = match active_model.stop_sequences.as_ref() {
+        Some(stops) => Some(stops.try_as_borrowed().map_err(|err| {
+            LoopError::InvalidConfig {
+                detail: format!("invalid stop_sequences: {err}"),
+            }
+        })?),
+        None => None,
     };
 
     let output_format = match active_model.output_format.as_ref() {
@@ -208,7 +204,7 @@ pub(crate) fn build_sampler_request(
         .collect();
 
     let payload = HttpRequestSpec {
-        path: active_model.request_path.as_ref().to_owned(),
+        path: active_model.request_path.as_str().to_owned(),
         headers,
         body,
     };
@@ -260,12 +256,13 @@ pub(crate) fn apply_model_metadata(
 
 /// 精确二分「彻底空包」与「纯思考/有实质块回复」：
 ///
-/// 仅当响应内无任何非空可见正文、无思考/推理块（含脱敏/加密思考）、无工具调用、
-/// 无拒答块、无后端托管工具块、且无 `MessagesPause` / `Compaction` 条目时返回 `true`。
-/// **纯思考回复必须返回 `false`**（如实写入 `Context`，保留已付费思考链）。
+/// 仅当响应内无任何畸形/截断工具调用记录、无任何非空可见正文、无思考/推理块（含脱敏/加密思考）、
+/// 无工具调用、无拒答块、无后端托管工具块、且无 `MessagesPause` / `Compaction` 条目时返回 `true`。
+/// **纯思考回复必须返回 `false`**（如实写入 `Context`，保留已付费思考链）；
+/// **仅含截断/畸形工具调用的响应也必须返回 `false`**（交由 `inspect_malformed_tool_use` 分类为 `MaxTokensToolCut` / `MalformedToolArguments`）。
 #[must_use]
 pub(crate) fn is_completely_empty_response(resp: &CompletedResponse) -> bool {
-    !resp.items.iter().any(item_has_meaningful_content)
+    resp.malformed_tool_calls.is_empty() && !resp.items.iter().any(item_has_meaningful_content)
 }
 
 fn item_has_meaningful_content(item: &ConversationItem) -> bool {
@@ -348,39 +345,28 @@ fn item_has_reasoning(item: &ConversationItem) -> bool {
     }
 }
 
-/// 响应内工具参数 JSON 完整性检查结果。
-pub(crate) enum MalformedToolCheck {
+/// 响应内工具参数 JSON 完整性检查结果（零二次解析、零字符串退化）。
+pub(crate) enum MalformedToolCheck<'a> {
     /// `MaxTokens` 截断导致工具参数 JSON 残缺（走 `MaxTokensToolCut`，绝不写入残缺 `ToolUse`）。
     MaxTokensTruncated,
-    /// 非截断场景下的工具参数 JSON 畸形（走 `MalformedToolArguments` 反馈模型自纠）。
-    MalformedArguments { tool_name: String, detail: String },
+    /// 非截断场景下的工具参数 JSON 畸形（走 `MalformedToolArguments` 反馈模型自纠，保留强类型 `ToolName`）。
+    MalformedArguments {
+        tool_name: &'a ToolName,
+        detail: &'a str,
+    },
 }
 
-/// 检查完整响应中是否存在参数 JSON 残缺或畸形的客户端工具调用（覆盖 `MaxTokens` 截断与非截断畸形）。
+/// O(1) 读取协议解码器单遍解析产出的 `malformed_tool_calls`，零 `serde_json::from_str` 重解析。
 #[must_use]
-pub(crate) fn inspect_malformed_tool_use(resp: &CompletedResponse) -> Option<MalformedToolCheck> {
-    for tool_use in resp.tool_uses() {
-        if let Some(detail) = validate_tool_raw_arguments(tool_use.raw_arguments.as_deref()) {
-            if resp.stop_reason == Some(StopReason::MaxTokens) {
-                return Some(MalformedToolCheck::MaxTokensTruncated);
-            }
-            return Some(MalformedToolCheck::MalformedArguments {
-                tool_name: tool_use.name.as_str().to_owned(),
-                detail,
-            });
-        }
+pub(crate) fn inspect_malformed_tool_use(
+    resp: &CompletedResponse,
+) -> Option<MalformedToolCheck<'_>> {
+    let malformed = resp.malformed_tool_calls.first()?;
+    if resp.stop_reason == Some(StopReason::MaxTokens) {
+        return Some(MalformedToolCheck::MaxTokensTruncated);
     }
-    None
-}
-
-/// 校验非空 `raw_arguments` 是否为合法 JSON（防止流式或整包解码静默落入 `{}` 后误执行）。
-#[must_use]
-pub(crate) fn validate_tool_raw_arguments(raw_arguments: Option<&str>) -> Option<String> {
-    let raw = raw_arguments?;
-    if raw.trim().is_empty() {
-        return None;
-    }
-    serde_json::from_str::<IgnoredAny>(raw)
-        .err()
-        .map(|err| err.to_string())
+    Some(MalformedToolCheck::MalformedArguments {
+        tool_name: &malformed.tool_name,
+        detail: malformed.detail.as_ref(),
+    })
 }

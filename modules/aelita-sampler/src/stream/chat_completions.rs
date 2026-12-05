@@ -13,11 +13,10 @@ use aelita_types::context::{AssistantItem, ConversationItem, ReasoningItem};
 use aelita_types::id::{ResponseId, Timestamp};
 use aelita_types::openai::completions::{AudioReference, RefusalContent};
 use serde::Deserialize;
-use serde::de::IgnoredAny;
 use serde_json::Value;
 
 use crate::error::TransportError;
-use crate::event::{SamplerEvent, SamplingChannel, StopReason, Usage};
+use crate::event::{MalformedToolCall, SamplerEvent, SamplingChannel, StopReason, Usage};
 use crate::request::ProtocolDecodeContext;
 use crate::stream::metadata::{
     contains_bytes, decode_openai_response, parse_model_fingerprint, parse_model_id,
@@ -45,7 +44,16 @@ struct AccumulatedToolCall {
     id: String,
     name: String,
     arguments: String,
-    emitted: bool,
+    /// 流式单遍解析后已发射的强类型调用（终态直接移出，零重复解析）。
+    emitted_call: Option<ToolUse>,
+}
+
+fn parse_tool_arguments_object(raw: &str) -> Result<ToolInput, Arc<str>> {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(val) if val.is_object() => Ok(ToolInput::new(val)),
+        Ok(_) => Err(Arc::from("tool arguments JSON must be an object")),
+        Err(err) => Err(Arc::from(err.to_string())),
+    }
 }
 
 #[derive(Default)]
@@ -209,7 +217,7 @@ impl ChatCompletionsDecoder {
         events: &mut Vec<SamplerEvent>,
     ) {
         for (&tool_index, tc) in &mut self.tool_calls {
-            if tc.emitted {
+            if tc.emitted_call.is_some() {
                 continue;
             }
             if let Some(limit) = max_exclusive_index
@@ -219,17 +227,16 @@ impl ChatCompletionsDecoder {
             }
             if let (Some(id), Some(name)) =
                 (parse_tool_call_id(&tc.id), parse_tool_name(&tc.name))
-                && let Ok(val) = serde_json::from_str::<Value>(&tc.arguments)
-                && val.is_object()
+                && let Ok(input) = parse_tool_arguments_object(&tc.arguments)
             {
-                tc.emitted = true;
-                let tool_use = ToolUse::new(id, name, ToolInput::new(val))
-                    .with_raw_arguments(tc.arguments.as_str());
+                let tool_use =
+                    ToolUse::new(id, name, input).with_raw_arguments(tc.arguments.as_str());
                 events.push(SamplerEvent::ToolCallCompleted {
                     request_id: self.request_id,
                     tool_index,
-                    tool_use,
+                    tool_use: tool_use.clone(),
                 });
+                tc.emitted_call = Some(tool_use);
             }
         }
     }
@@ -530,7 +537,12 @@ impl ChatCompletionsDecoder {
         let mut pre_terminal_events = Vec::new();
         let emit_remaining_tools = self.finish_reason != Some(FinishReason::Length);
         let mut assembled_calls = Vec::with_capacity(self.tool_calls.len());
+        let mut malformed_tool_calls = Vec::new();
         for (idx, tc) in self.tool_calls {
+            if let Some(tool_use) = tc.emitted_call {
+                assembled_calls.push(tool_use);
+                continue;
+            }
             let Some(id) = parse_tool_call_id(&tc.id) else {
                 return (
                     Vec::new(),
@@ -557,26 +569,29 @@ impl ChatCompletionsDecoder {
                     },
                 );
             };
-            let input = ToolInput::from_json_str_or_empty(&tc.arguments);
-            let mut tool_use = ToolUse::new(id, name, input);
-            if !tc.arguments.is_empty() {
-                tool_use = tool_use.with_raw_arguments(tc.arguments);
+            match parse_tool_arguments_object(&tc.arguments) {
+                Ok(input) => {
+                    let mut tool_use = ToolUse::new(id, name, input);
+                    if !tc.arguments.is_empty() {
+                        tool_use = tool_use.with_raw_arguments(tc.arguments);
+                    }
+                    if emit_remaining_tools {
+                        pre_terminal_events.push(SamplerEvent::ToolCallCompleted {
+                            request_id: self.request_id,
+                            tool_index: idx,
+                            tool_use: tool_use.clone(),
+                        });
+                    }
+                    assembled_calls.push(tool_use);
+                }
+                Err(detail) => {
+                    malformed_tool_calls.push(MalformedToolCall {
+                        tool_call_id: id,
+                        tool_name: name,
+                        detail,
+                    });
+                }
             }
-            if emit_remaining_tools
-                && !tc.emitted
-                && tool_use.input.as_value().is_object()
-                && tool_use
-                    .raw_arguments
-                    .as_deref()
-                    .is_some_and(|raw| serde_json::from_str::<IgnoredAny>(raw).is_ok())
-            {
-                pre_terminal_events.push(SamplerEvent::ToolCallCompleted {
-                    request_id: self.request_id,
-                    tool_index: idx,
-                    tool_use: tool_use.clone(),
-                });
-            }
-            assembled_calls.push(tool_use);
         }
 
         let mut blocks = Vec::new();
@@ -610,7 +625,7 @@ impl ChatCompletionsDecoder {
                 self.refusal.as_str(),
             )));
         }
-        let has_tool_calls = !assembled_calls.is_empty();
+        let has_tool_calls = !assembled_calls.is_empty() || !malformed_tool_calls.is_empty();
         for tool_use in assembled_calls {
             blocks.push(ContentBlock::ToolUse(tool_use));
         }
@@ -654,6 +669,7 @@ impl ChatCompletionsDecoder {
             pre_terminal_events,
             StreamTerminal::Completed(Box::new(CompletedParts {
                 items,
+                malformed_tool_calls,
                 usage: self.usage,
                 stop_reason,
                 stop_message,
@@ -721,6 +737,7 @@ pub(crate) fn decode_unary(
     });
 
     let mut tool_uses = Vec::new();
+    let mut malformed_tool_calls = Vec::new();
     if let Some(raw_calls) = choice.message.tool_calls {
         tool_uses.reserve(raw_calls.len());
         for (idx, tc) in raw_calls.into_iter().enumerate() {
@@ -753,12 +770,22 @@ pub(crate) fn decode_unary(
                     received_usage: usage,
                 }));
             };
-            let input = ToolInput::from_json_str_or_empty(&raw_args);
-            let mut tool_use = ToolUse::new(call_id, name, input);
-            if !raw_args.is_empty() {
-                tool_use = tool_use.with_raw_arguments(raw_args);
+            match parse_tool_arguments_object(&raw_args) {
+                Ok(input) => {
+                    let mut tool_use = ToolUse::new(call_id, name, input);
+                    if !raw_args.is_empty() {
+                        tool_use = tool_use.with_raw_arguments(raw_args);
+                    }
+                    tool_uses.push(tool_use);
+                }
+                Err(detail) => {
+                    malformed_tool_calls.push(MalformedToolCall {
+                        tool_call_id: call_id,
+                        tool_name: name,
+                        detail,
+                    });
+                }
             }
-            tool_uses.push(tool_use);
         }
     } else if let Some(fc) = choice.message.function_call {
         let Some(call_id) = parse_tool_call_id(LEGACY_FUNCTION_CALL_ID) else {
@@ -779,12 +806,22 @@ pub(crate) fn decode_unary(
                 received_usage: usage,
             }));
         };
-        let input = ToolInput::from_json_str_or_empty(&fc.arguments);
-        let mut tool_use = ToolUse::new(call_id, name, input);
-        if !fc.arguments.is_empty() {
-            tool_use = tool_use.with_raw_arguments(fc.arguments);
+        match parse_tool_arguments_object(&fc.arguments) {
+            Ok(input) => {
+                let mut tool_use = ToolUse::new(call_id, name, input);
+                if !fc.arguments.is_empty() {
+                    tool_use = tool_use.with_raw_arguments(fc.arguments);
+                }
+                tool_uses.push(tool_use);
+            }
+            Err(detail) => {
+                malformed_tool_calls.push(MalformedToolCall {
+                    tool_call_id: call_id,
+                    tool_name: name,
+                    detail,
+                });
+            }
         }
-        tool_uses.push(tool_use);
     }
 
     let mut blocks = Vec::new();
@@ -798,7 +835,7 @@ pub(crate) fn decode_unary(
     if let Some(ref refusal) = refusal_opt {
         blocks.push(ContentBlock::Refusal(RefusalContent::new(refusal.as_str())));
     }
-    let has_tool_calls = !tool_uses.is_empty();
+    let has_tool_calls = !tool_uses.is_empty() || !malformed_tool_calls.is_empty();
     for tool_use in tool_uses {
         blocks.push(ContentBlock::ToolUse(tool_use));
     }
@@ -831,6 +868,7 @@ pub(crate) fn decode_unary(
 
     Ok(CompletedParts {
         items,
+        malformed_tool_calls,
         usage,
         stop_reason,
         stop_message: refusal_opt,

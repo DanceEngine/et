@@ -23,8 +23,8 @@ use aelita_agent_loop::prompt_queue::{
 };
 use aelita_agent_loop::{
     ActiveModelConfig, AgentLoopConfig, InferencePatch, LoopControlCommand, LoopDeps, LoopEnd,
-    LoopError, LoopIo, LoopState, MAX_RETRY_BACKOFF_MS, OwnedOutputFormat, RecoveryHint,
-    classify_transport_error, loop_control_channel, run_agent_loop,
+    LoopError, LoopIo, LoopState, MAX_RETRY_BACKOFF_MS, OwnedSchemaName, OwnedStopSequences,
+    RecoveryHint, RequestPath, classify_transport_error, loop_control_channel, run_agent_loop,
 };
 use aelita_compaction::v1::TailRetention;
 use aelita_compaction::{
@@ -51,9 +51,9 @@ use aelita_permission::{
 use aelita_protocol_serialization::{Temperature, ToolDefSource, ToolDefinition};
 use aelita_sampler::{
     ApiErrorCode, AuthScheme, CompletedResponse, CredentialSource, DoomLoopConfig, Endpoint,
-    EndpointUrl, InferenceLatencyStats, RequestOptions, ResponseMode, SamplerCommand, SamplerEvent,
-    SamplerMailAddr, SamplerRequest, SamplingChannel, SentCredentialState, StopReason,
-    TransportError, Usage,
+    EndpointUrl, InferenceLatencyStats, MalformedToolCall, RequestOptions, ResponseMode,
+    SamplerCommand, SamplerEvent, SamplerMailAddr, SamplerRequest, SamplingChannel,
+    SentCredentialState, StopReason, TransportError, Usage,
 };
 use aelita_tool_executor::DefaultToolRuntime;
 use aelita_tools::{
@@ -115,7 +115,7 @@ fn test_active_model(model: &str, url: &str, cw: u32) -> ActiveModelConfig {
             deferred_capability: NativeDeferredCapability::None,
         },
         endpoint: test_endpoint(url),
-        request_path: Arc::from("/v1/messages"),
+        request_path: RequestPath::try_new("/v1/messages").unwrap(),
         extra_headers: Vec::new(),
         sampler_options: RequestOptions::default(),
         reasoning_effort: ReasoningEffort::None,
@@ -130,7 +130,7 @@ fn test_active_model(model: &str, url: &str, cw: u32) -> ActiveModelConfig {
         container_id: None,
         hosted_tools: Vec::new(),
         output_format: None,
-        stop_sequences: Vec::new(),
+        stop_sequences: None,
     }
 }
 
@@ -167,6 +167,7 @@ fn make_completed_text(text: &str, stop_reason: StopReason, usage: Usage) -> Com
     );
     CompletedResponse {
         items: vec![ConversationItem::Assistant(assistant)],
+        malformed_tool_calls: Vec::new(),
         usage: Some(usage),
         stop_reason: Some(stop_reason),
         stop_message: None,
@@ -197,6 +198,7 @@ fn make_completed_tools(tools: Vec<ToolUse>, usage: Usage) -> CompletedResponse 
     );
     CompletedResponse {
         items: vec![ConversationItem::Assistant(assistant)],
+        malformed_tool_calls: Vec::new(),
         usage: Some(usage),
         stop_reason: Some(StopReason::ToolUse),
         stop_message: None,
@@ -467,23 +469,16 @@ async fn t01_config_validation_rejects_invalid_before_loop_starts() {
         assert!(obs_rx.try_recv().is_err(), "no events should be emitted on invalid config");
     }
 
-    // 非法 ActiveModelConfig（空路径 / 空停止序列 / 非法 SchemaName）
-    let mut bad_model = test_active_model("m1", "https://api.example.com", 100_000);
-    bad_model.request_path = Arc::from("   ");
-    assert!(matches!(bad_model.validate(), Err(LoopError::InvalidConfig { .. })));
-
-    let mut bad_stop = test_active_model("m1", "https://api.example.com", 100_000);
-    bad_stop.stop_sequences = vec![Arc::from("")];
-    assert!(matches!(bad_stop.validate(), Err(LoopError::InvalidConfig { .. })));
-
-    let mut bad_schema = test_active_model("m1", "https://api.example.com", 100_000);
-    bad_schema.output_format = Some(OwnedOutputFormat::JsonSchema {
-        name: Arc::from("bad schema name!"),
-        description: None,
-        schema: json!({"type":"object"}),
-        strict: true,
-    });
-    assert!(matches!(bad_schema.validate(), Err(LoopError::InvalidConfig { .. })));
+    // 构造期强类型守卫：空白请求路径 / 空停止序列 / 非法 SchemaName 无法绕过构造
+    assert!(matches!(
+        RequestPath::try_new("   "),
+        Err(LoopError::InvalidConfig { .. })
+    ));
+    assert!(OwnedStopSequences::try_new(Vec::new()).is_err());
+    assert!(OwnedStopSequences::try_new(vec![Arc::from("")]).is_err());
+    assert!(OwnedSchemaName::try_new("bad schema name!").is_err());
+    assert!(OwnedSchemaName::try_new("valid_schema-1").is_ok());
+    assert!(OwnedStopSequences::try_new(vec![Arc::from("END")]).is_ok());
 }
 
 // ============================================================================
@@ -1542,6 +1537,7 @@ async fn t07_empty_response_retries_while_pure_thinking_commits_cleanly() {
             ReasoningEffort::None,
             vec![ContentBlock::Text(Text::plain("   "))],
         ))],
+        malformed_tool_calls: Vec::new(),
         usage: Some(make_usage(10, 0)),
         stop_reason: Some(StopReason::EndTurn),
         stop_message: None,
@@ -1560,6 +1556,7 @@ async fn t07_empty_response_retries_while_pure_thinking_commits_cleanly() {
             ReasoningEffort::High,
             vec![ContentBlock::Thinking(Thinking::from_text("internal chain of thought"))],
         ))],
+        malformed_tool_calls: Vec::new(),
         usage: Some(make_usage(10, 42)),
         stop_reason: Some(StopReason::EndTurn),
         stop_message: None,
@@ -2468,6 +2465,7 @@ async fn t11_semantic_recovery_image_strip_max_tokens_pause_doom_and_unary_fallb
             Arc::from(Vec::new()),
             None,
         ))],
+        malformed_tool_calls: Vec::new(),
         usage: Some(make_usage(5, 2)),
         stop_reason: Some(StopReason::PauseTurn),
         stop_message: None,
@@ -3047,6 +3045,7 @@ async fn t13_stop_guard_cap_breaker_plugin_tool_stopped_and_final_output_index()
                 .with_phase(AssistantPhase::Commentary),
             ),
         ],
+        malformed_tool_calls: Vec::new(),
         usage: Some(make_usage(10, 5)),
         stop_reason: Some(StopReason::EndTurn),
         stop_message: None,
@@ -3722,15 +3721,17 @@ async fn t15_max_tokens_truncated_tool_call_and_post_commit_fatal_salvage() {
     )]);
     let rt = DefaultToolRuntime::default();
 
-    // 1. Chat Completions 风格 Completed(MaxTokens) + 截断工具 JSON -> 不写残缺 ToolUse，注入事实提示后成功收敛
-    let truncated_tool = ToolUse::new(
-        ToolCallId::try_new(Arc::<str>::from("call_trunc")).unwrap(),
-        ToolName::try_new(Arc::<str>::from("echo")).unwrap(),
-        ToolInput::new(json!({})),
-    )
-    .with_raw_arguments("{\"msg\":\"unterminated");
-    let mut resp_trunc = make_completed_tools(vec![truncated_tool], make_usage(20, 15));
-    resp_trunc.stop_reason = Some(StopReason::MaxTokens);
+    // 1. Chat Completions 风格 Completed(MaxTokens) + 解码器单遍检出的截断工具记录 -> 不写残缺 ToolUse，注入事实提示后成功收敛
+    let mut resp_trunc = make_completed_text(
+        "preparing tool call",
+        StopReason::MaxTokens,
+        make_usage(20, 15),
+    );
+    resp_trunc.malformed_tool_calls.push(MalformedToolCall {
+        tool_call_id: ToolCallId::try_new(Arc::<str>::from("call_trunc")).unwrap(),
+        tool_name: ToolName::try_new(Arc::<str>::from("echo")).unwrap(),
+        detail: Arc::from("EOF while parsing a string at line 1 column 20"),
+    });
 
     let sampler1 = spawn_mock_sampler(vec![
         reply_completed(resp_trunc),

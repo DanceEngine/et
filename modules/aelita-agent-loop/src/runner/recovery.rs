@@ -183,7 +183,7 @@ where
         .await;
     let hook_action = handle_hook_result(
         hook_res,
-        deps.hooks.name(),
+        &scratch.hook_name,
         CoreHookPoint::TurnError,
         Some(turn),
         turn_usage.total(),
@@ -238,6 +238,7 @@ where
                     turn: Some(turn),
                     model_spec: &model_spec,
                     endpoint: &endpoint,
+                    deferred_capability: io.active_model.tool_profile.deferred_capability,
                     require_portable_summary: false,
                     custom_instructions: None,
                     is_blocked: false,
@@ -376,6 +377,7 @@ where
                 turn: Some(turn),
                 model_spec: &model_spec,
                 endpoint: &endpoint,
+                deferred_capability: io.active_model.tool_profile.deferred_capability,
                 require_portable_summary: false,
                 custom_instructions: None,
                 is_blocked: true,

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use aelita_events::{ModelError, ModelErrorKind, RetryReason};
 use aelita_sampler::{ApiErrorCode, SentCredentialState, TransportError};
-use aelita_types::id::{DurationMs, HttpStatusCode, MediaUrl};
+use aelita_types::id::{DurationMs, HttpStatusCode, MediaUrl, ToolName};
 
 use crate::config::{MAX_RETRY_AFTER_WAIT_MS, MAX_RETRY_BACKOFF_MS};
 
@@ -58,9 +58,12 @@ pub fn classify_empty_response() -> ClassifiedModelError {
     }
 }
 
-/// 将本地检出的畸形工具参数归类为可自纠 `ProtocolDecode`。
+/// 将解码器检出的畸形工具参数归类为可自纠 `ProtocolDecode`（保留强类型 `ToolName`）。
 #[must_use]
-pub fn classify_malformed_tool_arguments(tool_name: &str, detail: &str) -> ClassifiedModelError {
+pub fn classify_malformed_tool_arguments(
+    tool_name: &ToolName,
+    detail: &str,
+) -> ClassifiedModelError {
     ClassifiedModelError {
         error: ModelError {
             kind: ModelErrorKind::ProtocolDecode,
