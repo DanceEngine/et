@@ -86,12 +86,7 @@ async fn read_request(stream: &mut TcpStream) -> CapturedRequest {
     }
 }
 
-async fn write_http_response(
-    stream: &mut TcpStream,
-    status: &str,
-    content_type: &str,
-    body: &str,
-) {
+async fn write_http_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) {
     let resp = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -165,7 +160,10 @@ async fn sampler_reviewer_openai_chat_completions_allow_and_strips_injection() {
         let (mut stream, _) = listener.accept().await.unwrap();
         let req = read_request(&mut stream).await;
         assert!(req.request_line.starts_with("POST /v1/chat/completions"));
-        assert!(req.body.contains("Please run cargo test for the workspace."));
+        assert!(
+            req.body
+                .contains("Please run cargo test for the workspace.")
+        );
         assert!(
             !req.body.contains("PROMPT_INJECTION_SECRET_MARKER"),
             "untrusted ToolResult must never be sent to reviewer LLM"

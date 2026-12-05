@@ -17,12 +17,10 @@ use serde_json::Value;
 
 use crate::fast_json::{fmt_json_value, is_valid_json};
 
-/// 供 `#[serde(skip_serializing_if)]` 使用的空切片判定辅助函数。
 pub(crate) fn is_empty_slice<T>(slice: &[T]) -> bool {
     slice.is_empty()
 }
 
-/// 非空白字符串过滤：ASCII 非空白首字节快路径（2 周期，不触碰字符串尾部冷缓存行）。
 #[inline]
 pub(crate) fn non_blank(text: &str) -> Option<&str> {
     let first = *text.as_bytes().first()?;
@@ -47,56 +45,40 @@ fn non_blank_slow(text: &str) -> Option<&str> {
     None
 }
 
-/// 多段惰性文本拼接视图；`Clone` 仅复制迭代器游标。
 pub(crate) struct JoinedText<'a, I> {
     parts: I,
     separator: &'a str,
 }
 
-/// 忽略开头空段，首个非空段之后按 `separator` 惰性拼接。
-pub(crate) fn join_text<'a, I>(parts: I, separator: &'a str) -> JoinedText<'a, I>
-where
-    I: Iterator<Item = &'a str> + Clone,
-{
+pub(crate) fn join_text<'a, I: Iterator<Item = &'a str> + Clone>(
+    parts: I,
+    separator: &'a str,
+) -> JoinedText<'a, I> {
     JoinedText { parts, separator }
 }
 
-impl<'a, I> JoinedText<'a, I>
-where
-    I: Iterator<Item = &'a str> + Clone,
-{
+impl<'a, I: Iterator<Item = &'a str> + Clone> JoinedText<'a, I> {
     pub(crate) fn is_empty(&self) -> bool {
         self.parts.clone().all(str::is_empty)
     }
 }
 
-impl<'a, I> Display for JoinedText<'a, I>
-where
-    I: Iterator<Item = &'a str> + Clone,
-{
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        for (index, part) in self
-            .parts
-            .clone()
-            .skip_while(|part| part.is_empty())
-            .enumerate()
-        {
-            if index != 0 {
-                formatter.write_str(self.separator)?;
+impl<'a, I: Iterator<Item = &'a str> + Clone> Display for JoinedText<'a, I> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        for (i, part) in self.parts.clone().filter(|p| !p.is_empty()).enumerate() {
+            if i != 0 {
+                f.write_str(self.separator)?;
             }
-            formatter.write_str(part)?;
+            f.write_str(part)?;
         }
         Ok(())
     }
 }
 
-impl<'a, I> Serialize for JoinedText<'a, I>
-where
-    I: Iterator<Item = &'a str> + Clone,
-{
+impl<'a, I: Iterator<Item = &'a str> + Clone> Serialize for JoinedText<'a, I> {
     #[inline]
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut iter = self.parts.clone().skip_while(|part| part.is_empty());
+        let mut iter = self.parts.clone().filter(|p| !p.is_empty());
         let Some(first) = iter.next() else {
             return serializer.serialize_str("");
         };
@@ -107,7 +89,10 @@ where
     }
 }
 
-/// Base64 Data URL 直写视图。
+macro_rules! impl_display_serialize {
+    ($($ty:ty),+ $(,)?) => { $(impl Serialize for $ty { #[inline] fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> { s.collect_str(self) } })+ };
+}
+
 pub(crate) struct Base64DataUrlView<'a> {
     pub(crate) mime: &'a str,
     pub(crate) data: &'a str,
@@ -115,38 +100,20 @@ pub(crate) struct Base64DataUrlView<'a> {
 
 impl Display for Base64DataUrlView<'_> {
     #[inline]
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        formatter.write_str("data:")?;
-        formatter.write_str(self.mime)?;
-        formatter.write_str(";base64,")?;
-        formatter.write_str(self.data)
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "data:{};base64,{}", self.mime, self.data)
     }
 }
 
-impl Serialize for Base64DataUrlView<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
-    }
-}
-
-/// 嵌套 JSON 字符串双转义视图（直写紧凑 JSON，绕过 `serde_json::Value::fmt` 双层适配器）。
 pub(crate) struct JsonArgumentsView<'a>(pub(crate) &'a Value);
 
 impl Display for JsonArgumentsView<'_> {
     #[inline]
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        fmt_json_value(self.0, formatter)
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        fmt_json_value(self.0, f)
     }
 }
 
-impl Serialize for JsonArgumentsView<'_> {
-    #[inline]
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
-    }
-}
-
-/// `OpenAI` 工具调用 `arguments` 零拷贝视图：优先原样借用合法 `raw_arguments`，否则直写 `input`。
 pub(crate) struct ToolArgumentsView<'a>(pub(crate) &'a ToolUse);
 
 impl Serialize for ToolArgumentsView<'_> {
@@ -161,7 +128,6 @@ impl Serialize for ToolArgumentsView<'_> {
     }
 }
 
-/// 服务端托管工具在非 Responses 协议下的文本摘要视图。
 pub(crate) struct BackendToolSummaryView<'a>(pub(crate) &'a BackendToolCallItem);
 
 impl Display for BackendToolSummaryView<'_> {
@@ -175,9 +141,11 @@ impl Display for BackendToolSummaryView<'_> {
                         .unwrap_or("");
                     write!(f, "[backend web_search] search: {q}")
                 }
-                Some(WebSearchAction::OpenPage { url }) => {
-                    write!(f, "[backend web_search] open: {}", url.as_deref().unwrap_or("?"))
-                }
+                Some(WebSearchAction::OpenPage { url }) => write!(
+                    f,
+                    "[backend web_search] open: {}",
+                    url.as_deref().unwrap_or("?")
+                ),
                 Some(WebSearchAction::FindInPage { pattern, url }) => {
                     write!(f, "[backend web_search] find \"{pattern}\" in {url}")
                 }
@@ -187,26 +155,25 @@ impl Display for BackendToolSummaryView<'_> {
                 write!(f, "[backend x_search] {}({})", ct.name, ct.input)
             }
             BackendToolKind::CodeInterpreter(ci) => match ci.code.as_deref() {
-                Some(code) if code.len() > 100 => {
-                    write!(f, "[backend code_interpreter] {}...", truncate_bytes(code, 100))
-                }
+                Some(code) if code.len() > 100 => write!(
+                    f,
+                    "[backend code_interpreter] {}...",
+                    truncate_bytes(code, 100)
+                ),
                 Some(code) => write!(f, "[backend code_interpreter] {code}"),
                 None => f.write_str("[backend code_interpreter]"),
             },
-            BackendToolKind::Responses { call } => {
-                write!(f, "[backend {}]", call.identity().1)
-            }
+            BackendToolKind::Responses { call } => write!(f, "[backend {}]", call.identity().1),
         }
     }
 }
 
-impl Serialize for BackendToolSummaryView<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
-    }
-}
+impl_display_serialize!(
+    Base64DataUrlView<'_>,
+    JsonArgumentsView<'_>,
+    BackendToolSummaryView<'_>
+);
 
-/// 压缩条目在目标协议下的解析结果（`Summary` 由 `CompactionSummaryText` 类型层保证非空）。
 pub(crate) enum CompactionResolution<'a> {
     NativeResponses(&'a [ResponsesCompactItem]),
     NativeAnthropic(&'a AnthropicCompactionBlock),
@@ -215,7 +182,6 @@ pub(crate) enum CompactionResolution<'a> {
     Empty,
 }
 
-/// 判定压缩条目在目标协议与端点下走原生回放、文本摘要回退还是报错。
 pub(crate) fn resolve_compaction<'a>(
     item: &'a CompactionItem,
     protocol: ApiProtocol,
@@ -230,18 +196,16 @@ pub(crate) fn resolve_compaction<'a>(
                 CompactionPayload::Anthropic(block) => CompactionResolution::NativeAnthropic(block),
             };
         }
-        return item
-            .summary
-            .as_ref()
-            .map_or(CompactionResolution::IncompatibleNative, CompactionResolution::Summary);
+        return item.summary.as_ref().map_or(
+            CompactionResolution::IncompatibleNative,
+            CompactionResolution::Summary,
+        );
     }
-
     item.summary
         .as_ref()
         .map_or(CompactionResolution::Empty, CompactionResolution::Summary)
 }
 
-/// 校验原生压缩状态归属协议与端点是否匹配（复用 `CompactionOrigin::matches_endpoint`）。
 pub(crate) fn native_compaction_matches_endpoint(
     native: &NativeCompaction,
     protocol: ApiProtocol,
@@ -264,7 +228,6 @@ pub(crate) fn native_compaction_matches_endpoint(
         )
 }
 
-/// 两层零拷贝扁平条目游标：惰性将 `ResponsesOutput` 展开为其协议无关投影 `items`。
 #[derive(Clone)]
 pub(crate) struct FlatItemIter<'a> {
     root: &'a [ConversationItem],
@@ -282,18 +245,14 @@ impl<'a> FlatItemIter<'a> {
             nested_idx: 0,
         }
     }
-
-    /// 前进一项并同时返回前进前的游标快照。
     pub(crate) fn next_with_checkpoint(&mut self) -> Option<(Self, &'a ConversationItem)> {
-        let checkpoint = self.clone();
-        let item = self.next()?;
-        Some((checkpoint, item))
+        let cp = self.clone();
+        Some((cp, self.next()?))
     }
 }
 
 impl<'a> Iterator for FlatItemIter<'a> {
     type Item = &'a ConversationItem;
-
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             if let Some(item) = self.nested.get(self.nested_idx) {

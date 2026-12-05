@@ -1,9 +1,21 @@
-//! `OpenAI` Chat Completions 与 Responses 共享的线协议映射与结构化输出校验。
+//! `OpenAI` Chat Completions 与 Responses 共享的线协议映射与结构化输出视图。
 
-use serde::ser::Error as SerializeError;
+use serde::{Serialize, ser::Error as SerializeError};
+use serde_json::Value;
 
-use crate::config::{OutputFormat, ServiceTier};
-use crate::json_schema::{validate_openai_strict_schema, validate_root_object_schema};
+use crate::config::{OutputFormat, SchemaName, ServiceTier};
+use crate::json_schema::{
+    SchemaDialect, validate_root_object_schema, validate_value_strict_schema,
+};
+
+#[derive(Serialize)]
+pub(crate) struct OpenAiJsonSchemaPayload<'a> {
+    pub(crate) name: SchemaName<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) description: Option<&'a str>,
+    pub(crate) schema: &'a Value,
+    pub(crate) strict: bool,
+}
 
 pub(crate) const fn openai_service_tier_wire(tier: ServiceTier) -> &'static str {
     match tier {
@@ -20,12 +32,15 @@ pub(crate) fn validate_openai_output_format<E: SerializeError>(
 ) -> Result<(), E> {
     match format {
         OutputFormat::Text | OutputFormat::JsonObject => Ok(()),
-        OutputFormat::JsonSchema { schema, strict, .. } => {
-            if *strict {
-                validate_openai_strict_schema(schema)
-            } else {
-                validate_root_object_schema(schema)
-            }
-        }
+        OutputFormat::JsonSchema {
+            schema,
+            strict: true,
+            ..
+        } => validate_value_strict_schema(schema, SchemaDialect::OpenAiStrict),
+        OutputFormat::JsonSchema {
+            schema,
+            strict: false,
+            ..
+        } => validate_root_object_schema(schema),
     }
 }

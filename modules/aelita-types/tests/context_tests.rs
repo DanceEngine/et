@@ -6,10 +6,12 @@
 )]
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use aelita_types::anthropic::{
-    CacheControl, CacheScope, CacheTtl, CompactionBlock as AnthropicCompactionBlock,
-    MessagesContentBlock, RedactedThinkingBlock, TextBlock, ThinkingBlock,
+    CacheControl, CacheScope, CacheTtl, CompactionBlock as AnthropicCompactionBlock, ImageBlock,
+    ImageSource as AnthropicImageSource, MessagesContentBlock, RedactedThinkingBlock, TextBlock,
+    ThinkingBlock,
 };
 use aelita_types::basic_types::{
     Audio, Base64Image, ContentBlock, File, Image, ImageDetail, ImageMediaType, ImageSource, Text,
@@ -23,9 +25,9 @@ use aelita_types::context::{
     SystemItem, ToolResultItem, UserItem,
 };
 use aelita_types::id::{
-    CompactionSummaryText, ContainerId, ContextWindow, EndpointUrl, EventSeq, FileId, MediaUrl,
-    MessageId, ModelFingerprint, ModelId, PromptId, PromptSegmentSource, ProviderMessageId,
-    ResponseId, SessionId, Timestamp, TokenCount, ToolCallId, ToolName,
+    CompactionSummaryText, ContainerId, ContextWindow, DurationMs, EndpointUrl, FileId,
+    HttpStatusCode, MediaUrl, MessageId, ModelFingerprint, ModelId, PromptId, PromptSegmentSource,
+    ProviderMessageId, ResponseId, SessionId, Timestamp, TokenCount, ToolCallId, ToolName,
 };
 use aelita_types::openai::completions::{AudioReference, RefusalContent};
 use aelita_types::openai::responses::{
@@ -56,9 +58,21 @@ fn strong_ids_validate_invariants() {
     let endpoint = EndpointUrl::try_new(Arc::<str>::from("https://api.openai.com/v1")).unwrap();
     assert_eq!(endpoint.parse_url().unwrap().scheme(), "https");
 
-    let seq = EventSeq::new(u64::MAX);
-    assert_eq!(seq.checked_next(), None);
-    assert_eq!(EventSeq::new(41).checked_next(), Some(EventSeq::new(42)));
+    assert_eq!(DurationMs::default().into_inner(), 0);
+    assert_eq!(
+        DurationMs::from(Duration::from_millis(250)).into_inner(),
+        250
+    );
+    assert_eq!(
+        Duration::from(DurationMs::new(250)),
+        Duration::from_millis(250)
+    );
+    assert_eq!(DurationMs::from(Duration::MAX).into_inner(), u64::MAX);
+
+    assert!(HttpStatusCode::try_new(99).is_err());
+    assert!(HttpStatusCode::try_new(600).is_err());
+    assert_eq!(HttpStatusCode::try_new(200).unwrap().into_inner(), 200);
+    assert_eq!(HttpStatusCode::try_new(599).unwrap().into_inner(), 599);
 }
 
 #[test]
@@ -159,10 +173,10 @@ fn conversation_item_all_nine_variants_roundtrip() {
     let file_id = FileId::try_new(Arc::<str>::from("file_01")).unwrap();
 
     // 1. System
-    let system_item = ConversationItem::System(
-        SystemItem::primary("You are Aelita.")
-            .with_cache_control(CacheControl::ephemeral_with_ttl(CacheTtl::OneHour).with_scope(CacheScope::Global)),
-    );
+    let system_item =
+        ConversationItem::System(SystemItem::primary("You are Aelita.").with_cache_control(
+            CacheControl::ephemeral_with_ttl(CacheTtl::OneHour).with_scope(CacheScope::Global),
+        ));
 
     // 2. User (multimodal + provenance + interrupt)
     let prompt = Prompt {
@@ -173,7 +187,9 @@ fn conversation_item_all_nine_variants_roundtrip() {
         trust: TrustLevel::Human,
         content: vec![
             PromptContent::text("Inspect these"),
-            PromptContent::Image(Image::from_url(img_url.clone(), None).with_detail(ImageDetail::High)),
+            PromptContent::Image(
+                Image::from_url(img_url.clone(), None).with_detail(ImageDetail::High),
+            ),
             PromptContent::Audio(Audio::new("AAAA", "wav")),
             PromptContent::Video(Video::new(video_url)),
             PromptContent::File(File::new().with_file_id(file_id).with_detail("high")),
@@ -270,15 +286,14 @@ fn conversation_item_all_nine_variants_roundtrip() {
     ));
 
     // 6. Reasoning (all 4 protocol variants)
-    let reasoning_responses = ConversationItem::Reasoning(ReasoningItem::from_responses(
-        ResponsesReasoningItem {
+    let reasoning_responses =
+        ConversationItem::Reasoning(ReasoningItem::from_responses(ResponsesReasoningItem {
             id: "rs_99".to_owned(),
             summary: vec![SummaryTextContent::new("plan")],
             content: vec![ReasoningTextContent::new("details")],
             encrypted_content: Some("enc_99".to_owned()),
             status: Some("completed".to_owned()),
-        },
-    ));
+        }));
     let reasoning_anthropic = ConversationItem::Reasoning(ReasoningItem::from_anthropic(
         ThinkingBlock::new("deep thought", Some("sig_1".to_owned())),
     ));
@@ -387,7 +402,10 @@ fn conversation_item_all_nine_variants_roundtrip() {
     let mut forked = ctx.fork();
     let stripped = forked.strip_images_by_url(&[img_url]);
     assert_eq!(stripped, 1);
-    assert_eq!(forked.conversations()[1].text_content(), format!("Inspect these\n{IMAGE_STRIP_PLACEHOLDER}"));
+    assert_eq!(
+        forked.conversations()[1].text_content(),
+        format!("Inspect these\n{IMAGE_STRIP_PLACEHOLDER}")
+    );
     // 原始上下文未受影响
     assert_eq!(ctx.conversations()[1].text_content(), "Inspect these");
 }
@@ -414,4 +432,234 @@ fn system_prompt_and_utf8_safe_truncation() {
         ImageSource::base64("QUFB", ImageMediaType::Png),
         ImageSource::Base64(Base64Image::new("QUFB", ImageMediaType::Png))
     );
+}
+
+#[test]
+fn protocol_capabilities_and_reasoning_effort_serde() {
+    assert!(ApiProtocol::OpenAiChatCompletions.supports_prompt_cache_key());
+    assert!(ApiProtocol::OpenAiResponses.supports_prompt_cache_key());
+    assert!(!ApiProtocol::AnthropicMessages.supports_prompt_cache_key());
+
+    let parsed: ReasoningEffort = serde_json::from_str(r#""  HiGh  ""#).unwrap();
+    assert_eq!(parsed, ReasoningEffort::High);
+    assert_eq!(
+        "  mAx ".parse::<ReasoningEffort>().unwrap(),
+        ReasoningEffort::Max
+    );
+    assert!(serde_json::from_str::<ReasoningEffort>(r#""turbo""#).is_err());
+}
+
+#[test]
+fn thinking_roundtrip_preserves_explicit_text_with_encrypted_responses() {
+    let original = Thinking {
+        thinking: Arc::<str>::from("visible fallback note"),
+        signature: None,
+        responses: Some(ResponsesReasoningItem {
+            id: "rs_enc".to_owned(),
+            summary: Vec::new(),
+            content: Vec::new(),
+            encrypted_content: Some("opaque_enc".to_owned()),
+            status: None,
+        }),
+    };
+    let wire = serde_json::to_string(&original).unwrap();
+    let decoded: Thinking = serde_json::from_str(&wire).unwrap();
+    assert_eq!(decoded, original);
+    assert_eq!(decoded.as_str(), "visible fallback note");
+
+    // Empty thinking falls back to responses plain_text
+    let fallback: Thinking = serde_json::from_str(
+        r#"{"thinking":"","responses":{"id":"rs_2","summary":[{"type":"summary_text","text":"derived"}]}}"#,
+    )
+    .unwrap();
+    assert_eq!(fallback.as_str(), "derived");
+}
+
+#[test]
+fn assistant_has_visible_content_matches_text_tool_refusal_semantics() {
+    let model = ModelId::try_new(Arc::<str>::from("gpt-5.4")).unwrap();
+    let now = Timestamp::new(1);
+    let call_id = ToolCallId::try_new(Arc::<str>::from("call_vis")).unwrap();
+    let tool_name = ToolName::try_new(Arc::<str>::from("read")).unwrap();
+
+    let cases = [
+        AssistantItem::new(
+            ResponseId::now_v7(),
+            now,
+            model.clone(),
+            ReasoningEffort::None,
+            vec![],
+        ),
+        AssistantItem::new(
+            ResponseId::now_v7(),
+            now,
+            model.clone(),
+            ReasoningEffort::None,
+            vec![ContentBlock::text("", None)],
+        ),
+        AssistantItem::new(
+            ResponseId::now_v7(),
+            now,
+            model.clone(),
+            ReasoningEffort::None,
+            vec![ContentBlock::Thinking(Thinking::from_text("hidden"))],
+        ),
+        AssistantItem::new(
+            ResponseId::now_v7(),
+            now,
+            model.clone(),
+            ReasoningEffort::None,
+            vec![ContentBlock::text("hi", None)],
+        ),
+        AssistantItem::new(
+            ResponseId::now_v7(),
+            now,
+            model.clone(),
+            ReasoningEffort::None,
+            vec![ContentBlock::Refusal(RefusalContent::new(""))],
+        ),
+        AssistantItem::new(
+            ResponseId::now_v7(),
+            now,
+            model.clone(),
+            ReasoningEffort::None,
+            vec![ContentBlock::Refusal(RefusalContent::new("denied"))],
+        ),
+        AssistantItem::new(
+            ResponseId::now_v7(),
+            now,
+            model.clone(),
+            ReasoningEffort::None,
+            vec![ContentBlock::ToolUse(ToolUse::new(
+                call_id,
+                tool_name,
+                ToolInput::new(json!({})),
+            ))],
+        ),
+        AssistantItem::new(
+            ResponseId::now_v7(),
+            now,
+            model.clone(),
+            ReasoningEffort::None,
+            vec![],
+        )
+        .with_messages_content(vec![MessagesContentBlock::Text(TextBlock {
+            text: String::new(),
+            citations: None,
+            cache_control: None,
+        })]),
+        AssistantItem::new(
+            ResponseId::now_v7(),
+            now,
+            model,
+            ReasoningEffort::None,
+            vec![],
+        )
+        .with_messages_content(vec![MessagesContentBlock::Text(TextBlock {
+            text: "from messages_content".to_owned(),
+            citations: None,
+            cache_control: None,
+        })]),
+    ];
+
+    let expected = [false, false, false, true, false, true, true, false, true];
+    for (item, want) in cases.iter().zip(expected) {
+        let reference = !item.text_content().is_empty()
+            || item.has_tool_uses()
+            || item.refusals().any(|r| !r.is_empty());
+        assert_eq!(item.has_visible_content(), want);
+        assert_eq!(item.has_visible_content(), reference);
+    }
+}
+
+#[test]
+fn strip_images_covers_assistant_messages_pause_hashset_and_depth_guard() {
+    let model = ModelId::try_new(Arc::<str>::from("claude-sonnet-4-5")).unwrap();
+    let now = Timestamp::new(1);
+    let target_url = MediaUrl::try_new(Arc::<str>::from("https://example.com/bad.png")).unwrap();
+    let keep_url = MediaUrl::try_new(Arc::<str>::from("https://example.com/ok.png")).unwrap();
+
+    let mut ctx = Context::new();
+    ctx.push(ConversationItem::Assistant(
+        AssistantItem::new(
+            ResponseId::now_v7(),
+            now,
+            model,
+            ReasoningEffort::Medium,
+            vec![
+                ContentBlock::text("answer", None),
+                ContentBlock::Image(Image::from_url(target_url.clone(), None)),
+                ContentBlock::Image(Image::from_url(keep_url.clone(), None)),
+            ],
+        )
+        .with_messages_content(vec![
+            MessagesContentBlock::Text(TextBlock {
+                text: "answer".to_owned(),
+                citations: None,
+                cache_control: None,
+            }),
+            MessagesContentBlock::Image(ImageBlock {
+                source: AnthropicImageSource::Url {
+                    url: target_url.as_str().to_owned(),
+                },
+                cache_control: None,
+            }),
+        ]),
+    ));
+    ctx.push(ConversationItem::MessagesPause(MessagesPauseHistory::new(
+        vec![
+            MessagesContentBlock::Image(ImageBlock {
+                source: AnthropicImageSource::Url {
+                    url: target_url.as_str().to_owned(),
+                },
+                cache_control: None,
+            }),
+            MessagesContentBlock::Image(ImageBlock {
+                source: AnthropicImageSource::Base64 {
+                    media_type: "image/png".to_owned(),
+                    data: "QUFB".to_owned(),
+                },
+                cache_control: None,
+            }),
+        ],
+        None,
+    )));
+
+    // Empty target slice is a no-op
+    assert_eq!(ctx.strip_images_by_url(&[]), 0);
+
+    // >8 URLs exercises HashSet matcher path and strips Assistant + MessagesPause URL images
+    let mut url_batch: Vec<MediaUrl> = (0..10)
+        .map(|i| {
+            MediaUrl::try_new(Arc::<str>::from(format!("https://example.com/u{i}.png"))).unwrap()
+        })
+        .collect();
+    url_batch.push(target_url);
+    assert_eq!(ctx.strip_images_by_url(&url_batch), 3);
+
+    // Remaining images (keep_url in Assistant + base64 in MessagesPause) are removed by strip_images
+    let remaining_urls = ctx.strip_images();
+    assert_eq!(remaining_urls, vec![keep_url]);
+
+    // Recursion depth guard (> 16 nested ResponsesOutput) must not overflow stack
+    let leaf_url = MediaUrl::try_new(Arc::<str>::from("https://example.com/deep.png")).unwrap();
+    let mut nested = ConversationItem::User(UserItem::from_prompt(Prompt {
+        id: PromptId::now_v7(),
+        source: PromptSource::User,
+        delivery: Delivery::Steering,
+        created_at: now,
+        trust: TrustLevel::Human,
+        content: vec![PromptContent::Image(Image::from_url(
+            leaf_url.clone(),
+            None,
+        ))],
+    }));
+    for _ in 0..20 {
+        nested = ConversationItem::ResponsesOutput(ResponsesOutputHistory::new(
+            Vec::new(),
+            vec![nested],
+        ));
+    }
+    let mut deep_ctx = Context::from_conversations(vec![nested]);
+    assert_eq!(deep_ctx.strip_images_by_url(&[leaf_url]), 0);
 }

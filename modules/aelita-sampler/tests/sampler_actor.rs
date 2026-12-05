@@ -3821,3 +3821,254 @@ async fn completed_items_move_zero_copy_into_context_and_roundtrip_all_three_pro
     mail.shutdown().await.unwrap();
     actor_handle.await.unwrap();
 }
+
+#[tokio::test]
+async fn duplicate_request_id_respects_max_concurrency_and_cancels_cleanly() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let in_flight_now = Arc::new(AtomicUsize::new(0));
+    let peak_in_flight = Arc::new(AtomicUsize::new(0));
+    let first_connected = Arc::new(Notify::new());
+    let release_first = Arc::new(Notify::new());
+
+    let in_flight_srv = Arc::clone(&in_flight_now);
+    let peak_srv = Arc::clone(&peak_in_flight);
+    let first_conn_srv = Arc::clone(&first_connected);
+    let release_srv = Arc::clone(&release_first);
+    let server = tokio::spawn(async move {
+        let (mut s1, _) = listener.accept().await.unwrap();
+        let cur = in_flight_srv.fetch_add(1, Ordering::SeqCst) + 1;
+        peak_srv.fetch_max(cur, Ordering::SeqCst);
+        let _ = read_http_request(&mut s1).await;
+        first_conn_srv.notify_one();
+        drop(timeout(Duration::from_secs(2), release_srv.notified()).await);
+        in_flight_srv.fetch_sub(1, Ordering::SeqCst);
+    });
+
+    let cfg = SamplerActorConfig {
+        max_concurrency: MaxConcurrency::try_new(1).unwrap(),
+        ..SamplerActorConfig::default()
+    };
+    let (mail, handle) = SamplerActor::spawn(cfg);
+    let ep = make_endpoint(&format!("http://{addr}"), CredentialSource::None);
+    let dup_id = RequestId::now_v7();
+
+    let (tx1, rx1) = mpsc::channel(16);
+    let (tx2, rx2) = mpsc::channel(16);
+    let spec = || HttpRequestSpec {
+        path: "/v1/responses".to_owned(),
+        headers: Vec::new(),
+        body: Bytes::from_static(b"{}"),
+    };
+    mail.submit(SamplerRequest::with_options(
+        dup_id,
+        Arc::clone(&ep),
+        spec(),
+        tx1,
+        RequestOptions::default(),
+    ))
+    .await
+    .unwrap();
+    first_connected.notified().await;
+
+    mail.submit(SamplerRequest::with_options(
+        dup_id,
+        Arc::clone(&ep),
+        spec(),
+        tx2,
+        RequestOptions::default(),
+    ))
+    .await
+    .unwrap();
+
+    let status = mail.status().await.unwrap();
+    assert_eq!(status.active, 1);
+    assert_eq!(status.queued, 1);
+    assert_eq!(peak_in_flight.load(Ordering::SeqCst), 1);
+
+    mail.cancel(dup_id).await.unwrap();
+    let evs1 = collect_events(rx1).await;
+    let evs2 = collect_events(rx2).await;
+    assert!(matches!(
+        evs1.last(),
+        Some(SamplerEvent::Failed { error, .. }) if matches!(error.as_ref(), TransportError::Cancelled)
+    ));
+    assert!(matches!(
+        evs2.last(),
+        Some(SamplerEvent::Failed { error, .. }) if matches!(error.as_ref(), TransportError::Cancelled)
+    ));
+
+    release_first.notify_one();
+    server.await.unwrap();
+    mail.shutdown().await.unwrap();
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn responses_unary_failed_preserves_usage_and_cancelled_substring_does_not_abort() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut s1, _) = listener.accept().await.unwrap();
+        let _ = read_http_request(&mut s1).await;
+        let unary_failed = r#"{"id":"resp_fail","object":"response","status":"failed","error":{"code":"server_error","message":"boom"},"output":[],"usage":{"input_tokens":120,"output_tokens":30,"total_tokens":150}}"#;
+        let r1 = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{unary_failed}",
+            unary_failed.len()
+        );
+        s1.write_all(r1.as_bytes()).await.unwrap();
+        s1.shutdown().await.unwrap();
+
+        let (mut s2, _) = listener.accept().await.unwrap();
+        let _ = read_http_request(&mut s2).await;
+        let sse_ok = concat!(
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ok\",\"object\":\"response\",\"created_at\":1,\"status\":\"in_progress\",\"model\":\"gpt\",\"output\":[]}}\n\n",
+            "event: response.future_note\ndata: {\"type\":\"response.future_note\",\"note\":\"not response.cancelled\",\"response\":{\"id\":\"resp_ok\",\"object\":\"response\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"object\":\"response\",\"created_at\":1,\"status\":\"completed\",\"model\":\"gpt\",\"output\":[{\"type\":\"message\",\"id\":\"m1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"alive\"}]}]}}\n\n"
+        );
+        let r2 = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse_ok}",
+            sse_ok.len()
+        );
+        s2.write_all(r2.as_bytes()).await.unwrap();
+        s2.shutdown().await.unwrap();
+    });
+
+    let (mail, handle) = SamplerActor::spawn(SamplerActorConfig::default());
+    let ep = make_endpoint(&format!("http://{addr}"), CredentialSource::None);
+
+    let mut unary_opts = protocol_options(ApiProtocol::OpenAiResponses, "gpt");
+    unary_opts.response_mode = ResponseMode::UnaryBytes;
+    let (req1, rx1) = make_request(Arc::clone(&ep), Bytes::from_static(b"{}"), unary_opts);
+    mail.submit(req1).await.unwrap();
+    let evs1 = collect_events(rx1).await;
+    assert!(matches!(
+        evs1.last(),
+        Some(SamplerEvent::Failed { error, received_usage: Some(usage), .. })
+            if matches!(error.as_ref(), TransportError::StreamError { error_type, .. } if error_type == "response.failed")
+            && usage.prompt_tokens == 120
+            && usage.completion_tokens == 30
+            && usage.total_tokens == 150
+    ));
+
+    let (req2, rx2) = make_request(
+        Arc::clone(&ep),
+        Bytes::from_static(b"{}"),
+        protocol_options(ApiProtocol::OpenAiResponses, "gpt"),
+    );
+    mail.submit(req2).await.unwrap();
+    let evs2 = collect_events(rx2).await;
+    assert!(matches!(
+        evs2.last(),
+        Some(SamplerEvent::Completed { response, .. }) if response.text_content() == "alive"
+    ));
+
+    server.await.unwrap();
+    mail.shutdown().await.unwrap();
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn zero_arg_tool_calls_succeed_in_chat_completions_and_unary_messages_max_tokens() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut s1, _) = listener.accept().await.unwrap();
+        let _ = read_http_request(&mut s1).await;
+        let chat_sse = concat!(
+            "data: {\"id\":\"cmpl_z\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"c0\",\"type\":\"function\",\"function\":{\"name\":\"ping\",\"arguments\":\"\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let r1 = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{chat_sse}",
+            chat_sse.len()
+        );
+        s1.write_all(r1.as_bytes()).await.unwrap();
+        s1.shutdown().await.unwrap();
+
+        let (mut s2, _) = listener.accept().await.unwrap();
+        let _ = read_http_request(&mut s2).await;
+        let msg_unary = r#"{"id":"msg_u","type":"message","role":"assistant","content":[{"type":"tool_use","id":"tu_1","name":"ping","input":{}}],"model":"claude","stop_reason":"max_tokens","stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":5}}"#;
+        let r2 = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{msg_unary}",
+            msg_unary.len()
+        );
+        s2.write_all(r2.as_bytes()).await.unwrap();
+        s2.shutdown().await.unwrap();
+    });
+
+    let (mail, handle) = SamplerActor::spawn(SamplerActorConfig::default());
+    let ep = make_endpoint(&format!("http://{addr}"), CredentialSource::None);
+
+    let (req1, rx1) = make_request(
+        Arc::clone(&ep),
+        Bytes::from_static(b"{}"),
+        protocol_options(ApiProtocol::OpenAiChatCompletions, "gpt"),
+    );
+    mail.submit(req1).await.unwrap();
+    let evs1 = collect_events(rx1).await;
+    assert!(matches!(
+        evs1.last(),
+        Some(SamplerEvent::Completed { response, .. })
+            if response.malformed_tool_calls.is_empty()
+            && response.stop_reason == Some(StopReason::ToolUse)
+            && response.has_tool_uses()
+    ));
+
+    let mut msg_opts = protocol_options(ApiProtocol::AnthropicMessages, "claude");
+    msg_opts.response_mode = ResponseMode::UnaryBytes;
+    let (req2, rx2) = make_request(Arc::clone(&ep), Bytes::from_static(b"{}"), msg_opts);
+    mail.submit(req2).await.unwrap();
+    let evs2 = collect_events(rx2).await;
+    assert!(matches!(
+        evs2.last(),
+        Some(SamplerEvent::Completed { response, .. })
+            if response.stop_reason == Some(StopReason::MaxTokens) && response.has_tool_uses()
+    ));
+
+    server.await.unwrap();
+    mail.shutdown().await.unwrap();
+    handle.await.unwrap();
+}
+
+#[test]
+fn doom_loop_strict_threshold_parsing_and_capped_confident_triggers() {
+    use aelita_sampler::{DoomLoopSignal, MAX_COLLECTED_DOOM_LOOP_SIGNALS};
+
+    assert!(matches!(
+        DoomLoopSignal::parse("tail_repetition:0@thinking").kind,
+        DoomLoopSignalKind::Unknown(_)
+    ));
+    assert!(matches!(
+        DoomLoopSignal::parse("tail_repetition:1@thinking").kind,
+        DoomLoopSignalKind::Unknown(_)
+    ));
+    assert!(matches!(
+        DoomLoopSignal::parse("tail_repetition:+2@thinking").kind,
+        DoomLoopSignalKind::Unknown(_)
+    ));
+    assert_eq!(
+        DoomLoopSignal::parse("tail_repetition:0002@thinking").kind,
+        DoomLoopSignalKind::TailRepetition(2)
+    );
+
+    let mut detector = DoomLoopDetector::new(DoomLoopConfig::default());
+    let triggers: Vec<String> = (0..200)
+        .map(|i| {
+            let pad = "0".repeat((i % 20) + 1);
+            let t = 2 + (i / 20);
+            format!("\"tail_repetition:{pad}{t}@thinking\"")
+        })
+        .collect();
+    let payload = format!(
+        "{{\"type\":\"response.doom_loop_check\",\"doom_loop_check\":{{\"triggers\":[{}]}}}}",
+        triggers.join(",")
+    );
+    let insp = detector.inspect(DOOM_LOOP_CHECK_EVENT_TYPE, &payload);
+    assert!(insp.swallow_frame);
+    let abort = insp.abort_triggers.expect("expected confident abort");
+    assert_eq!(abort.len(), MAX_COLLECTED_DOOM_LOOP_SIGNALS);
+    assert_eq!(detector.signals().len(), MAX_COLLECTED_DOOM_LOOP_SIGNALS);
+}

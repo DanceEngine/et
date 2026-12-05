@@ -1,4 +1,4 @@
-//! 第 1 代上下文压缩策略命名空间（V1 配置契约、Prompt 模板、四阶降级与策略实现）。
+//! 第 1 代上下文压缩策略命名空间。
 
 pub mod assemble;
 pub mod config;
@@ -22,5 +22,4 @@ pub use strategy::{V1_SUPPORTED_KINDS, V1CompactionStrategy};
 
 use crate::version::CompactionVersion;
 
-/// 本命名空间对应的策略版本标识。
 pub const VERSION: CompactionVersion = CompactionVersion::V1;

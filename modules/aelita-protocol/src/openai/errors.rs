@@ -1,11 +1,6 @@
-use std::fmt::{self, Formatter};
+use serde::{Deserialize, Serialize};
 
-use serde::{
-    Deserialize, Deserializer, Serialize,
-    de::{IgnoredAny, MapAccess, Visitor},
-};
-
-use crate::macros::define_open_string_enum;
+use crate::macros::{ci_headers, define_open_string_enum, wire_structs};
 
 define_open_string_enum! {
     pub enum MisalignmentErrorType {
@@ -17,103 +12,38 @@ define_open_string_enum! {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct ErrorMisalignmentSteer {
-    pub message: String,
-}
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub struct ErrorMisalignment {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detailed_explanation: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error_type: Option<MisalignmentErrorType>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub review_target: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub steer: Option<ErrorMisalignmentSteer>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum ErrorCode {
     Text(String),
     Number(i64),
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub struct ErrorMetadata {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error_type: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
-pub struct RetryAfterHeaders {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retry_after: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retry_after_ms: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub x_ratelimit_reset_requests: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub x_ratelimit_reset_tokens: Option<String>,
-}
-
-impl<'de> Deserialize<'de> for RetryAfterHeaders {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct HeadersVisitor;
-
-        impl<'de> Visitor<'de> for HeadersVisitor {
-            type Value = RetryAfterHeaders;
-
-            fn expecting(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-                formatter.write_str("an object of retry-after headers")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut headers = RetryAfterHeaders::default();
-                while let Some(name) = map.next_key::<String>()? {
-                    if name.eq_ignore_ascii_case("retry-after") {
-                        headers.retry_after = map.next_value()?;
-                    } else if name.eq_ignore_ascii_case("retry-after-ms") {
-                        headers.retry_after_ms = map.next_value()?;
-                    } else if name.eq_ignore_ascii_case("x-ratelimit-reset-requests") {
-                        headers.x_ratelimit_reset_requests = map.next_value()?;
-                    } else if name.eq_ignore_ascii_case("x-ratelimit-reset-tokens") {
-                        headers.x_ratelimit_reset_tokens = map.next_value()?;
-                    } else {
-                        let _: IgnoredAny = map.next_value()?;
-                    }
-                }
-                Ok(headers)
-            }
-        }
-
-        deserializer.deserialize_map(HeadersVisitor)
+ci_headers! {
+    pub struct RetryAfterHeaders("an object of retry-after headers") {
+        retry_after => "retry-after",
+        retry_after_ms => "retry-after-ms",
+        x_ratelimit_reset_requests => "x-ratelimit-reset-requests",
+        x_ratelimit_reset_tokens => "x-ratelimit-reset-tokens",
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct ErrorObject {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub code: Option<ErrorCode>,
-    pub message: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub param: Option<String>,
-    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
-    pub error_type: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub misalignment: Option<ErrorMisalignment>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<ErrorMetadata>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub headers: Option<RetryAfterHeaders>,
-}
+wire_structs! {
+    pub struct ErrorMisalignmentSteer { message: String, }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct ErrorResponse {
-    pub error: ErrorObject,
+    #[derive(Default)]
+    pub struct ErrorMisalignment {
+        ? detailed_explanation: String, ? error_type: MisalignmentErrorType,
+        ? review_target: String, ? steer: ErrorMisalignmentSteer,
+    }
+
+    #[derive(Default)]
+    pub struct ErrorMetadata { ? error_type: String, ? provider_name: String, ? detail: String, }
+
+    pub struct ErrorObject {
+        message: String,
+        ? code: ErrorCode, ? param: String, ? #[serde(rename = "type")] error_type: String,
+        ? misalignment: ErrorMisalignment, ? metadata: ErrorMetadata, ? headers: RetryAfterHeaders,
+    }
+
+    pub struct ErrorResponse { error: ErrorObject, }
 }

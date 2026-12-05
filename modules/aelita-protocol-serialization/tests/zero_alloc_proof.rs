@@ -13,7 +13,8 @@ use aelita_protocol_serialization::{
     ApiProtocol, CacheControl, Context, HostedTool, InferenceConfig, MaxOutputTokens, OutputFormat,
     ReasoningConfig, ReasoningEffort, ReasoningSummary, RequestMode, SchemaName,
     SerializationRequest, ServiceTier, StopSequences, Temperature, TextVerbosity, ToolChoice,
-    ToolSpec, ToolsConfig, TopP, WebSocketFrame, WebSocketMetadata, serialize_request_into,
+    ToolDefinition, ToolSpec, ToolsConfig, TopP, WebSocketFrame, WebSocketMetadata,
+    serialize_request_into,
 };
 use aelita_types::anthropic::{MessagesContentBlock, TextBlock, ThinkingBlock};
 use aelita_types::basic_types::{
@@ -116,7 +117,9 @@ fn zero_heap_allocations_across_all_three_protocols_and_variants() {
         content: vec![
             PromptContent::text("Paragraph one."),
             PromptContent::text("Paragraph two."),
-            PromptContent::Image(Image::base64_png("QUFBQkJCQ0ND", None).with_detail(ImageDetail::Low)),
+            PromptContent::Image(
+                Image::base64_png("QUFBQkJCQ0ND", None).with_detail(ImageDetail::Low),
+            ),
         ],
     })));
     ctx.push(ConversationItem::Reasoning(ReasoningItem::from_anthropic(
@@ -145,7 +148,9 @@ fn zero_heap_allocations_across_all_three_protocols_and_variants() {
                     ToolUse::new(
                         call_1.clone(),
                         tool_read,
-                        ToolInput::new(json!({"path": "src/lib.rs", "note": "quoted \"text\"\nline2"})),
+                        ToolInput::new(
+                            json!({"path": "src/lib.rs", "note": "quoted \"text\"\nline2"}),
+                        ),
                     )
                     // Escaped string inside raw_arguments: must still validate with 0 allocs!
                     .with_raw_arguments(r#"{"path":"src/lib.rs","note":"quoted \"text\"\nline2"}"#),
@@ -187,22 +192,24 @@ fn zero_heap_allocations_across_all_three_protocols_and_variants() {
             }),
         }),
     )));
-    ctx.push(ConversationItem::ResponsesOutput(ResponsesOutputHistory::new(
-        vec![OutputItem::Reasoning(ResponsesReasoningItem {
-            id: "rs_out_2".to_owned(),
-            summary: vec![SummaryTextContent::new("replay summary")],
-            content: Vec::new(),
-            encrypted_content: Some("enc_2".to_owned()),
-            status: Some("completed".to_owned()),
-        })],
-        vec![ConversationItem::Assistant(AssistantItem::new(
-            ResponseId::now_v7(),
-            Timestamp::new(1_765_000_000_002),
-            ModelId::try_new(Arc::<str>::from("model-a")).unwrap(),
-            ReasoningEffort::High,
-            vec![ContentBlock::text("projected text", None)],
-        ))],
-    )));
+    ctx.push(ConversationItem::ResponsesOutput(
+        ResponsesOutputHistory::new(
+            vec![OutputItem::Reasoning(ResponsesReasoningItem {
+                id: "rs_out_2".to_owned(),
+                summary: vec![SummaryTextContent::new("replay summary")],
+                content: Vec::new(),
+                encrypted_content: Some("enc_2".to_owned()),
+                status: Some("completed".to_owned()),
+            })],
+            vec![ConversationItem::Assistant(AssistantItem::new(
+                ResponseId::now_v7(),
+                Timestamp::new(1_765_000_000_002),
+                ModelId::try_new(Arc::<str>::from("model-a")).unwrap(),
+                ReasoningEffort::High,
+                vec![ContentBlock::text("projected text", None)],
+            ))],
+        ),
+    ));
     ctx.push(ConversationItem::MessagesPause(MessagesPauseHistory::new(
         vec![MessagesContentBlock::Text(TextBlock {
             text: "paused chunk".to_owned(),
@@ -248,7 +255,8 @@ fn zero_heap_allocations_across_all_three_protocols_and_variants() {
     };
     let stops = StopSequences::try_from_strs(&["STOP_1", "STOP_2"]).unwrap();
     let model = ModelId::try_new(Arc::<str>::from("test-model")).unwrap();
-    let tools_cfg = ToolsConfig::try_new(Some(&tools), &hosted, Some(&tool_choice), Some(false)).unwrap();
+    let tools_cfg =
+        ToolsConfig::try_new(Some(&tools), &hosted, Some(&tool_choice), Some(false)).unwrap();
 
     let config = InferenceConfig::new(&model, MaxOutputTokens::try_new(16384).unwrap())
         .with_stream(true)
@@ -276,7 +284,10 @@ fn zero_heap_allocations_across_all_three_protocols_and_variants() {
     let allocs_anth = measure_allocs(|| {
         serialize_request_into(ApiProtocol::AnthropicMessages, &req, &mut buf).unwrap();
     });
-    assert_eq!(allocs_anth, 0, "Anthropic Messages allocated during serialization");
+    assert_eq!(
+        allocs_anth, 0,
+        "Anthropic Messages allocated during serialization"
+    );
     assert_eq!(
         buf,
         serde_json::to_vec(&req.view(ApiProtocol::AnthropicMessages)).unwrap(),
@@ -305,7 +316,10 @@ fn zero_heap_allocations_across_all_three_protocols_and_variants() {
     let allocs_chat = measure_allocs(|| {
         serialize_request_into(ApiProtocol::OpenAiChatCompletions, &req, &mut buf).unwrap();
     });
-    assert_eq!(allocs_chat, 0, "OpenAI Chat Completions allocated during serialization");
+    assert_eq!(
+        allocs_chat, 0,
+        "OpenAI Chat Completions allocated during serialization"
+    );
     assert_eq!(
         buf,
         serde_json::to_vec(&req.view(ApiProtocol::OpenAiChatCompletions)).unwrap(),
@@ -325,7 +339,10 @@ fn zero_heap_allocations_across_all_three_protocols_and_variants() {
     let allocs_resp = measure_allocs(|| {
         serialize_request_into(ApiProtocol::OpenAiResponses, &req, &mut buf).unwrap();
     });
-    assert_eq!(allocs_resp, 0, "OpenAI Responses allocated during serialization");
+    assert_eq!(
+        allocs_resp, 0,
+        "OpenAI Responses allocated during serialization"
+    );
     assert_eq!(
         buf,
         serde_json::to_vec(&req.view(ApiProtocol::OpenAiResponses)).unwrap(),
@@ -351,7 +368,10 @@ fn zero_heap_allocations_across_all_three_protocols_and_variants() {
     let allocs_trigger = measure_allocs(|| {
         serialize_request_into(ApiProtocol::OpenAiResponses, &req_trigger, &mut buf).unwrap();
     });
-    assert_eq!(allocs_trigger, 0, "OpenAI Responses CompactTrigger allocated");
+    assert_eq!(
+        allocs_trigger, 0,
+        "OpenAI Responses CompactTrigger allocated"
+    );
     assert_eq!(
         buf,
         serde_json::to_vec(&req_trigger.view(ApiProtocol::OpenAiResponses)).unwrap(),
@@ -379,4 +399,54 @@ fn zero_heap_allocations_across_all_three_protocols_and_variants() {
         serde_json::to_vec(&req_ws.view(ApiProtocol::OpenAiResponses)).unwrap(),
         "FastJsonSerializer drifted from serde_json on OpenAI Responses WebSocket"
     );
+
+    // 8. RawJson strict: true (40-property nested schema -> 0 heap allocations across all 3 protocols)
+    let mut raw_schema = String::from(r#"{"type":"object","properties":{"#);
+    let mut req_fields = String::from(r#""required":["#);
+    for i in 0..40usize {
+        if i != 0 {
+            raw_schema.push(',');
+            req_fields.push(',');
+        }
+        let part = if i == 0 {
+            r#""p0":{"type":"object","properties":{"k":{"type":"string"}},"required":["k"],"additionalProperties":false}"#.to_owned()
+        } else if i == 1 {
+            r#""p1":{"anyOf":[{"type":"string"},{"type":"null"}]}"#.to_owned()
+        } else {
+            format!(r#""p{i}":{{"type":"string"}}"#)
+        };
+        raw_schema.push_str(&part);
+        req_fields.push_str(&format!(r#""p{i}""#));
+    }
+    raw_schema.push_str("},");
+    raw_schema.push_str(&req_fields);
+    raw_schema.push_str(r#"],"additionalProperties":false,"$defs":{"Tag":{"type":"string"}}}"#);
+
+    let raw_tool_name = ToolName::try_new(Arc::<str>::from("strict_raw_tool")).unwrap();
+    let raw_tools = [
+        ToolDefinition::from_raw_schema(&raw_tool_name, Some("Strict raw tool"), &raw_schema)
+            .with_strict(true),
+        ToolDefinition::from_raw_schema(&raw_tool_name, None, &raw_schema).with_strict(true),
+    ];
+    let raw_tools_cfg = ToolsConfig::from_custom(&raw_tools);
+    let raw_cfg = InferenceConfig::new(&model, MaxOutputTokens::try_new(4096).unwrap())
+        .with_tools(raw_tools_cfg);
+    let req_raw = SerializationRequest::new(&ctx, &raw_cfg);
+
+    for proto in [
+        ApiProtocol::OpenAiResponses,
+        ApiProtocol::OpenAiChatCompletions,
+        ApiProtocol::AnthropicMessages,
+    ] {
+        buf.clear();
+        let allocs = measure_allocs(|| {
+            serialize_request_into(proto, &req_raw, &mut buf).unwrap();
+        });
+        assert_eq!(allocs, 0, "RawJson strict:true allocated on {proto:?}");
+        assert_eq!(
+            buf,
+            serde_json::to_vec(&req_raw.view(proto)).unwrap(),
+            "FastJsonSerializer drifted on RawJson strict:true for {proto:?}"
+        );
+    }
 }

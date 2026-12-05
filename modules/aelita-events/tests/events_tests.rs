@@ -449,8 +449,14 @@ fn stream_delta_and_tool_progress_variants_round_trip() -> TestResult {
 
 #[test]
 fn usage_primitives_and_model_errors() -> TestResult {
-    assert_eq!(DurationMs::from(Duration::from_millis(250)).into_inner(), 250);
-    assert_eq!(Duration::from(DurationMs::from(500)), Duration::from_millis(500));
+    assert_eq!(
+        DurationMs::from(Duration::from_millis(250)).into_inner(),
+        250
+    );
+    assert_eq!(
+        Duration::from(DurationMs::from(500)),
+        Duration::from_millis(500)
+    );
     assert_eq!(DurationMs::from(Duration::MAX).into_inner(), u64::MAX);
 
     assert!(HttpStatusCode::try_new(99).is_err());

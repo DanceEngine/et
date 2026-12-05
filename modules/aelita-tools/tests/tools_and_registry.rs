@@ -20,7 +20,9 @@ use aelita_tools::{
 };
 use aelita_types::basic_types::ToolInput;
 use aelita_types::context::{ConversationItem, UserItem};
-use aelita_types::id::{PromptId, SessionId, Timestamp, ToolAlias, ToolCallId, ToolName, TurnIndex};
+use aelita_types::id::{
+    PromptId, SessionId, Timestamp, ToolAlias, ToolCallId, ToolName, TurnIndex,
+};
 use aelita_types::prompt::Prompt;
 use futures::future::BoxFuture;
 use schemars::JsonSchema;
@@ -78,7 +80,12 @@ impl TypedTool for ModeAwareTool {
         input: Self::Input,
         _ctx: ToolCallContext,
     ) -> BoxFuture<'static, Result<ToolOutput, ToolExecError>> {
-        Box::pin(async move { Ok(ToolOutput::ok_text(format!("{}:{}", input.mode, input.value))) })
+        Box::pin(async move {
+            Ok(ToolOutput::ok_text(format!(
+                "{}:{}",
+                input.mode, input.value
+            )))
+        })
     }
 }
 
@@ -287,8 +294,8 @@ fn schema_four_stage_compaction_and_three_protocol_raw_json_serialization() {
         Prompt::user_text(PromptId::now_v7(), Timestamp::new(1), "hi"),
     )));
     let model = ModelId::try_new(Arc::<str>::from("test-model")).unwrap();
-    let inf = InferenceConfig::new(&model, MaxOutputTokens::try_new(128).unwrap())
-        .with_tools(tools_cfg);
+    let inf =
+        InferenceConfig::new(&model, MaxOutputTokens::try_new(128).unwrap()).with_tools(tools_cfg);
     let req = SerializationRequest::new(&ctx, &inf);
 
     for proto in [
@@ -388,8 +395,8 @@ fn transitive_defs_preserved_and_raw_json_strict_validation_enforced() {
         Prompt::user_text(PromptId::now_v7(), Timestamp::new(1), "hi"),
     )));
     let model = ModelId::try_new(Arc::<str>::from("test-model")).unwrap();
-    let inf = InferenceConfig::new(&model, MaxOutputTokens::try_new(128).unwrap())
-        .with_tools(tools_cfg);
+    let inf =
+        InferenceConfig::new(&model, MaxOutputTokens::try_new(128).unwrap()).with_tools(tools_cfg);
     let req = SerializationRequest::new(&ctx, &inf);
     assert!(
         serialize_request(ApiProtocol::OpenAiChatCompletions, &req).is_err(),
@@ -477,7 +484,8 @@ fn registry_precomputes_static_and_dynamic_tool_budgets_and_tracks_discovered_o1
         expected_static_bytes
     );
     assert_eq!(
-        state.active_tools_wire_bytes(aelita_tools::NativeDeferredCapability::AnthropicDeferLoading),
+        state
+            .active_tools_wire_bytes(aelita_tools::NativeDeferredCapability::AnthropicDeferLoading),
         expected_static_bytes
     );
 
@@ -493,7 +501,8 @@ fn registry_precomputes_static_and_dynamic_tool_budgets_and_tracks_discovered_o1
         expected_static_bytes
     );
     assert_eq!(
-        state.active_tools_wire_bytes(aelita_tools::NativeDeferredCapability::AnthropicDeferLoading),
+        state
+            .active_tools_wire_bytes(aelita_tools::NativeDeferredCapability::AnthropicDeferLoading),
         expected_static_bytes + expected_dynamic_bytes
     );
     assert_eq!(

@@ -5,7 +5,9 @@ use std::sync::Arc;
 use aelita_events::{CompactionKind, CompactionTrigger, ModelError};
 use aelita_tools::ServiceMap;
 use aelita_types::context::Context;
-use aelita_types::id::{DurationMs, ModelId, RequestId, ResponseId, SessionId, TokenCount, TurnIndex};
+use aelita_types::id::{
+    DurationMs, ModelId, RequestId, ResponseId, SessionId, TokenCount, TurnIndex,
+};
 use aelita_types::protocol::{ApiProtocol, ModelStreamDelta, StopReason, Usage};
 use serde::{Deserialize, Serialize};
 
@@ -29,96 +31,78 @@ pub enum ModelRequestStatus {
     Cancelled,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct PreCompactContext<'a> {
-    pub session_id: SessionId,
-    pub turn: Option<TurnIndex>,
-    pub trigger: CompactionTrigger,
-    pub strategy: CompactionKind,
-    pub before_tokens: TokenCount,
-    pub custom_instructions: Option<&'a str>,
-    pub context: &'a Context,
-    pub subagent: Option<SubagentContext<'a>>,
-    pub services: &'a ServiceMap,
+macro_rules! compact_ctx {
+    ($( $name:ident < $lt:lifetime > { $( $f:ident : $ty:ty ),* $(,)? } );* $(;)?) => {
+        $(
+            #[derive(Debug, Clone, Copy)]
+            pub struct $name<$lt> {
+                pub session_id: SessionId, pub turn: Option<TurnIndex>, pub trigger: CompactionTrigger,
+                pub strategy: CompactionKind, pub before_tokens: TokenCount, pub context: &$lt Context,
+                pub subagent: Option<SubagentContext<$lt>>, pub services: &$lt ServiceMap,
+                $( pub $f: $ty, )*
+            }
+        )*
+    };
+}
+compact_ctx! {
+    PreCompactContext<'a> { custom_instructions: Option<&'a str> };
+    PostCompactContext<'a> { after_tokens: TokenCount, compacted_items: u32, duration_ms: DurationMs, summary: Option<&'a str> };
 }
 
 #[derive(Debug, Default)]
 pub enum PreCompactAction {
     #[default]
     Proceed,
-    ProceedWithInstructions { instructions: Arc<str> },
-    Skip { reason: Arc<str> },
-    Abort { reason: Arc<str> },
+    ProceedWithInstructions {
+        instructions: Arc<str>,
+    },
+    Skip {
+        reason: Arc<str>,
+    },
+    Abort {
+        reason: Arc<str>,
+    },
 }
-
 #[derive(Debug, Default)]
 pub struct PreCompactHookOutcome {
     pub action: PreCompactAction,
     pub system_message: Option<Arc<str>>,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct PostCompactContext<'a> {
-    pub session_id: SessionId,
-    pub turn: Option<TurnIndex>,
-    pub trigger: CompactionTrigger,
-    pub strategy: CompactionKind,
-    pub before_tokens: TokenCount,
-    pub after_tokens: TokenCount,
-    pub compacted_items: u32,
-    pub duration_ms: DurationMs,
-    pub summary: Option<&'a str>,
-    pub context: &'a Context,
-    pub subagent: Option<SubagentContext<'a>>,
-    pub services: &'a ServiceMap,
+macro_rules! request_ctx {
+    ($( $name:ident < $lt:lifetime > { $( $f:ident : $ty:ty ),* $(,)? } );* $(;)?) => {
+        $(
+            #[derive(Debug, Clone, Copy)]
+            pub struct $name<$lt> {
+                pub session_id: SessionId, pub turn: TurnIndex, pub request_id: RequestId,
+                pub kind: ModelRequestKind, pub model_id: &$lt ModelId, pub protocol: ApiProtocol,
+                pub attempt: u32, pub subagent: Option<SubagentContext<$lt>>, pub services: &$lt ServiceMap,
+                $( pub $f: $ty, )*
+            }
+        )*
+    };
 }
-
-#[derive(Debug, Clone, Copy)]
-pub struct BeforeRequestContext<'a> {
-    pub session_id: SessionId,
-    pub turn: TurnIndex,
-    pub request_id: RequestId,
-    pub kind: ModelRequestKind,
-    pub model_id: &'a ModelId,
-    pub protocol: ApiProtocol,
-    pub attempt: u32,
-    pub context: &'a Context,
-    pub subagent: Option<SubagentContext<'a>>,
-    pub services: &'a ServiceMap,
+request_ctx! {
+    BeforeRequestContext<'a> { context: &'a Context };
+    AfterRequestContext<'a> {
+        status: ModelRequestStatus, response_id: Option<ResponseId>, stop_reason: Option<StopReason>,
+        usage: Option<&'a Usage>, error: Option<&'a ModelError>, duration_ms: DurationMs,
+    };
 }
 
 #[derive(Debug, Default)]
 pub enum BeforeRequestAction {
     #[default]
     Proceed,
-    Abort { reason: Arc<str> },
+    Abort {
+        reason: Arc<str>,
+    },
 }
-
 #[derive(Debug, Default)]
 pub struct BeforeRequestHookOutcome {
     pub action: BeforeRequestAction,
     pub system_message: Option<Arc<str>>,
 }
-
-#[derive(Debug, Clone, Copy)]
-pub struct AfterRequestContext<'a> {
-    pub session_id: SessionId,
-    pub turn: TurnIndex,
-    pub request_id: RequestId,
-    pub kind: ModelRequestKind,
-    pub status: ModelRequestStatus,
-    pub response_id: Option<ResponseId>,
-    pub model_id: &'a ModelId,
-    pub protocol: ApiProtocol,
-    pub attempt: u32,
-    pub stop_reason: Option<StopReason>,
-    pub usage: Option<&'a Usage>,
-    pub error: Option<&'a ModelError>,
-    pub duration_ms: DurationMs,
-    pub subagent: Option<SubagentContext<'a>>,
-    pub services: &'a ServiceMap,
-}
-
 #[derive(Debug, Default)]
 pub struct AfterRequestHookOutcome {
     pub extra_budget_units: Option<f64>,

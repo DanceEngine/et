@@ -127,3 +127,23 @@ fn exceeds_threshold_with_headroom_zero_window() {
 fn exceeds_threshold_with_headroom_headroom_larger_than_threshold_saturates() {
     assert!(exceeds_threshold_with_headroom(0, 100_000, 85, 1_000_000));
 }
+
+#[test]
+fn u64_overflow_regression_counterexamples() {
+    // TE-1: u64::MAX / u64::MAX must be 100, not saturated to 1
+    assert_eq!(usage_percentage_truncated_u8(u64::MAX, u64::MAX), 100);
+    assert_eq!(usage_percentage_truncated_u8(u64::MAX / 2, u64::MAX), 49);
+
+    // TE-2: ~1% of u64::MAX must not falsely exceed 80% threshold
+    let one_percent_plus = u64::MAX / 100 + 1;
+    assert!(!exceeds_threshold(one_percent_plus, u64::MAX, 80));
+    assert!(exceeds_threshold(u64::MAX, u64::MAX, 100));
+
+    // TE-3: ~1% headroom on u64::MAX window at 80% leaves ~79% threshold, so used = 0 must be false
+    assert!(!exceeds_threshold_with_headroom(
+        0,
+        u64::MAX,
+        80,
+        one_percent_plus,
+    ));
+}

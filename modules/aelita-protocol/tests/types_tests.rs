@@ -121,7 +121,14 @@ fn real_openai_responses_recorded_reasoning_stream_snapshot_field_by_field() {
             }
             let usage = response.usage.as_ref().unwrap();
             assert_eq!(usage.output_tokens, 6);
-            assert_eq!(usage.output_tokens_details.as_ref().unwrap().reasoning_tokens, 2);
+            assert_eq!(
+                usage
+                    .output_tokens_details
+                    .as_ref()
+                    .unwrap()
+                    .reasoning_tokens,
+                2
+            );
             assert_eq!(usage.total_tokens, 6);
         }
         other => panic!("expected Completed, got {other:?}"),
@@ -229,7 +236,10 @@ fn real_openai_responses_full_response_and_compacted_response() {
     }"#;
 
     let resp: Response = serde_json::from_str(raw).unwrap();
-    assert_eq!(resp.id, "resp_686eef60237881a2bd1180bb8b13de430e34c516d176ff86");
+    assert_eq!(
+        resp.id,
+        "resp_686eef60237881a2bd1180bb8b13de430e34c516d176ff86"
+    );
     assert_eq!(resp.created_at, Some(1_752_100_704));
     assert_eq!(resp.completed_at, Some(1_752_100_705));
     assert_eq!(resp.status, ResponseStatus::Incomplete);
@@ -285,7 +295,13 @@ fn real_openai_responses_full_response_and_compacted_response() {
         other => panic!("expected JsonSchema, got {other:?}"),
     }
     assert_eq!(
-        resp.tool_usage.as_ref().unwrap().web_search.as_ref().unwrap().num_requests,
+        resp.tool_usage
+            .as_ref()
+            .unwrap()
+            .web_search
+            .as_ref()
+            .unwrap()
+            .num_requests,
         3
     );
     let usage = resp.usage.as_ref().unwrap();
@@ -310,7 +326,10 @@ fn real_openai_responses_full_response_and_compacted_response() {
                 } => {
                     assert_eq!(text, "Done [1]");
                     assert_eq!(annotations.len(), 4);
-                    assert!(matches!(annotations[2], Annotation::ContainerFileCitation { .. }));
+                    assert!(matches!(
+                        annotations[2],
+                        Annotation::ContainerFileCitation { .. }
+                    ));
                     assert_eq!(logprobs[0].bytes, vec![68, 111, 110, 101]);
                     assert_eq!(logprobs[0].top_logprobs[0].token.as_deref(), Some("Done"));
                 }

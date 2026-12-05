@@ -1,13 +1,8 @@
 //! 压缩后上下文确定性重建 Trait（[`ContextReconstructor`]）与预算化默认重建器。
-//!
-//! 融合 Claude Code `XWe` / `zas`、Grok Build `<system-reminder>` 与 Codex `WorldState` 机制：
-//! 压缩完成后不依赖摘要记忆易失工作态，而是按严格 token/字符预算确定性重建近期文件、
-//! 已调用 Skills、Plan、活跃后台任务、未消费 Handback、已激活动态工具、活跃目标与环境基线；
-//! 完整重建发生异常时自动降级调用 [`ContextReconstructor::reconstruct_fallback`]，绝不阻断压缩。
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
-use std::str;
+use std::fmt::{Arguments, Write as FmtWrite};
 use std::sync::Arc;
 
 use aelita_types::basic_types::{ContentBlock, ToolExecOutput};
@@ -25,7 +20,6 @@ use crate::util::truncation::{
     allocate_fair_budgets, truncate_middle_bytes, truncate_middle_tokens,
 };
 
-/// 压缩后重建预算默认常量（对齐 Claude Code `XWe` 生产参数）。
 pub const DEFAULT_MAX_RESTORED_FILES: usize = 5;
 pub const DEFAULT_MAX_RESTORED_ARTIFACTS: usize = 5;
 pub const DEFAULT_PER_FILE_MAX_TOKENS: u64 = 5_000;
@@ -37,7 +31,6 @@ pub const DEFAULT_TASK_DESCRIPTION_MAX_CHARS: usize = 200;
 pub const DEFAULT_HANDBACK_TOTAL_MAX_CHARS: usize = 50_000;
 pub const DEFAULT_HANDBACK_MIN_ITEM_CHARS: usize = 4_000;
 
-/// 压缩后上下文重建预算配置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReconstructionBudget {
     pub max_files: usize,
@@ -69,25 +62,19 @@ impl Default for ReconstructionBudget {
     }
 }
 
-/// 待重建的近期读取文件或已保存产物。
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestoredFile {
     pub path: Arc<str>,
     pub content: Arc<str>,
     pub updated_at: Timestamp,
-    /// 为 `true` 时视作 Artifact，仅恢复路径引用不内联全文。
     pub is_artifact: bool,
 }
-
-/// 待重建的已调用 Skill。
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestoredSkill {
     pub name: Arc<str>,
     pub content: Arc<str>,
     pub invoked_at: Timestamp,
 }
-
-/// 待重建的 Plan 文件与 Plan Mode 状态。
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestoredPlan {
     pub path: Option<Arc<str>>,
@@ -95,7 +82,6 @@ pub struct RestoredPlan {
     pub in_plan_mode: bool,
 }
 
-/// 活跃后台任务类别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RestoredTaskKind {
@@ -103,7 +89,6 @@ pub enum RestoredTaskKind {
     Shell,
     Workflow,
 }
-
 impl RestoredTaskKind {
     #[inline]
     const fn label(self) -> &'static str {
@@ -115,7 +100,6 @@ impl RestoredTaskKind {
     }
 }
 
-/// 待重建的活跃后台任务摘要。
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestoredTask {
     pub task_id: Arc<str>,
@@ -125,8 +109,6 @@ pub struct RestoredTask {
     pub description: Option<Arc<str>>,
     pub output_path: Option<Arc<str>>,
 }
-
-/// 待重建的未消费 Peer Handback 消息。
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestoredHandback {
     pub id: Arc<str>,
@@ -134,7 +116,6 @@ pub struct RestoredHandback {
     pub content: Arc<str>,
 }
 
-/// 压缩后重建所需的完整运行期状态快照（由外圈 Session / Hook 采集传入，内圈零 I/O，按 C4 故意不派生 `Clone`）。
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReconstructionSnapshot {
     pub recent_files: Vec<RestoredFile>,
@@ -150,7 +131,6 @@ pub struct ReconstructionSnapshot {
 }
 
 impl ReconstructionSnapshot {
-    /// 快照是否全部为空。
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.recent_files.is_empty()
@@ -166,25 +146,21 @@ impl ReconstructionSnapshot {
     }
 }
 
-/// 传递给 [`ContextReconstructor`] 的输入上下文视图。
 #[derive(Debug, Clone, Copy)]
 pub struct ReconstructionInput<'a> {
     pub snapshot: Option<&'a ReconstructionSnapshot>,
     pub carryover: Option<&'a CompactionCarryover>,
-    /// 已保留在压缩后上下文中的最近原文尾部（用于去重，避免重复注入已在尾部出现的文件/Skill）。
     pub retained_tail: &'a [ConversationItem],
     pub bytes_per_token: u64,
     pub now: Timestamp,
 }
 
-/// 压缩后上下文重建结果（持有重建出的 `Vec<ConversationItem>`，不派生 `Clone` 防止大容器隐式复制）。
 #[derive(Debug, Default, PartialEq)]
 pub struct ReconstructionOutput {
     pub items: Vec<ConversationItem>,
     pub restored_files: usize,
     pub restored_artifacts: usize,
     pub restored_skills: usize,
-    /// 因单条截断或总预算耗尽需提示模型重新加载的 Skill 名称。
     pub skills_to_reload: Vec<Arc<str>>,
     pub restored_tasks: usize,
     pub restored_handbacks: usize,
@@ -192,24 +168,18 @@ pub struct ReconstructionOutput {
     pub used_fallback: bool,
 }
 
-/// 可插拔的压缩后上下文重建接口（`dyn`-compatible，无锁）。
 pub trait ContextReconstructor: Send + Sync {
-    /// 执行完整预算化上下文重建。
     fn reconstruct(
         &self,
         input: &ReconstructionInput<'_>,
     ) -> Result<ReconstructionOutput, CompactionError>;
-
-    /// 完整重建抛错时的降级兜底重建（仅保留 Plan Mode、未消费 Handback、活跃目标与 Core 能力基线）。
     fn reconstruct_fallback(&self, input: &ReconstructionInput<'_>) -> ReconstructionOutput;
 }
 
-/// 默认预算化上下文重建器（对齐 Claude Code `XWe` + `zas` 与 Grok Build `<system-reminder>`）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DefaultContextReconstructor {
     pub budget: ReconstructionBudget,
 }
-
 impl DefaultContextReconstructor {
     #[must_use]
     pub const fn new(budget: ReconstructionBudget) -> Self {
@@ -223,67 +193,56 @@ impl ContextReconstructor for DefaultContextReconstructor {
         input: &ReconstructionInput<'_>,
     ) -> Result<ReconstructionOutput, CompactionError> {
         let mut out = ReconstructionOutput::default();
-        if let Some(state_block) = render_core_and_env_section(input.snapshot, input.carryover) {
-            out.items
-                .push(make_reminder_item("state", state_block, input.now));
+        if let Some(b) = render_core_and_env_section(input.snapshot, input.carryover) {
+            out.items.push(make_reminder_item("state", b, input.now));
         }
-
         let Some(snap) = input.snapshot else {
             return Ok(out);
         };
-        let tail_index = TailDeduplicationIndex::from_tail(input.retained_tail);
-
-        if let Some(plan) = snap.plan.as_ref() {
-            let block = render_plan_section(plan);
-            out.items.push(make_reminder_item("plan", block, input.now));
+        let tail = TailDeduplicationIndex::from_tail(input.retained_tail);
+        if let Some(p) = snap.plan.as_ref() {
+            out.items.push(make_reminder_item(
+                "plan",
+                render_plan_section(p),
+                input.now,
+            ));
         }
-
-        let (file_block, files_n, artifacts_n) = render_files_section(
+        let (fb, fn_, an) = render_files_section(
             &snap.recent_files,
-            &tail_index,
+            &tail,
             self.budget,
             input.bytes_per_token,
         );
-        out.restored_files = files_n;
-        out.restored_artifacts = artifacts_n;
-        if let Some(block) = file_block {
-            out.items
-                .push(make_reminder_item("files", block, input.now));
+        out.restored_files = fn_;
+        out.restored_artifacts = an;
+        if let Some(b) = fb {
+            out.items.push(make_reminder_item("files", b, input.now));
         }
-
-        let (skill_block, skills_n, reload_names) = render_skills_section(
+        let (sb, sn, reload) = render_skills_section(
             &snap.invoked_skills,
-            &tail_index,
+            &tail,
             self.budget,
             input.bytes_per_token,
         );
-        out.restored_skills = skills_n;
-        out.skills_to_reload = reload_names;
-        if let Some(block) = skill_block {
-            out.items
-                .push(make_reminder_item("skills", block, input.now));
+        out.restored_skills = sn;
+        out.skills_to_reload = reload;
+        if let Some(b) = sb {
+            out.items.push(make_reminder_item("skills", b, input.now));
         }
-
-        if let Some((task_block, count)) = render_tasks_section(&snap.active_tasks, self.budget) {
-            out.restored_tasks = count;
-            out.items
-                .push(make_reminder_item("tasks", task_block, input.now));
+        if let Some((b, n)) = render_tasks_section(&snap.active_tasks, self.budget) {
+            out.restored_tasks = n;
+            out.items.push(make_reminder_item("tasks", b, input.now));
         }
-
-        if let Some((hb_block, count, trunc_count)) =
-            render_handbacks_section(&snap.pending_handbacks, self.budget)
-        {
-            out.restored_handbacks = count;
-            out.truncated_handbacks = trunc_count;
+        if let Some((b, n, t)) = render_handbacks_section(&snap.pending_handbacks, self.budget) {
+            out.restored_handbacks = n;
+            out.truncated_handbacks = t;
             out.items
-                .push(make_reminder_item("handbacks", hb_block, input.now));
+                .push(make_reminder_item("handbacks", b, input.now));
         }
-
         for (idx, extra) in snap.extra_reminders.iter().enumerate() {
             let trimmed = extra.trim();
             if !trimmed.is_empty() {
-                let mut key = String::with_capacity(24);
-                push_u64(&mut key, idx as u64);
+                let key = idx.to_string();
                 if trimmed.len() == extra.len() {
                     out.items
                         .push(make_reminder_item(&key, Arc::clone(extra), input.now));
@@ -292,7 +251,6 @@ impl ContextReconstructor for DefaultContextReconstructor {
                 }
             }
         }
-
         Ok(out)
     }
 
@@ -301,163 +259,141 @@ impl ContextReconstructor for DefaultContextReconstructor {
             used_fallback: true,
             ..ReconstructionOutput::default()
         };
-
         let mut critical = String::from("<post-compaction-state fallback=\"true\">\n");
-        let header_len = critical.len();
-        if let Some(carryover) = input.carryover {
-            if !carryover.active_dynamic_tools.is_empty() {
-                critical.push_str("Active dynamic tools: ");
-                push_comma_joined(
-                    &mut critical,
-                    carryover.active_dynamic_tools.iter().map(|t| t.as_str()),
-                );
-                critical.push('\n');
-            }
-            if !carryover.pending_deferred_calls.is_empty() {
-                critical.push_str("Pending deferred tool calls: ");
-                push_comma_joined(
-                    &mut critical,
-                    carryover
-                        .pending_deferred_calls
-                        .iter()
-                        .map(|id| id.as_str()),
-                );
-                critical.push('\n');
-            }
-        }
-        if let Some(snap) = input.snapshot
-            && let Some(goal) = snap
-                .active_goal
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        {
-            critical.push_str("Active goal: ");
-            critical.push_str(goal);
-            critical.push('\n');
-        }
-        if critical.len() > header_len {
+        let hdr = critical.len();
+        append_carryover_and_goal(&mut critical, input.carryover, input.snapshot, "");
+        if critical.len() > hdr {
             critical.push_str("</post-compaction-state>");
             out.items
                 .push(make_reminder_item("fallback_state", critical, input.now));
         }
-
         let Some(snap) = input.snapshot else {
             return out;
         };
-
-        if let Some(plan) = snap.plan.as_ref()
-            && plan.in_plan_mode
+        if let Some(p) = snap.plan.as_ref()
+            && p.in_plan_mode
         {
-            let block = render_plan_section(plan);
-            out.items
-                .push(make_reminder_item("fallback_plan", block, input.now));
-        }
-
-        if let Some((hb_block, count, trunc_count)) =
-            render_handbacks_section(&snap.pending_handbacks, self.budget)
-        {
-            out.restored_handbacks = count;
-            out.truncated_handbacks = trunc_count;
             out.items.push(make_reminder_item(
-                "fallback_handbacks",
-                hb_block,
+                "fallback_plan",
+                render_plan_section(p),
                 input.now,
             ));
         }
-
+        if let Some((b, n, t)) = render_handbacks_section(&snap.pending_handbacks, self.budget) {
+            out.restored_handbacks = n;
+            out.truncated_handbacks = t;
+            out.items
+                .push(make_reminder_item("fallback_handbacks", b, input.now));
+        }
         out
     }
 }
 
-/// 零字符串拷贝的 `retained_tail` 借用索引：
-/// 仅借用保尾中的工具结果、系统提醒文本切片与已闭合工具调用的 JSON 参数引用，
-/// 避免将整段保尾拼接或序列化为新 `String`，同时不因用户口头提及路径而误跳过重建。
 struct TailDeduplicationIndex<'a> {
     text_slices: Vec<&'a str>,
     completed_tool_calls: Vec<(&'a str, &'a Value)>,
+    max_slice_len: usize,
+    has_restored_tag: bool,
 }
 
 impl<'a> TailDeduplicationIndex<'a> {
-    fn from_tail(retained_tail: &'a [ConversationItem]) -> Self {
-        if retained_tail.is_empty() {
-            return Self {
-                text_slices: Vec::new(),
-                completed_tool_calls: Vec::new(),
-            };
+    #[inline]
+    fn push_slice(&mut self, s: &'a str) {
+        if !s.is_empty() {
+            self.max_slice_len = self.max_slice_len.max(s.len());
+            if !self.has_restored_tag && s.contains("<restored-") {
+                self.has_restored_tag = true;
+            }
+            self.text_slices.push(s);
         }
+    }
 
+    fn from_tail(tail: &'a [ConversationItem]) -> Self {
+        let mut idx = Self {
+            text_slices: Vec::new(),
+            completed_tool_calls: Vec::new(),
+            max_slice_len: 0,
+            has_restored_tag: false,
+        };
+        if tail.is_empty() {
+            return idx;
+        }
         let mut result_ids: HashSet<&'a str> = HashSet::new();
-        let mut text_slices: Vec<&'a str> = Vec::new();
-
-        for item in retained_tail {
+        for item in tail {
             match item {
                 ConversationItem::ToolResult(tr) => {
                     result_ids.insert(tr.tool_call_id.as_str());
-                    for part in &tr.content {
-                        if let ToolExecOutput::Text(t) = part
-                            && !t.as_str().is_empty()
-                        {
-                            text_slices.push(t.as_str());
+                    for p in &tr.content {
+                        if let ToolExecOutput::Text(t) = p {
+                            idx.push_slice(t.as_str());
                         }
                     }
                 }
-                ConversationItem::User(user)
-                    if user.synthetic_reason == SyntheticReason::SystemReminder =>
+                ConversationItem::User(u)
+                    if u.synthetic_reason == SyntheticReason::SystemReminder =>
                 {
-                    for part in &user.prompt.content {
-                        if let PromptContent::Text(t) = part
-                            && !t.as_str().is_empty()
-                        {
-                            text_slices.push(t.as_str());
+                    for p in &u.prompt.content {
+                        if let PromptContent::Text(t) = p {
+                            idx.push_slice(t.as_str());
                         }
                     }
                 }
                 _ => {}
             }
         }
-
-        let mut completed_tool_calls = Vec::new();
         if !result_ids.is_empty() {
-            for item in retained_tail {
-                if let ConversationItem::Assistant(assistant) = item {
-                    for block in &assistant.content {
-                        if let ContentBlock::ToolUse(tu) = block
+            for item in tail {
+                if let ConversationItem::Assistant(a) = item {
+                    for b in &a.content {
+                        if let ContentBlock::ToolUse(tu) = b
                             && result_ids.contains(tu.id.as_str())
                         {
-                            completed_tool_calls.push((tu.name.as_str(), &tu.input.0));
+                            idx.completed_tool_calls
+                                .push((tu.name.as_str(), &tu.input.0));
                         }
                     }
                 }
             }
         }
-
-        Self {
-            text_slices,
-            completed_tool_calls,
-        }
+        idx
     }
 
+    #[inline]
     fn is_empty(&self) -> bool {
         self.text_slices.is_empty() && self.completed_tool_calls.is_empty()
     }
 
-    fn has_completed_tool_mention(&self, needle: &str) -> bool {
-        self.completed_tool_calls
-            .iter()
-            .any(|&(name, input)| name.contains(needle) || json_value_contains_str(input, needle))
+    #[inline]
+    fn slices_contain(&self, needle: &str) -> bool {
+        needle.len() <= self.max_slice_len
+            && self
+                .text_slices
+                .iter()
+                .any(|s| s.len() >= needle.len() && s.contains(needle))
     }
 
-    fn has_tag_attribute(&self, tag_prefix: &str, attr_value: &str) -> bool {
-        self.text_slices.iter().any(|slice| {
-            let mut rest = *slice;
-            while let Some(pos) = rest.find(tag_prefix) {
-                let Some(after) = rest.get(pos.saturating_add(tag_prefix.len())..) else {
+    fn has_completed_tool_mention(&self, needle: &str) -> bool {
+        self.completed_tool_calls.iter().any(|&(name, input)| {
+            (name.len() >= needle.len() && name.contains(needle))
+                || json_value_contains_str(input, needle)
+        })
+    }
+
+    fn has_tag_attribute(&self, prefix: &str, val: &str) -> bool {
+        let min_len = prefix.len().saturating_add(val.len()).saturating_add(1);
+        if !self.has_restored_tag || min_len > self.max_slice_len {
+            return false;
+        }
+        self.text_slices.iter().any(|&slice| {
+            if slice.len() < min_len {
+                return false;
+            }
+            let mut rest = slice;
+            while let Some(pos) = rest.find(prefix) {
+                let Some(after) = rest.get(pos.saturating_add(prefix.len())..) else {
                     break;
                 };
-                if let Some(after_val) = after.strip_prefix(attr_value)
-                    && after_val.starts_with('"')
-                {
+                if after.strip_prefix(val).is_some_and(|r| r.starts_with('"')) {
                     return true;
                 }
                 rest = after;
@@ -466,46 +402,62 @@ impl<'a> TailDeduplicationIndex<'a> {
         })
     }
 
-    fn already_has_file(&self, path: &str, content: &str, is_artifact: bool) -> bool {
+    fn already_has_named(
+        &self,
+        tag_prefixes: &[&str],
+        key: &str,
+        content: &str,
+        match_key_in_slices: bool,
+    ) -> bool {
         if self.is_empty() {
             return false;
         }
-        if self.has_tag_attribute("<restored-file path=\"", path)
-            || self.has_tag_attribute("<restored-artifact path=\"", path)
-            || self.has_completed_tool_mention(path)
+        if tag_prefixes.iter().any(|p| self.has_tag_attribute(p, key))
+            || self.has_completed_tool_mention(key)
         {
             return true;
         }
-        if is_artifact {
-            return self.text_slices.iter().any(|s| s.contains(path));
+        if match_key_in_slices {
+            return self.slices_contain(key);
         }
         let trimmed = content.trim();
-        trimmed.len() >= 32 && self.text_slices.iter().any(|s| s.contains(trimmed))
+        trimmed.len() >= 32 && self.slices_contain(trimmed)
+    }
+
+    fn already_has_file(&self, path: &str, content: &str, is_artifact: bool) -> bool {
+        self.already_has_named(
+            &["<restored-file path=\"", "<restored-artifact path=\""],
+            path,
+            content,
+            is_artifact,
+        )
     }
 
     fn already_has_skill(&self, name: &str, content: &str) -> bool {
-        if self.is_empty() {
-            return false;
-        }
-        if self.has_tag_attribute("<restored-skill name=\"", name)
-            || self.has_completed_tool_mention(name)
-        {
-            return true;
-        }
-        let trimmed = content.trim();
-        trimmed.len() >= 32 && self.text_slices.iter().any(|s| s.contains(trimmed))
+        self.already_has_named(&["<restored-skill name=\""], name, content, false)
     }
 }
 
 fn json_value_contains_str(value: &Value, needle: &str) -> bool {
     match value {
-        Value::String(s) => s.contains(needle),
-        Value::Array(arr) => arr.iter().any(|v| json_value_contains_str(v, needle)),
-        Value::Object(map) => map
-            .iter()
-            .any(|(k, v)| k.contains(needle) || json_value_contains_str(v, needle)),
+        Value::String(s) => s.len() >= needle.len() && s.contains(needle),
+        Value::Array(a) => a.iter().any(|v| json_value_contains_str(v, needle)),
+        Value::Object(m) => m.iter().any(|(k, v)| {
+            (k.len() >= needle.len() && k.contains(needle)) || json_value_contains_str(v, needle)
+        }),
         Value::Null | Value::Bool(_) | Value::Number(_) => false,
     }
+}
+
+#[inline]
+fn fmt_into(out: &mut String, args: Arguments<'_>) {
+    let Ok(()) = out.write_fmt(args) else {
+        return;
+    };
+}
+#[inline]
+fn write_xml_block(out: &mut String, tag: &str, attrs: Arguments<'_>, body: &str) {
+    fmt_into(out, format_args!("<{tag} {attrs}>\n{body}\n</{tag}>\n"));
 }
 
 fn push_comma_joined<'a>(out: &mut String, iter: impl Iterator<Item = &'a str>) {
@@ -517,248 +469,220 @@ fn push_comma_joined<'a>(out: &mut String, iter: impl Iterator<Item = &'a str>) 
     }
 }
 
+fn append_carryover_and_goal(
+    out: &mut String,
+    carryover: Option<&CompactionCarryover>,
+    snap: Option<&ReconstructionSnapshot>,
+    prefix: &str,
+) {
+    if let Some(c) = carryover {
+        if !c.active_dynamic_tools.is_empty() {
+            fmt_into(out, format_args!("{prefix}Active dynamic tools: "));
+            push_comma_joined(out, c.active_dynamic_tools.iter().map(|t| t.as_str()));
+            out.push('\n');
+        }
+        if !c.pending_deferred_calls.is_empty() {
+            fmt_into(out, format_args!("{prefix}Pending deferred tool calls: "));
+            push_comma_joined(out, c.pending_deferred_calls.iter().map(|id| id.as_str()));
+            out.push('\n');
+        }
+    }
+    if let Some(goal) = snap
+        .and_then(|s| s.active_goal.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        fmt_into(out, format_args!("{prefix}Active goal: {goal}\n"));
+    }
+}
+
 fn render_core_and_env_section(
     snap: Option<&ReconstructionSnapshot>,
     carryover: Option<&CompactionCarryover>,
 ) -> Option<String> {
     let mut out = String::from("<system-reminder type=\"post_compaction_state\">\n");
-    let header_len = out.len();
-
-    if let Some(carryover) = carryover {
-        if !carryover.active_dynamic_tools.is_empty() {
-            out.push_str("- Active dynamic tools: ");
-            push_comma_joined(
-                &mut out,
-                carryover.active_dynamic_tools.iter().map(|t| t.as_str()),
-            );
-            out.push('\n');
-        }
-        if !carryover.pending_deferred_calls.is_empty() {
-            out.push_str("- Pending deferred tool calls: ");
-            push_comma_joined(
-                &mut out,
-                carryover
-                    .pending_deferred_calls
-                    .iter()
-                    .map(|id| id.as_str()),
-            );
-            out.push('\n');
-        }
-        if let Some(gen_id) = carryover.cwd_generation {
-            out.push_str("- Working directory generation: ");
-            push_u64(&mut out, gen_id);
-            out.push('\n');
-        }
+    let hdr = out.len();
+    append_carryover_and_goal(&mut out, carryover, None, "- ");
+    if let Some(g) = carryover.and_then(|c| c.cwd_generation) {
+        fmt_into(
+            &mut out,
+            format_args!("- Working directory generation: {g}\n"),
+        );
     }
-    if let Some(snap) = snap {
-        if let Some(goal) = snap
-            .active_goal
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            out.push_str("- Active goal: ");
-            out.push_str(goal);
-            out.push('\n');
-        }
-        if !snap.pending_todos.is_empty() {
+    if let Some(s) = snap {
+        append_carryover_and_goal(&mut out, None, Some(s), "- ");
+        if !s.pending_todos.is_empty() {
             out.push_str("- Pending TODOs:\n");
-            for todo in &snap.pending_todos {
-                let trimmed = todo.trim();
-                if !trimmed.is_empty() {
-                    out.push_str("  - ");
-                    out.push_str(trimmed);
-                    out.push('\n');
-                }
+            for t in s
+                .pending_todos
+                .iter()
+                .map(|t| t.trim())
+                .filter(|t| !t.is_empty())
+            {
+                fmt_into(&mut out, format_args!("  - {t}\n"));
             }
         }
-        if !snap.environment_facts.is_empty() {
+        if !s.environment_facts.is_empty() {
             out.push_str("- Environment:\n");
-            for (k, v) in &snap.environment_facts {
-                out.push_str("  - ");
-                out.push_str(k);
-                out.push_str(": ");
-                out.push_str(v);
-                out.push('\n');
+            for (k, v) in &s.environment_facts {
+                fmt_into(&mut out, format_args!("  - {k}: {v}\n"));
             }
         }
-        if let Some(hint) = snap
+        if let Some(h) = s
             .transcript_archive_hint
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|x| !x.is_empty())
         {
-            out.push_str("- Pre-compaction transcript archive path: ");
-            out.push_str(hint);
-            out.push('\n');
+            fmt_into(
+                &mut out,
+                format_args!("- Pre-compaction transcript archive path: {h}\n"),
+            );
         }
     }
-
-    if out.len() == header_len {
-        None
-    } else {
-        out.push_str("</system-reminder>");
-        Some(out)
-    }
+    finish_reminder(out, hdr)
 }
 
 fn render_plan_section(plan: &RestoredPlan) -> String {
-    let mode_attr = if plan.in_plan_mode {
-        "active"
-    } else {
-        "reference"
-    };
-    let trimmed_content = plan.content.trim();
-    let est_cap = 128_usize
-        .saturating_add(plan.path.as_deref().map_or(0, str::len))
-        .saturating_add(trimmed_content.len());
-    let mut out = String::with_capacity(est_cap);
-    out.push_str("<system-reminder type=\"restored_plan\" mode=\"");
-    out.push_str(mode_attr);
-    out.push_str("\">\n");
-    if let Some(path) = plan.path.as_deref() {
-        out.push_str("Plan path: ");
-        out.push_str(path);
-        out.push('\n');
+    let (mode, body) = (
+        if plan.in_plan_mode {
+            "active"
+        } else {
+            "reference"
+        },
+        plan.content.trim(),
+    );
+    let mut out =
+        String::with_capacity(128 + plan.path.as_deref().map_or(0, str::len) + body.len());
+    fmt_into(
+        &mut out,
+        format_args!("<system-reminder type=\"restored_plan\" mode=\"{mode}\">\n"),
+    );
+    if let Some(p) = plan.path.as_deref() {
+        fmt_into(&mut out, format_args!("Plan path: {p}\n"));
     }
     if plan.in_plan_mode {
         out.push_str("Plan mode is active.\n");
     }
-    out.push_str(trimmed_content);
-    out.push_str("\n</system-reminder>");
+    fmt_into(&mut out, format_args!("{body}\n</system-reminder>"));
     out
+}
+
+fn collect_sorted_dedup<'a, T>(
+    items: &'a [T],
+    ts: impl Fn(&T) -> Timestamp,
+    key_of: impl Fn(&'a T) -> &'a str,
+    in_tail: impl Fn(&T, &str) -> bool,
+) -> Vec<(&'a T, &'a str)> {
+    let mut ordered: Vec<&T> = items.iter().collect();
+    ordered.sort_by_key(|&a| Reverse(ts(a)));
+    let mut seen: HashSet<&str> = HashSet::with_capacity(ordered.len());
+    ordered
+        .into_iter()
+        .filter_map(|item| {
+            let key = key_of(item).trim();
+            (!key.is_empty() && seen.insert(key) && !in_tail(item, key)).then_some((item, key))
+        })
+        .collect()
+}
+
+fn finish_reminder(mut out: String, hdr: usize) -> Option<String> {
+    (out.len() > hdr).then(|| {
+        out.push_str("</system-reminder>");
+        out
+    })
 }
 
 fn render_files_section(
     files: &[RestoredFile],
-    tail_index: &TailDeduplicationIndex<'_>,
+    tail: &TailDeduplicationIndex<'_>,
     budget: ReconstructionBudget,
     bpt: u64,
 ) -> (Option<String>, usize, usize) {
     if files.is_empty() {
         return (None, 0, 0);
     }
-
-    let mut ordered: Vec<&RestoredFile> = files.iter().collect();
-    ordered.sort_by_key(|a| Reverse(a.updated_at));
-
-    let mut seen_paths: HashSet<&str> = HashSet::with_capacity(ordered.len());
-    let mut remaining_tokens = budget.total_files_max_tokens;
-    let mut restored_files = 0_usize;
-    let mut restored_artifacts = 0_usize;
+    let (mut rem, mut n_files, mut n_art) = (budget.total_files_max_tokens, 0_usize, 0_usize);
     let mut out = String::from("<system-reminder type=\"restored_files\">\n");
-    let header_len = out.len();
-
-    for file in ordered {
-        let path = file.path.trim();
-        if path.is_empty()
-            || !seen_paths.insert(path)
-            || tail_index.already_has_file(path, &file.content, file.is_artifact)
-        {
-            continue;
-        }
-        if file.is_artifact {
-            if restored_artifacts >= budget.max_artifacts {
-                continue;
+    let hdr = out.len();
+    for (f, path) in collect_sorted_dedup(
+        files,
+        |f| f.updated_at,
+        |f| Arc::as_ref(&f.path),
+        |f, p| tail.already_has_file(p, &f.content, f.is_artifact),
+    ) {
+        if f.is_artifact {
+            if n_art < budget.max_artifacts {
+                fmt_into(
+                    &mut out,
+                    format_args!("<restored-artifact path=\"{path}\" />\n"),
+                );
+                n_art = n_art.saturating_add(1);
             }
-            out.push_str("<restored-artifact path=\"");
-            out.push_str(path);
-            out.push_str("\" />\n");
-            restored_artifacts = restored_artifacts.saturating_add(1);
             continue;
         }
-
-        if restored_files >= budget.max_files || remaining_tokens == 0 {
+        if n_files >= budget.max_files || rem == 0 {
             continue;
         }
-
-        let per_file_cap = budget.per_file_max_tokens.min(remaining_tokens);
-        let excerpt = truncate_middle_tokens(&file.content, per_file_cap, bpt);
+        let excerpt = truncate_middle_tokens(&f.content, budget.per_file_max_tokens.min(rem), bpt);
         let used = estimate_text_tokens(&excerpt, bpt).max(1);
-        if used > remaining_tokens {
+        if used > rem {
             continue;
         }
-
-        out.push_str("<restored-file path=\"");
-        out.push_str(path);
-        out.push_str("\">\n");
-        out.push_str(&excerpt);
-        out.push_str("\n</restored-file>\n");
-        remaining_tokens = remaining_tokens.saturating_sub(used);
-        restored_files = restored_files.saturating_add(1);
+        write_xml_block(
+            &mut out,
+            "restored-file",
+            format_args!("path=\"{path}\""),
+            &excerpt,
+        );
+        rem = rem.saturating_sub(used);
+        n_files = n_files.saturating_add(1);
     }
-
-    if out.len() == header_len {
-        (None, 0, 0)
-    } else {
-        out.push_str("</system-reminder>");
-        (Some(out), restored_files, restored_artifacts)
-    }
+    (finish_reminder(out, hdr), n_files, n_art)
 }
 
 fn render_skills_section(
     skills: &[RestoredSkill],
-    tail_index: &TailDeduplicationIndex<'_>,
+    tail: &TailDeduplicationIndex<'_>,
     budget: ReconstructionBudget,
     bpt: u64,
 ) -> (Option<String>, usize, Vec<Arc<str>>) {
     if skills.is_empty() {
         return (None, 0, Vec::new());
     }
-
-    let mut ordered: Vec<&RestoredSkill> = skills.iter().collect();
-    ordered.sort_by_key(|a| Reverse(a.invoked_at));
-
-    let mut seen_names: HashSet<&str> = HashSet::with_capacity(ordered.len());
-    let mut remaining_tokens = budget.total_skills_max_tokens;
-    let mut restored_skills = 0_usize;
-    let mut skills_to_reload = Vec::new();
+    let (mut rem, mut n_skills, mut reload) = (budget.total_skills_max_tokens, 0_usize, Vec::new());
     let mut out = String::from("<system-reminder type=\"restored_skills\">\n");
-    let header_len = out.len();
-
-    for skill in ordered {
-        let name = skill.name.trim();
-        if name.is_empty()
-            || !seen_names.insert(name)
-            || tail_index.already_has_skill(name, &skill.content)
-        {
+    let hdr = out.len();
+    for (s, name) in collect_sorted_dedup(
+        skills,
+        |s| s.invoked_at,
+        |s| Arc::as_ref(&s.name),
+        |s, n| tail.already_has_skill(n, &s.content),
+    ) {
+        if rem == 0 {
+            reload.push(Arc::clone(&s.name));
             continue;
         }
-        if remaining_tokens == 0 {
-            skills_to_reload.push(Arc::clone(&skill.name));
-            continue;
+        let cap = budget.per_skill_max_tokens.min(rem);
+        let excerpt = truncate_middle_tokens(&s.content, cap, bpt);
+        if estimate_text_tokens(&s.content, bpt) > cap || excerpt.len() < s.content.len() {
+            reload.push(Arc::clone(&s.name));
         }
-
-        let full_tokens = estimate_text_tokens(&skill.content, bpt);
-        let cap = budget.per_skill_max_tokens.min(remaining_tokens);
-        let excerpt = truncate_middle_tokens(&skill.content, cap, bpt);
-        let was_truncated = full_tokens > cap || excerpt.len() < skill.content.len();
-        if was_truncated {
-            skills_to_reload.push(Arc::clone(&skill.name));
-        }
-
-        let used = estimate_text_tokens(&excerpt, bpt).max(1);
-        out.push_str("<restored-skill name=\"");
-        out.push_str(name);
-        out.push_str("\">\n");
-        out.push_str(&excerpt);
-        out.push_str("\n</restored-skill>\n");
-        remaining_tokens = remaining_tokens.saturating_sub(used);
-        restored_skills = restored_skills.saturating_add(1);
+        write_xml_block(
+            &mut out,
+            "restored-skill",
+            format_args!("name=\"{name}\""),
+            &excerpt,
+        );
+        rem = rem.saturating_sub(estimate_text_tokens(&excerpt, bpt).max(1));
+        n_skills = n_skills.saturating_add(1);
     }
-
-    if !skills_to_reload.is_empty() {
+    if !reload.is_empty() {
         out.push_str("Skills truncated or omitted by reconstruction budget: ");
-        push_comma_joined(&mut out, skills_to_reload.iter().map(Arc::as_ref));
+        push_comma_joined(&mut out, reload.iter().map(Arc::as_ref));
         out.push('\n');
     }
-
-    if out.len() == header_len {
-        (None, 0, skills_to_reload)
-    } else {
-        out.push_str("</system-reminder>");
-        (Some(out), restored_skills, skills_to_reload)
-    }
+    (finish_reminder(out, hdr), n_skills, reload)
 }
 
 fn render_tasks_section(
@@ -768,35 +692,39 @@ fn render_tasks_section(
     if tasks.is_empty() {
         return None;
     }
-
     let mut out = String::from("<system-reminder type=\"restored_tasks\">\n");
-    for task in tasks {
-        out.push_str("- [");
-        out.push_str(task.kind.label());
-        out.push_str("] id=");
-        out.push_str(&task.task_id);
-        out.push_str(" status=");
-        out.push_str(&task.status);
-        if let Some(cmd) = task.command.as_deref() {
-            let cut = truncate_chars_prefix(cmd, budget.task_command_max_chars);
+    for t in tasks {
+        fmt_into(
+            &mut out,
+            format_args!(
+                "- [{}] id={} status={}",
+                t.kind.label(),
+                t.task_id,
+                t.status
+            ),
+        );
+        if let Some(c) = t.command.as_deref() {
             out.push_str(" cmd=\"");
-            push_escaped_inline(&mut out, cut);
+            push_escaped_inline(
+                &mut out,
+                truncate_chars_prefix(c, budget.task_command_max_chars),
+            );
             out.push('"');
         }
-        if let Some(desc) = task.description.as_deref() {
-            let cut = truncate_chars_prefix(desc, budget.task_description_max_chars);
+        if let Some(d) = t.description.as_deref() {
             out.push_str(" desc=\"");
-            push_escaped_inline(&mut out, cut);
+            push_escaped_inline(
+                &mut out,
+                truncate_chars_prefix(d, budget.task_description_max_chars),
+            );
             out.push('"');
         }
-        if let Some(out_path) = task.output_path.as_deref() {
-            out.push_str(" output=");
-            out.push_str(out_path);
+        if let Some(p) = t.output_path.as_deref() {
+            fmt_into(&mut out, format_args!(" output={p}"));
         }
         out.push('\n');
     }
     out.push_str("</system-reminder>");
-
     Some((out, tasks.len()))
 }
 
@@ -804,45 +732,43 @@ fn render_handbacks_section(
     handbacks: &[RestoredHandback],
     budget: ReconstructionBudget,
 ) -> Option<(String, usize, usize)> {
-    if handbacks.is_empty() {
+    let total = budget.handback_total_max_chars;
+    if handbacks.is_empty() || total == 0 {
         return None;
     }
-
     let lengths: Vec<usize> = handbacks.iter().map(|h| h.content.len()).collect();
-    let total_budget = budget
-        .handback_total_max_chars
-        .max(budget.handback_min_item_chars);
-    let grants = allocate_fair_budgets(&lengths, total_budget);
-
-    let est_cap = grants
-        .iter()
-        .copied()
-        .fold(64_usize, usize::saturating_add)
-        .saturating_add(handbacks.len().saturating_mul(64));
-    let mut out = String::with_capacity(est_cap.min(256 * 1024));
+    let grants = allocate_fair_budgets(&lengths, total);
+    let mut out = String::with_capacity(
+        total
+            .saturating_add(handbacks.len().saturating_mul(64))
+            .min(256 * 1024),
+    );
     out.push_str("<system-reminder type=\"restored_handbacks\">\n");
-    let mut restored = 0_usize;
-    let mut truncated = 0_usize;
-
+    let (mut rem, mut restored, mut truncated) = (total, 0_usize, 0_usize);
     for (hb, grant) in handbacks.iter().zip(grants) {
-        let effective_grant = grant.max(hb.content.len().min(budget.handback_min_item_chars));
-        let excerpt =
-            truncate_middle_bytes(&hb.content, effective_grant, "\n[…handback truncated…]\n");
+        if rem == 0 && !hb.content.is_empty() {
+            break;
+        }
+        let eff = grant
+            .max(hb.content.len().min(budget.handback_min_item_chars))
+            .min(rem);
+        rem = rem.saturating_sub(eff);
+        let excerpt = truncate_middle_bytes(&hb.content, eff, "\n[…handback truncated…]\n");
         if excerpt.len() < hb.content.len() {
             truncated = truncated.saturating_add(1);
         }
-        out.push_str("<peer-handback id=\"");
-        out.push_str(&hb.id);
-        out.push_str("\" source=\"");
-        out.push_str(&hb.source);
-        out.push_str("\">\n");
-        out.push_str(&excerpt);
-        out.push_str("\n</peer-handback>\n");
+        write_xml_block(
+            &mut out,
+            "peer-handback",
+            format_args!("id=\"{}\" source=\"{}\"", hb.id, hb.source),
+            &excerpt,
+        );
         restored = restored.saturating_add(1);
     }
-    out.push_str("</system-reminder>");
-
-    Some((out, restored, truncated))
+    (restored > 0).then(|| {
+        out.push_str("</system-reminder>");
+        (out, restored, truncated)
+    })
 }
 
 fn truncate_chars_prefix(s: &str, max_chars: usize) -> &str {
@@ -852,10 +778,9 @@ fn truncate_chars_prefix(s: &str, max_chars: usize) -> &str {
     if s.len() <= max_chars {
         return s;
     }
-    match s.char_indices().nth(max_chars) {
-        Some((byte_idx, _)) => s.split_at(byte_idx).0,
-        None => s,
-    }
+    s.char_indices()
+        .nth(max_chars)
+        .map_or(s, |(i, _)| s.split_at(i).0)
 }
 
 fn push_escaped_inline(out: &mut String, s: &str) {
@@ -867,27 +792,6 @@ fn push_escaped_inline(out: &mut String, s: &str) {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             other => out.push(other),
-        }
-    }
-}
-
-fn push_u64(out: &mut String, mut n: u64) {
-    if n == 0 {
-        out.push('0');
-        return;
-    }
-    let mut buf = [0_u8; 20];
-    let mut idx = buf.len();
-    while n > 0 {
-        idx = idx.saturating_sub(1);
-        if let Some(slot) = buf.get_mut(idx) {
-            *slot = b'0' + (n % 10) as u8;
-        }
-        n /= 10;
-    }
-    if let Some(slice) = buf.get(idx..) {
-        for &digit in slice {
-            out.push(char::from(digit));
         }
     }
 }

@@ -1,74 +1,73 @@
 //! `HookChain` 工具、权限与配置变更扩展点调度实现。
 
-use std::sync::Arc;
-
-use aelita_types::basic_types::ToolInput;
-use smallvec::SmallVec;
-
-use super::{
-    FailureHandling, HookChain, handle_entry_error, mark_consumed_if_once,
+use super::dispatch::{
+    DispatchCall, DispatchState, EntryCursor, FoldStep, PendingEntry, StepInput, SyncOrPending,
+    SysMsgBuf, dispatch_point, invoke_hook_step, prepare_dispatch,
 };
+use super::{HookChain, HookEntry};
 use crate::error::HookError;
-use crate::merge::{merge_post_tool_use_decision, merge_system_message};
+use crate::hook::HookFuture;
 use crate::sanitize::{
-    cap_denial_reason, sanitize_config_change, sanitize_permission_request,
-    sanitize_post_tool_batch, sanitize_post_tool_use, sanitize_pre_tool_use,
-    sanitize_tool_call_deny, sanitize_tools_update, validate_post_tool_replacement,
+    cap_denial_reason, sanitize_config_change, sanitize_permission_request, sanitize_post_tool_use,
+    sanitize_pre_tool_use, sanitize_tool_call_deny, validate_post_tool_replacement,
 };
-use crate::system::{ConfigChangeAction, ConfigChangeContext, ConfigChangeHookOutcome, ConfigSource};
+use crate::system::{
+    ConfigChangeAction, ConfigChangeContext, ConfigChangeHookOutcome, ConfigSource,
+};
 use crate::tool::{
     PermissionRequestDecision, PermissionRequestHookContext, PermissionRequestHookOutcome,
-    PostToolBatchAction, PostToolBatchContext, PostToolBatchHookOutcome, PostToolUseContext,
-    PostToolUseDecision, PostToolUseHookOutcome, PreToolUseAction, PreToolUseContext,
-    PreToolUseHookOutcome, ToolCallDenyContext, ToolCallDenyHookOutcome, ToolsUpdateAction,
-    ToolsUpdateContext, ToolsUpdateHookOutcome,
+    PostToolUseContext, PostToolUseDecision, PostToolUseHookOutcome, PreToolUseAction,
+    PreToolUseContext, PreToolUseHookOutcome, ToolCallDenyContext, ToolCallDenyHookOutcome,
 };
-use crate::types::CoreHookPoint;
+use crate::types::{CoreHookPoint, HookContextInjection};
+use aelita_types::basic_types::{ToolExecOutput, ToolInput};
+use aelita_types::context::UserItem;
+use smallvec::SmallVec;
+use std::sync::Arc;
 
+#[derive(Default)]
 enum PreToolDecision {
+    #[default]
     Proceed,
     Rewrite,
-    Ask { reason: Arc<str> },
-    Defer { reason: Option<Arc<str>> },
-    Deny { reason: Arc<str>, ends_turn: bool },
+    Ask {
+        reason: Arc<str>,
+    },
+    Defer {
+        reason: Option<Arc<str>>,
+    },
+    Deny {
+        reason: Arc<str>,
+        ends_turn: bool,
+    },
+}
+#[derive(Default)]
+struct PreToolAcc {
+    decision: PreToolDecision,
+    latest_rewrite: Option<ToolInput>,
+    additional_context: SmallVec<[HookContextInjection; 1]>,
+    sys: SysMsgBuf,
 }
 
-impl HookChain {
-    pub(super) async fn exec_pre_tool_use(
-        &mut self,
-        ctx: PreToolUseContext<'_>,
-    ) -> Result<PreToolUseHookOutcome, HookError> {
-        let mut decision = PreToolDecision::Proceed;
-        let mut latest_rewrite: Option<ToolInput> = None;
-        let mut additional_context = SmallVec::new();
-        let mut system_message = None;
-
-        for_each_hook_entry!(self, CoreHookPoint::PreToolUse, Some(ctx.turn),
-            entry => {
-                let effective_ctx = match latest_rewrite.as_ref() {
-                    Some(input) => PreToolUseContext { input, ..ctx },
-                    None => ctx,
-                };
-                entry.hook.on_pre_tool_use(effective_ctx)
-            },
-            on_ok(raw, health) => {
-                mark_consumed_if_once(entry, health);
-                let outcome = sanitize_pre_tool_use(raw, health);
-                merge_system_message(&mut system_message, outcome.system_message);
-                match outcome.action {
+impl PreToolAcc {
+    fn step(&mut self, ev: StepInput<PreToolUseHookOutcome>) -> Result<FoldStep, HookError> {
+        match ev {
+            StepInput::Ok(raw, health, _) => {
+                let o = sanitize_pre_tool_use(raw, health);
+                self.sys.push(o.system_message);
+                match o.action {
                     PreToolUseAction::Deny { reason, ends_turn } => {
-                        decision = PreToolDecision::Deny {
+                        self.decision = PreToolDecision::Deny {
                             reason: cap_denial_reason(reason),
                             ends_turn,
                         };
-                        latest_rewrite = None;
-                        additional_context.clear();
-                        break;
+                        self.latest_rewrite = None;
+                        self.additional_context.clear();
+                        return Ok(FoldStep::Break);
                     }
                     PreToolUseAction::Defer { reason } => {
-                        additional_context.extend(outcome.additional_context);
-                        if !matches!(decision, PreToolDecision::Defer { .. }) {
-                            decision = PreToolDecision::Defer {
+                        if !matches!(self.decision, PreToolDecision::Defer { .. }) {
+                            self.decision = PreToolDecision::Defer {
                                 reason: reason.map(cap_denial_reason),
                             };
                         }
@@ -77,306 +76,390 @@ impl HookChain {
                         reason,
                         rewritten_input,
                     } => {
-                        additional_context.extend(outcome.additional_context);
                         if let Some(input) = rewritten_input {
-                            latest_rewrite = Some(input);
+                            self.latest_rewrite = Some(input);
                         }
-                        if matches!(decision, PreToolDecision::Proceed | PreToolDecision::Rewrite) {
-                            decision = PreToolDecision::Ask {
+                        if matches!(
+                            self.decision,
+                            PreToolDecision::Proceed | PreToolDecision::Rewrite
+                        ) {
+                            self.decision = PreToolDecision::Ask {
                                 reason: cap_denial_reason(reason),
                             };
                         }
                     }
                     PreToolUseAction::Rewrite(input) => {
-                        additional_context.extend(outcome.additional_context);
-                        latest_rewrite = Some(input);
-                        if matches!(decision, PreToolDecision::Proceed) {
-                            decision = PreToolDecision::Rewrite;
+                        self.latest_rewrite = Some(input);
+                        if matches!(self.decision, PreToolDecision::Proceed) {
+                            self.decision = PreToolDecision::Rewrite;
                         }
                     }
-                    PreToolUseAction::Proceed => {
-                        additional_context.extend(outcome.additional_context);
-                    }
+                    PreToolUseAction::Proceed => {}
                 }
-            },
-            on_block(reason, _err) => {
-                decision = PreToolDecision::Deny {
+                if !o.additional_context.is_empty() {
+                    self.additional_context.extend(o.additional_context);
+                }
+                Ok(FoldStep::Continue)
+            }
+            StepInput::Block(reason, _) => {
+                self.decision = PreToolDecision::Deny {
                     reason,
                     ends_turn: false,
                 };
-                latest_rewrite = None;
-                additional_context.clear();
-                break;
+                self.latest_rewrite = None;
+                self.additional_context.clear();
+                Ok(FoldStep::Break)
             }
-        );
+        }
+    }
 
-        let action = match decision {
+    fn finish(self) -> PreToolUseHookOutcome {
+        let action = match self.decision {
             PreToolDecision::Proceed => PreToolUseAction::Proceed,
-            PreToolDecision::Rewrite => match latest_rewrite {
+            PreToolDecision::Rewrite => match self.latest_rewrite {
                 Some(input) => PreToolUseAction::Rewrite(input),
                 None => PreToolUseAction::Proceed,
             },
             PreToolDecision::Ask { reason } => PreToolUseAction::Ask {
                 reason,
-                rewritten_input: latest_rewrite,
+                rewritten_input: self.latest_rewrite,
             },
             PreToolDecision::Defer { reason } => PreToolUseAction::Defer { reason },
             PreToolDecision::Deny { reason, ends_turn } => {
                 PreToolUseAction::Deny { reason, ends_turn }
             }
         };
-        Ok(PreToolUseHookOutcome {
+        PreToolUseHookOutcome {
             action,
-            additional_context,
-            system_message,
-        })
-    }
-
-    pub(super) async fn exec_permission_request(
-        &mut self,
-        ctx: PermissionRequestHookContext<'_>,
-    ) -> Result<PermissionRequestHookOutcome, HookError> {
-        let mut decision = PermissionRequestDecision::NoDecision;
-        let mut system_message = None;
-
-        for_each_hook_entry!(self, CoreHookPoint::PermissionRequest, Some(ctx.turn),
-            entry => entry.hook.on_permission_request(ctx),
-            on_ok(raw, health) => {
-                mark_consumed_if_once(entry, health);
-                let strip_allow = ctx.hook_allow_forbidden || entry.config.deny_only;
-                let outcome = sanitize_permission_request(raw, health, strip_allow);
-                merge_system_message(&mut system_message, outcome.system_message);
-                match outcome.decision {
-                    PermissionRequestDecision::Deny { reason, ends_turn } => {
-                        decision = PermissionRequestDecision::Deny { reason, ends_turn };
-                        break;
-                    }
-                    PermissionRequestDecision::Allow => {
-                        if matches!(decision, PermissionRequestDecision::NoDecision) {
-                            decision = PermissionRequestDecision::Allow;
-                        }
-                    }
-                    PermissionRequestDecision::NoDecision => {}
-                }
-            },
-            on_block(reason, _err) => {
-                decision = PermissionRequestDecision::Deny {
-                    reason,
-                    ends_turn: false,
-                };
-                break;
-            }
-        );
-
-        Ok(PermissionRequestHookOutcome {
-            decision,
-            system_message,
-        })
-    }
-
-    pub(super) async fn exec_post_tool_use(
-        &mut self,
-        ctx: PostToolUseContext<'_>,
-    ) -> Result<PostToolUseHookOutcome, HookError> {
-        let mut decision = PostToolUseDecision::Proceed;
-        let mut replacement = None;
-        let mut additional_context = SmallVec::new();
-        let mut followup_items = SmallVec::new();
-        let mut system_message = None;
-        let mut failure_blocked = false;
-        let mut validation_fatal = None;
-
-        for_each_hook_entry!(self, CoreHookPoint::PostToolUse, Some(ctx.turn),
-            entry => entry.hook.on_post_tool_use(ctx),
-            on_ok(raw, health) => {
-                let outcome = sanitize_post_tool_use(raw, health);
-                if let Some(ref rep) = outcome.replacement
-                    && let Err(invalid_err) = validate_post_tool_replacement(rep)
-                {
-                    match handle_entry_error(
-                        &mut self.failures,
-                        self.observation.as_ref(),
-                        entry,
-                        CoreHookPoint::PostToolUse,
-                        Some(ctx.turn),
-                        invalid_err,
-                    ) {
-                        FailureHandling::PropagateFatal(fatal) => {
-                            validation_fatal = Some(fatal);
-                            break;
-                        }
-                        FailureHandling::Block { reason, .. } => {
-                            failure_blocked = true;
-                            replacement = None;
-                            decision = merge_post_tool_use_decision(
-                                decision,
-                                PostToolUseDecision::Block { reason },
-                            );
-                        }
-                        FailureHandling::Continue => {}
-                    }
-                    continue;
-                }
-                mark_consumed_if_once(entry, health);
-                decision = merge_post_tool_use_decision(decision, outcome.decision);
-                if !failure_blocked && outcome.replacement.is_some() {
-                    replacement = outcome.replacement;
-                }
-                additional_context.extend(outcome.additional_context);
-                followup_items.extend(outcome.followup_items);
-                merge_system_message(&mut system_message, outcome.system_message);
-            },
-            on_block(reason, _err) => {
-                failure_blocked = true;
-                replacement = None;
-                decision = merge_post_tool_use_decision(
-                    decision,
-                    PostToolUseDecision::Block { reason },
-                );
-            }
-        );
-
-        if let Some(err) = validation_fatal {
-            return Err(err);
+            additional_context: self.additional_context,
+            system_message: self.sys.finish(),
         }
-        Ok(PostToolUseHookOutcome {
-            decision,
-            replacement,
-            additional_context,
-            followup_items,
-            system_message,
-        })
     }
+}
 
-    pub(super) async fn exec_tool_call_deny(
-        &mut self,
-        ctx: ToolCallDenyContext<'_>,
-    ) -> Result<ToolCallDenyHookOutcome, HookError> {
-        let mut suggest_retry = false;
-        let mut additional_context = SmallVec::new();
-        let mut system_message = None;
-
-        for_each_hook_entry!(self, CoreHookPoint::ToolCallDeny, Some(ctx.turn),
-            entry => entry.hook.on_tool_call_deny(ctx),
-            on_ok(raw, health) => {
-                mark_consumed_if_once(entry, health);
-                let outcome = sanitize_tool_call_deny(raw, health);
-                suggest_retry |= outcome.suggest_retry;
-                additional_context.extend(outcome.additional_context);
-                merge_system_message(&mut system_message, outcome.system_message);
+async fn finish_pre_tool_use<'a>(
+    first: Option<PendingEntry<'a, PreToolUseHookOutcome>>,
+    mut cursor: EntryCursor<'a>,
+    mut state: DispatchState<'a>,
+    mut acc: PreToolAcc,
+    ctx: PreToolUseContext<'a>,
+) -> Result<PreToolUseHookOutcome, HookError> {
+    let mut keep = match first {
+        Some(p) => {
+            let res = p.call.await_with_health().await;
+            state.apply(
+                res,
+                &mut acc,
+                &mut PreToolAcc::step,
+                (p.name, p.cfg, p.consumed, p.idx),
+            )
+        }
+        None => true,
+    };
+    while keep {
+        let Some((
+            HookEntry {
+                name,
+                config,
+                hook,
+                consumed,
             },
-            on_block(_reason, _err) => {}
+            raw_idx,
+            next,
+        )) = cursor.pop()
+        else {
+            break;
+        };
+        cursor = next;
+        let res = {
+            let eff = match acc.latest_rewrite.as_ref() {
+                Some(input) => PreToolUseContext {
+                    input,
+                    raw_arguments: None,
+                    ..ctx
+                },
+                None => ctx,
+            };
+            match invoke_hook_step(&mut **hook, eff, |h, c| h.on_pre_tool_use(c)) {
+                SyncOrPending::Ready(r) => r,
+                SyncOrPending::Pending(p) => p.await_with_health().await,
+            }
+        };
+        keep = state.apply(
+            res,
+            &mut acc,
+            &mut PreToolAcc::step,
+            (name, *config, consumed, raw_idx),
         );
-
-        Ok(ToolCallDenyHookOutcome {
-            suggest_retry,
-            additional_context,
-            system_message,
-        })
     }
+    state.finalize(acc, |a, _| Ok(a.finish()))
+}
 
-    pub(super) async fn exec_post_tool_batch(
-        &mut self,
-        ctx: PostToolBatchContext<'_>,
-    ) -> Result<PostToolBatchHookOutcome, HookError> {
-        let mut action = PostToolBatchAction::Proceed;
-        let mut additional_context = SmallVec::new();
-        let mut system_message = None;
-
-        for_each_hook_entry!(self, CoreHookPoint::PostToolBatch, Some(ctx.turn),
-            entry => entry.hook.on_post_tool_batch(ctx),
-            on_ok(raw, health) => {
-                mark_consumed_if_once(entry, health);
-                let outcome = sanitize_post_tool_batch(raw, health);
-                merge_system_message(&mut system_message, outcome.system_message);
-                match outcome.action {
-                    PostToolBatchAction::AbortTurn { reason } => {
-                        action = PostToolBatchAction::AbortTurn {
-                            reason: cap_denial_reason(reason),
-                        };
-                        additional_context.clear();
+impl HookChain {
+    pub(super) fn exec_pre_tool_use<'a>(
+        &'a mut self,
+        ctx: PreToolUseContext<'a>,
+    ) -> HookFuture<'a, PreToolUseHookOutcome> {
+        let mut acc = PreToolAcc::default();
+        let (mut cursor, mut state) =
+            match prepare_dispatch(self, CoreHookPoint::PreToolUse, Some(ctx.turn)) {
+                Ok(parts) => parts,
+                Err(_) => return HookFuture::ok(acc.finish()),
+            };
+        while !cursor.is_empty() {
+            if acc.latest_rewrite.is_some() {
+                return HookFuture::pending(finish_pre_tool_use(None, cursor, state, acc, ctx));
+            }
+            let Some((
+                HookEntry {
+                    name,
+                    config,
+                    hook,
+                    consumed,
+                },
+                raw_idx,
+                next,
+            )) = cursor.pop()
+            else {
+                break;
+            };
+            cursor = next;
+            let cfg = *config;
+            match invoke_hook_step(&mut **hook, ctx, |h, c| h.on_pre_tool_use(c)) {
+                SyncOrPending::Ready(res) => {
+                    if !state.apply(
+                        res,
+                        &mut acc,
+                        &mut PreToolAcc::step,
+                        (name, cfg, consumed, raw_idx),
+                    ) {
                         break;
                     }
-                    PostToolBatchAction::Proceed => {
-                        additional_context.extend(outcome.additional_context);
+                }
+                SyncOrPending::Pending(call) => {
+                    let first = PendingEntry {
+                        call,
+                        name,
+                        cfg,
+                        consumed,
+                        idx: raw_idx,
+                    };
+                    return HookFuture::pending(finish_pre_tool_use(
+                        Some(first),
+                        cursor,
+                        state,
+                        acc,
+                        ctx,
+                    ));
+                }
+            }
+        }
+        HookFuture::ready(state.finalize(acc, |a, _| Ok(a.finish())))
+    }
+
+    pub(super) fn exec_permission_request<'a>(
+        &'a mut self,
+        ctx: PermissionRequestHookContext<'a>,
+    ) -> HookFuture<'a, PermissionRequestHookOutcome> {
+        let forbidden = ctx.hook_allow_forbidden;
+        dispatch_point(
+            self,
+            DispatchCall {
+                point: CoreHookPoint::PermissionRequest,
+                turn: Some(ctx.turn),
+                ctx,
+                call: |h, c| h.on_permission_request(c),
+            },
+            (PermissionRequestDecision::NoDecision, SysMsgBuf::default()),
+            move |acc, ev| match ev {
+                StepInput::Ok(raw, health, cfg) => {
+                    let o = sanitize_permission_request(raw, health, forbidden || cfg.deny_only);
+                    acc.1.push(o.system_message);
+                    match o.decision {
+                        PermissionRequestDecision::Deny { reason, ends_turn } => {
+                            acc.0 = PermissionRequestDecision::Deny { reason, ends_turn };
+                            Ok(FoldStep::Break)
+                        }
+                        PermissionRequestDecision::Allow => {
+                            if matches!(acc.0, PermissionRequestDecision::NoDecision) {
+                                acc.0 = PermissionRequestDecision::Allow;
+                            }
+                            Ok(FoldStep::Continue)
+                        }
+                        PermissionRequestDecision::NoDecision => Ok(FoldStep::Continue),
                     }
                 }
-            },
-            on_block(reason, _err) => {
-                action = PostToolBatchAction::AbortTurn { reason };
-                additional_context.clear();
-                break;
-            }
-        );
-
-        Ok(PostToolBatchHookOutcome {
-            action,
-            additional_context,
-            system_message,
-        })
-    }
-
-    pub(super) async fn exec_tools_update(
-        &mut self,
-        ctx: ToolsUpdateContext<'_>,
-    ) -> Result<ToolsUpdateHookOutcome, HookError> {
-        let mut action = ToolsUpdateAction::Allow;
-        let mut system_message = None;
-
-        for_each_hook_entry!(self, CoreHookPoint::ToolsUpdate, ctx.turn,
-            entry => entry.hook.on_tools_update(ctx),
-            on_ok(raw, health) => {
-                mark_consumed_if_once(entry, health);
-                let outcome = sanitize_tools_update(raw, health);
-                merge_system_message(&mut system_message, outcome.system_message);
-                if let ToolsUpdateAction::Reject { reason } = outcome.action {
-                    action = ToolsUpdateAction::Reject {
-                        reason: cap_denial_reason(reason),
+                StepInput::Block(reason, _) => {
+                    acc.0 = PermissionRequestDecision::Deny {
+                        reason,
+                        ends_turn: false,
                     };
-                    break;
+                    Ok(FoldStep::Break)
                 }
             },
-            on_block(reason, _err) => {
-                action = ToolsUpdateAction::Reject { reason };
-                break;
-            }
-        );
-
-        Ok(ToolsUpdateHookOutcome {
-            action,
-            system_message,
-        })
+            |acc, _| {
+                Ok(PermissionRequestHookOutcome {
+                    decision: acc.0,
+                    system_message: acc.1.finish(),
+                })
+            },
+        )
     }
 
-    pub(super) async fn exec_config_change(
-        &mut self,
-        ctx: ConfigChangeContext<'_>,
-    ) -> Result<ConfigChangeHookOutcome, HookError> {
-        let mut action = ConfigChangeAction::Allow;
-        let mut system_message = None;
-
-        for_each_hook_entry!(self, CoreHookPoint::ConfigChange, None,
-            entry => entry.hook.on_config_change(ctx),
-            on_ok(raw, health) => {
-                mark_consumed_if_once(entry, health);
-                let outcome = sanitize_config_change(raw, health, ctx.source);
-                merge_system_message(&mut system_message, outcome.system_message);
-                if let ConfigChangeAction::Block { reason } = outcome.action {
-                    action = ConfigChangeAction::Block { reason };
-                    break;
+    pub(super) fn exec_post_tool_use<'a>(
+        &'a mut self,
+        ctx: PostToolUseContext<'a>,
+    ) -> HookFuture<'a, PostToolUseHookOutcome> {
+        let init = (
+            PostToolUseDecision::Proceed,
+            Option::<SmallVec<[ToolExecOutput; 2]>>::None,
+            SmallVec::<[HookContextInjection; 1]>::new(),
+            SmallVec::<[UserItem; 1]>::new(),
+            SysMsgBuf::default(),
+            false,
+        );
+        dispatch_point(
+            self,
+            DispatchCall {
+                point: CoreHookPoint::PostToolUse,
+                turn: Some(ctx.turn),
+                ctx,
+                call: |h, c| h.on_post_tool_use(c),
+            },
+            init,
+            |acc, ev| match ev {
+                StepInput::Ok(raw, health, _) => {
+                    let o = sanitize_post_tool_use(raw, health);
+                    if let Some(ref rep) = o.replacement {
+                        validate_post_tool_replacement(rep)?;
+                    }
+                    acc.4.push(o.system_message);
+                    match o.decision {
+                        PostToolUseDecision::AbortTurn { reason } => {
+                            acc.0 = PostToolUseDecision::AbortTurn {
+                                reason: cap_denial_reason(reason),
+                            };
+                            acc.1 = None;
+                            acc.2.clear();
+                            acc.3.clear();
+                            return Ok(FoldStep::Break);
+                        }
+                        PostToolUseDecision::Block { reason } => {
+                            if matches!(acc.0, PostToolUseDecision::Proceed) {
+                                acc.0 = PostToolUseDecision::Block {
+                                    reason: cap_denial_reason(reason),
+                                };
+                            }
+                        }
+                        PostToolUseDecision::Proceed => {}
+                    }
+                    if !acc.5 && o.replacement.is_some() {
+                        acc.1 = o.replacement;
+                    }
+                    if !o.additional_context.is_empty() {
+                        acc.2.extend(o.additional_context);
+                    }
+                    if !o.followup_items.is_empty() {
+                        acc.3.extend(o.followup_items);
+                    }
+                    Ok(FoldStep::Continue)
+                }
+                StepInput::Block(reason, _) => {
+                    acc.5 = true;
+                    acc.1 = None;
+                    if matches!(acc.0, PostToolUseDecision::Proceed) {
+                        acc.0 = PostToolUseDecision::Block { reason };
+                    }
+                    Ok(FoldStep::Continue)
                 }
             },
-            on_block(reason, _err) => {
-                if ctx.source != ConfigSource::ManagedPolicy {
-                    action = ConfigChangeAction::Block { reason };
-                    break;
-                }
-            }
-        );
+            |acc, _| {
+                Ok(PostToolUseHookOutcome {
+                    decision: acc.0,
+                    replacement: acc.1,
+                    additional_context: acc.2,
+                    followup_items: acc.3,
+                    system_message: acc.4.finish(),
+                })
+            },
+        )
+    }
 
-        Ok(ConfigChangeHookOutcome {
-            action,
-            system_message,
-        })
+    pub(super) fn exec_tool_call_deny<'a>(
+        &'a mut self,
+        ctx: ToolCallDenyContext<'a>,
+    ) -> HookFuture<'a, ToolCallDenyHookOutcome> {
+        dispatch_point(
+            self,
+            DispatchCall {
+                point: CoreHookPoint::ToolCallDeny,
+                turn: Some(ctx.turn),
+                ctx,
+                call: |h, c| h.on_tool_call_deny(c),
+            },
+            (
+                false,
+                SmallVec::<[HookContextInjection; 1]>::new(),
+                SysMsgBuf::default(),
+            ),
+            |acc, ev| {
+                let StepInput::Ok(raw, health, _) = ev else {
+                    return Ok(FoldStep::Continue);
+                };
+                let o = sanitize_tool_call_deny(raw, health);
+                acc.0 |= o.suggest_retry;
+                if !o.additional_context.is_empty() {
+                    acc.1.extend(o.additional_context);
+                }
+                acc.2.push(o.system_message);
+                Ok(FoldStep::Continue)
+            },
+            |acc, _| {
+                Ok(ToolCallDenyHookOutcome {
+                    suggest_retry: acc.0,
+                    additional_context: acc.1,
+                    system_message: acc.2.finish(),
+                })
+            },
+        )
+    }
+
+    pub(super) fn exec_config_change<'a>(
+        &'a mut self,
+        ctx: ConfigChangeContext<'a>,
+    ) -> HookFuture<'a, ConfigChangeHookOutcome> {
+        let source = ctx.source;
+        dispatch_point(
+            self,
+            DispatchCall {
+                point: CoreHookPoint::ConfigChange,
+                turn: None,
+                ctx,
+                call: |h, c| h.on_config_change(c),
+            },
+            (ConfigChangeAction::Allow, SysMsgBuf::default()),
+            move |acc, ev| match ev {
+                StepInput::Ok(raw, health, _) => {
+                    let o = sanitize_config_change(raw, health, source);
+                    acc.1.push(o.system_message);
+                    if let ConfigChangeAction::Block { reason } = o.action {
+                        acc.0 = ConfigChangeAction::Block { reason };
+                        return Ok(FoldStep::Break);
+                    }
+                    Ok(FoldStep::Continue)
+                }
+                StepInput::Block(reason, _) if source != ConfigSource::ManagedPolicy => {
+                    acc.0 = ConfigChangeAction::Block { reason };
+                    Ok(FoldStep::Break)
+                }
+                StepInput::Block(..) => Ok(FoldStep::Continue),
+            },
+            |acc, _| {
+                Ok(ConfigChangeHookOutcome {
+                    action: acc.0,
+                    system_message: acc.1.finish(),
+                })
+            },
+        )
     }
 }

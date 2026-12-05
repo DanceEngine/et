@@ -16,14 +16,13 @@ use aelita_hooks::{
     MAX_HOOK_DENIAL_REASON_BYTES, ModelRequestKind, ModelRequestStatus, NotificationContext,
     NotificationKind, ObserveHookOutcome, PostCompactContext, PostToolBatchAction,
     PostToolBatchContext, PostToolBatchHookOutcome, PostToolUseFailureContext, PreToolUseAction,
-    PreToolUseContext, PreToolUseHookOutcome, SessionEndContext,
-    SessionStartAction, SessionStartContext, SessionStartHookOutcome, SessionStartSource,
-    StopHookAction, StopHookOutcome, StreamEventContext, SubagentStartAction,
-    SubagentStartContext, SubagentStartHookOutcome, SubagentStopContext, ToolCallDenyContext,
-    ToolCallDenyHookOutcome, ToolsUpdateAction, ToolsUpdateContext, ToolsUpdateHookOutcome,
-    TurnEndAction, TurnEndClaim, TurnEndContext, TurnEndHookOutcome, TurnStateSnapshot,
-    UserPromptSubmitAction, UserPromptSubmitContext, UserPromptSubmitHookOutcome,
-    cap_denial_reason, truncate_utf8_bytes,
+    PreToolUseContext, PreToolUseHookOutcome, SessionEndContext, SessionStartAction,
+    SessionStartContext, SessionStartHookOutcome, SessionStartSource, StopHookAction,
+    StopHookOutcome, StreamEventContext, SubagentStartAction, SubagentStartContext,
+    SubagentStartHookOutcome, SubagentStopContext, ToolCallDenyContext, ToolCallDenyHookOutcome,
+    ToolsUpdateAction, ToolsUpdateContext, ToolsUpdateHookOutcome, TurnEndAction, TurnEndClaim,
+    TurnEndContext, TurnEndHookOutcome, TurnStateSnapshot, UserPromptSubmitAction,
+    UserPromptSubmitContext, UserPromptSubmitHookOutcome, cap_denial_reason, truncate_utf8_bytes,
 };
 use aelita_tools::{ServiceMap, ToolDescriptor, ToolKind, ToolResultStatus};
 use aelita_types::basic_types::{ToolDenialSource, ToolInput};
@@ -145,7 +144,10 @@ async fn sync_and_async_panics_are_isolated_audited_and_respect_failure_policy()
         failures.first().map(|f| f.kind),
         Some(HookFailureKind::Panic)
     );
-    assert_eq!(failures.get(1).map(|f| f.kind), Some(HookFailureKind::Panic));
+    assert_eq!(
+        failures.get(1).map(|f| f.kind),
+        Some(HookFailureKind::Panic)
+    );
     assert!(matches!(
         rx.try_recv(),
         Ok(Event::HookFailed {
@@ -309,7 +311,12 @@ async fn bitmask_tracking_async_stream_handoff_and_utf8_denial_cap() -> TestResu
 
     let usage = Usage::default();
     let empty_stop = chain
-        .before_stop(sample_stop_ctx(TurnIndex::new(5), &usage, &context, &services))
+        .before_stop(sample_stop_ctx(
+            TurnIndex::new(5),
+            &usage,
+            &context,
+            &services,
+        ))
         .await?;
     assert!(matches!(empty_stop.action, StopHookAction::Allow));
     assert_eq!(chain.stop_guard.claimed_end, Some(TurnEndClaim::Stop));
@@ -588,7 +595,10 @@ async fn remaining_lifecycle_model_tool_and_system_hook_points() -> TestResult {
             services: &services,
         })
         .await?;
-    assert_eq!(se.system_message.as_deref(), Some("session_end\nsession_end"));
+    assert_eq!(
+        se.system_message.as_deref(),
+        Some("session_end\nsession_end")
+    );
 
     let prompt = Prompt::user_text(PromptId::now_v7(), Timestamp::new(1), "hi");
     let ups = chain
@@ -760,7 +770,10 @@ async fn remaining_lifecycle_model_tool_and_system_hook_points() -> TestResult {
             services: &services,
         })
         .await?;
-    assert!(matches!(batch.action, PostToolBatchAction::AbortTurn { .. }));
+    assert!(matches!(
+        batch.action,
+        PostToolBatchAction::AbortTurn { .. }
+    ));
 
     let sub_start = chain
         .on_subagent_start(SubagentStartContext {

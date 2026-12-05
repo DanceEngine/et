@@ -170,3 +170,31 @@ async fn single_line_event_slices_incoming_chunk_zero_copy() {
     );
     assert_eq!(events[0].data_str().unwrap(), "{\"delta\":\"zero\"}");
 }
+
+#[tokio::test]
+async fn rejects_oversized_chunk_after_partial_line_and_accepts_bounded_lines() {
+    let mut sse = SseStream::new(stream::iter([
+        Ok::<_, reqwest::Error>(Bytes::from_static(b"data: head")),
+        Ok(Bytes::from(vec![b'x'; MAX_BUFFER + 64])),
+    ]));
+    let err = sse.next().await.unwrap().unwrap_err();
+    assert!(matches!(err, SseError::BufferOverflow { limit } if limit == MAX_BUFFER));
+    assert!(sse.next().await.is_none());
+
+    let comment = vec![b'c'; MAX_BUFFER / 2];
+    let mut big = Vec::with_capacity(MAX_BUFFER + 64);
+    big.extend_from_slice(b"-part2\n\n");
+    for _ in 0..2 {
+        big.push(b':');
+        big.extend_from_slice(&comment);
+        big.push(b'\n');
+    }
+    big.extend_from_slice(b"data: tail\n\n");
+    assert!(big.len() > MAX_BUFFER);
+
+    let events = parse_chunks(vec![Bytes::from_static(b"data: part1"), Bytes::from(big)])
+        .await
+        .unwrap();
+    let texts: Vec<_> = events.iter().map(|e| e.data_str().unwrap()).collect();
+    assert_eq!(texts, ["part1-part2", "tail"]);
+}

@@ -1,10 +1,8 @@
-//! 权限内核强类型内部错误定义（统一派生 `thiserror::Error`，保留完整因果链）。
+//! 权限内核内部错误类型。
 
 use std::sync::Arc;
-
 use thiserror::Error;
 
-/// 权限内核顶层错误。
 #[derive(Debug, Error)]
 pub enum ToolPermissionError {
     #[error("permission store query failed: {0}")]
@@ -26,7 +24,6 @@ pub enum ToolPermissionError {
     RuleCompile(#[from] RuleCompileError),
 }
 
-/// 外部持久化存储层技术故障。
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("store unavailable: {0}")]
@@ -39,7 +36,6 @@ pub enum StoreError {
     Cancelled,
 }
 
-/// 权限规则编译期错误。
 #[derive(Debug, Error)]
 pub enum RuleCompileError {
     #[error("invalid glob pattern `{pattern}`: {detail}")]
@@ -48,7 +44,6 @@ pub enum RuleCompileError {
     EmptyMatcher,
 }
 
-/// 自动审查器技术故障（严格 Fail-Closed，与模型拒绝区分）。
 #[derive(Debug, Error)]
 pub enum AutoReviewError {
     #[error("auto review configuration invalid: {0}")]

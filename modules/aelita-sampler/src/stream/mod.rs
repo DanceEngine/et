@@ -1,4 +1,29 @@
-//! 三协议响应解码分发器、双时钟实质进展状态与响应头/错误码解析入口。
+//! 三协议响应解码分发器、共享流发射器与转换宏。
+
+macro_rules! convert_open_enum {
+    ($proto:ident => $types:ident; $($fn_name:ident : $ty:ident { $($v:ident),+ $(,)? });+ $(;)?) => {
+        $(fn $fn_name(val: $proto::$ty) -> $types::$ty {
+            match val { $($proto::$ty::$v => $types::$ty::$v,)+ $proto::$ty::Unknown(raw) => $types::$ty::Unknown(raw) }
+        })+
+    };
+}
+
+macro_rules! map_struct {
+    ($src:ident => $types:ident::$dst:ident { $($f:ident),* $(,)?; $($k:ident : $e:expr),* $(,)? }) => {
+        $types::$dst { $($f: $src.$f,)* $($k: $e,)* }
+    };
+    ($src:ident => $types:ident::$dst:ident { $($f:ident),* $(,)? }) => {
+        $types::$dst { $($f: $src.$f,)* }
+    };
+}
+
+macro_rules! map_enum {
+    ($val:expr, $proto:ident => $types:ident, $ty:ident {
+        $($v:ident $( { $($f:ident),* $(,)?; $($k:ident : $e:expr),* $(,)? } )?),+ $(,)?
+    }) => {
+        match $val { $($proto::$ty::$v $( { $($f,)* $($k,)* } )? => $types::$ty::$v $( { $($f,)* $($k: $e,)* } )?,)+ }
+    };
+}
 
 pub(crate) mod chat_completions;
 mod convert_messages;
@@ -7,20 +32,177 @@ pub(crate) mod messages;
 pub mod metadata;
 pub(crate) mod responses;
 
-use aelita_types::context::ConversationItem;
-use aelita_types::id::Timestamp;
+use aelita_types::basic_types::ToolUse;
+use aelita_types::context::{ConversationItem, ReasoningItem};
+use aelita_types::id::{ModelId, ProviderMessageId, Timestamp, ToolCallId, ToolName};
 use aelita_types::protocol::ApiProtocol;
+use serde_json::Value;
 
 use crate::doom_loop::DoomLoopSignal;
 use crate::error::TransportError;
-use crate::event::{CompletedResponse, MalformedToolCall, SamplerEvent, StopReason, Usage};
+use crate::event::{
+    CompletedResponse, MalformedToolCall, SamplerEvent, SamplingChannel, StopReason, Usage,
+};
 use crate::metrics::InferenceLatencyStats;
 use crate::request::ProtocolDecodeContext;
 use crate::types::RequestId;
 
 pub use metadata::{extract_model_metadata, parse_error_code};
 
-/// 成功终态在挂载延迟指标与 Doom-Loop 信号前的中间归并结果。
+pub(crate) fn map_vec<A, B>(items: Vec<A>, f: impl FnMut(A) -> B) -> Vec<B> {
+    items.into_iter().map(f).collect()
+}
+pub(crate) fn map_opt_vec<A, B>(items: Option<Vec<A>>, f: impl FnMut(A) -> B) -> Option<Vec<B>> {
+    items.map(|l| map_vec(l, f))
+}
+
+pub(crate) struct StreamEmitter {
+    pub(crate) request_id: RequestId,
+    first_token_emitted: bool,
+    chunk_index: u64,
+    pub(crate) message_chunks_emitted: u64,
+}
+
+impl StreamEmitter {
+    pub(crate) fn new(request_id: RequestId) -> Self {
+        Self {
+            request_id,
+            first_token_emitted: false,
+            chunk_index: 0,
+            message_chunks_emitted: 0,
+        }
+    }
+
+    pub(crate) fn mark_first_token(&mut self, events: &mut Vec<SamplerEvent>) {
+        if !self.first_token_emitted {
+            self.first_token_emitted = true;
+            events.push(SamplerEvent::FirstToken {
+                request_id: self.request_id,
+            });
+        }
+    }
+
+    pub(crate) fn push_channel(
+        &mut self,
+        events: &mut Vec<SamplerEvent>,
+        channel: SamplingChannel,
+        text: String,
+    ) {
+        self.mark_first_token(events);
+        self.push_channel_raw(events, channel, text);
+    }
+
+    pub(crate) fn push_channel_raw(
+        &mut self,
+        events: &mut Vec<SamplerEvent>,
+        channel: SamplingChannel,
+        text: String,
+    ) {
+        self.chunk_index = self.chunk_index.saturating_add(1);
+        if channel == SamplingChannel::Text {
+            self.message_chunks_emitted = self.message_chunks_emitted.saturating_add(1);
+        }
+        events.push(SamplerEvent::ChannelToken {
+            request_id: self.request_id,
+            channel,
+            text,
+            chunk_index: self.chunk_index,
+        });
+    }
+
+    pub(crate) fn push_response_started(
+        &self,
+        events: &mut Vec<SamplerEvent>,
+        message_id: Option<ProviderMessageId>,
+        model: ModelId,
+        input_tokens: u64,
+        cache_read_input_tokens: u64,
+        cache_creation_input_tokens: u64,
+    ) {
+        events.push(SamplerEvent::ResponseStarted {
+            request_id: self.request_id,
+            message_id,
+            model,
+            input_tokens,
+            cache_read_input_tokens,
+            cache_creation_input_tokens,
+        });
+    }
+
+    pub(crate) fn push_usage(&self, events: &mut Vec<SamplerEvent>, usage: Usage) {
+        events.push(SamplerEvent::UsageReported {
+            request_id: self.request_id,
+            usage,
+        });
+    }
+
+    pub(crate) fn push_tool_delta(
+        &mut self,
+        events: &mut Vec<SamplerEvent>,
+        tool_index: u32,
+        id: Option<ToolCallId>,
+        name: Option<ToolName>,
+        arguments_delta: Option<String>,
+    ) {
+        self.mark_first_token(events);
+        events.push(SamplerEvent::ToolCallDelta {
+            request_id: self.request_id,
+            tool_index,
+            id,
+            name,
+            arguments_delta,
+        });
+    }
+
+    pub(crate) fn push_tool_completed(
+        &self,
+        events: &mut Vec<SamplerEvent>,
+        tool_index: u32,
+        tool_use: ToolUse,
+    ) {
+        events.push(SamplerEvent::ToolCallCompleted {
+            request_id: self.request_id,
+            tool_index,
+            tool_use,
+        });
+    }
+
+    pub(crate) fn push_backend_started(
+        &self,
+        events: &mut Vec<SamplerEvent>,
+        call_id: ToolCallId,
+        name: ToolName,
+    ) {
+        events.push(SamplerEvent::BackendToolCallStarted {
+            request_id: self.request_id,
+            call_id,
+            name,
+        });
+    }
+
+    pub(crate) fn push_backend_completed(
+        &self,
+        events: &mut Vec<SamplerEvent>,
+        call_id: ToolCallId,
+        name: ToolName,
+        result: Option<Value>,
+    ) {
+        events.push(SamplerEvent::BackendToolCallCompleted {
+            request_id: self.request_id,
+            call_id,
+            name,
+            result,
+        });
+    }
+
+    pub(crate) fn push_reasoning(&self, events: &mut Vec<SamplerEvent>, reasoning: ReasoningItem) {
+        events.push(SamplerEvent::ReasoningCompleted {
+            request_id: self.request_id,
+            reasoning,
+        });
+    }
+}
+
 pub(crate) struct CompletedParts {
     pub(crate) items: Vec<ConversationItem>,
     pub(crate) malformed_tool_calls: Vec<MalformedToolCall>,
@@ -53,13 +235,11 @@ impl CompletedParts {
     }
 }
 
-/// 非流式 `UnaryBytes` 协议解码失败结果（装箱以保持 `Result` 错误分支紧凑）。
 pub(crate) struct UnaryDecodeFailure {
     pub(crate) error: TransportError,
     pub(crate) received_usage: Option<Usage>,
 }
 
-/// 协议解码状态机产生的终态裁决。
 pub(crate) enum StreamTerminal {
     Completed(Box<CompletedParts>),
     Failed {
@@ -68,33 +248,19 @@ pub(crate) enum StreamTerminal {
     },
 }
 
-/// 流进入终态时的装箱输出载荷（避免撑大热路径上的 [`StreamStep::Continue`] 栈帧）。
 pub(crate) struct TerminalStep {
-    /// 终态前需按序投递的非终态事件（如终态帧携带的 `UsageReported` / `ReasoningCompleted`）。
     pub(crate) events: Vec<SamplerEvent>,
-    /// 成功或失败终态载荷。
     pub(crate) terminal: StreamTerminal,
-    /// 截至终态已解析到的最近用量（用于发送前置事件期间遭遇取消时保留用量）。
     pub(crate) received_usage: Option<Usage>,
 }
 
-/// 单条 SSE 帧经协议状态机推进后的所有权转移结果。
-///
-/// 非终态通过 [`Self::Continue`] 交还解码器所有权；终态通过 [`Self::Terminal`] 直接消费解码器，
-/// 从类型层杜绝终态后二次馈入及 `mem::take` 掏空状态。
 pub(crate) enum StreamStep<D> {
-    /// 流继续，交还解码器所有权。
     Continue {
-        /// 更新后的解码器状态。
         decoder: D,
-        /// 需立即按序投递给调用方的非终态事件。
         events: Vec<SamplerEvent>,
-        /// 本帧是否产生实质协议进展（为 `true` 时才重置双时钟空闲超时）。
         meaningful_progress: bool,
-        /// 本帧是否包含需计入 TTFT/ITL 的内容/推理/工具增量。
         content_frame: bool,
     },
-    /// 流进入终态，解码器已被消费。
     Terminal(Box<TerminalStep>),
 }
 
@@ -107,7 +273,6 @@ impl<D> StreamStep<D> {
             content_frame: false,
         }
     }
-
     pub(crate) fn progress(
         decoder: D,
         events: Vec<SamplerEvent>,
@@ -121,7 +286,6 @@ impl<D> StreamStep<D> {
             content_frame,
         }
     }
-
     pub(crate) fn terminal(
         events: Vec<SamplerEvent>,
         terminal: StreamTerminal,
@@ -133,7 +297,6 @@ impl<D> StreamStep<D> {
             received_usage,
         }))
     }
-
     pub(crate) fn failed(error: TransportError, received_usage: Option<Usage>) -> Self {
         Self::terminal(
             Vec::new(),
@@ -144,7 +307,6 @@ impl<D> StreamStep<D> {
             received_usage,
         )
     }
-
     pub(crate) fn map_decoder<U>(self, f: impl FnOnce(D) -> U) -> StreamStep<U> {
         match self {
             Self::Continue {
@@ -163,7 +325,6 @@ impl<D> StreamStep<D> {
     }
 }
 
-/// 单请求任务独占的三协议流式解码状态机（静态枚举分发 + 堆装箱以保持栈转移零拷贝、零 `dyn`、零锁）。
 pub(crate) enum ProtocolStreamDecoder {
     ChatCompletions(Box<chat_completions::ChatCompletionsDecoder>),
     Messages(Box<messages::MessagesDecoder>),
@@ -191,21 +352,21 @@ impl ProtocolStreamDecoder {
 
     pub(crate) fn received_usage(&self) -> Option<Usage> {
         match self {
-            Self::ChatCompletions(dec) => dec.received_usage(),
-            Self::Messages(dec) => dec.received_usage(),
-            Self::Responses(dec) => dec.received_usage(),
+            Self::ChatCompletions(d) => d.received_usage(),
+            Self::Messages(d) => d.received_usage(),
+            Self::Responses(d) => d.received_usage(),
         }
     }
 
     pub(crate) fn push_sse_frame(self, event_name: Option<&str>, data: &[u8]) -> StreamStep<Self> {
         match self {
-            Self::ChatCompletions(dec) => dec
+            Self::ChatCompletions(d) => d
                 .push_sse_frame(event_name, data)
                 .map_decoder(Self::ChatCompletions),
-            Self::Messages(dec) => dec
+            Self::Messages(d) => d
                 .push_sse_frame(event_name, data)
                 .map_decoder(Self::Messages),
-            Self::Responses(dec) => dec
+            Self::Responses(d) => d
                 .push_sse_frame(event_name, data)
                 .map_decoder(Self::Responses),
         }
@@ -213,9 +374,9 @@ impl ProtocolStreamDecoder {
 
     pub(crate) fn finish_eof(self) -> TerminalStep {
         match self {
-            Self::ChatCompletions(dec) => dec.finish_eof(),
-            Self::Messages(dec) => dec.finish_eof(),
-            Self::Responses(dec) => dec.finish_eof(),
+            Self::ChatCompletions(d) => d.finish_eof(),
+            Self::Messages(d) => d.finish_eof(),
+            Self::Responses(d) => d.finish_eof(),
         }
     }
 
@@ -235,51 +396,66 @@ impl ProtocolStreamDecoder {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
 mod tool_call_completed_tests {
-    use std::sync::Arc;
-
-    use aelita_types::id::{ModelId, Timestamp};
-    use aelita_types::protocol::{ApiProtocol, ReasoningEffort};
-
     use super::{ProtocolStreamDecoder, StreamStep, StreamTerminal};
     use crate::event::{SamplerEvent, StopReason};
     use crate::request::ProtocolDecodeContext;
     use crate::types::RequestId;
+    use aelita_types::basic_types::ToolUse;
+    use aelita_types::id::{ModelId, Timestamp};
+    use aelita_types::protocol::{ApiProtocol, ReasoningEffort};
+    use std::sync::Arc;
 
-    fn drive_frames(
+    fn drive(
         protocol: ApiProtocol,
         frames: &[(Option<&str>, &str)],
-    ) -> (Vec<SamplerEvent>, Option<StreamTerminal>) {
-        let mut decoder = ProtocolStreamDecoder::new(
-            RequestId::now_v7(),
-            ProtocolDecodeContext {
-                protocol,
-                model_id: ModelId::try_new(Arc::<str>::from("test-model")).unwrap(),
-                reasoning_effort: ReasoningEffort::None,
-            },
-            Timestamp::new(1),
-        );
+    ) -> (Vec<SamplerEvent>, StreamTerminal) {
+        let ctx = ProtocolDecodeContext {
+            protocol,
+            model_id: ModelId::try_new(Arc::<str>::from("test-model")).unwrap(),
+            reasoning_effort: ReasoningEffort::None,
+        };
+        let mut dec = ProtocolStreamDecoder::new(RequestId::now_v7(), ctx, Timestamp::new(1));
         let mut events = Vec::new();
         for &(ev, data) in frames {
-            match decoder.push_sse_frame(ev, data.as_bytes()) {
+            match dec.push_sse_frame(ev, data.as_bytes()) {
                 StreamStep::Continue {
-                    decoder: next,
+                    decoder,
                     events: batch,
                     ..
                 } => {
                     events.extend(batch);
-                    decoder = next;
+                    dec = decoder;
                 }
                 StreamStep::Terminal(term) => {
                     events.extend(term.events);
-                    return (events, Some(term.terminal));
+                    return (events, term.terminal);
                 }
             }
         }
-        let term = decoder.finish_eof();
+        let term = dec.finish_eof();
         events.extend(term.events);
-        (events, Some(term.terminal))
+        (events, term.terminal)
+    }
+
+    fn completed_tools(events: &[SamplerEvent]) -> Vec<(u32, &ToolUse)> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                SamplerEvent::ToolCallCompleted {
+                    tool_index,
+                    tool_use,
+                    ..
+                } => Some((*tool_index, tool_use)),
+                _ => None,
+            })
+            .collect()
     }
 
     #[test]
@@ -307,24 +483,19 @@ mod tool_call_completed_tests {
             ),
             (Some("message_stop"), r#"{"type":"message_stop"}"#),
         ];
-        let (events, term) = drive_frames(ApiProtocol::AnthropicMessages, &frames);
-        assert!(matches!(term, Some(StreamTerminal::Completed(_))));
-        let completed: Vec<_> = events
-            .iter()
-            .filter_map(|e| match e {
-                SamplerEvent::ToolCallCompleted {
-                    tool_index,
-                    tool_use,
-                    ..
-                } => Some((*tool_index, tool_use)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(completed.len(), 1);
-        assert_eq!(completed[0].0, 0);
-        assert_eq!(completed[0].1.id.as_ref().as_ref(), "call_1");
-        assert_eq!(completed[0].1.name.as_ref().as_ref(), "read_file");
-        assert_eq!(completed[0].1.input.as_value()["path"], "a.rs");
+        let (events, term) = drive(ApiProtocol::AnthropicMessages, &frames);
+        assert!(matches!(term, StreamTerminal::Completed(_)));
+        let tools = completed_tools(&events);
+        assert_eq!(tools.len(), 1);
+        assert_eq!(
+            (
+                tools[0].0,
+                tools[0].1.id.as_ref().as_ref(),
+                tools[0].1.name.as_ref().as_ref()
+            ),
+            (0, "call_1", "read_file")
+        );
+        assert_eq!(tools[0].1.input.as_value()["path"], "a.rs");
     }
 
     #[test]
@@ -351,24 +522,19 @@ mod tool_call_completed_tests {
                 r#"{"type":"response.completed","response":{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"gpt","output":[{"type":"function_call","id":"fc_1","call_id":"call_r1","name":"grep","arguments":"{\"q\":\"hi\"}"}],"usage":{"input_tokens":5,"output_tokens":3,"total_tokens":8}}}"#,
             ),
         ];
-        let (events, term) = drive_frames(ApiProtocol::OpenAiResponses, &frames);
-        assert!(matches!(term, Some(StreamTerminal::Completed(_))));
-        let completed: Vec<_> = events
-            .iter()
-            .filter_map(|e| match e {
-                SamplerEvent::ToolCallCompleted {
-                    tool_index,
-                    tool_use,
-                    ..
-                } => Some((*tool_index, tool_use)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(completed.len(), 1);
-        assert_eq!(completed[0].0, 0);
-        assert_eq!(completed[0].1.id.as_ref().as_ref(), "call_r1");
-        assert_eq!(completed[0].1.name.as_ref().as_ref(), "grep");
-        assert_eq!(completed[0].1.input.as_value()["q"], "hi");
+        let (events, term) = drive(ApiProtocol::OpenAiResponses, &frames);
+        assert!(matches!(term, StreamTerminal::Completed(_)));
+        let tools = completed_tools(&events);
+        assert_eq!(tools.len(), 1);
+        assert_eq!(
+            (
+                tools[0].0,
+                tools[0].1.id.as_ref().as_ref(),
+                tools[0].1.name.as_ref().as_ref()
+            ),
+            (0, "call_r1", "grep")
+        );
+        assert_eq!(tools[0].1.input.as_value()["q"], "hi");
     }
 
     #[test]
@@ -388,24 +554,12 @@ mod tool_call_completed_tests {
             ),
             (None, "[DONE]"),
         ];
-        let (events, term) = drive_frames(ApiProtocol::OpenAiChatCompletions, &frames);
-        assert!(matches!(term, Some(StreamTerminal::Completed(_))));
-        let completed: Vec<_> = events
-            .iter()
-            .filter_map(|e| match e {
-                SamplerEvent::ToolCallCompleted {
-                    tool_index,
-                    tool_use,
-                    ..
-                } => Some((*tool_index, tool_use)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(completed.len(), 2);
-        assert_eq!(completed[0].0, 0);
-        assert_eq!(completed[0].1.id.as_ref().as_ref(), "c0");
-        assert_eq!(completed[1].0, 1);
-        assert_eq!(completed[1].1.id.as_ref().as_ref(), "c1");
+        let (events, term) = drive(ApiProtocol::OpenAiChatCompletions, &frames);
+        assert!(matches!(term, StreamTerminal::Completed(_)));
+        let tools = completed_tools(&events);
+        assert_eq!(tools.len(), 2);
+        assert_eq!((tools[0].0, tools[0].1.id.as_ref().as_ref()), (0, "c0"));
+        assert_eq!((tools[1].0, tools[1].1.id.as_ref().as_ref()), (1, "c1"));
     }
 
     #[test]
@@ -417,19 +571,17 @@ mod tool_call_completed_tests {
             ),
             (None, "[DONE]"),
         ];
-        let (events, term) = drive_frames(ApiProtocol::OpenAiChatCompletions, &frames);
+        let (events, term) = drive(ApiProtocol::OpenAiChatCompletions, &frames);
         match term {
-            Some(StreamTerminal::Completed(parts)) => {
+            StreamTerminal::Completed(parts) => {
                 assert_eq!(parts.stop_reason, Some(StopReason::MaxTokens));
                 assert_eq!(parts.malformed_tool_calls.len(), 1);
                 assert_eq!(parts.malformed_tool_calls[0].tool_name.as_str(), "write");
             }
-            _ => panic!("expected Completed with StopReason::MaxTokens"),
+            StreamTerminal::Failed { .. } => {
+                panic!("expected Completed with StopReason::MaxTokens")
+            }
         }
-        let completed_count = events
-            .iter()
-            .filter(|e| matches!(e, SamplerEvent::ToolCallCompleted { .. }))
-            .count();
-        assert_eq!(completed_count, 0);
+        assert!(completed_tools(&events).is_empty());
     }
 }

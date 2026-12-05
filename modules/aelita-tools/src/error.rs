@@ -1,11 +1,9 @@
 //! 工具定义、Schema 构筑、注册、校验与执行错误类型。
 
-use std::sync::Arc;
-
 use aelita_types::id::ToolName;
+use std::sync::Arc;
 use thiserror::Error;
 
-/// Schema 构筑与编译期校验错误。
 #[derive(Debug, Error)]
 pub enum SchemaBuildError {
     #[error("failed to serialize generated JSON schema: {0}")]
@@ -14,7 +12,6 @@ pub enum SchemaBuildError {
     InvalidSchema { tool: Arc<str>, detail: String },
 }
 
-/// 工具注册表构筑错误。
 #[derive(Debug, Error)]
 pub enum ToolRegistryError {
     #[error("duplicate core tool name: '{0}'")]
@@ -31,7 +28,6 @@ pub enum ToolRegistryError {
     Schema(#[from] SchemaBuildError),
 }
 
-/// 单次调用参数解析或语义校验错误。
 #[derive(Debug, Error)]
 pub enum ToolValidationError {
     #[error("invalid JSON arguments: {message}")]
@@ -41,31 +37,21 @@ pub enum ToolValidationError {
     #[error("invalid tool input: {message}")]
     Semantic { message: String },
 }
-
 impl ToolValidationError {
     #[must_use]
-    pub fn invalid_json(message: impl Into<String>) -> Self {
-        Self::InvalidJson {
-            message: message.into(),
-        }
+    pub fn invalid_json(m: impl Into<String>) -> Self {
+        Self::InvalidJson { message: m.into() }
     }
-
     #[must_use]
-    pub fn schema(message: impl Into<String>) -> Self {
-        Self::SchemaMismatch {
-            message: message.into(),
-        }
+    pub fn schema(m: impl Into<String>) -> Self {
+        Self::SchemaMismatch { message: m.into() }
     }
-
     #[must_use]
-    pub fn semantic(message: impl Into<String>) -> Self {
-        Self::Semantic {
-            message: message.into(),
-        }
+    pub fn semantic(m: impl Into<String>) -> Self {
+        Self::Semantic { message: m.into() }
     }
 }
 
-/// 工具执行期错误。
 #[derive(Debug, Error)]
 pub enum ToolExecError {
     #[error("tool execution failed: {message}")]
@@ -77,17 +63,13 @@ pub enum ToolExecError {
     #[error("missing required runtime service: {service}")]
     MissingService { service: &'static str },
 }
-
 impl ToolExecError {
     #[must_use]
-    pub fn failed(message: impl Into<String>) -> Self {
-        Self::Failed {
-            message: message.into(),
-        }
+    pub fn failed(m: impl Into<String>) -> Self {
+        Self::Failed { message: m.into() }
     }
 }
 
-/// 超大输出落盘错误。
 #[derive(Debug, Error)]
 pub enum SpillError {
     #[error("output exceeds maximum spill size limit ({size} > {limit} bytes)")]

@@ -15,63 +15,35 @@ use crate::common::{
 };
 
 #[derive(Clone, Copy)]
-enum TextSpan<'a> {
-    None,
-    Single(&'a str),
-    Multi,
-}
-
-impl<'a> TextSpan<'a> {
-    #[inline]
-    fn push_str(&mut self, text: &'a str) {
-        *self = match *self {
-            Self::None => Self::Single(text),
-            Self::Single(_) | Self::Multi => Self::Multi,
-        };
-    }
-
-    #[inline]
-    const fn is_some(self) -> bool {
-        !matches!(self, Self::None)
-    }
-}
-
-#[derive(Clone, Copy)]
 pub(super) struct TurnSummary<'a> {
-    text: TextSpan<'a>,
-    refusal: TextSpan<'a>,
+    has_text: bool,
+    has_refusal: bool,
     has_tool_calls: bool,
     audio: Option<&'a AudioReference>,
 }
 
 impl<'a> TurnSummary<'a> {
-    /// 单趟扫描助手轮次，汇总可发送状态并捕获单段文本/拒答快路径。
     pub(super) fn scan(start: &FlatItemIter<'a>, len: usize) -> Self {
-        let mut summary = Self {
-            text: TextSpan::None,
-            refusal: TextSpan::None,
+        let mut s = Self {
+            has_text: false,
+            has_refusal: false,
             has_tool_calls: false,
             audio: None,
         };
         for block in AssistantBlockIter::new(start.clone(), len) {
             match block {
-                AssistantBlock::Text(text) => summary.text.push_str(text),
-                AssistantBlock::Backend(_) => summary.text = TextSpan::Multi,
-                AssistantBlock::Refusal(text) => summary.refusal.push_str(text),
-                AssistantBlock::ToolCall(_) => summary.has_tool_calls = true,
-                AssistantBlock::Audio(audio) => {
-                    summary.audio.get_or_insert(audio);
+                AssistantBlock::Text(_) | AssistantBlock::Backend(_) => s.has_text = true,
+                AssistantBlock::Refusal(_) => s.has_refusal = true,
+                AssistantBlock::ToolCall(_) => s.has_tool_calls = true,
+                AssistantBlock::Audio(a) => {
+                    s.audio.get_or_insert(a);
                 }
             }
         }
-        summary
+        s
     }
-
     pub(super) const fn is_sendable(&self) -> bool {
-        self.text.is_some()
-            || self.has_tool_calls
-            || self.refusal.is_some()
-            || self.audio.is_some()
+        self.has_text || self.has_tool_calls || self.has_refusal || self.audio.is_some()
     }
 }
 
@@ -84,25 +56,17 @@ pub(super) struct AssistantTurnView<'a> {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum AssistantContentField<'a> {
-    Single(&'a str),
-    Multi(TurnTextView<'a>),
+    Text(TurnTextView<'a>),
     Empty(&'static str),
     Null(Option<&'static str>),
 }
 
 #[derive(Serialize)]
-#[serde(untagged)]
-enum AssistantRefusalField<'a> {
-    Single(&'a str),
-    Multi(TurnRefusalView<'a>),
-}
-
-#[derive(Serialize)]
-struct AssistantTurnPayload<'a> {
+struct AssistantTurnPayload<'a, R: Serialize> {
     role: &'static str,
     content: AssistantContentField<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    refusal: Option<AssistantRefusalField<'a>>,
+    refusal: Option<R>,
     #[serde(skip_serializing_if = "Option::is_none")]
     audio: Option<AudioRefIdView<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -112,23 +76,22 @@ struct AssistantTurnPayload<'a> {
 impl Serialize for AssistantTurnView<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let s = self.summary;
-        let content = match s.text {
-            TextSpan::Single(text) => AssistantContentField::Single(text),
-            TextSpan::Multi => AssistantContentField::Multi(TurnTextView(self.start.clone(), self.len)),
-            TextSpan::None if s.has_tool_calls || s.audio.is_some() => {
-                AssistantContentField::Empty("")
-            }
-            TextSpan::None => AssistantContentField::Null(None),
+        let content = if s.has_text {
+            AssistantContentField::Text(TurnTextView(self.start.clone(), self.len))
+        } else if s.has_tool_calls || s.audio.is_some() {
+            AssistantContentField::Empty("")
+        } else {
+            AssistantContentField::Null(None)
         };
-        let refusal = match s.refusal {
-            TextSpan::None => None,
-            TextSpan::Single(text) => Some(AssistantRefusalField::Single(text)),
-            TextSpan::Multi => Some(AssistantRefusalField::Multi(TurnRefusalView(
-                self.start.clone(),
-                self.len,
-            ))),
-        };
-
+        let refusal = s.has_refusal.then(|| {
+            join_text(
+                AssistantBlockIter::new(self.start.clone(), self.len).filter_map(|b| match b {
+                    AssistantBlock::Refusal(t) => Some(t),
+                    _ => None,
+                }),
+                "\n",
+            )
+        });
         AssistantTurnPayload {
             role: "assistant",
             content,
@@ -146,23 +109,6 @@ impl Serialize for AssistantTurnView<'_> {
 struct AudioRefIdView<'a> {
     id: &'a str,
 }
-
-struct TurnRefusalView<'a>(FlatItemIter<'a>, usize);
-
-impl Serialize for TurnRefusalView<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        join_text(
-            AssistantBlockIter::new(self.0.clone(), self.1).filter_map(|block| match block {
-                AssistantBlock::Refusal(text) => Some(text),
-                _ => None,
-            }),
-            "\n",
-        )
-        .serialize(serializer)
-    }
-}
-
-// ── 统一单状态机助手块迭代器 ──────────────────────────────────────────────
 
 #[derive(Clone, Copy)]
 enum TurnToolCall<'a> {
@@ -207,13 +153,17 @@ impl<'a> AssistantBlockIter<'a> {
     }
 }
 
-fn assistant_uses_native_fallback(assistant: &AssistantItem) -> bool {
-    assistant.content.is_empty() && assistant.messages_content.is_some()
+fn assistant_has_chat_generic_block(a: &AssistantItem) -> bool {
+    a.content.iter().any(|b| match b {
+        ContentBlock::Text(t) => non_blank(&t.text).is_some(),
+        ContentBlock::Refusal(r) => !r.refusal.is_empty(),
+        ContentBlock::ToolUse(_) => true,
+        _ => false,
+    })
 }
 
 impl<'a> Iterator for AssistantBlockIter<'a> {
     type Item = AssistantBlock<'a>;
-
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             match self.source {
@@ -262,28 +212,26 @@ impl<'a> Iterator for AssistantBlockIter<'a> {
                 }
                 BlockSource::Empty => {}
             }
-
             if self.remaining_items == 0 {
                 return None;
             }
             let item = self.items.next()?;
             self.remaining_items -= 1;
             match item {
-                ConversationItem::Assistant(assistant) => {
-                    self.source = if assistant_uses_native_fallback(assistant) {
-                        assistant
-                            .messages_content
-                            .as_deref()
-                            .map_or(BlockSource::Empty, |native| BlockSource::Native(native, 0))
+                ConversationItem::Assistant(a) => {
+                    self.source = if !assistant_has_chat_generic_block(a)
+                        && let Some(native) = a.messages_content.as_deref()
+                    {
+                        BlockSource::Native(native, 0)
                     } else {
-                        BlockSource::Generic(&assistant.content, 0)
+                        BlockSource::Generic(&a.content, 0)
                     };
-                    if let Some(audio) = assistant.audio.as_ref() {
+                    if let Some(audio) = a.audio.as_ref() {
                         return Some(AssistantBlock::Audio(audio));
                     }
                 }
-                ConversationItem::MessagesPause(pause) => {
-                    self.source = BlockSource::Native(&pause.content, 0);
+                ConversationItem::MessagesPause(p) => {
+                    self.source = BlockSource::Native(&p.content, 0)
                 }
                 ConversationItem::BackendToolCall(btc) => {
                     return Some(AssistantBlock::Backend(btc));
@@ -302,23 +250,28 @@ enum TextPiece<'a> {
 impl Display for TextPiece<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match *self {
-            Self::Str(text) => f.write_str(text),
-            Self::Backend(btc) => Display::fmt(&BackendToolSummaryView(btc), f),
+            Self::Str(t) => f.write_str(t),
+            Self::Backend(b) => Display::fmt(&BackendToolSummaryView(b), f),
         }
     }
 }
 
 struct TurnTextView<'a>(FlatItemIter<'a>, usize);
 
-impl Display for TurnTextView<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let pieces = AssistantBlockIter::new(self.0.clone(), self.1).filter_map(|block| match block {
-            AssistantBlock::Text(text) => Some(TextPiece::Str(text)),
+impl<'a> TurnTextView<'a> {
+    fn pieces(&self) -> impl Iterator<Item = TextPiece<'a>> {
+        AssistantBlockIter::new(self.0.clone(), self.1).filter_map(|b| match b {
+            AssistantBlock::Text(t) => Some(TextPiece::Str(t)),
             AssistantBlock::Backend(btc) => Some(TextPiece::Backend(btc)),
             _ => None,
-        });
-        for (idx, piece) in pieces.enumerate() {
-            if idx != 0 {
+        })
+    }
+}
+
+impl Display for TurnTextView<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        for (i, piece) in self.pieces().enumerate() {
+            if i != 0 {
                 f.write_str("\n")?;
             }
             Display::fmt(&piece, f)?;
@@ -329,11 +282,15 @@ impl Display for TurnTextView<'_> {
 
 impl Serialize for TurnTextView<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut pieces = self.pieces();
+        if let Some(TextPiece::Str(first)) = pieces.next()
+            && pieces.next().is_none()
+        {
+            return serializer.serialize_str(first);
+        }
         serializer.collect_str(self)
     }
 }
-
-// ── ToolCalls 序列化视图 ──────────────────────────────────────────────────
 
 struct OpenAIToolCallsSeqView<'a>(FlatItemIter<'a>, usize);
 
@@ -343,16 +300,14 @@ impl Serialize for OpenAIToolCallsSeqView<'_> {
         for block in AssistantBlockIter::new(self.0.clone(), self.1) {
             if let AssistantBlock::ToolCall(call) = block {
                 match call {
-                    TurnToolCall::Generic(tu) => {
-                        seq.serialize_element(&OpenAIToolCallView {
-                            id: tu.id.as_str(),
-                            kind: "function",
-                            function: ToolFnView {
-                                name: tu.name.as_str(),
-                                arguments: ToolArgumentsView(tu),
-                            },
-                        })?;
-                    }
+                    TurnToolCall::Generic(tu) => seq.serialize_element(&OpenAIToolCallView {
+                        id: tu.id.as_str(),
+                        kind: "function",
+                        function: ToolFnView {
+                            name: tu.name.as_str(),
+                            arguments: ToolArgumentsView(tu),
+                        },
+                    })?,
                     TurnToolCall::AnthropicNative { id, name, input } => {
                         seq.serialize_element(&OpenAIToolCallView {
                             id,
@@ -361,7 +316,7 @@ impl Serialize for OpenAIToolCallsSeqView<'_> {
                                 name,
                                 arguments: JsonArgumentsView(input),
                             },
-                        })?;
+                        })?
                     }
                 }
             }

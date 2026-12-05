@@ -1,7 +1,4 @@
 //! Aelita 零锁流式主动派发工具执行器、截断落盘与全路径 1:1 配对运行时。
-//!
-//! 权限裁决归属 `aelita-permission`，生命周期钩子归属 `aelita-hooks`，二者均由 `aelita-agent-loop` 单所有权驱动；
-//! 本 crate 仅负责已放行工具的并发屏障调度、超时/取消控制、截断落盘与 1:1 配对。
 
 pub mod executor;
 pub mod pairing;

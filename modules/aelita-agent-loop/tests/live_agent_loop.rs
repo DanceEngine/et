@@ -87,11 +87,7 @@ impl LiveConfig {
                 }
                 if let Some((k, v)) = line.split_once('=') {
                     let key = k.trim().to_owned();
-                    let val = v
-                        .trim()
-                        .trim_matches('"')
-                        .trim_matches('\'')
-                        .to_owned();
+                    let val = v.trim().trim_matches('"').trim_matches('\'').to_owned();
                     from_file.insert(key, val);
                 }
             }
@@ -232,7 +228,10 @@ impl Drop for TempWorkspace {
 }
 
 fn safe_workspace_path(root: &Path, rel: &str) -> Result<PathBuf, ToolExecError> {
-    let cleaned = rel.trim().trim_start_matches("./").trim_start_matches(".\\");
+    let cleaned = rel
+        .trim()
+        .trim_start_matches("./")
+        .trim_start_matches(".\\");
     let rel_path = Path::new(cleaned);
     let mut joined = root.to_path_buf();
     for comp in rel_path.components() {
@@ -543,7 +542,12 @@ impl ToolAnalyzer for WorkspacePathAnalyzer {
         _services: &ServiceMap,
     ) -> Result<ToolAnalysis, ToolPermissionError> {
         let mut analysis = ToolAnalysis::default();
-        if let Some(path) = tool_use.input.as_value().get("path").and_then(Value::as_str) {
+        if let Some(path) = tool_use
+            .input
+            .as_value()
+            .get("path")
+            .and_then(Value::as_str)
+        {
             analysis
                 .targets
                 .push(MatchTarget::new("path", path).with_read_only(false));
@@ -872,17 +876,61 @@ async fn live_natural_deferred_tool_discovery_and_unassisted_compaction() {
 
     // 注册 11 个真实感无关领域干扰延迟工具 + 1 个目标账单延迟工具（共 12 个延迟工具）
     let distractors: &[(&str, &str, &str)] = &[
-        ("mcp__git__list_branches", "git", "List remote and local git branches for a repository."),
-        ("mcp__docker__inspect_container", "docker", "Inspect runtime status and resource limits of a Docker container."),
-        ("mcp__k8s__list_pods", "k8s", "List Kubernetes pods and restart counts in a namespace."),
-        ("mcp__slack__post_message", "slack", "Post a notification message to a Slack channel."),
-        ("mcp__jira__get_issue", "jira", "Fetch title, assignee, and status of a Jira issue key."),
-        ("mcp__postgres__explain_query", "postgres", "Run EXPLAIN on a read-only PostgreSQL query."),
-        ("mcp__redis__cluster_info", "redis", "Check Redis cluster memory usage and replication lag."),
-        ("mcp__sentry__recent_errors", "sentry", "List recent unhandled exceptions reported to Sentry."),
-        ("mcp__aws_s3__list_objects", "aws", "List object keys under an S3 bucket prefix."),
-        ("mcp__ci__get_pipeline_status", "ci", "Query latest CI build pipeline status for a commit."),
-        ("mcp__dns__lookup_records", "dns", "Query A, AAAA, and CNAME DNS records for a hostname."),
+        (
+            "mcp__git__list_branches",
+            "git",
+            "List remote and local git branches for a repository.",
+        ),
+        (
+            "mcp__docker__inspect_container",
+            "docker",
+            "Inspect runtime status and resource limits of a Docker container.",
+        ),
+        (
+            "mcp__k8s__list_pods",
+            "k8s",
+            "List Kubernetes pods and restart counts in a namespace.",
+        ),
+        (
+            "mcp__slack__post_message",
+            "slack",
+            "Post a notification message to a Slack channel.",
+        ),
+        (
+            "mcp__jira__get_issue",
+            "jira",
+            "Fetch title, assignee, and status of a Jira issue key.",
+        ),
+        (
+            "mcp__postgres__explain_query",
+            "postgres",
+            "Run EXPLAIN on a read-only PostgreSQL query.",
+        ),
+        (
+            "mcp__redis__cluster_info",
+            "redis",
+            "Check Redis cluster memory usage and replication lag.",
+        ),
+        (
+            "mcp__sentry__recent_errors",
+            "sentry",
+            "List recent unhandled exceptions reported to Sentry.",
+        ),
+        (
+            "mcp__aws_s3__list_objects",
+            "aws",
+            "List object keys under an S3 bucket prefix.",
+        ),
+        (
+            "mcp__ci__get_pipeline_status",
+            "ci",
+            "Query latest CI build pipeline status for a commit.",
+        ),
+        (
+            "mcp__dns__lookup_records",
+            "dns",
+            "Query A, AAAA, and CNAME DNS records for a hostname.",
+        ),
     ];
     for &(name, server, desc) in distractors {
         let tool = JsonSchemaDynTool::try_new(
@@ -1198,7 +1246,11 @@ async fn live_permission_deny_redirect_and_real_followup() {
     let sys = neutral_workspace_system_prompt();
     let mut ctx = Context::new();
     let (ptx, mut prx) = prompt_queue();
-    push_prompt(&ptx, "把 deploy.yaml 里的副本数改成 3。", Delivery::Steering);
+    push_prompt(
+        &ptx,
+        "把 deploy.yaml 里的副本数改成 3。",
+        Delivery::Steering,
+    );
     push_prompt(
         &ptx,
         "另外帮我在同目录写一个 CHANGELOG.txt，简单记录一下刚才把副本数调整成 3 这件事。",

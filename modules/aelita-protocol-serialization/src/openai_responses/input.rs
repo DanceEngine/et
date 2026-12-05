@@ -4,9 +4,7 @@ use aelita_types::anthropic::MessagesContentBlock;
 use aelita_types::basic_types::{
     ContentBlock, File, Image, ImageDetail, ImageSource, ToolExecOutput,
 };
-use aelita_types::context::{
-    AssistantItem, CompactionPayload, ConversationItem, ReasoningItem, ToolResultItem,
-};
+use aelita_types::context::{AssistantItem, CompactionPayload, ConversationItem, ReasoningItem};
 use aelita_types::id::{EndpointUrl, FileId, MediaUrl, ResponseId};
 use aelita_types::openai::responses::OutputItem;
 use aelita_types::prompt::PromptContent;
@@ -28,10 +26,9 @@ use super::replay::{
 
 pub(super) struct ResponsesContextScan {
     pub(super) has_reasoning: bool,
-    pub(super) has_system_items: bool,
+    pub(super) system_range: Option<(usize, usize)>,
 }
 
-/// 单趟前置扫描：合并压缩归属校验、原生推理条目探测与系统指令条目探测。
 pub(super) fn scan_responses_items<E: SerializeError>(
     items: &[ConversationItem],
     endpoint_url: Option<&EndpointUrl>,
@@ -39,44 +36,43 @@ pub(super) fn scan_responses_items<E: SerializeError>(
 ) -> Result<ResponsesContextScan, E> {
     let mut scan = ResponsesContextScan {
         has_reasoning: false,
-        has_system_items: false,
+        system_range: None,
     };
-    for item in items {
+    for (idx, item) in items.iter().enumerate() {
         match item {
-            ConversationItem::System(sys) => {
-                if !scan.has_system_items && !sys.as_str().is_empty() {
-                    scan.has_system_items = true;
-                }
+            ConversationItem::System(sys) if non_blank(sys.as_str()).is_some() => {
+                scan.system_range = Some(match scan.system_range {
+                    Some((lo, _)) => (lo, idx),
+                    None => (idx, idx),
+                });
             }
             ConversationItem::Reasoning(ReasoningItem::Responses(_)) if detect_reasoning => {
-                scan.has_reasoning = true;
+                scan.has_reasoning = true
             }
-            ConversationItem::ResponsesOutput(history)
-                if detect_reasoning && !scan.has_reasoning =>
-            {
-                if history
-                    .output
+            ConversationItem::ResponsesOutput(h) if detect_reasoning && !scan.has_reasoning => {
+                if h.output
                     .iter()
                     .any(|o| matches!(o, OutputItem::Reasoning(_)))
                 {
                     scan.has_reasoning = true;
                 }
             }
-            ConversationItem::Compaction(compaction) => {
-                if let CompactionResolution::IncompatibleNative =
-                    resolve_compaction(compaction, ApiProtocol::OpenAiResponses, endpoint_url)
-                {
+            ConversationItem::Compaction(c) => {
+                if matches!(
+                    resolve_compaction(c, ApiProtocol::OpenAiResponses, endpoint_url),
+                    CompactionResolution::IncompatibleNative
+                ) {
                     return Err(E::custom(
                         "Responses cannot consume native compaction state from another protocol without fallback summary",
                     ));
                 }
             }
-            ConversationItem::Assistant(assistant) => {
-                for block in &assistant.content {
+            ConversationItem::Assistant(a) => {
+                for block in &a.content {
                     match block {
-                        ContentBlock::Compaction(state)
+                        ContentBlock::Compaction(s)
                             if !native_compaction_matches_endpoint(
-                                state,
+                                s,
                                 ApiProtocol::OpenAiResponses,
                                 endpoint_url,
                             ) =>
@@ -85,12 +81,10 @@ pub(super) fn scan_responses_items<E: SerializeError>(
                                 "Responses cannot consume native compaction block from another protocol or endpoint",
                             ));
                         }
-                        ContentBlock::Thinking(thinking)
-                            if detect_reasoning
-                                && !scan.has_reasoning
-                                && thinking.responses.is_some() =>
+                        ContentBlock::Thinking(t)
+                            if detect_reasoning && !scan.has_reasoning && t.responses.is_some() =>
                         {
-                            scan.has_reasoning = true;
+                            scan.has_reasoning = true
                         }
                         _ => {}
                     }
@@ -118,169 +112,141 @@ enum CompactionTriggerItem {
 impl Serialize for ResponsesInputView<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut seq = serializer.serialize_seq(None)?;
-
         for item in self.items {
             match item {
-                ConversationItem::User(user) => {
-                    if user.prompt.content.iter().any(responses_user_part_is_sendable) {
-                        seq.serialize_element(&UserInputMessageView::new(&user.prompt.content))?;
+                ConversationItem::User(u) => {
+                    if u.prompt
+                        .content
+                        .iter()
+                        .any(|p| !matches!(p, PromptContent::Audio(_) | PromptContent::Video(_)))
+                    {
+                        seq.serialize_element(&RoleMessageItemView {
+                            kind: "message",
+                            role: "user",
+                            content: InputContentSeqView(&u.prompt.content),
+                            phase: None,
+                        })?;
                     }
                 }
                 ConversationItem::ToolResult(tr) => {
-                    seq.serialize_element(&FunctionCallOutputItemView::new(tr))?;
+                    seq.serialize_element(&FunctionCallOutputItemView {
+                        kind: "function_call_output",
+                        call_id: tr.tool_call_id.as_str(),
+                        output: FunctionCallOutputBody(&tr.content),
+                    })?
                 }
-                ConversationItem::Reasoning(ReasoningItem::Responses(native))
+                ConversationItem::Reasoning(ReasoningItem::Responses(n))
                     if self.reasoning_replay =>
                 {
-                    seq.serialize_element(&ReasoningReplay::new(native))?;
+                    seq.serialize_element(&ReasoningReplay::new(n))?
                 }
                 ConversationItem::System(_) | ConversationItem::Reasoning(_) => {}
-                ConversationItem::Assistant(assistant) => {
-                    serialize_assistant_item(
-                        &mut seq,
-                        assistant,
-                        self.reasoning_replay,
-                        self.endpoint_url,
-                    )?;
+                ConversationItem::Assistant(a) => {
+                    serialize_assistant_item(&mut seq, a, self.reasoning_replay, self.endpoint_url)?
                 }
                 ConversationItem::BackendToolCall(btc) => {
-                    serialize_backend_tool_call(&mut seq, btc)?;
+                    serialize_backend_tool_call(&mut seq, btc)?
                 }
-                ConversationItem::ResponsesOutput(history) => {
-                    for output_item in history.output.iter() {
-                        serialize_responses_output_item(
-                            &mut seq,
-                            output_item,
-                            self.reasoning_replay,
-                        )?;
+                ConversationItem::ResponsesOutput(h) => {
+                    for o in h.output.iter() {
+                        serialize_responses_output_item(&mut seq, o, self.reasoning_replay)?;
                     }
                 }
-                ConversationItem::MessagesPause(pause) => {
-                    serialize_anthropic_blocks_as_responses(&mut seq, &pause.content, None)?;
+                ConversationItem::MessagesPause(p) => {
+                    serialize_anthropic_blocks_as_responses(&mut seq, &p.content, None)?
                 }
-                ConversationItem::Compaction(compaction) => {
-                    match resolve_compaction(
-                        compaction,
-                        ApiProtocol::OpenAiResponses,
-                        self.endpoint_url,
-                    ) {
-                        CompactionResolution::NativeResponses(output) => {
-                            for compact_item in output {
-                                seq.serialize_element(compact_item)?;
+                ConversationItem::Compaction(c) => {
+                    match resolve_compaction(c, ApiProtocol::OpenAiResponses, self.endpoint_url) {
+                        CompactionResolution::NativeResponses(out) => {
+                            for ci in out {
+                                seq.serialize_element(ci)?;
                             }
                         }
-                        CompactionResolution::Summary(summary) => {
-                            seq.serialize_element(&TextRoleMessageItemView::new(
-                                "developer",
-                                summary.as_str(),
-                            ))?;
+                        CompactionResolution::Summary(s) => {
+                            seq.serialize_element(&RoleMessageItemView {
+                                kind: "message",
+                                role: "developer",
+                                content: [InputPartView::InputText { text: s.as_str() }],
+                                phase: None,
+                            })?
                         }
-                        CompactionResolution::NativeAnthropic(_)
-                        | CompactionResolution::IncompatibleNative
-                        | CompactionResolution::Empty => {}
+                        _ => {}
                     }
                 }
             }
         }
-
         if self.compact_trigger {
             seq.serialize_element(&CompactionTriggerItem::CompactionTrigger)?;
         }
-
         seq.end()
     }
 }
 
 fn serialize_assistant_item<S: SerializeSeq>(
     seq: &mut S,
-    assistant: &AssistantItem,
+    a: &AssistantItem,
     reasoning_replay: bool,
     endpoint_url: Option<&EndpointUrl>,
 ) -> Result<(), S::Error> {
-    if assistant.content.is_empty()
-        && let Some(blocks) = assistant.messages_content.as_deref()
-    {
-        return serialize_anthropic_blocks_as_responses(seq, blocks, assistant.phase);
-    }
-
-    // 单趟汇总助手块构成，避免对空缺块类型重复遍历。
-    let mut has_compaction = false;
-    let mut has_thinking = false;
-    let mut has_tool_use = false;
-    let mut text_count = 0u32;
-    let mut single_text: Option<&str> = None;
-    let mut refusal: Option<&str> = None;
-
-    for block in &assistant.content {
+    let (mut has_cmp, mut has_think, mut has_text, mut has_tool, mut refusal) =
+        (false, false, false, false, None);
+    for block in &a.content {
         match block {
-            ContentBlock::Compaction(_) => has_compaction = true,
-            ContentBlock::Thinking(t) if t.responses.is_some() => has_thinking = true,
-            ContentBlock::Text(t) => {
-                if let Some(s) = non_blank(t.as_str()) {
-                    text_count += 1;
-                    single_text = Some(s);
-                }
-            }
-            ContentBlock::Refusal(r) if !r.refusal.is_empty() => {
-                refusal = Some(r.as_str());
-            }
-            ContentBlock::ToolUse(_) => has_tool_use = true,
+            ContentBlock::Compaction(_) => has_cmp = true,
+            ContentBlock::Thinking(t) if t.responses.is_some() => has_think = true,
+            ContentBlock::Text(t) if non_blank(t.as_str()).is_some() => has_text = true,
+            ContentBlock::Refusal(r) if !r.refusal.is_empty() => refusal = Some(r.as_str()),
+            ContentBlock::ToolUse(_) => has_tool = true,
             _ => {}
         }
     }
-
-    if has_compaction {
-        for block in &assistant.content {
-            if let ContentBlock::Compaction(state) = block
-                && native_compaction_matches_endpoint(
-                    state,
-                    ApiProtocol::OpenAiResponses,
-                    endpoint_url,
-                )
-                && let CompactionPayload::Responses { output } = &state.payload
+    if !(has_cmp || (reasoning_replay && has_think) || has_text || refusal.is_some() || has_tool)
+        && let Some(blocks) = a.messages_content.as_deref()
+    {
+        return serialize_anthropic_blocks_as_responses(seq, blocks, a.phase);
+    }
+    if has_cmp {
+        for block in &a.content {
+            if let ContentBlock::Compaction(s) = block
+                && native_compaction_matches_endpoint(s, ApiProtocol::OpenAiResponses, endpoint_url)
+                && let CompactionPayload::Responses { output } = &s.payload
             {
-                for compact_item in output {
-                    seq.serialize_element(compact_item)?;
+                for ci in output {
+                    seq.serialize_element(ci)?;
                 }
             }
         }
     }
-
-    if reasoning_replay && has_thinking {
-        for block in &assistant.content {
-            if let ContentBlock::Thinking(thinking) = block
-                && let Some(native) = thinking.responses.as_ref()
+    if reasoning_replay && has_think {
+        for block in &a.content {
+            if let ContentBlock::Thinking(t) = block
+                && let Some(n) = t.responses.as_ref()
             {
-                seq.serialize_element(&ReasoningReplay::new(native))?;
+                seq.serialize_element(&ReasoningReplay::new(n))?;
             }
         }
     }
-
-    if text_count > 0 || refusal.is_some() {
-        let id = match assistant.id.as_ref() {
-            Some(provider_id) => MsgIdView::Provider(provider_id.as_str()),
-            None => MsgIdView::Response(assistant.response_id),
-        };
-        if text_count == 1
-            && let Some(one) = single_text
-        {
-            serialize_assistant_message(seq, id, Some(&one), refusal, assistant.phase)?;
-        } else if text_count > 1 {
+    if has_text || refusal.is_some() {
+        let id =
+            a.id.as_ref()
+                .map_or(MsgIdView::Response(a.response_id), |pid| {
+                    MsgIdView::Provider(pid.as_str())
+                });
+        if has_text {
             let joined = join_text(
-                assistant.content.iter().filter_map(|block| match block {
+                a.content.iter().filter_map(|b| match b {
                     ContentBlock::Text(t) => non_blank(t.as_str()),
                     _ => None,
                 }),
                 "\n",
             );
-            serialize_assistant_message(seq, id, Some(&joined), refusal, assistant.phase)?;
+            serialize_assistant_message(seq, id, Some(&joined), refusal, a.phase)?;
         } else {
-            serialize_assistant_message::<S, &str>(seq, id, None, refusal, assistant.phase)?;
+            serialize_assistant_message::<S, &str>(seq, id, None, refusal, a.phase)?;
         }
     }
-
-    if has_tool_use {
-        for block in &assistant.content {
+    if has_tool {
+        for block in &a.content {
             if let ContentBlock::ToolUse(tu) = block {
                 seq.serialize_element(&FunctionCallItemView {
                     kind: "function_call",
@@ -291,7 +257,6 @@ fn serialize_assistant_item<S: SerializeSeq>(
             }
         }
     }
-
     Ok(())
 }
 
@@ -301,7 +266,7 @@ fn serialize_anthropic_blocks_as_responses<S: SerializeSeq>(
     phase: Option<AssistantPhase>,
 ) -> Result<(), S::Error> {
     let text = join_text(
-        blocks.iter().filter_map(|block| match block {
+        blocks.iter().filter_map(|b| match b {
             MessagesContentBlock::Text(tb) => non_blank(tb.text.as_str()),
             _ => None,
         }),
@@ -329,42 +294,14 @@ fn serialize_anthropic_blocks_as_responses<S: SerializeSeq>(
     Ok(())
 }
 
-// ── Message 条目视图 ──────────────────────────────────────────────────────
-
 #[derive(Serialize)]
-struct TextRoleMessageItemView<'a> {
+struct RoleMessageItemView<C: Serialize> {
     #[serde(rename = "type")]
     kind: &'static str,
     role: &'static str,
-    content: [InputTextPartView<'a>; 1],
-}
-
-impl<'a> TextRoleMessageItemView<'a> {
-    const fn new(role: &'static str, text: &'a str) -> Self {
-        Self {
-            kind: "message",
-            role,
-            content: [InputTextPartView::new(text)],
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct UserInputMessageView<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    role: &'static str,
-    content: InputContentSeqView<'a>,
-}
-
-impl<'a> UserInputMessageView<'a> {
-    const fn new(parts: &'a [PromptContent]) -> Self {
-        Self {
-            kind: "message",
-            role: "user",
-            content: InputContentSeqView(parts),
-        }
-    }
+    content: C,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    phase: Option<&'static str>,
 }
 
 #[derive(Clone, Copy)]
@@ -378,19 +315,9 @@ impl Serialize for MsgIdView<'_> {
         match *self {
             Self::Provider(id) if id.starts_with("msg_") => serializer.serialize_str(id),
             Self::Provider(id) => serializer.collect_str(&format_args!("msg_{id}")),
-            Self::Response(resp_id) => serializer.collect_str(&format_args!("msg_{resp_id}")),
+            Self::Response(rid) => serializer.collect_str(&format_args!("msg_{rid}")),
         }
     }
-}
-
-#[derive(Serialize)]
-struct EasyAssistantMessageView<'a, T: Serialize> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    role: &'static str,
-    content: &'a T,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    phase: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -414,7 +341,7 @@ fn serialize_assistant_message<S: SerializeSeq, T: Serialize>(
 ) -> Result<(), S::Error> {
     let phase = responses_wire_phase(phase);
     match (text, refusal) {
-        (Some(content), None) => seq.serialize_element(&EasyAssistantMessageView {
+        (Some(content), None) => seq.serialize_element(&RoleMessageItemView {
             kind: "message",
             role: "assistant",
             content,
@@ -438,8 +365,9 @@ struct OutputPartsView<'a, T> {
 
 impl<T: Serialize> Serialize for OutputPartsView<'_, T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let len = usize::from(self.text.is_some()) + usize::from(self.refusal.is_some());
-        let mut seq = serializer.serialize_seq(Some(len))?;
+        let mut seq = serializer.serialize_seq(Some(
+            usize::from(self.text.is_some()) + usize::from(self.refusal.is_some()),
+        ))?;
         if let Some(text) = self.text {
             seq.serialize_element(&OutputPartView::OutputText {
                 text,
@@ -465,8 +393,6 @@ enum OutputPartView<'a, T: Serialize> {
     },
 }
 
-// ── FunctionCall & FunctionCallOutput 条目 ────────────────────────────────
-
 #[derive(Serialize)]
 struct FunctionCallItemView<'a, A: Serialize> {
     #[serde(rename = "type")]
@@ -484,16 +410,6 @@ struct FunctionCallOutputItemView<'a> {
     output: FunctionCallOutputBody<'a>,
 }
 
-impl<'a> FunctionCallOutputItemView<'a> {
-    fn new(item: &'a ToolResultItem) -> Self {
-        Self {
-            kind: "function_call_output",
-            call_id: item.tool_call_id.as_str(),
-            output: FunctionCallOutputBody(&item.content),
-        }
-    }
-}
-
 struct FunctionCallOutputBody<'a>(&'a [ToolExecOutput]);
 
 impl Serialize for FunctionCallOutputBody<'_> {
@@ -502,43 +418,37 @@ impl Serialize for FunctionCallOutputBody<'_> {
         if let [ToolExecOutput::Text(t)] = self.0 {
             return serializer.serialize_str(t.as_str());
         }
-        let has_rich = self
+        if self
             .0
             .iter()
-            .any(|part| matches!(part, ToolExecOutput::Image(_) | ToolExecOutput::File(_)));
-        if has_rich {
+            .any(|p| matches!(p, ToolExecOutput::Image(_) | ToolExecOutput::File(_)))
+        {
             let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
             for part in self.0 {
                 match part {
                     ToolExecOutput::Text(t) => {
-                        seq.serialize_element(&InputTextPartView::new(&t.text))?;
+                        seq.serialize_element(&InputPartView::InputText { text: &t.text })?
                     }
                     ToolExecOutput::Image(img) => {
-                        seq.serialize_element(&InputImagePartView::new(img))?;
+                        seq.serialize_element(&InputPartView::from_image(img))?
                     }
-                    ToolExecOutput::File(file) => {
-                        seq.serialize_element(&InputFilePartView::new(file))?;
+                    ToolExecOutput::File(f) => {
+                        seq.serialize_element(&InputPartView::from_file(f))?
                     }
                 }
             }
             seq.end()
         } else {
             join_text(
-                self.0.iter().filter_map(|part| match part {
+                self.0.iter().filter_map(|p| match p {
                     ToolExecOutput::Text(t) => Some(t.as_str()),
-                    ToolExecOutput::Image(_) | ToolExecOutput::File(_) => None,
+                    _ => None,
                 }),
                 "\n",
             )
             .serialize(serializer)
         }
     }
-}
-
-// ── 多模态 Input 内容块 ───────────────────────────────────────────────────
-
-fn responses_user_part_is_sendable(part: &PromptContent) -> bool {
-    !matches!(part, PromptContent::Audio(_) | PromptContent::Video(_))
 }
 
 struct InputContentSeqView<'a>(&'a [PromptContent]);
@@ -548,9 +458,13 @@ impl Serialize for InputContentSeqView<'_> {
         let mut seq = serializer.serialize_seq(None)?;
         for part in self.0 {
             match part {
-                PromptContent::Text(t) => seq.serialize_element(&InputTextPartView::new(&t.text))?,
-                PromptContent::Image(img) => seq.serialize_element(&InputImagePartView::new(img))?,
-                PromptContent::File(file) => seq.serialize_element(&InputFilePartView::new(file))?,
+                PromptContent::Text(t) => {
+                    seq.serialize_element(&InputPartView::InputText { text: &t.text })?
+                }
+                PromptContent::Image(img) => {
+                    seq.serialize_element(&InputPartView::from_image(img))?
+                }
+                PromptContent::File(f) => seq.serialize_element(&InputPartView::from_file(f))?,
                 PromptContent::Audio(_) | PromptContent::Video(_) => {}
             }
         }
@@ -559,99 +473,71 @@ impl Serialize for InputContentSeqView<'_> {
 }
 
 #[derive(Serialize)]
-struct InputTextPartView<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    text: &'a str,
+#[serde(untagged)]
+enum ImageUrlValue<'a> {
+    Base64(Base64DataUrlView<'a>),
+    Url(&'a str),
 }
 
-impl<'a> InputTextPartView<'a> {
-    const fn new(text: &'a str) -> Self {
-        Self {
-            kind: "input_text",
-            text,
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::enum_variant_names)]
+enum InputPartView<'a> {
+    InputText {
+        text: &'a str,
+    },
+    InputImage {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        image_url: Option<ImageUrlValue<'a>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        file_id: Option<&'a str>,
+        detail: ImageDetail,
+    },
+    InputFile {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        file_id: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        filename: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        file_data: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        file_url: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        detail: Option<&'a str>,
+    },
+}
+
+impl<'a> InputPartView<'a> {
+    fn from_image(img: &'a Image) -> Self {
+        let detail = img.detail.unwrap_or(ImageDetail::Auto);
+        match &img.source {
+            ImageSource::Base64(b) => Self::InputImage {
+                image_url: Some(ImageUrlValue::Base64(Base64DataUrlView {
+                    mime: b.media_type.as_mime(),
+                    data: &b.data,
+                })),
+                file_id: None,
+                detail,
+            },
+            ImageSource::Url(u) => Self::InputImage {
+                image_url: Some(ImageUrlValue::Url(u.as_str())),
+                file_id: None,
+                detail,
+            },
+            ImageSource::FileId(f) => Self::InputImage {
+                image_url: None,
+                file_id: Some(f.as_str()),
+                detail,
+            },
         }
     }
-}
-
-#[derive(Serialize)]
-struct InputImageUrlPart<U: Serialize> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    image_url: U,
-    detail: ImageDetail,
-}
-
-#[derive(Serialize)]
-struct InputImageFilePart<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    file_id: &'a str,
-    detail: ImageDetail,
-}
-
-struct InputImagePartView<'a>(&'a Image);
-
-impl<'a> InputImagePartView<'a> {
-    const fn new(image: &'a Image) -> Self {
-        Self(image)
-    }
-}
-
-impl Serialize for InputImagePartView<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let detail = self.0.detail.unwrap_or(ImageDetail::Auto);
-        match &self.0.source {
-            ImageSource::Base64(img) => InputImageUrlPart {
-                kind: "input_image",
-                image_url: Base64DataUrlView {
-                    mime: img.media_type.as_mime(),
-                    data: &img.data,
-                },
-                detail,
-            }
-            .serialize(serializer),
-            ImageSource::Url(url) => InputImageUrlPart {
-                kind: "input_image",
-                image_url: url.as_str(),
-                detail,
-            }
-            .serialize(serializer),
-            ImageSource::FileId(fid) => InputImageFilePart {
-                kind: "input_image",
-                file_id: fid.as_str(),
-                detail,
-            }
-            .serialize(serializer),
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct InputFilePartView<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    file_id: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    filename: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    file_data: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    file_url: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    detail: Option<&'a str>,
-}
-
-impl<'a> InputFilePartView<'a> {
-    fn new(file: &'a File) -> Self {
-        Self {
-            kind: "input_file",
-            file_id: file.file_id.as_ref().map(FileId::as_str),
-            filename: file.filename.as_deref(),
-            file_data: file.file_data.as_deref(),
-            file_url: file.file_url.as_ref().map(MediaUrl::as_str),
-            detail: file.detail.as_deref(),
+    fn from_file(f: &'a File) -> Self {
+        Self::InputFile {
+            file_id: f.file_id.as_ref().map(FileId::as_str),
+            filename: f.filename.as_deref(),
+            file_data: f.file_data.as_deref(),
+            file_url: f.file_url.as_ref().map(MediaUrl::as_str),
+            detail: f.detail.as_deref(),
         }
     }
 }

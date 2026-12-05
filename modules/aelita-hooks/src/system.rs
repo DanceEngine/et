@@ -33,8 +33,9 @@ pub struct ConfigChangeContext<'a> {
 pub enum ConfigChangeAction {
     #[default]
     Allow,
-    /// `ConfigSource::ManagedPolicy` 变更时内核强制忽略此变体。
-    Block { reason: Arc<str> },
+    Block {
+        reason: Arc<str>,
+    },
 }
 
 #[derive(Debug, Default)]

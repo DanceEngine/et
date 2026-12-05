@@ -5,12 +5,8 @@ edition.workspace = true
 description = "Complete wire data models for OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages protocols"
 
 [dependencies]
-bytes = { workspace = true }
-chrono = { workspace = true }
-nutype = { workspace = true, features = ["serde"] }
-serde = { workspace = true, features = ["derive", "rc"] }
+serde = { workspace = true }
 serde_json = { workspace = true }
-strum = { workspace = true }
 
 [lints]
 workspace = true

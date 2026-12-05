@@ -1,82 +1,127 @@
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
-
-use crate::macros::{define_open_string_enum, deserialize_null_default};
-use crate::openai::utils::{Moderation, first_non_empty_reasoning};
+use crate::macros::{
+    define_open_string_enum, deserialize_null_default, wire_structs, wire_tagged_enum,
+};
 pub use crate::openai::utils::ServiceTier;
+use crate::openai::utils::{Moderation, first_non_empty_reasoning};
 
 define_open_string_enum! {
     pub enum FinishReason {
-        Stop => "stop",
-        Length => "length",
-        ToolCalls => "tool_calls",
-        ContentFilter => "content_filter",
-        FunctionCall => "function_call",
+        Stop => "stop", Length => "length", ToolCalls => "tool_calls",
+        ContentFilter => "content_filter", FunctionCall => "function_call",
     }
-}
 
-define_open_string_enum! {
     pub enum Role {
-        System => "system",
-        User => "user",
-        Assistant => "assistant",
-        Tool => "tool",
-        Function => "function",
-        Developer => "developer",
+        System => "system", User => "user", Assistant => "assistant",
+        Tool => "tool", Function => "function", Developer => "developer",
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
-pub struct ChatCompletionStreamResponse {
-    pub id: String,
-    pub choices: Vec<ChatChoiceStream>,
-    pub created: u64,
-    pub model: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub moderation: Option<Moderation>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub obfuscation: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub service_tier: Option<ServiceTier>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub system_fingerprint: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub object: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage: Option<CompletionUsage>,
+wire_structs! {
+    @no_eq
+    pub struct ChatCompletionStreamResponse {
+        id: String, choices: Vec<ChatChoiceStream>, created: u64, model: String,
+        ? moderation: Moderation, ? obfuscation: String, ? service_tier: ServiceTier,
+        ? system_fingerprint: String, ? object: String, ? usage: CompletionUsage,
+    }
+
+    pub struct ChatChoiceStream {
+        index: u32, delta: ChatCompletionStreamResponseDelta,
+        ? logprobs: ChoiceLogprobs, ? finish_reason: FinishReason,
+    }
+
+    pub struct ChatCompletionResponse {
+        id: String, object: String, created: u64, model: String, choices: Vec<ChatChoice>,
+        ? usage: CompletionUsage, ? metadata: BTreeMap<String, String>, ? moderation: Moderation,
+        ? system_fingerprint: String, ? service_tier: ServiceTier,
+    }
+
+    pub struct ChatChoice {
+        index: u32, message: ChatCompletionMessage,
+        ? logprobs: ChoiceLogprobs, ? finish_reason: FinishReason,
+    }
+
+    #[derive(Default)]
+    pub struct ChoiceLogprobs {
+        ? content: Vec<ChatCompletionTokenLogprob>, ? refusal: Vec<ChatCompletionTokenLogprob>,
+    }
+
+    pub struct ChatCompletionTokenLogprob {
+        token: String, logprob: f64,
+        #[serde(default, deserialize_with = "deserialize_null_default")] top_logprobs: Vec<TopLogprob>,
+        ? bytes: Vec<u8>,
+    }
+
+    pub struct TopLogprob { token: String, logprob: f64, ? bytes: Vec<u8>, }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
-pub struct ChatChoiceStream {
-    pub index: u32,
-    pub delta: ChatCompletionStreamResponseDelta,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub logprobs: Option<ChoiceLogprobs>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub finish_reason: Option<FinishReason>,
+wire_structs! {
+    #[derive(Default)]
+    pub struct ChatCompletionStreamResponseDelta {
+        ? content: String, ? role: Role, ? refusal: String,
+        ? tool_calls: Vec<ChatCompletionMessageToolCallChunk>,
+        ? audio: AudioDelta, ? function_call: FunctionCallStream,
+        ? reasoning_content: String, ? reasoning: String, ? reasoning_text: String,
+    }
+
+    pub struct ChatCompletionMessageToolCallChunk {
+        index: u32, ? id: String, ? function: FunctionChunk,
+        ? custom: CustomToolCallChunk, ? r#type: String,
+    }
+
+    pub struct FunctionChunk { ? arguments: String, ? name: String, }
+    pub struct CustomToolCallChunk { ? input: String, ? name: String, }
+
+    #[derive(Default)]
+    pub struct PromptTokensDetails {
+        ? audio_tokens: u64, ? cached_tokens: u64, ? cache_write_tokens: u64,
+        ? image_tokens: u64, ? text_tokens: u64,
+    }
+
+    #[derive(Default)]
+    pub struct CompletionTokensDetails {
+        ? accepted_prediction_tokens: u64, ? audio_tokens: u64, ? reasoning_tokens: u64,
+        ? rejected_prediction_tokens: u64, ? text_tokens: u64,
+    }
+
+    #[derive(Default)]
+    pub struct CompletionUsage {
+        completion_tokens: u64, prompt_tokens: u64, total_tokens: u64,
+        ? completion_tokens_details: CompletionTokensDetails,
+        ? prompt_tokens_details: PromptTokensDetails,
+        ? cached_tokens: u64, ? prompt_cache_hit_tokens: u64, ? prompt_cache_miss_tokens: u64,
+    }
+
+    pub struct AudioDelta { ? data: String, ? transcript: String, ? id: String, ? expires_at: u64, }
+    pub struct FunctionCallStream { ? name: String, ? arguments: String, }
+    pub struct ChatCompletionUrlCitation { end_index: u32, start_index: u32, title: String, url: String, }
+    pub struct ChatCompletionAudio { id: String, data: String, expires_at: u64, transcript: String, }
+    pub struct ChatCompletionFunctionCall { name: String, arguments: String, }
+    pub struct ChatCompletionMessageToolCallFunction { name: String, arguments: String, }
+    pub struct ChatCompletionMessageToolCallCustom { name: String, input: String, }
+    pub struct ChatCompletionDeleted { id: String, deleted: bool, object: String, }
+
+    pub struct ChatCompletionMessage {
+        role: Role,
+        ? content: String, ? refusal: String,
+        ? annotations: Vec<ChatCompletionAnnotation>, ? audio: ChatCompletionAudio,
+        ? function_call: ChatCompletionFunctionCall, ? tool_calls: Vec<ChatCompletionMessageToolCall>,
+        ? reasoning_content: String, ? reasoning: String, ? reasoning_text: String,
+    }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Default)]
-pub struct ChatCompletionStreamResponseDelta {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub role: Option<Role>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub refusal: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_calls: Option<Vec<ChatCompletionMessageToolCallChunk>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub audio: Option<AudioDelta>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub function_call: Option<FunctionCallStream>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_content: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_text: Option<String>,
+wire_tagged_enum! {
+    #[serde(tag = "type", rename_all = "snake_case")]
+    pub enum ChatCompletionAnnotation {
+        UrlCitation { url_citation: ChatCompletionUrlCitation, },
+    }
+
+    #[serde(tag = "type", rename_all = "snake_case")]
+    pub enum ChatCompletionMessageToolCall {
+        Function { id: String, function: ChatCompletionMessageToolCallFunction, },
+        Custom { id: String, custom: ChatCompletionMessageToolCallCustom, },
+    }
 }
 
 impl ChatCompletionStreamResponseDelta {
@@ -88,80 +133,6 @@ impl ChatCompletionStreamResponseDelta {
             &self.reasoning_text,
         )
     }
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct ChatCompletionMessageToolCallChunk {
-    pub index: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub function: Option<FunctionChunk>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub custom: Option<CustomToolCallChunk>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub r#type: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct FunctionChunk {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub arguments: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct CustomToolCallChunk {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub struct PromptTokensDetails {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub audio_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cached_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_write_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub text_tokens: Option<u64>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub struct CompletionTokensDetails {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub accepted_prediction_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub audio_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rejected_prediction_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub text_tokens: Option<u64>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub struct CompletionUsage {
-    pub completion_tokens: u64,
-    pub prompt_tokens: u64,
-    pub total_tokens: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub completion_tokens_details: Option<CompletionTokensDetails>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt_tokens_details: Option<PromptTokensDetails>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cached_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt_cache_hit_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt_cache_miss_tokens: Option<u64>,
 }
 
 impl CompletionUsage {
@@ -184,136 +155,6 @@ impl CompletionUsage {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct AudioDelta {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub data: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transcript: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<u64>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct FunctionCallStream {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub arguments: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
-pub struct ChatCompletionResponse {
-    pub id: String,
-    pub object: String,
-    pub created: u64,
-    pub model: String,
-    pub choices: Vec<ChatChoice>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage: Option<CompletionUsage>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<BTreeMap<String, String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub moderation: Option<Moderation>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub system_fingerprint: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub service_tier: Option<ServiceTier>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
-pub struct ChatChoice {
-    pub index: u32,
-    pub message: ChatCompletionMessage,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub logprobs: Option<ChoiceLogprobs>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub finish_reason: Option<FinishReason>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
-pub struct ChoiceLogprobs {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content: Option<Vec<ChatCompletionTokenLogprob>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub refusal: Option<Vec<ChatCompletionTokenLogprob>>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
-pub struct ChatCompletionTokenLogprob {
-    pub token: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bytes: Option<Vec<u8>>,
-    pub logprob: f64,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub top_logprobs: Vec<TopLogprob>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
-pub struct TopLogprob {
-    pub token: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bytes: Option<Vec<u8>>,
-    pub logprob: f64,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct ChatCompletionUrlCitation {
-    pub end_index: u32,
-    pub start_index: u32,
-    pub title: String,
-    pub url: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ChatCompletionAnnotation {
-    UrlCitation {
-        url_citation: ChatCompletionUrlCitation,
-    },
-    #[serde(other)]
-    Unknown,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct ChatCompletionAudio {
-    pub id: String,
-    pub data: String,
-    pub expires_at: u64,
-    pub transcript: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct ChatCompletionFunctionCall {
-    pub name: String,
-    pub arguments: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct ChatCompletionMessage {
-    pub role: Role,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub refusal: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub annotations: Option<Vec<ChatCompletionAnnotation>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub audio: Option<ChatCompletionAudio>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub function_call: Option<ChatCompletionFunctionCall>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_calls: Option<Vec<ChatCompletionMessageToolCall>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_content: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_text: Option<String>,
-}
-
 impl ChatCompletionMessage {
     #[must_use]
     pub fn reasoning(&self) -> Option<&str> {
@@ -325,21 +166,6 @@ impl ChatCompletionMessage {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ChatCompletionMessageToolCall {
-    Function {
-        id: String,
-        function: ChatCompletionMessageToolCallFunction,
-    },
-    Custom {
-        id: String,
-        custom: ChatCompletionMessageToolCallCustom,
-    },
-    #[serde(other)]
-    Unknown,
-}
-
 impl ChatCompletionMessageToolCall {
     #[must_use]
     pub fn id(&self) -> Option<&str> {
@@ -348,23 +174,4 @@ impl ChatCompletionMessageToolCall {
             Self::Unknown => None,
         }
     }
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct ChatCompletionMessageToolCallFunction {
-    pub name: String,
-    pub arguments: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct ChatCompletionMessageToolCallCustom {
-    pub name: String,
-    pub input: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct ChatCompletionDeleted {
-    pub id: String,
-    pub deleted: bool,
-    pub object: String,
 }

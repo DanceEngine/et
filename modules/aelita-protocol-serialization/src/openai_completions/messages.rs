@@ -1,7 +1,7 @@
 //! `OpenAI` Chat Completions 消息序列、多模态部分与工具结果媒体提取视图。
 
-use aelita_types::basic_types::{Audio, File, Image, ImageDetail, ImageSource, ToolExecOutput};
-use aelita_types::context::{ConversationItem, ToolResultItem};
+use aelita_types::basic_types::{File, Image, ImageDetail, ImageSource, ToolExecOutput};
+use aelita_types::context::ConversationItem;
 use aelita_types::id::{EndpointUrl, FileId};
 use aelita_types::prompt::{PromptContent, SystemPrompt};
 use aelita_types::protocol::ApiProtocol;
@@ -26,64 +26,70 @@ pub(super) struct OpenAIMessagesView<'a> {
 impl Serialize for OpenAIMessagesView<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut seq = serializer.serialize_seq(None)?;
-
         if let Some(sp) = self.system {
             for seg in sp.segments.iter() {
                 if let Some(text) = non_blank(&seg.content) {
-                    seq.serialize_element(&SystemRoleMessageView::new(self.system_role, text))?;
+                    seq.serialize_element(&RoleMessageView {
+                        role: self.system_role,
+                        content: [ChatPartView::Text { text }],
+                    })?;
                 }
             }
         }
-
         let mut iter = FlatItemIter::new(self.items);
-        while let Some((checkpoint, item)) = iter.next_with_checkpoint() {
+        while let Some((cp, item)) = iter.next_with_checkpoint() {
             match item {
                 ConversationItem::System(sys) => {
                     if let Some(text) = non_blank(&sys.content) {
-                        seq.serialize_element(&SystemRoleMessageView::new(
-                            self.system_role,
-                            text,
-                        ))?;
+                        seq.serialize_element(&RoleMessageView {
+                            role: self.system_role,
+                            content: [ChatPartView::Text { text }],
+                        })?;
                     }
                 }
-                ConversationItem::Compaction(compaction) => {
-                    if let CompactionResolution::Summary(summary) = resolve_compaction(
-                        compaction,
-                        ApiProtocol::OpenAiChatCompletions,
-                        self.endpoint_url,
-                    ) {
-                        seq.serialize_element(&SystemRoleMessageView::new(
-                            self.system_role,
-                            summary.as_str(),
-                        ))?;
+                ConversationItem::Compaction(c) => {
+                    if let CompactionResolution::Summary(s) =
+                        resolve_compaction(c, ApiProtocol::OpenAiChatCompletions, self.endpoint_url)
+                    {
+                        seq.serialize_element(&RoleMessageView {
+                            role: self.system_role,
+                            content: [ChatPartView::Text { text: s.as_str() }],
+                        })?;
                     }
                 }
-                ConversationItem::User(user) => {
-                    if user.prompt.content.iter().any(chat_user_part_is_sendable) {
-                        seq.serialize_element(&UserMessageView::new(&user.prompt.content))?;
+                ConversationItem::User(u) => {
+                    if u.prompt.content.iter().any(chat_user_part_is_sendable) {
+                        seq.serialize_element(&RoleMessageView {
+                            role: "user",
+                            content: UserContentSeqView(&u.prompt.content),
+                        })?;
                     }
                 }
                 ConversationItem::ToolResult(_) => {
-                    let run_len = collect_tool_result_run(&mut iter);
-                    let mut has_media = false;
-                    for run_item in checkpoint.clone().take(run_len) {
+                    let (run_len, mut has_media) = (collect_tool_result_run(&mut iter), false);
+                    for run_item in cp.clone().take(run_len) {
                         if let ConversationItem::ToolResult(tr) = run_item {
-                            seq.serialize_element(&ToolMessageView::new(tr))?;
+                            seq.serialize_element(&ToolMessageView {
+                                role: "tool",
+                                tool_call_id: tr.tool_call_id.as_str(),
+                                content: ToolTextContentView(&tr.content),
+                            })?;
                             has_media |= tr.content.iter().any(tool_output_is_chat_media);
                         }
                     }
                     if has_media {
-                        seq.serialize_element(&ToolResultMediaUserMessageView::new(
-                            checkpoint, run_len,
-                        ))?;
+                        seq.serialize_element(&RoleMessageView {
+                            role: "user",
+                            content: ToolResultMediaSeqView(cp, run_len),
+                        })?;
                     }
                 }
                 ConversationItem::Reasoning(_) => {
                     let len = collect_reasoning_turn(&mut iter);
-                    let summary = TurnSummary::scan(&checkpoint, len);
+                    let summary = TurnSummary::scan(&cp, len);
                     if summary.is_sendable() {
                         seq.serialize_element(&AssistantTurnView {
-                            start: checkpoint,
+                            start: cp,
                             len,
                             summary,
                         })?;
@@ -92,10 +98,10 @@ impl Serialize for OpenAIMessagesView<'_> {
                 ConversationItem::Assistant(_)
                 | ConversationItem::MessagesPause(_)
                 | ConversationItem::BackendToolCall(_) => {
-                    let summary = TurnSummary::scan(&checkpoint, 1);
+                    let summary = TurnSummary::scan(&cp, 1);
                     if summary.is_sendable() {
                         seq.serialize_element(&AssistantTurnView {
-                            start: checkpoint,
+                            start: cp,
                             len: 1,
                             summary,
                         })?;
@@ -104,18 +110,17 @@ impl Serialize for OpenAIMessagesView<'_> {
                 ConversationItem::ResponsesOutput(_) => {}
             }
         }
-
         seq.end()
     }
 }
 
 fn collect_tool_result_run(iter: &mut FlatItemIter<'_>) -> usize {
     let mut len = 1usize;
-    while let Some((next_cp, next_item)) = iter.next_with_checkpoint() {
-        if matches!(next_item, ConversationItem::ToolResult(_)) {
+    while let Some((cp, item)) = iter.next_with_checkpoint() {
+        if matches!(item, ConversationItem::ToolResult(_)) {
             len += 1;
         } else {
-            *iter = next_cp;
+            *iter = cp;
             break;
         }
     }
@@ -124,53 +129,21 @@ fn collect_tool_result_run(iter: &mut FlatItemIter<'_>) -> usize {
 
 fn collect_reasoning_turn(iter: &mut FlatItemIter<'_>) -> usize {
     let mut len = 1usize;
-    while let Some((next_cp, next_item)) = iter.next_with_checkpoint() {
-        match next_item {
+    while let Some((cp, item)) = iter.next_with_checkpoint() {
+        match item {
             ConversationItem::Reasoning(_) => len += 1,
             ConversationItem::Assistant(_) | ConversationItem::MessagesPause(_) => {
                 len += 1;
                 break;
             }
             _ => {
-                *iter = next_cp;
+                *iter = cp;
                 break;
             }
         }
     }
     len
 }
-
-// ── System / Developer 消息 ───────────────────────────────────────────────
-
-#[derive(Serialize)]
-struct SystemRoleMessageView<'a> {
-    role: &'static str,
-    content: [TextPartView<'a>; 1],
-}
-
-impl<'a> SystemRoleMessageView<'a> {
-    const fn new(role: &'static str, text: &'a str) -> Self {
-        Self {
-            role,
-            content: [TextPartView::new(text)],
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct TextPartView<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    text: &'a str,
-}
-
-impl<'a> TextPartView<'a> {
-    const fn new(text: &'a str) -> Self {
-        Self { kind: "text", text }
-    }
-}
-
-// ── User 消息与多模态内容块 ───────────────────────────────────────────────
 
 fn chat_file_is_sendable(file: &File) -> bool {
     file.file_id.is_some() || file.file_data.is_some()
@@ -179,24 +152,23 @@ fn chat_file_is_sendable(file: &File) -> bool {
 pub(super) fn chat_user_part_is_sendable(part: &PromptContent) -> bool {
     match part {
         PromptContent::Text(_) | PromptContent::Image(_) | PromptContent::Audio(_) => true,
-        PromptContent::File(file) => chat_file_is_sendable(file),
+        PromptContent::File(f) => chat_file_is_sendable(f),
         PromptContent::Video(_) => false,
     }
 }
 
-#[derive(Serialize)]
-struct UserMessageView<'a> {
-    role: &'static str,
-    content: UserContentSeqView<'a>,
+fn tool_output_is_chat_media(part: &ToolExecOutput) -> bool {
+    match part {
+        ToolExecOutput::Image(_) => true,
+        ToolExecOutput::File(f) => chat_file_is_sendable(f),
+        ToolExecOutput::Text(_) => false,
+    }
 }
 
-impl<'a> UserMessageView<'a> {
-    const fn new(content: &'a [PromptContent]) -> Self {
-        Self {
-            role: "user",
-            content: UserContentSeqView(content),
-        }
-    }
+#[derive(Serialize)]
+struct RoleMessageView<C: Serialize> {
+    role: &'static str,
+    content: C,
 }
 
 struct UserContentSeqView<'a>(&'a [PromptContent]);
@@ -206,11 +178,20 @@ impl Serialize for UserContentSeqView<'_> {
         let mut seq = serializer.serialize_seq(None)?;
         for part in self.0 {
             match part {
-                PromptContent::Text(t) => seq.serialize_element(&TextPartView::new(&t.text))?,
-                PromptContent::Image(img) => seq.serialize_element(&ImagePartView::new(img))?,
-                PromptContent::Audio(audio) => seq.serialize_element(&AudioPartView::new(audio))?,
-                PromptContent::File(file) if chat_file_is_sendable(file) => {
-                    seq.serialize_element(&FilePartView::new(file))?;
+                PromptContent::Text(t) => {
+                    seq.serialize_element(&ChatPartView::Text { text: &t.text })?
+                }
+                PromptContent::Image(img) => seq.serialize_element(&ChatPartView::ImageUrl {
+                    image_url: ImageUrlView(img),
+                })?,
+                PromptContent::Audio(a) => seq.serialize_element(&ChatPartView::InputAudio {
+                    input_audio: AudioPayloadView {
+                        data: a.data.as_ref(),
+                        format: a.format.as_ref(),
+                    },
+                })?,
+                PromptContent::File(f) if chat_file_is_sendable(f) => {
+                    seq.serialize_element(&ChatPartView::from_file(f))?
                 }
                 PromptContent::File(_) | PromptContent::Video(_) => {}
             }
@@ -220,17 +201,22 @@ impl Serialize for UserContentSeqView<'_> {
 }
 
 #[derive(Serialize)]
-struct ImagePartView<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    image_url: ImageUrlView<'a>,
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ChatPartView<'a> {
+    Text { text: &'a str },
+    ImageUrl { image_url: ImageUrlView<'a> },
+    InputAudio { input_audio: AudioPayloadView<'a> },
+    File { file: FilePayloadView<'a> },
 }
 
-impl<'a> ImagePartView<'a> {
-    const fn new(image: &'a Image) -> Self {
-        Self {
-            kind: "image_url",
-            image_url: ImageUrlView(image),
+impl<'a> ChatPartView<'a> {
+    fn from_file(f: &'a File) -> Self {
+        Self::File {
+            file: FilePayloadView {
+                file_id: f.file_id.as_ref().map(FileId::as_str),
+                filename: f.filename.as_deref(),
+                file_data: f.file_data.as_deref(),
+            },
         }
     }
 }
@@ -247,16 +233,16 @@ struct ImageUrlPayload<U: Serialize> {
 impl Serialize for ImageUrlView<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match &self.0.source {
-            ImageSource::Base64(b64) => ImageUrlPayload {
+            ImageSource::Base64(b) => ImageUrlPayload {
                 url: Base64DataUrlView {
-                    mime: b64.media_type.as_mime(),
-                    data: &b64.data,
+                    mime: b.media_type.as_mime(),
+                    data: &b.data,
                 },
                 detail: self.0.detail,
             }
             .serialize(serializer),
-            ImageSource::Url(url) => ImageUrlPayload {
-                url: url.as_str(),
+            ImageSource::Url(u) => ImageUrlPayload {
+                url: u.as_str(),
                 detail: self.0.detail,
             }
             .serialize(serializer),
@@ -268,48 +254,9 @@ impl Serialize for ImageUrlView<'_> {
 }
 
 #[derive(Serialize)]
-struct AudioPartView<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    input_audio: AudioPayloadView<'a>,
-}
-
-impl<'a> AudioPartView<'a> {
-    fn new(audio: &'a Audio) -> Self {
-        Self {
-            kind: "input_audio",
-            input_audio: AudioPayloadView {
-                data: audio.data.as_ref(),
-                format: audio.format.as_ref(),
-            },
-        }
-    }
-}
-
-#[derive(Serialize)]
 struct AudioPayloadView<'a> {
     data: &'a str,
     format: &'a str,
-}
-
-#[derive(Serialize)]
-struct FilePartView<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    file: FilePayloadView<'a>,
-}
-
-impl<'a> FilePartView<'a> {
-    fn new(file: &'a File) -> Self {
-        Self {
-            kind: "file",
-            file: FilePayloadView {
-                file_id: file.file_id.as_ref().map(FileId::as_str),
-                filename: file.filename.as_deref(),
-                file_data: file.file_data.as_deref(),
-            },
-        }
-    }
 }
 
 #[derive(Serialize)]
@@ -322,16 +269,6 @@ struct FilePayloadView<'a> {
     file_data: Option<&'a str>,
 }
 
-// ── Tool 消息与附带媒体提取 ───────────────────────────────────────────────
-
-fn tool_output_is_chat_media(part: &ToolExecOutput) -> bool {
-    match part {
-        ToolExecOutput::Image(_) => true,
-        ToolExecOutput::File(file) => chat_file_is_sendable(file),
-        ToolExecOutput::Text(_) => false,
-    }
-}
-
 #[derive(Serialize)]
 struct ToolMessageView<'a> {
     role: &'static str,
@@ -339,47 +276,22 @@ struct ToolMessageView<'a> {
     content: ToolTextContentView<'a>,
 }
 
-impl<'a> ToolMessageView<'a> {
-    fn new(item: &'a ToolResultItem) -> Self {
-        Self {
-            role: "tool",
-            tool_call_id: item.tool_call_id.as_str(),
-            content: ToolTextContentView(&item.content),
-        }
-    }
-}
-
 struct ToolTextContentView<'a>(&'a [ToolExecOutput]);
 
 impl Serialize for ToolTextContentView<'_> {
     #[inline]
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if let [ToolExecOutput::Text(text)] = self.0 {
-            return serializer.serialize_str(text.as_str());
+        if let [ToolExecOutput::Text(t)] = self.0 {
+            return serializer.serialize_str(t.as_str());
         }
         join_text(
-            self.0.iter().filter_map(|part| match part {
-                ToolExecOutput::Text(text) => Some(text.as_str()),
-                ToolExecOutput::Image(_) | ToolExecOutput::File(_) => None,
+            self.0.iter().filter_map(|p| match p {
+                ToolExecOutput::Text(t) => Some(t.as_str()),
+                _ => None,
             }),
             "\n",
         )
         .serialize(serializer)
-    }
-}
-
-#[derive(Serialize)]
-struct ToolResultMediaUserMessageView<'a> {
-    role: &'static str,
-    content: ToolResultMediaSeqView<'a>,
-}
-
-impl<'a> ToolResultMediaUserMessageView<'a> {
-    const fn new(start: FlatItemIter<'a>, len: usize) -> Self {
-        Self {
-            role: "user",
-            content: ToolResultMediaSeqView(start, len),
-        }
     }
 }
 
@@ -393,10 +305,12 @@ impl Serialize for ToolResultMediaSeqView<'_> {
                 for part in &tr.content {
                     match part {
                         ToolExecOutput::Image(img) => {
-                            seq.serialize_element(&ImagePartView::new(img))?;
+                            seq.serialize_element(&ChatPartView::ImageUrl {
+                                image_url: ImageUrlView(img),
+                            })?
                         }
-                        ToolExecOutput::File(file) if chat_file_is_sendable(file) => {
-                            seq.serialize_element(&FilePartView::new(file))?;
+                        ToolExecOutput::File(f) if chat_file_is_sendable(f) => {
+                            seq.serialize_element(&ChatPartView::from_file(f))?
                         }
                         ToolExecOutput::Text(_) | ToolExecOutput::File(_) => {}
                     }

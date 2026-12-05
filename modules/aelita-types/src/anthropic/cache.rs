@@ -2,24 +2,18 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::macros::define_open_string_enum;
+use crate::macros::{define_open_string_enum, impl_with_opt, wire_struct};
 
-define_open_string_enum! {
-    /// 缓存作用域。
-    pub enum CacheScope {
-        Global => "global",
+define_open_string_enum! { pub enum CacheScope { Global => "global" } }
+
+wire_struct! {
+    /// Anthropic prompt caching 临时缓存控制断点。
+    #[derive(Hash)]
+    pub struct CacheControl {
+        #[serde(rename = "type")] pub kind: CacheType,
+        pub ttl?: CacheTtl,
+        pub scope?: CacheScope,
     }
-}
-
-/// Anthropic prompt caching 临时缓存控制断点。
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct CacheControl {
-    #[serde(rename = "type")]
-    pub kind: CacheType,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ttl: Option<CacheTtl>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope: Option<CacheScope>,
 }
 
 impl CacheControl {
@@ -31,7 +25,6 @@ impl CacheControl {
             scope: None,
         }
     }
-
     #[must_use]
     pub fn ephemeral_with_ttl(ttl: CacheTtl) -> Self {
         Self {
@@ -40,22 +33,15 @@ impl CacheControl {
             scope: None,
         }
     }
-
-    #[must_use]
-    pub fn with_scope(mut self, scope: CacheScope) -> Self {
-        self.scope = Some(scope);
-        self
-    }
+    impl_with_opt! { with_scope => scope: CacheScope; }
 }
 
-/// 缓存类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CacheType {
     Ephemeral,
 }
 
-/// 缓存 TTL 选项。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CacheTtl {
     #[serde(rename = "5m")]

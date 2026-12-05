@@ -146,15 +146,13 @@ fn agent_loop_hotpaths_perform_zero_heap_allocations() {
     // 2. 预构造多阶段 Context（含纯思考 + FinalAnswer + Commentary）
     let model_id = ModelId::try_new(Arc::<str>::from("m-zero")).unwrap();
     let mut ctx = Context::new();
-    ctx.push(ConversationItem::Assistant(
-        AssistantItem::new(
-            ResponseId::now_v7(),
-            Timestamp::new(10),
-            model_id.clone(),
-            ReasoningEffort::High,
-            vec![ContentBlock::Thinking(Thinking::from_text("chain"))],
-        ),
-    ));
+    ctx.push(ConversationItem::Assistant(AssistantItem::new(
+        ResponseId::now_v7(),
+        Timestamp::new(10),
+        model_id.clone(),
+        ReasoningEffort::High,
+        vec![ContentBlock::Thinking(Thinking::from_text("chain"))],
+    )));
     ctx.push(ConversationItem::Assistant(
         AssistantItem::new(
             ResponseId::now_v7(),
@@ -209,12 +207,20 @@ fn agent_loop_hotpaths_perform_zero_heap_allocations() {
         let has_def = reg.has_deferred_tools();
         (s1, s2, s3, s4, s5, has_def)
     });
-    assert_eq!((count, bytes), (0, 0), "frozen tool/prompt token estimation must do 0 allocs");
+    assert_eq!(
+        (count, bytes),
+        (0, 0),
+        "frozen tool/prompt token estimation must do 0 allocs"
+    );
     assert!(tok_budget.0 > 0 && tok_budget.2 > tok_budget.1 && tok_budget.4 > 0 && tok_budget.5);
 
     // 4. final_output_index 逆序终态认定热路径：严格 0 堆分配
     let (final_idx, count, bytes) = measure_allocs(|| compute_final_output_index(&ctx, 0..3));
-    assert_eq!((count, bytes), (0, 0), "compute_final_output_index must do 0 allocs");
+    assert_eq!(
+        (count, bytes),
+        (0, 0),
+        "compute_final_output_index must do 0 allocs"
+    );
     assert_eq!(final_idx, Some(1));
 
     // 5. 退避、错误重试映射与快照构造热路径：严格 0 堆分配
@@ -227,6 +233,10 @@ fn agent_loop_hotpaths_perform_zero_heap_allocations() {
         let _out = end.to_loop_outcome();
         backoff
     });
-    assert_eq!((count, bytes), (0, 0), "backoff/snapshot/mapping hotpaths must do 0 allocs");
+    assert_eq!(
+        (count, bytes),
+        (0, 0),
+        "backoff/snapshot/mapping hotpaths must do 0 allocs"
+    );
     assert!((8_000..=10_000).contains(&ms));
 }

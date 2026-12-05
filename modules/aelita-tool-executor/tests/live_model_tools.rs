@@ -89,7 +89,10 @@ impl LiveConfig {
 
         // 容错清理 .env 中可能末尾多出的冒号（如 "http://192.168.31.114:8000:"）
         let raw_url = base_url.expect("missing AELITA_LIVE_BASE_URL");
-        let clean_url = raw_url.trim_end_matches(':').trim_end_matches('/').to_owned();
+        let clean_url = raw_url
+            .trim_end_matches(':')
+            .trim_end_matches('/')
+            .to_owned();
         let key = api_key.expect("missing AELITA_LIVE_API_KEY");
         let model_raw = model.expect("missing AELITA_LIVE_MODEL");
 
@@ -332,10 +335,13 @@ fn make_deferred_live_tool(
     );
     d.namespace = Some(Arc::from(server));
     d.namespace_description = Some(Arc::from(ns_desc));
-    let handler: aelita_tools::RawToolHandler =
-        Arc::new(move |args, _ctx| Box::pin(async move {
-            Ok(ToolOutput::ok_text(format!("{{\"args\":{args},\"result\":{result_text}}}")))
-        }));
+    let handler: aelita_tools::RawToolHandler = Arc::new(move |args, _ctx| {
+        Box::pin(async move {
+            Ok(ToolOutput::ok_text(format!(
+                "{{\"args\":{args},\"result\":{result_text}}}"
+            )))
+        })
+    });
     Arc::new(
         JsonSchemaDynTool::try_new(d, schema, SchemaPrepareConfig::default(), true, handler)
             .unwrap(),
@@ -720,7 +726,10 @@ async fn live_tool_search_dynamic_discovery_and_kv_cache_stability() {
         println!(
             "[live_search turn {turn_no}] stop={:?} calls={:?} text={:?}",
             completed.stop_reason,
-            tool_uses.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            tool_uses
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
             completed.text_content()
         );
 
@@ -994,7 +1003,10 @@ async fn live_same_file_parallel_read_write_barrier() {
         println!(
             "[live_rw turn {turn_no}] stop={:?} calls={:?} text={:?}",
             completed.stop_reason,
-            tool_uses.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            tool_uses
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
             completed.text_content()
         );
 
@@ -1051,7 +1063,10 @@ async fn live_same_file_parallel_read_write_barrier() {
         write_count.load(Ordering::SeqCst),
         saw_race.load(Ordering::SeqCst)
     );
-    assert!(!saw_race.load(Ordering::SeqCst), "concurrent read/write race detected!");
+    assert!(
+        !saw_race.load(Ordering::SeqCst),
+        "concurrent read/write race detected!"
+    );
     assert_eq!(final_disk, "BETA_200");
     assert!(read_count.load(Ordering::SeqCst) >= 2);
     assert!(write_count.load(Ordering::SeqCst) >= 1);
@@ -1075,26 +1090,86 @@ async fn live_large_scale_120_tools_cross_lingual_semantic_search() {
     // 命名空间名与描述均不包含任何“日历/会议/桌面/截图”线索，且 118 个干扰项均为真实多领域工具。
     let suite_desc = "General workspace extension suite";
     let realistic_distractors: [(&str, &str); 20] = [
-        ("export_timesheet", "Export weekly employee work hours to CSV report."),
-        ("approve_leave", "Approve pending vacation or sick leave request."),
-        ("archive_note", "Archive an old wiki note page to cold storage."),
-        ("send_memo", "Send an internal email memo to a team mailing list."),
-        ("sync_contacts", "Synchronize corporate employee directory contacts."),
-        ("compress_archive", "Compress local directory files into a tar archive."),
-        ("parse_csv", "Parse a tabular CSV file into structured JSON rows."),
-        ("rotate_secret", "Rotate API token secret in the security vault."),
-        ("verify_jwt", "Verify JWT authentication signature and expiration."),
-        ("deploy_pod", "Roll out a container pod image on the Kubernetes cluster."),
-        ("tail_logs", "Stream recent service error logs from monitoring."),
-        ("flush_cache", "Evict stale keys from the Redis KV cache server."),
-        ("refund_charge", "Issue a Stripe payment refund for a customer charge."),
-        ("create_invoice", "Generate a monthly billing invoice document."),
-        ("check_sku_stock", "Look up warehouse inventory count for a product SKU."),
-        ("create_ticket", "Open a new Jira bug tracking ticket in backlog."),
-        ("open_branch", "Create a new Git repository branch from main."),
-        ("vacuum_table", "Run PostgreSQL vacuum maintenance on a SQL table."),
-        ("trim_audio", "Trim silence from an MP3 audio voice recording."),
-        ("translate_text", "Translate document text into another locale language."),
+        (
+            "export_timesheet",
+            "Export weekly employee work hours to CSV report.",
+        ),
+        (
+            "approve_leave",
+            "Approve pending vacation or sick leave request.",
+        ),
+        (
+            "archive_note",
+            "Archive an old wiki note page to cold storage.",
+        ),
+        (
+            "send_memo",
+            "Send an internal email memo to a team mailing list.",
+        ),
+        (
+            "sync_contacts",
+            "Synchronize corporate employee directory contacts.",
+        ),
+        (
+            "compress_archive",
+            "Compress local directory files into a tar archive.",
+        ),
+        (
+            "parse_csv",
+            "Parse a tabular CSV file into structured JSON rows.",
+        ),
+        (
+            "rotate_secret",
+            "Rotate API token secret in the security vault.",
+        ),
+        (
+            "verify_jwt",
+            "Verify JWT authentication signature and expiration.",
+        ),
+        (
+            "deploy_pod",
+            "Roll out a container pod image on the Kubernetes cluster.",
+        ),
+        (
+            "tail_logs",
+            "Stream recent service error logs from monitoring.",
+        ),
+        (
+            "flush_cache",
+            "Evict stale keys from the Redis KV cache server.",
+        ),
+        (
+            "refund_charge",
+            "Issue a Stripe payment refund for a customer charge.",
+        ),
+        (
+            "create_invoice",
+            "Generate a monthly billing invoice document.",
+        ),
+        (
+            "check_sku_stock",
+            "Look up warehouse inventory count for a product SKU.",
+        ),
+        (
+            "create_ticket",
+            "Open a new Jira bug tracking ticket in backlog.",
+        ),
+        (
+            "open_branch",
+            "Create a new Git repository branch from main.",
+        ),
+        (
+            "vacuum_table",
+            "Run PostgreSQL vacuum maintenance on a SQL table.",
+        ),
+        (
+            "trim_audio",
+            "Trim silence from an MP3 audio voice recording.",
+        ),
+        (
+            "translate_text",
+            "Translate document text into another locale language.",
+        ),
     ];
 
     for suite_idx in 1..=6 {

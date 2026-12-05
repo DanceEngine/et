@@ -402,7 +402,13 @@ fn replace_preserves_order_auto_unholds_and_supports_dynamic_retyping() {
 
     // Freeze f2, then replace it promoting FollowUp -> Steering (also auto-unholds).
     assert_eq!(
-        apply_record(&mut queue, QueueRecord::Hold { id: f2, at: ts(105) }),
+        apply_record(
+            &mut queue,
+            QueueRecord::Hold {
+                id: f2,
+                at: ts(105)
+            }
+        ),
         None
     );
     assert_eq!(queue.pending.get(1).map(|e| e.held), Some(true));
@@ -419,7 +425,11 @@ fn replace_preserves_order_auto_unholds_and_supports_dynamic_retyping() {
     );
     // Position preserved: [f1, f2(Steering, unheld), s1(Steering)].
     assert_eq!(
-        queue.pending.iter().map(|e| e.prompt.id).collect::<Vec<_>>(),
+        queue
+            .pending
+            .iter()
+            .map(|e| e.prompt.id)
+            .collect::<Vec<_>>(),
         vec![f1, f2, s1]
     );
     assert_eq!(queue.pending.get(1).map(|e| e.held), Some(false));
@@ -447,7 +457,11 @@ fn replace_preserves_order_auto_unholds_and_supports_dynamic_retyping() {
 
     // Remaining FollowUps keep their original order: [f1(Single), s1(Merge)].
     assert_eq!(
-        queue.pending.iter().map(|e| e.prompt.id).collect::<Vec<_>>(),
+        queue
+            .pending
+            .iter()
+            .map(|e| e.prompt.id)
+            .collect::<Vec<_>>(),
         vec![f1, s1]
     );
     let first_fu = claim_follow_up(&mut queue);
@@ -671,7 +685,13 @@ fn remove_handles_active_held_stale_and_unknown() {
         None
     );
     assert_eq!(
-        apply_record(&mut queue, QueueRecord::Hold { id: id2, at: ts(110) }),
+        apply_record(
+            &mut queue,
+            QueueRecord::Hold {
+                id: id2,
+                at: ts(110)
+            }
+        ),
         None
     );
 
@@ -846,7 +866,11 @@ fn follow_up_single_merge_and_hold_boundaries() {
     // 6. No unheld FollowUp left.
     assert!(claim_follow_up(&mut queue).is_empty());
     assert_eq!(
-        queue.pending.iter().map(|e| e.prompt.id).collect::<Vec<_>>(),
+        queue
+            .pending
+            .iter()
+            .map(|e| e.prompt.id)
+            .collect::<Vec<_>>(),
         vec![f_held_head, s_held]
     );
 
@@ -894,7 +918,13 @@ fn claim_by_id_preempts_single_item_preserving_rest_and_respects_hold() {
 
     // Held entry cannot be preempted.
     assert_eq!(
-        apply_record(&mut queue, QueueRecord::Hold { id: id2, at: ts(110) }),
+        apply_record(
+            &mut queue,
+            QueueRecord::Hold {
+                id: id2,
+                at: ts(110)
+            }
+        ),
         None
     );
     assert_eq!(claim_by_id(&mut queue, id2), None);
@@ -915,7 +945,11 @@ fn claim_by_id_preempts_single_item_preserving_rest_and_respects_hold() {
     assert_eq!(preempted.map(|p| p.id), Some(id2));
     assert!(queue.consumed.contains(&id2));
     assert_eq!(
-        queue.pending.iter().map(|e| e.prompt.id).collect::<Vec<_>>(),
+        queue
+            .pending
+            .iter()
+            .map(|e| e.prompt.id)
+            .collect::<Vec<_>>(),
         vec![id1, id3]
     );
 

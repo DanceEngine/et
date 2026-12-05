@@ -1,9 +1,7 @@
 //! Anthropic Messages 内容块与媒体源零拷贝视图。
 
 use aelita_types::anthropic::{CacheControl, CompactionBlock as AnthropicCompactionBlock};
-use aelita_types::basic_types::{
-    ContentBlock, File, ImageMediaType, ImageSource, ToolExecOutput,
-};
+use aelita_types::basic_types::{ContentBlock, File, ImageMediaType, ImageSource, ToolExecOutput};
 use aelita_types::context::{CompactionPayload, ToolResultItem};
 use aelita_types::id::EndpointUrl;
 use aelita_types::protocol::ApiProtocol;
@@ -56,7 +54,6 @@ pub(super) enum ContentBlockView<'a> {
     Compaction(&'a AnthropicCompactionBlock),
 }
 
-/// 统一判定 Anthropic 思考块输出形态：有非空签名输出 `thinking`，无签名有文本降级为 `text`，均为空跳过。
 #[inline]
 pub(super) fn classify_thinking<'a>(
     thinking: &'a str,
@@ -96,28 +93,24 @@ impl<'a> ContentBlockView<'a> {
         endpoint_url: Option<&'a EndpointUrl>,
     ) -> Option<Self> {
         match content {
-            ContentBlock::Compaction(state) => {
-                if !native_compaction_matches_endpoint(
-                    state,
+            ContentBlock::Compaction(s)
+                if native_compaction_matches_endpoint(
+                    s,
                     ApiProtocol::AnthropicMessages,
                     endpoint_url,
-                ) {
-                    return None;
-                }
-                match &state.payload {
-                    CompactionPayload::Anthropic(block) => Some(Self::Compaction(block)),
+                ) =>
+            {
+                match &s.payload {
+                    CompactionPayload::Anthropic(b) => Some(Self::Compaction(b)),
                     CompactionPayload::Responses { .. } => None,
                 }
             }
-            ContentBlock::Text(text) => non_blank(&text.text).map(|text_str| Self::Text {
-                text: TextWire {
-                    text: text_str,
-                    append_seam,
-                },
-                cache_control: text.cache_control.as_ref(),
+            ContentBlock::Text(t) => non_blank(&t.text).map(|text| Self::Text {
+                text: TextWire { text, append_seam },
+                cache_control: t.cache_control.as_ref(),
             }),
-            ContentBlock::Thinking(thinking) if thinking.responses.is_none() => {
-                classify_thinking(&thinking.thinking, thinking.signature.as_deref())
+            ContentBlock::Thinking(t) if t.responses.is_none() => {
+                classify_thinking(&t.thinking, t.signature.as_deref())
             }
             ContentBlock::RedactedThinking(rt) => {
                 non_blank(&rt.data).map(|data| Self::RedactedThinking { data })
@@ -128,13 +121,7 @@ impl<'a> ContentBlockView<'a> {
                 input: &tu.input.0,
                 cache_control: tu.cache_control.as_ref(),
             }),
-            ContentBlock::Image(_)
-            | ContentBlock::File(_)
-            | ContentBlock::ToolResult(_)
-            | ContentBlock::Thinking(_)
-            | ContentBlock::Audio(_)
-            | ContentBlock::Video(_)
-            | ContentBlock::Refusal(_) => None,
+            _ => None,
         }
     }
 }
@@ -142,14 +129,8 @@ impl<'a> ContentBlockView<'a> {
 #[derive(Serialize)]
 pub(super) struct BackendToolTextBlockView<'a> {
     #[serde(rename = "type")]
-    kind: &'static str,
-    text: BackendToolSummaryView<'a>,
-}
-
-impl<'a> BackendToolTextBlockView<'a> {
-    pub(super) const fn new(text: BackendToolSummaryView<'a>) -> Self {
-        Self { kind: "text", text }
-    }
+    pub(super) kind: &'static str,
+    pub(super) text: BackendToolSummaryView<'a>,
 }
 
 pub(super) struct TextWire<'a> {
@@ -159,11 +140,11 @@ pub(super) struct TextWire<'a> {
 
 impl Serialize for TextWire<'_> {
     #[inline]
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         if self.append_seam {
-            serializer.collect_str(&format_args!("{}\n", self.text))
+            s.collect_str(&format_args!("{}\n", self.text))
         } else {
-            serializer.serialize_str(self.text)
+            s.serialize_str(self.text)
         }
     }
 }
@@ -191,45 +172,11 @@ impl<'a> ImageSourceView<'a> {
                 media_type: &img.media_type,
             },
             ImageSource::Url(url) => Self::Url { url: url.as_str() },
-            ImageSource::FileId(file_id) => Self::File {
-                file_id: file_id.as_str(),
+            ImageSource::FileId(fid) => Self::File {
+                file_id: fid.as_str(),
             },
         }
     }
-}
-
-pub(super) struct DocumentParts<'a> {
-    pub(super) source: DocumentSourceView<'a>,
-    pub(super) title: Option<&'a str>,
-}
-
-impl<'a> DocumentParts<'a> {
-    pub(super) fn from_file(file: &'a File) -> Option<Self> {
-        Some(Self {
-            source: DocumentSourceView::from_file(file)?,
-            title: file.filename.as_deref(),
-        })
-    }
-}
-
-enum ParsedFileData<'a> {
-    Base64Uri { mime: &'a str, data: &'a str },
-    PlainUri { mime: &'a str, data: &'a str },
-    Raw(&'a str),
-}
-
-fn parse_file_data(raw: &str) -> ParsedFileData<'_> {
-    let Some(rest) = raw.strip_prefix("data:") else {
-        return ParsedFileData::Raw(raw);
-    };
-    if let Some((mime, data)) = rest.split_once(";base64,") {
-        return ParsedFileData::Base64Uri { mime, data };
-    }
-    if let Some((meta, data)) = rest.split_once(',') {
-        let mime = meta.split(';').next().unwrap_or(meta);
-        return ParsedFileData::PlainUri { mime, data };
-    }
-    ParsedFileData::Raw(raw)
 }
 
 #[derive(Serialize)]
@@ -253,50 +200,55 @@ pub(super) enum DocumentSourceView<'a> {
 
 impl<'a> DocumentSourceView<'a> {
     pub(super) fn from_file(file: &'a File) -> Option<Self> {
-        if let Some(file_id) = file.file_id.as_ref() {
+        if let Some(fid) = file.file_id.as_ref() {
             return Some(Self::File {
-                file_id: file_id.as_str(),
+                file_id: fid.as_str(),
             });
         }
         if let Some(url) = file.file_url.as_ref() {
             return Some(Self::Url { url: url.as_str() });
         }
-        match parse_file_data(file.file_data.as_deref()?) {
-            ParsedFileData::Base64Uri { mime, data } => mime
-                .eq_ignore_ascii_case("application/pdf")
-                .then_some(Self::Base64 {
-                    media_type: "application/pdf",
-                    data,
-                }),
-            ParsedFileData::PlainUri { mime, data } => mime
-                .eq_ignore_ascii_case("text/plain")
-                .then_some(Self::Text {
-                    media_type: "text/plain",
-                    data,
-                }),
-            ParsedFileData::Raw(data) => Some(if is_plain_text_filename(file.filename.as_deref()) {
-                Self::Text {
-                    media_type: "text/plain",
-                    data,
-                }
-            } else {
-                Self::Base64 {
-                    media_type: "application/pdf",
-                    data,
-                }
-            }),
+        let raw = file.file_data.as_deref()?;
+        if let Some(rest) = raw.strip_prefix("data:") {
+            if let Some((mime, data)) = rest.split_once(";base64,") {
+                return mime
+                    .eq_ignore_ascii_case("application/pdf")
+                    .then_some(Self::Base64 {
+                        media_type: "application/pdf",
+                        data,
+                    });
+            }
+            if let Some((meta, data)) = rest.split_once(',') {
+                let mime = meta.split(';').next().unwrap_or(meta);
+                return mime
+                    .eq_ignore_ascii_case("text/plain")
+                    .then_some(Self::Text {
+                        media_type: "text/plain",
+                        data,
+                    });
+            }
         }
-    }
-}
-
-fn is_plain_text_filename(filename: Option<&str>) -> bool {
-    filename
-        .and_then(|name| name.rsplit_once('.'))
-        .is_some_and(|(_, ext)| {
-            ["txt", "md", "csv", "json"]
-                .iter()
-                .any(|known| ext.eq_ignore_ascii_case(known))
+        let is_plain = file
+            .filename
+            .as_deref()
+            .and_then(|n| n.rsplit_once('.'))
+            .is_some_and(|(_, ext)| {
+                ["txt", "md", "csv", "json"]
+                    .iter()
+                    .any(|k| ext.eq_ignore_ascii_case(k))
+            });
+        Some(if is_plain {
+            Self::Text {
+                media_type: "text/plain",
+                data: raw,
+            }
+        } else {
+            Self::Base64 {
+                media_type: "application/pdf",
+                data: raw,
+            }
         })
+    }
 }
 
 pub(super) struct ToolOutputSeq<'a> {
@@ -306,52 +258,57 @@ pub(super) struct ToolOutputSeq<'a> {
 
 impl Serialize for ToolOutputSeq<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        // 单段非空文本快路径（覆盖绝大多数工具执行结果，避免二次扫描）。
+        let empty = if self.is_error {
+            "Tool failed with no output."
+        } else {
+            ""
+        };
         if let [ToolExecOutput::Text(tp)] = self.parts {
-            if let Some(text) = non_blank(&tp.text) {
-                let mut seq = serializer.serialize_seq(Some(1))?;
-                seq.serialize_element(&ToolOutputView::Text { text })?;
-                return seq.end();
-            }
-            return serializer.serialize_str(if self.is_error {
-                "Tool failed with no output."
-            } else {
-                ""
-            });
+            let Some(text) = non_blank(&tp.text) else {
+                return serializer.serialize_str(empty);
+            };
+            let mut seq = serializer.serialize_seq(Some(1))?;
+            seq.serialize_element(&ContentBlockView::Text {
+                text: TextWire {
+                    text,
+                    append_seam: false,
+                },
+                cache_control: None,
+            })?;
+            return seq.end();
         }
-
-        let first_idx = self.parts.iter().position(|part| match part {
-            ToolExecOutput::Text(text) => non_blank(&text.text).is_some(),
+        let Some(start) = self.parts.iter().position(|p| match p {
+            ToolExecOutput::Text(t) => non_blank(&t.text).is_some(),
             ToolExecOutput::Image(_) => !self.is_error,
-            ToolExecOutput::File(file) => {
-                !self.is_error && DocumentSourceView::from_file(file).is_some()
-            }
-        });
-        let Some(start) = first_idx else {
-            return serializer.serialize_str(if self.is_error {
-                "Tool failed with no output."
-            } else {
-                ""
-            });
+            ToolExecOutput::File(f) => !self.is_error && DocumentSourceView::from_file(f).is_some(),
+        }) else {
+            return serializer.serialize_str(empty);
         };
         let mut seq = serializer.serialize_seq(None)?;
         for part in self.parts.get(start..).unwrap_or(&[]) {
             match part {
                 ToolExecOutput::Text(tp) => {
                     if let Some(text) = non_blank(&tp.text) {
-                        seq.serialize_element(&ToolOutputView::Text { text })?;
+                        seq.serialize_element(&ContentBlockView::Text {
+                            text: TextWire {
+                                text,
+                                append_seam: false,
+                            },
+                            cache_control: None,
+                        })?;
                     }
                 }
                 ToolExecOutput::Image(img) if !self.is_error => {
-                    seq.serialize_element(&ToolOutputView::Image {
+                    seq.serialize_element(&ContentBlockView::Image {
                         source: ImageSourceView::new(&img.source),
-                    })?;
+                        cache_control: None,
+                    })?
                 }
-                ToolExecOutput::File(file) if !self.is_error => {
-                    if let Some(doc) = DocumentParts::from_file(file) {
-                        seq.serialize_element(&ToolOutputView::Document {
-                            source: doc.source,
-                            title: doc.title,
+                ToolExecOutput::File(f) if !self.is_error => {
+                    if let Some(source) = DocumentSourceView::from_file(f) {
+                        seq.serialize_element(&ContentBlockView::Document {
+                            source,
+                            title: f.filename.as_deref(),
                         })?;
                     }
                 }
@@ -360,20 +317,4 @@ impl Serialize for ToolOutputSeq<'_> {
         }
         seq.end()
     }
-}
-
-#[derive(Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum ToolOutputView<'a> {
-    Text {
-        text: &'a str,
-    },
-    Image {
-        source: ImageSourceView<'a>,
-    },
-    Document {
-        source: DocumentSourceView<'a>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        title: Option<&'a str>,
-    },
 }

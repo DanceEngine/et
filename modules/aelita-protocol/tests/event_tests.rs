@@ -206,7 +206,9 @@ data: {"type":"message_stop"}
             StreamEvent::ContentBlockDelta(delta_ev) => {
                 assert_eq!(delta_ev.index, 1);
                 match &delta_ev.delta {
-                    ContentBlockDelta::InputJsonDelta(jd) => partial_json.push_str(&jd.partial_json),
+                    ContentBlockDelta::InputJsonDelta(jd) => {
+                        partial_json.push_str(&jd.partial_json)
+                    }
                     other => panic!("expected InputJsonDelta, got {other:?}"),
                 }
             }
@@ -359,7 +361,11 @@ data: {"type":"message_stop"}
             assert_eq!(md.usage.input_tokens, Some(28));
             assert_eq!(md.usage.output_tokens, 106);
             assert_eq!(
-                md.usage.output_tokens_details.as_ref().unwrap().thinking_tokens,
+                md.usage
+                    .output_tokens_details
+                    .as_ref()
+                    .unwrap()
+                    .thinking_tokens,
                 67
             );
             let iterations = md.usage.iterations.as_ref().unwrap();
@@ -377,7 +383,10 @@ data: {"type":"message_stop"}
                     assert_eq!(*output_tokens, 106);
                     assert_eq!(*cache_read_input_tokens, 0);
                     assert_eq!(*cache_creation_input_tokens, 0);
-                    assert_eq!(cache_creation.as_ref().unwrap().ephemeral_5m_input_tokens, 0);
+                    assert_eq!(
+                        cache_creation.as_ref().unwrap().ephemeral_5m_input_tokens,
+                        0
+                    );
                     assert_eq!(model, &None);
                 }
                 other => panic!("expected Message iteration, got {other:?}"),
@@ -397,7 +406,10 @@ fn real_anthropic_sse_error_event_deserializes_nested_error_object() {
             assert_eq!(ev.error.error_type, ErrorType::OverloadedError);
             assert_eq!(ev.error.message, "Overloaded");
             assert_eq!(ev.error.details, None);
-            assert_eq!(ev.request_id.as_deref(), Some("req_011CVLotQepAqEAyhJpvkpZN"));
+            assert_eq!(
+                ev.request_id.as_deref(),
+                Some("req_011CVLotQepAqEAyhJpvkpZN")
+            );
         }
         other => panic!("expected StreamEvent::Error, got {other:?}"),
     }
@@ -441,7 +453,10 @@ fn anthropic_citations_and_compaction_deltas_and_unknown_variants() {
     }
 
     let unknown_stop: StopReason = serde_json::from_str(r#""future_stop_reason""#).unwrap();
-    assert_eq!(unknown_stop, StopReason::Unknown("future_stop_reason".to_owned()));
+    assert_eq!(
+        unknown_stop,
+        StopReason::Unknown("future_stop_reason".to_owned())
+    );
     assert_eq!(
         serde_json::from_str::<StopReason>(r#""compaction""#).unwrap(),
         StopReason::Compaction

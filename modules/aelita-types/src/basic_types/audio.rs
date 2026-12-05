@@ -2,14 +2,9 @@
 
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use crate::macros::wire_struct;
 
-/// Base64 编码音频输入内容块。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Audio {
-    pub data: Arc<str>,
-    pub format: Arc<str>,
-}
+wire_struct! { pub struct Audio { pub data: Arc<str>, pub format: Arc<str> } }
 
 impl Audio {
     #[must_use]

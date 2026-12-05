@@ -10,9 +10,7 @@ use aelita_protocol::anthropic::types::content::{
 };
 use aelita_protocol::anthropic::types::error::{ErrorResponse, ErrorType};
 use aelita_protocol::anthropic::types::event::StopReason;
-use aelita_protocol::anthropic::types::model::{
-    ModelLifecycle, ModelLine, ModelsListResponse,
-};
+use aelita_protocol::anthropic::types::model::{ModelLifecycle, ModelLine, ModelsListResponse};
 use aelita_protocol::anthropic::types::usage::{
     FallbackCreditNotAppliedReason, FallbackCreditStatus, MessageTokensCount, ServiceTier, Speed,
     UsageIteration,
@@ -394,7 +392,10 @@ fn real_anthropic_full_ga_and_beta_content_blocks_and_metadata() {
         ContentBlock::WebSearchToolResult(ws) => match &ws.content {
             WebSearchToolResultContent::Error(err) => {
                 assert_eq!(err.ty.as_deref(), Some("web_search_tool_result_error"));
-                assert_eq!(err.error_code, WebSearchToolResultErrorCode::MaxUsesExceeded);
+                assert_eq!(
+                    err.error_code,
+                    WebSearchToolResultErrorCode::MaxUsesExceeded
+                );
             }
             other => panic!("expected Error, got {other:?}"),
         },
@@ -533,11 +534,29 @@ fn real_anthropic_full_ga_and_beta_content_blocks_and_metadata() {
     assert_eq!(msg.usage.service_tier, Some(ServiceTier::Priority));
     assert_eq!(msg.usage.speed, Some(Speed::Fast));
     assert_eq!(
-        msg.usage.output_tokens_details.as_ref().unwrap().thinking_tokens,
+        msg.usage
+            .output_tokens_details
+            .as_ref()
+            .unwrap()
+            .thinking_tokens,
         120
     );
-    assert_eq!(msg.usage.server_tool_use.as_ref().unwrap().web_search_requests, 2);
-    assert_eq!(msg.usage.server_tool_use.as_ref().unwrap().web_fetch_requests, 1);
+    assert_eq!(
+        msg.usage
+            .server_tool_use
+            .as_ref()
+            .unwrap()
+            .web_search_requests,
+        2
+    );
+    assert_eq!(
+        msg.usage
+            .server_tool_use
+            .as_ref()
+            .unwrap()
+            .web_fetch_requests,
+        1
+    );
     assert_eq!(
         msg.usage.fallback_credit.as_ref().unwrap().status,
         FallbackCreditStatus::NotApplied {
@@ -635,7 +654,11 @@ fn real_anthropic_models_list_and_empty_page_and_count_tokens_and_error() {
     let count: MessageTokensCount = serde_json::from_str(count_raw).unwrap();
     assert_eq!(count.input_tokens, 2095);
     assert_eq!(
-        count.context_management.as_ref().unwrap().original_input_tokens,
+        count
+            .context_management
+            .as_ref()
+            .unwrap()
+            .original_input_tokens,
         4200
     );
 
@@ -647,5 +670,8 @@ fn real_anthropic_models_list_and_empty_page_and_count_tokens_and_error() {
         err.error.message,
         "Number of request tokens has exceeded your per-minute rate limit"
     );
-    assert_eq!(err.request_id.as_deref(), Some("req_011CVLotQepAqEAyhJpvkpZN"));
+    assert_eq!(
+        err.request_id.as_deref(),
+        Some("req_011CVLotQepAqEAyhJpvkpZN")
+    );
 }

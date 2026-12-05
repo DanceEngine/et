@@ -1,11 +1,6 @@
-use std::fmt::{self, Formatter};
+use serde::{Deserialize, Serialize};
 
-use serde::{
-    Deserialize, Deserializer, Serialize,
-    de::{IgnoredAny, MapAccess, Visitor},
-};
-
-use crate::macros::deserialize_null_default;
+use crate::macros::{ci_headers, deserialize_null_default, wire_structs};
 use crate::openai::errors::RetryAfterHeaders;
 
 use super::items::{
@@ -13,529 +8,177 @@ use super::items::{
 };
 use super::types::Response;
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub struct ShellCallOutputContentDelta {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stderr: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stdout: Option<String>,
+wire_structs! {
+    #[derive(Default)]
+    pub struct ShellCallOutputContentDelta { ? stderr: String, ? stdout: String, }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
-#[serde(tag = "type")]
-pub enum ResponsesStreamEvent {
-    #[serde(rename = "codex.response.metadata", alias = "response.metadata")]
-    Metadata {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        headers: Option<RoutingHeaders>,
-    },
-    #[serde(rename = "response.created")]
-    Created {
-        response: Box<Response>,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.in_progress")]
-    InProgress {
-        response: Box<Response>,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.completed")]
-    Completed {
-        response: Box<Response>,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.incomplete")]
-    Incomplete {
-        response: Box<Response>,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.failed")]
-    Failed {
-        response: Box<Response>,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.queued")]
-    Queued {
-        response: Box<Response>,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.output_item.added")]
-    OutputItemAdded {
-        output_index: u32,
-        item: Box<OutputItem>,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.output_item.done")]
-    OutputItemDone {
-        output_index: u32,
-        item: Box<OutputItem>,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.content_part.added")]
-    ContentPartAdded {
-        item_id: String,
-        output_index: u32,
-        content_index: u32,
-        part: OutputContent,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.content_part.done")]
-    ContentPartDone {
-        item_id: String,
-        output_index: u32,
-        content_index: u32,
-        part: OutputContent,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.output_text.delta")]
-    OutputTextDelta {
-        item_id: String,
-        output_index: u32,
-        content_index: u32,
-        delta: String,
-        #[serde(default, deserialize_with = "deserialize_null_default")]
-        logprobs: Vec<LogProb>,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.output_text.done")]
-    OutputTextDone {
-        item_id: String,
-        output_index: u32,
-        content_index: u32,
-        text: String,
-        #[serde(default, deserialize_with = "deserialize_null_default")]
-        logprobs: Vec<LogProb>,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.output_text.annotation.added")]
-    OutputTextAnnotationAdded {
-        item_id: String,
-        output_index: u32,
-        content_index: u32,
-        annotation_index: u32,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        annotation: Option<Annotation>,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.refusal.delta")]
-    RefusalDelta {
-        item_id: String,
-        output_index: u32,
-        content_index: u32,
-        delta: String,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.refusal.done")]
-    RefusalDone {
-        item_id: String,
-        output_index: u32,
-        content_index: u32,
-        refusal: String,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.reasoning_summary_part.added")]
-    ReasoningSummaryPartAdded {
-        item_id: String,
-        output_index: u32,
-        summary_index: u32,
-        part: SummaryTextContent,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.reasoning_summary_part.done")]
-    ReasoningSummaryPartDone {
-        item_id: String,
-        output_index: u32,
-        summary_index: u32,
-        part: SummaryTextContent,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        status: Option<String>,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.reasoning_summary_text.delta")]
-    ReasoningSummaryTextDelta {
-        item_id: String,
-        output_index: u32,
-        summary_index: u32,
-        delta: String,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.reasoning_summary_text.done")]
-    ReasoningSummaryTextDone {
-        item_id: String,
-        output_index: u32,
-        summary_index: u32,
-        text: String,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.reasoning_text.delta")]
-    ReasoningTextDelta {
-        item_id: String,
-        output_index: u32,
-        content_index: u32,
-        delta: String,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.reasoning_text.done")]
-    ReasoningTextDone {
-        item_id: String,
-        output_index: u32,
-        content_index: u32,
-        text: String,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.function_call_arguments.delta")]
-    FunctionCallArgumentsDelta {
-        item_id: String,
-        output_index: u32,
-        delta: String,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.function_call_arguments.done")]
-    FunctionCallArgumentsDone {
-        item_id: String,
-        output_index: u32,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        name: Option<String>,
-        arguments: String,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.custom_tool_call_input.delta")]
-    CustomToolCallInputDelta {
-        item_id: String,
-        output_index: u32,
-        delta: String,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.custom_tool_call_input.done")]
-    CustomToolCallInputDone {
-        item_id: String,
-        output_index: u32,
-        input: String,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.audio.delta")]
-    AudioDelta {
-        delta: String,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.audio.done")]
-    AudioDone {
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.audio.transcript.delta")]
-    AudioTranscriptDelta {
-        delta: String,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.audio.transcript.done")]
-    AudioTranscriptDone {
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.web_search_call.in_progress")]
-    WebSearchCallInProgress {
-        item_id: String,
-        output_index: u32,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.web_search_call.searching")]
-    WebSearchCallSearching {
-        item_id: String,
-        output_index: u32,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.web_search_call.completed")]
-    WebSearchCallCompleted {
-        item_id: String,
-        output_index: u32,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.file_search_call.in_progress")]
-    FileSearchCallInProgress {
-        item_id: String,
-        output_index: u32,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.file_search_call.searching")]
-    FileSearchCallSearching {
-        item_id: String,
-        output_index: u32,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.file_search_call.completed")]
-    FileSearchCallCompleted {
-        item_id: String,
-        output_index: u32,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.code_interpreter_call.in_progress")]
-    CodeInterpreterCallInProgress {
-        item_id: String,
-        output_index: u32,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.code_interpreter_call.interpreting")]
-    CodeInterpreterCallInterpreting {
-        item_id: String,
-        output_index: u32,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.code_interpreter_call.completed")]
-    CodeInterpreterCallCompleted {
-        item_id: String,
-        output_index: u32,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.code_interpreter_call_code.delta")]
-    CodeInterpreterCallCodeDelta {
-        item_id: String,
-        output_index: u32,
-        delta: String,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.code_interpreter_call_code.done")]
-    CodeInterpreterCallCodeDone {
-        item_id: String,
-        output_index: u32,
-        code: String,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.compaction.compacting")]
-    CompactionCompacting {
-        item_id: String,
-        output_index: u32,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.image_generation_call.in_progress")]
-    ImageGenerationCallInProgress {
-        item_id: String,
-        output_index: u32,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.image_generation_call.generating")]
-    ImageGenerationCallGenerating {
-        item_id: String,
-        output_index: u32,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.image_generation_call.completed")]
-    ImageGenerationCallCompleted {
-        item_id: String,
-        output_index: u32,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.image_generation_call.partial_image")]
-    ImageGenerationCallPartialImage {
-        item_id: String,
-        output_index: u32,
-        partial_image_b64: String,
-        partial_image_index: u32,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        background: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        output_format: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        quality: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        size: Option<String>,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.mcp_call.in_progress")]
-    McpCallInProgress {
-        item_id: String,
-        output_index: u32,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.mcp_call.completed")]
-    McpCallCompleted {
-        item_id: String,
-        output_index: u32,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.mcp_call.failed")]
-    McpCallFailed {
-        item_id: String,
-        output_index: u32,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.mcp_call_arguments.delta")]
-    McpCallArgumentsDelta {
-        item_id: String,
-        output_index: u32,
-        delta: String,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.mcp_call_arguments.done")]
-    McpCallArgumentsDone {
-        item_id: String,
-        output_index: u32,
-        arguments: String,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.mcp_list_tools.in_progress")]
-    McpListToolsInProgress {
-        item_id: String,
-        output_index: u32,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.mcp_list_tools.completed")]
-    McpListToolsCompleted {
-        item_id: String,
-        output_index: u32,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.mcp_list_tools.failed")]
-    McpListToolsFailed {
-        item_id: String,
-        output_index: u32,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.shell_call_command.added")]
-    ShellCallCommandAdded {
-        command: String,
-        command_index: u32,
-        output_index: u32,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.shell_call_command.delta")]
-    ShellCallCommandDelta {
-        command_index: u32,
-        delta: String,
-        output_index: u32,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        obfuscation: Option<String>,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.shell_call_command.done")]
-    ShellCallCommandDone {
-        command: String,
-        command_index: u32,
-        output_index: u32,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.shell_call_output_content.delta")]
-    ShellCallOutputContentDelta {
-        command_index: u32,
-        delta: ShellCallOutputContentDelta,
-        item_id: String,
-        output_index: u32,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "response.shell_call_output_content.done")]
-    ShellCallOutputContentDone {
-        command_index: u32,
-        item_id: String,
-        output: Vec<ShellOutputChunk>,
-        output_index: u32,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(rename = "error", alias = "response.error")]
-    ResponseError {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        code: Option<String>,
-        message: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        headers: Option<RetryAfterHeaders>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        param: Option<String>,
-        #[serde(default)]
-        sequence_number: u32,
-    },
-    #[serde(other)]
-    Unknown,
-}
-
-#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
-pub struct RoutingHeaders {
-    #[serde(
-        rename = "x-codex-turn-state",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub turn_state: Option<String>,
-}
-
-impl<'de> Deserialize<'de> for RoutingHeaders {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct HeadersVisitor;
-
-        impl<'de> Visitor<'de> for HeadersVisitor {
-            type Value = RoutingHeaders;
-
-            fn expecting(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-                formatter.write_str("an object of response headers")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut headers = RoutingHeaders::default();
-                while let Some(name) = map.next_key::<String>()? {
-                    if name.eq_ignore_ascii_case("x-codex-turn-state") {
-                        headers.turn_state = map.next_value()?;
-                    } else {
-                        let _: IgnoredAny = map.next_value()?;
-                    }
-                }
-                Ok(headers)
-            }
-        }
-
-        deserializer.deserialize_map(HeadersVisitor)
+ci_headers! {
+    pub struct RoutingHeaders("an object of response headers") {
+        turn_state => "x-codex-turn-state",
     }
+}
+
+macro_rules! responses_events {
+    (
+        response: [ $( $r_var:ident => $r_wire:literal ),* $(,)? ],
+        item_status: [ $( $s_var:ident => $s_wire:literal ),* $(,)? ],
+        item_delta: [ $( $d_var:ident => $d_wire:literal ),* $(,)? ],
+        item_extra: [
+            $( $ie_var:ident => $ie_wire:literal {
+                $( $(#[$ie_rm:meta])* $ie_rf:ident : $ie_rt:ty , )*
+                $( ? $(#[$ie_om:meta])* $ie_of:ident : $ie_ot:ty , )*
+            } ),* $(,)?
+        ],
+        seq_extra: [
+            $( $(#[$se_vm:meta])* $se_var:ident => $se_wire:literal {
+                $( $(#[$se_rm:meta])* $se_rf:ident : $se_rt:ty , )*
+                $( ? $(#[$se_om:meta])* $se_of:ident : $se_ot:ty , )*
+            } ),* $(,)?
+        ],
+    ) => {
+        #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+        #[serde(tag = "type")]
+        pub enum ResponsesStreamEvent {
+            #[serde(rename = "codex.response.metadata", alias = "response.metadata")]
+            Metadata {
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                headers: Option<RoutingHeaders>,
+            },
+            $(
+                #[serde(rename = $r_wire)]
+                $r_var { response: Box<Response>, #[serde(default)] sequence_number: u32 },
+            )*
+            $(
+                #[serde(rename = $s_wire)]
+                $s_var { item_id: String, output_index: u32, #[serde(default)] sequence_number: u32 },
+            )*
+            $(
+                #[serde(rename = $d_wire)]
+                $d_var {
+                    item_id: String,
+                    output_index: u32,
+                    delta: String,
+                    #[serde(default)] sequence_number: u32,
+                },
+            )*
+            $(
+                #[serde(rename = $ie_wire)]
+                $ie_var {
+                    item_id: String,
+                    output_index: u32,
+                    $( $(#[$ie_rm])* $ie_rf: $ie_rt, )*
+                    $( $(#[$ie_om])* #[serde(default, skip_serializing_if = "Option::is_none")] $ie_of: Option<$ie_ot>, )*
+                    #[serde(default)] sequence_number: u32,
+                },
+            )*
+            $(
+                $(#[$se_vm])*
+                #[serde(rename = $se_wire)]
+                $se_var {
+                    $( $(#[$se_rm])* $se_rf: $se_rt, )*
+                    $( $(#[$se_om])* #[serde(default, skip_serializing_if = "Option::is_none")] $se_of: Option<$se_ot>, )*
+                    #[serde(default)] sequence_number: u32,
+                },
+            )*
+            #[serde(other)]
+            Unknown,
+        }
+    };
+}
+
+responses_events! {
+    response: [
+        Created => "response.created",
+        InProgress => "response.in_progress",
+        Completed => "response.completed",
+        Incomplete => "response.incomplete",
+        Failed => "response.failed",
+        Queued => "response.queued",
+    ],
+    item_status: [
+        WebSearchCallInProgress => "response.web_search_call.in_progress",
+        WebSearchCallSearching => "response.web_search_call.searching",
+        WebSearchCallCompleted => "response.web_search_call.completed",
+        FileSearchCallInProgress => "response.file_search_call.in_progress",
+        FileSearchCallSearching => "response.file_search_call.searching",
+        FileSearchCallCompleted => "response.file_search_call.completed",
+        CodeInterpreterCallInProgress => "response.code_interpreter_call.in_progress",
+        CodeInterpreterCallInterpreting => "response.code_interpreter_call.interpreting",
+        CodeInterpreterCallCompleted => "response.code_interpreter_call.completed",
+        CompactionCompacting => "response.compaction.compacting",
+        ImageGenerationCallInProgress => "response.image_generation_call.in_progress",
+        ImageGenerationCallGenerating => "response.image_generation_call.generating",
+        ImageGenerationCallCompleted => "response.image_generation_call.completed",
+        McpCallInProgress => "response.mcp_call.in_progress",
+        McpCallCompleted => "response.mcp_call.completed",
+        McpCallFailed => "response.mcp_call.failed",
+        McpListToolsInProgress => "response.mcp_list_tools.in_progress",
+        McpListToolsCompleted => "response.mcp_list_tools.completed",
+        McpListToolsFailed => "response.mcp_list_tools.failed",
+    ],
+    item_delta: [
+        FunctionCallArgumentsDelta => "response.function_call_arguments.delta",
+        CustomToolCallInputDelta => "response.custom_tool_call_input.delta",
+        CodeInterpreterCallCodeDelta => "response.code_interpreter_call_code.delta",
+        McpCallArgumentsDelta => "response.mcp_call_arguments.delta",
+    ],
+    item_extra: [
+        ContentPartAdded => "response.content_part.added" { content_index: u32, part: OutputContent, },
+        ContentPartDone => "response.content_part.done" { content_index: u32, part: OutputContent, },
+        OutputTextDelta => "response.output_text.delta" {
+            content_index: u32, delta: String,
+            #[serde(default, deserialize_with = "deserialize_null_default")] logprobs: Vec<LogProb>,
+        },
+        OutputTextDone => "response.output_text.done" {
+            content_index: u32, text: String,
+            #[serde(default, deserialize_with = "deserialize_null_default")] logprobs: Vec<LogProb>,
+        },
+        OutputTextAnnotationAdded => "response.output_text.annotation.added" {
+            content_index: u32, annotation_index: u32, ? annotation: Annotation,
+        },
+        RefusalDelta => "response.refusal.delta" { content_index: u32, delta: String, },
+        RefusalDone => "response.refusal.done" { content_index: u32, refusal: String, },
+        ReasoningSummaryPartAdded => "response.reasoning_summary_part.added" {
+            summary_index: u32, part: SummaryTextContent,
+        },
+        ReasoningSummaryPartDone => "response.reasoning_summary_part.done" {
+            summary_index: u32, part: SummaryTextContent, ? status: String,
+        },
+        ReasoningSummaryTextDelta => "response.reasoning_summary_text.delta" { summary_index: u32, delta: String, },
+        ReasoningSummaryTextDone => "response.reasoning_summary_text.done" { summary_index: u32, text: String, },
+        ReasoningTextDelta => "response.reasoning_text.delta" { content_index: u32, delta: String, },
+        ReasoningTextDone => "response.reasoning_text.done" { content_index: u32, text: String, },
+        FunctionCallArgumentsDone => "response.function_call_arguments.done" { arguments: String, ? name: String, },
+        CustomToolCallInputDone => "response.custom_tool_call_input.done" { input: String, },
+        CodeInterpreterCallCodeDone => "response.code_interpreter_call_code.done" { code: String, },
+        ImageGenerationCallPartialImage => "response.image_generation_call.partial_image" {
+            partial_image_b64: String, partial_image_index: u32,
+            ? background: String, ? output_format: String, ? quality: String, ? size: String,
+        },
+        McpCallArgumentsDone => "response.mcp_call_arguments.done" { arguments: String, },
+        ShellCallOutputContentDelta => "response.shell_call_output_content.delta" {
+            command_index: u32, delta: ShellCallOutputContentDelta,
+        },
+        ShellCallOutputContentDone => "response.shell_call_output_content.done" {
+            command_index: u32, output: Vec<ShellOutputChunk>,
+        },
+    ],
+    seq_extra: [
+        OutputItemAdded => "response.output_item.added" { output_index: u32, item: Box<OutputItem>, },
+        OutputItemDone => "response.output_item.done" { output_index: u32, item: Box<OutputItem>, },
+        AudioDelta => "response.audio.delta" { delta: String, },
+        AudioDone => "response.audio.done" {},
+        AudioTranscriptDelta => "response.audio.transcript.delta" { delta: String, },
+        AudioTranscriptDone => "response.audio.transcript.done" {},
+        ShellCallCommandAdded => "response.shell_call_command.added" { command: String, command_index: u32, output_index: u32, },
+        ShellCallCommandDelta => "response.shell_call_command.delta" {
+            command_index: u32, delta: String, output_index: u32, ? obfuscation: String,
+        },
+        ShellCallCommandDone => "response.shell_call_command.done" { command: String, command_index: u32, output_index: u32, },
+        #[serde(alias = "response.error")]
+        ResponseError => "error" {
+            message: String, ? code: String, ? headers: RetryAfterHeaders, ? param: String,
+        },
+    ],
 }

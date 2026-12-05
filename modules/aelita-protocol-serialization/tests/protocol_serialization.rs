@@ -5,6 +5,7 @@
     clippy::str_to_string
 )]
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use aelita_protocol::openai::completions::types::ChatCompletionMessageToolCall;
@@ -26,8 +27,8 @@ use aelita_types::anthropic::{
     TextBlock, ThinkingBlock, ToolUseBlock,
 };
 use aelita_types::basic_types::{
-    Audio, ContentBlock, File, Image, ImageDetail, ImageMediaType, ImageSource, ToolExecOutput,
-    ToolInput, ToolUse, Video,
+    Audio, ContentBlock, File, Image, ImageDetail, ImageMediaType, ImageSource, Thinking,
+    ToolExecOutput, ToolInput, ToolUse, Video,
 };
 use aelita_types::context::{
     AssistantItem, BackendToolCallItem, BackendToolKind, CompactionItem, CompactionOrigin,
@@ -41,8 +42,8 @@ use aelita_types::id::{
 use aelita_types::openai::completions::{AudioReference, RefusalContent};
 use aelita_types::openai::responses::{
     CodeInterpreterToolCall, CompactItem, CompactMessageContent, CustomToolCall, OutputItem,
-    OutputMessageItem, ReasoningItem as ResponsesReasoningItem, ReasoningTextContent,
-    SummaryTextContent, WebSearchAction, WebSearchToolCall,
+    OutputMessageItem, ReasoningItem as ResponsesReasoningItem, ReasoningTextContent, ShellOutcome,
+    ShellOutputChunk, ShellToolCallOutput, SummaryTextContent, WebSearchAction, WebSearchToolCall,
 };
 use aelita_types::prompt::{
     Delivery, Prompt, PromptContent, PromptSource, SystemPrompt, SystemPromptSegment, TrustLevel,
@@ -172,7 +173,8 @@ fn unified_protocol_switch_requires_only_protocol_enum() {
     };
     let stops = StopSequences::try_from_strs(&["END"]).unwrap();
     let model = model_id("unified-model");
-    let tools_cfg = ToolsConfig::try_new(Some(&tools), &[], Some(&tool_choice), Some(true)).unwrap();
+    let tools_cfg =
+        ToolsConfig::try_new(Some(&tools), &[], Some(&tool_choice), Some(true)).unwrap();
 
     let config = InferenceConfig::new(&model, max_tok(8192))
         .with_stream(true)
@@ -202,17 +204,26 @@ fn unified_protocol_switch_requires_only_protocol_enum() {
     assert!(anth["tools"][0]["input_schema"].is_object());
     assert_eq!(anth["tool_choice"]["type"], "auto");
     assert_eq!(anth["messages"][0]["role"], "user");
-    assert_eq!(anth["messages"][0]["content"][1]["source"]["type"], "base64");
+    assert_eq!(
+        anth["messages"][0]["content"][1]["source"]["type"],
+        "base64"
+    );
     assert_eq!(anth["messages"][1]["role"], "assistant");
     assert_eq!(anth["messages"][1]["content"][1]["type"], "tool_use");
     assert_eq!(anth["messages"][2]["role"], "user");
     assert_eq!(anth["messages"][2]["content"][0]["type"], "tool_result");
-    assert_eq!(anth["messages"][2]["content"][0]["content"][1]["type"], "image");
+    assert_eq!(
+        anth["messages"][2]["content"][0]["content"][1]["type"],
+        "image"
+    );
     assert_eq!(anth["metadata"]["user_id"], "user-42");
-    assert_eq!(anth["output_config"]["format"], json!({
-        "type": "json_schema",
-        "schema": schema
-    }));
+    assert_eq!(
+        anth["output_config"]["format"],
+        json!({
+            "type": "json_schema",
+            "schema": schema
+        })
+    );
     assert_eq!(anth["stop_sequences"], json!(["END"]));
     // Independently deserialize serialized Anthropic assistant blocks with aelita-types wire model
     let anth_assistant_blocks: Vec<MessagesContentBlock> =
@@ -234,7 +245,10 @@ fn unified_protocol_switch_requires_only_protocol_enum() {
         chat["messages"][1]["content"][1]["image_url"]["url"],
         "data:image/png;base64,QUFB"
     );
-    assert_eq!(chat["messages"][1]["content"][1]["image_url"]["detail"], "high");
+    assert_eq!(
+        chat["messages"][1]["content"][1]["image_url"]["detail"],
+        "high"
+    );
     assert_eq!(chat["messages"][2]["role"], "assistant");
     let chat_tool_calls: Vec<ChatCompletionMessageToolCall> =
         serde_json::from_value(chat["messages"][2]["tool_calls"].clone()).unwrap();
@@ -255,15 +269,18 @@ fn unified_protocol_switch_requires_only_protocol_enum() {
     assert_eq!(chat["tools"][0]["type"], "function");
     assert_eq!(chat["tools"][0]["function"]["name"], "read_file");
     assert_eq!(chat["tool_choice"], "auto");
-    assert_eq!(chat["response_format"], json!({
-        "type": "json_schema",
-        "json_schema": {
-            "name": "result_schema",
-            "description": "Structured output",
-            "schema": schema,
-            "strict": true
-        }
-    }));
+    assert_eq!(
+        chat["response_format"],
+        json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "result_schema",
+                "description": "Structured output",
+                "schema": schema,
+                "strict": true
+            }
+        })
+    );
     assert_eq!(chat["stop"], json!(["END"]));
     assert_eq!(chat["user"], "user-42");
 
@@ -293,7 +310,10 @@ fn unified_protocol_switch_requires_only_protocol_enum() {
     assert_eq!(resp["input"][2]["type"], "function_call");
     assert_eq!(resp["input"][2]["call_id"], "call_1");
     assert_eq!(resp["input"][3]["type"], "function_call_output");
-    assert_eq!(resp["input"][3]["output"][0]["text"], "[package]\nname = \"demo\"");
+    assert_eq!(
+        resp["input"][3]["output"][0]["text"],
+        "[package]\nname = \"demo\""
+    );
     assert_eq!(
         resp["input"][3]["output"][1]["image_url"],
         "data:image/png;base64,iVBORw0KGgo="
@@ -332,7 +352,11 @@ fn anthropic_user_three_pass_ordering_seams_and_error_image_extraction() {
     )));
     ctx.push(ConversationItem::ToolResult(ToolResultItem::with_outputs(
         call_err,
-        vec![ToolExecOutput::base64_image("RVJS", ImageMediaType::Jpeg, None)],
+        vec![ToolExecOutput::base64_image(
+            "RVJS",
+            ImageMediaType::Jpeg,
+            None,
+        )],
         true,
     )));
     ctx.push(make_user_item(vec![PromptContent::text("line 3")]));
@@ -613,7 +637,9 @@ fn chat_completions_developer_role_tool_media_extraction_and_standard_fields() {
 #[test]
 fn responses_modes_compact_trigger_websocket_and_native_replay() {
     let mut ctx = Context::new();
-    ctx.push(ConversationItem::System(SystemItem::primary("System rules")));
+    ctx.push(ConversationItem::System(SystemItem::primary(
+        "System rules",
+    )));
     ctx.push(make_user_item(vec![
         PromptContent::text("Analyze media"),
         PromptContent::Audio(Audio::new("QUFB", "wav")),
@@ -646,27 +672,29 @@ fn responses_modes_compact_trigger_websocket_and_native_replay() {
             }),
         }),
     )));
-    ctx.push(ConversationItem::ResponsesOutput(ResponsesOutputHistory::new(
-        vec![
-            OutputItem::Reasoning(ResponsesReasoningItem {
-                id: "rs_2".to_owned(),
-                summary: vec![SummaryTextContent::new("step 2")],
-                content: Vec::new(),
-                encrypted_content: Some("enc_2".to_owned()),
-                status: Some("completed".to_owned()),
-            }),
-            OutputItem::Message(OutputMessageItem {
-                id: "msg_1".to_owned(),
-                phase: Some(AssistantPhase::FinalAnswer),
-                role: Some("assistant".to_owned()),
-                content: Vec::new(),
-                status: Some("completed".to_owned()),
-            }),
-        ],
-        vec![ConversationItem::Assistant(make_assistant(vec![
-            ContentBlock::text("projected fallback text", None),
-        ]))],
-    )));
+    ctx.push(ConversationItem::ResponsesOutput(
+        ResponsesOutputHistory::new(
+            vec![
+                OutputItem::Reasoning(ResponsesReasoningItem {
+                    id: "rs_2".to_owned(),
+                    summary: vec![SummaryTextContent::new("step 2")],
+                    content: Vec::new(),
+                    encrypted_content: Some("enc_2".to_owned()),
+                    status: Some("completed".to_owned()),
+                }),
+                OutputItem::Message(OutputMessageItem {
+                    id: "msg_1".to_owned(),
+                    phase: Some(AssistantPhase::FinalAnswer),
+                    role: Some("assistant".to_owned()),
+                    content: Vec::new(),
+                    status: Some("completed".to_owned()),
+                }),
+            ],
+            vec![ConversationItem::Assistant(make_assistant(vec![
+                ContentBlock::text("projected fallback text", None),
+            ]))],
+        ),
+    ));
 
     let hosted = [HostedTool::WebSearch, HostedTool::CodeExecution];
     let gpt5 = model_id("gpt-5.4");
@@ -720,7 +748,9 @@ fn responses_modes_compact_trigger_websocket_and_native_replay() {
     assert_eq!(input_arr.last().unwrap()["type"], "compaction_trigger");
 
     // 4. WebSocket incremental frame
-    let delta = [make_user_item(vec![PromptContent::text("Incremental follow-up")])];
+    let delta = [make_user_item(vec![PromptContent::text(
+        "Incremental follow-up",
+    )])];
     let req_ws = req.with_mode(RequestMode::WebSocket(WebSocketFrame {
         delta_items: &delta,
         previous_response_id: Some("resp_prev"),
@@ -736,7 +766,10 @@ fn responses_modes_compact_trigger_websocket_and_native_replay() {
     assert_eq!(out_ws["metadata"]["x-codex-turn-state"], "ts_abc");
     assert!(out_ws.get("stream").is_none());
     assert_eq!(out_ws["input"].as_array().unwrap().len(), 1);
-    assert_eq!(out_ws["input"][0]["content"][0]["text"], "Incremental follow-up");
+    assert_eq!(
+        out_ws["input"][0]["content"][0]["text"],
+        "Incremental follow-up"
+    );
 
     // 5. Cross-protocol projection: same Context serialized to Anthropic uses ResponsesOutput.items & BackendToolSummary!
     let out_anth = parse_bytes(&serialize_request(ApiProtocol::AnthropicMessages, &req).unwrap());
@@ -794,11 +827,18 @@ fn compaction_cross_protocol_fallback_and_rejection_and_buffer_rollback() {
 
     let out_anth = parse_bytes(&serialize_request(ApiProtocol::AnthropicMessages, &req).unwrap());
     assert_eq!(out_anth["messages"][0]["role"], "user");
-    assert_eq!(out_anth["messages"][0]["content"][0]["text"], "Prior summary text");
+    assert_eq!(
+        out_anth["messages"][0]["content"][0]["text"],
+        "Prior summary text"
+    );
 
-    let out_chat = parse_bytes(&serialize_request(ApiProtocol::OpenAiChatCompletions, &req).unwrap());
+    let out_chat =
+        parse_bytes(&serialize_request(ApiProtocol::OpenAiChatCompletions, &req).unwrap());
     assert_eq!(out_chat["messages"][0]["role"], "system");
-    assert_eq!(out_chat["messages"][0]["content"][0]["text"], "Prior summary text");
+    assert_eq!(
+        out_chat["messages"][0]["content"][0]["text"],
+        "Prior summary text"
+    );
 
     // Case B: Native WITHOUT fallback summary -> succeeds on matching Responses, errors on Anthropic & Chat!
     let mut ctx_native_only = Context::new();
@@ -830,7 +870,10 @@ fn compaction_cross_protocol_fallback_and_rejection_and_buffer_rollback() {
     ] {
         let mut sink = Vec::new();
         assert!(serialize_request_to_writer(proto, req_err, &mut sink).is_err());
-        assert!(sink.is_empty(), "{proto:?} wrote partial JSON before failing validation");
+        assert!(
+            sink.is_empty(),
+            "{proto:?} wrote partial JSON before failing validation"
+        );
     }
 }
 
@@ -885,7 +928,8 @@ fn custom_tool_def_source_and_writer_and_bytes_helpers() {
     )));
 
     let m = model_id("m");
-    let config = InferenceConfig::new(&m, max_tok(1024)).with_tools(ToolsConfig::from_custom(&dyn_tools));
+    let config =
+        InferenceConfig::new(&m, max_tok(1024)).with_tools(ToolsConfig::from_custom(&dyn_tools));
     let req = SerializationRequest::new(&ctx, &config);
 
     let bytes = serialize_request_bytes(ApiProtocol::AnthropicMessages, &req).unwrap();
@@ -951,15 +995,24 @@ fn invalid_raw_arguments_fall_back_to_structured_input_and_anthropic_compaction_
     let req = SerializationRequest::new(&ctx, &config);
     let anth = parse_bytes(&serialize_request(ApiProtocol::AnthropicMessages, &req).unwrap());
     let assistant_blocks = anth["messages"][1]["content"].as_array().unwrap();
-    assert!(assistant_blocks.iter().any(|b| b["type"] == "compaction" && b["signature"] == "sig_xyz"));
-    assert!(assistant_blocks.iter().any(|b| b["type"] == "redacted_thinking" && b["data"] == "opaque_redacted"));
+    assert!(
+        assistant_blocks
+            .iter()
+            .any(|b| b["type"] == "compaction" && b["signature"] == "sig_xyz")
+    );
+    assert!(
+        assistant_blocks
+            .iter()
+            .any(|b| b["type"] == "redacted_thinking" && b["data"] == "opaque_redacted")
+    );
 
     // Verify broken raw_arguments falls back cleanly to input JSON string on OpenAI
     let mut ctx_openai = Context::new();
     ctx_openai.push(ctx.conversations()[0].clone());
     ctx_openai.push(ctx.conversations()[1].clone());
     let req_openai = SerializationRequest::new(&ctx_openai, &config);
-    let chat = parse_bytes(&serialize_request(ApiProtocol::OpenAiChatCompletions, &req_openai).unwrap());
+    let chat =
+        parse_bytes(&serialize_request(ApiProtocol::OpenAiChatCompletions, &req_openai).unwrap());
     let args_str = chat["messages"][1]["tool_calls"][0]["function"]["arguments"]
         .as_str()
         .unwrap();
@@ -974,14 +1027,19 @@ fn chat_completions_extracts_tool_result_images_and_rejects_file_id_images() {
     let mut ctx_tool_img = Context::new();
     ctx_tool_img.push(ConversationItem::ToolResult(ToolResultItem::with_outputs(
         call_id,
-        vec![ToolExecOutput::base64_image("QUFB", ImageMediaType::Png, None)],
+        vec![ToolExecOutput::base64_image(
+            "QUFB",
+            ImageMediaType::Png,
+            None,
+        )],
         false,
     )));
     let gpt4o = model_id("gpt-4o");
     let config = InferenceConfig::new(&gpt4o, max_tok(1024));
     let req = SerializationRequest::new(&ctx_tool_img, &config);
     // Same context succeeds across ALL THREE protocols!
-    let out_chat = parse_bytes(&serialize_request(ApiProtocol::OpenAiChatCompletions, &req).unwrap());
+    let out_chat =
+        parse_bytes(&serialize_request(ApiProtocol::OpenAiChatCompletions, &req).unwrap());
     assert_eq!(out_chat["messages"][0]["role"], "tool");
     assert_eq!(out_chat["messages"][1]["role"], "user");
     assert_eq!(
@@ -1000,7 +1058,8 @@ fn chat_completions_extracts_tool_result_images_and_rejects_file_id_images() {
     assert!(serialize_request(ApiProtocol::OpenAiChatCompletions, &req_fid).is_err());
     let out_resp = parse_bytes(&serialize_request(ApiProtocol::OpenAiResponses, &req_fid).unwrap());
     assert_eq!(out_resp["input"][0]["content"][0]["file_id"], "file_img_1");
-    let out_anth = parse_bytes(&serialize_request(ApiProtocol::AnthropicMessages, &req_fid).unwrap());
+    let out_anth =
+        parse_bytes(&serialize_request(ApiProtocol::AnthropicMessages, &req_fid).unwrap());
     assert_eq!(
         out_anth["messages"][0]["content"][0]["source"]["file_id"],
         "file_img_1"
@@ -1018,10 +1077,9 @@ fn documents_stop_variants_service_tiers_and_empty_turn_skipping() {
         PromptContent::File(
             File::new().with_file_data("data:application/pdf;base64,JVBERi0=", "report.pdf"),
         ),
-        PromptContent::File(
-            File::new()
-                .with_file_url(MediaUrl::try_new(Arc::<str>::from("https://example.com/a.pdf")).unwrap()),
-        ),
+        PromptContent::File(File::new().with_file_url(
+            MediaUrl::try_new(Arc::<str>::from("https://example.com/a.pdf")).unwrap(),
+        )),
     ]));
     // Empty assistant turn (only whitespace text) must be skipped on Anthropic & Chat
     ctx.push(ConversationItem::Assistant(make_assistant(vec![
@@ -1094,7 +1152,9 @@ fn documents_stop_variants_service_tiers_and_empty_turn_skipping() {
 #[test]
 fn structured_output_json_schema_validation_and_protocol_wire_cross_check() {
     let mut ctx = Context::new();
-    ctx.push(make_user_item(vec![PromptContent::text("Extract user profile as JSON")]));
+    ctx.push(make_user_item(vec![PromptContent::text(
+        "Extract user profile as JSON",
+    )]));
 
     // 1. Valid strict schema compatible with ALL three official APIs -> serialized verbatim, zero mutation.
     let valid_strict_schema = json!({
@@ -1186,8 +1246,12 @@ fn structured_output_json_schema_validation_and_protocol_wire_cross_check() {
     let fmt_anth = OutputFormat::json_schema(schema_name("anth_opt"), &anthropic_optional_schema);
     let cfg_anth = InferenceConfig::new(&m, max_tok(4096)).with_output_format(&fmt_anth);
     let req_anth = SerializationRequest::new(&ctx, &cfg_anth);
-    let out_anth = parse_bytes(&serialize_request(ApiProtocol::AnthropicMessages, &req_anth).unwrap());
-    assert_eq!(out_anth["output_config"]["format"]["schema"], anthropic_optional_schema);
+    let out_anth =
+        parse_bytes(&serialize_request(ApiProtocol::AnthropicMessages, &req_anth).unwrap());
+    assert_eq!(
+        out_anth["output_config"]["format"]["schema"],
+        anthropic_optional_schema
+    );
     // OpenAI strict: true MUST reject the same schema because `nickname`/`tags` are missing from `required`
     assert!(serialize_request(ApiProtocol::OpenAiChatCompletions, &req_anth).is_err());
     assert!(serialize_request(ApiProtocol::OpenAiResponses, &req_anth).is_err());
@@ -1206,7 +1270,10 @@ fn structured_output_json_schema_validation_and_protocol_wire_cross_check() {
         )
         .unwrap(),
     );
-    assert_eq!(out_loose["text"]["format"]["schema"], anthropic_optional_schema);
+    assert_eq!(
+        out_loose["text"]["format"]["schema"],
+        anthropic_optional_schema
+    );
 
     // 3. Missing additionalProperties: false MUST be rejected by all three in strict mode
     let missing_ap = json!({
@@ -1215,7 +1282,8 @@ fn structured_output_json_schema_validation_and_protocol_wire_cross_check() {
         "required": ["a"]
     });
     let fmt_missing_ap = OutputFormat::json_schema(schema_name("missing_ap"), &missing_ap);
-    let cfg_missing_ap = InferenceConfig::new(&m, max_tok(4096)).with_output_format(&fmt_missing_ap);
+    let cfg_missing_ap =
+        InferenceConfig::new(&m, max_tok(4096)).with_output_format(&fmt_missing_ap);
     let req_missing_ap = SerializationRequest::new(&ctx, &cfg_missing_ap);
     assert!(serialize_request(ApiProtocol::AnthropicMessages, &req_missing_ap).is_err());
     assert!(serialize_request(ApiProtocol::OpenAiChatCompletions, &req_missing_ap).is_err());
@@ -1270,7 +1338,8 @@ fn structured_output_json_schema_validation_and_protocol_wire_cross_check() {
     let fmt_obj = OutputFormat::JsonObject;
     let cfg_obj = InferenceConfig::new(&m, max_tok(4096)).with_output_format(&fmt_obj);
     let req_obj = SerializationRequest::new(&ctx, &cfg_obj);
-    let out_resp_obj = parse_bytes(&serialize_request(ApiProtocol::OpenAiResponses, &req_obj).unwrap());
+    let out_resp_obj =
+        parse_bytes(&serialize_request(ApiProtocol::OpenAiResponses, &req_obj).unwrap());
     let wire_obj: WireResponseTextConfig =
         serde_json::from_value(out_resp_obj["text"].clone()).unwrap();
     assert_eq!(wire_obj.format, Some(WireResponseTextFormat::JsonObject));
@@ -1278,7 +1347,10 @@ fn structured_output_json_schema_validation_and_protocol_wire_cross_check() {
     assert!(serialize_request(ApiProtocol::AnthropicMessages, &req_obj).is_err());
 
     // 7. Invalid schema name rejected at type boundary; non-object root rejected at serialization
-    assert_eq!(SchemaName::try_new("invalid name!"), Err(ConfigError::InvalidSchemaName));
+    assert_eq!(
+        SchemaName::try_new("invalid name!"),
+        Err(ConfigError::InvalidSchemaName)
+    );
     assert_eq!(SchemaName::try_new(""), Err(ConfigError::InvalidSchemaName));
 
     let non_obj_schema = json!({"type": "array", "items": {"type": "string"}});
@@ -1298,4 +1370,386 @@ fn structured_output_json_schema_validation_and_protocol_wire_cross_check() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn raw_json_strict_schema_validation_parity_and_edge_cases() {
+    let mut ctx = Context::new();
+    ctx.push(make_user_item(vec![PromptContent::text("run tool")]));
+    let m = model_id("m");
+    let tname = ToolName::try_new(Arc::<str>::from("fn_raw")).unwrap();
+
+    let run = |raw: &str, strict: bool, proto: ApiProtocol| {
+        let defs = [ToolDefinition::from_raw_schema(&tname, None, raw).with_strict(strict)];
+        let tools_cfg = ToolsConfig::from_custom(&defs);
+        let cfg = InferenceConfig::new(&m, max_tok(4096)).with_tools(tools_cfg);
+        serialize_request(proto, &SerializationRequest::new(&ctx, &cfg))
+    };
+
+    // 1. Valid 40-property schema with escaped key `\u0061` matching `"a"` in required
+    let mut big_ok = String::from(r#"{"type":"object","properties":{"\u0061":{"type":"string"}"#);
+    let mut big_req = String::from(r#""required":["a""#);
+    for i in 1..40usize {
+        big_ok.push_str(&format!(r#","p{i}":{{"type":"string"}}"#));
+        big_req.push_str(&format!(r#","p{i}""#));
+    }
+    big_ok.push_str("},");
+    big_ok.push_str(&big_req);
+    big_ok.push_str(r#"],"additionalProperties":false}"#);
+    for proto in [
+        ApiProtocol::OpenAiResponses,
+        ApiProtocol::OpenAiChatCompletions,
+        ApiProtocol::AnthropicMessages,
+    ] {
+        let bytes = run(&big_ok, true, proto).unwrap();
+        let val = parse_bytes(&bytes);
+        assert!(val["tools"].as_array().unwrap().len() == 1);
+    }
+
+    // 2. Large 40-property schema missing 1 required key -> rejected by OpenAI strict, accepted by Anthropic
+    let mut big_missing = String::from(r#"{"type":"object","properties":{"p0":{"type":"string"}"#);
+    let mut req_39 = String::from(r#""required":["p0""#);
+    for i in 1..40usize {
+        big_missing.push_str(&format!(r#","p{i}":{{"type":"string"}}"#));
+        if i != 39 {
+            req_39.push_str(&format!(r#","p{i}""#));
+        }
+    }
+    big_missing.push_str("},");
+    big_missing.push_str(&req_39);
+    big_missing.push_str(r#"],"additionalProperties":false}"#);
+    assert!(run(&big_missing, true, ApiProtocol::OpenAiResponses).is_err());
+    assert!(run(&big_missing, true, ApiProtocol::OpenAiChatCompletions).is_err());
+    assert!(run(&big_missing, true, ApiProtocol::AnthropicMessages).is_ok());
+
+    // 3. Missing additionalProperties:false, $ref sibling, oneOf, Anthropic forbidden keywords & bad format
+    let missing_ap = r#"{"type":"object","properties":{"x":{"type":"string"}},"required":["x"]}"#;
+    let ref_sib = r##"{"type":"object","properties":{"x":{"$ref":"#/$defs/T","description":"no"}},"required":["x"],"additionalProperties":false,"$defs":{"T":{"type":"string"}}}"##;
+    let one_of = r#"{"type":"object","properties":{"x":{"oneOf":[{"type":"string"}]}},"required":["x"],"additionalProperties":false}"#;
+    let anth_min = r#"{"type":"object","properties":{"n":{"type":"integer","minimum":0}},"required":["n"],"additionalProperties":false}"#;
+    let anth_min_items = r#"{"type":"object","properties":{"xs":{"type":"array","items":{"type":"string"},"minItems":2}},"required":["xs"],"additionalProperties":false}"#;
+    let anth_fmt = r#"{"type":"object","properties":{"s":{"type":"string","format":"custom_fmt"}},"required":["s"],"additionalProperties":false}"#;
+    for proto in [
+        ApiProtocol::OpenAiResponses,
+        ApiProtocol::OpenAiChatCompletions,
+        ApiProtocol::AnthropicMessages,
+    ] {
+        assert!(run(missing_ap, true, proto).is_err());
+        assert!(run(one_of, true, proto).is_err());
+    }
+    assert!(run(ref_sib, true, ApiProtocol::OpenAiResponses).is_err());
+    assert!(run(anth_min, true, ApiProtocol::AnthropicMessages).is_err());
+    assert!(run(anth_min, true, ApiProtocol::OpenAiResponses).is_ok());
+    assert!(run(anth_min_items, true, ApiProtocol::AnthropicMessages).is_err());
+    assert!(run(anth_fmt, true, ApiProtocol::AnthropicMessages).is_err());
+
+    // 4. Malformed JSON, lone UTF-16 surrogates, and depth 129 rejected in both strict and non-strict modes
+    let deep_129 = format!("{}{}", "[".repeat(129), "]".repeat(129));
+    for bad in [
+        "",
+        "{broken",
+        r#"{"type":"object","additionalProperties":false} trailing"#,
+        r#"{"type":"object","description":"\uD800","additionalProperties":false}"#,
+        r#"{"type":"object","description":"\uDFFF","additionalProperties":false}"#,
+        r#"{"type":"object","description":"\uD800\u0041","additionalProperties":false}"#,
+        deep_129.as_str(),
+    ] {
+        assert!(
+            run(bad, true, ApiProtocol::OpenAiResponses).is_err(),
+            "strict accepted {bad}"
+        );
+        assert!(
+            run(bad, false, ApiProtocol::OpenAiResponses).is_err(),
+            "loose accepted {bad}"
+        );
+    }
+}
+
+#[test]
+fn fast_json_escape_simd_boundaries_and_surrogate_rfc8259_parity() {
+    let m = model_id("gpt-5.4");
+    let cfg = InferenceConfig::new(&m, max_tok(1024));
+    let mut tricky: String = ('\x00'..='\x7F').collect();
+    tricky.push_str("中文🚀emoji\"quotes\"\\slash\\");
+    let dense = "fn a() { let s = \"hello\\nworld\"; }\n".repeat(16);
+
+    for len in [
+        0usize, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 257,
+    ] {
+        let clean = "A".repeat(len);
+        let tail = format!("{clean}\n");
+        let mid = format!("{}\"{}", "B".repeat(len / 2), "C".repeat(len - len / 2));
+        for sample in [&tricky, &dense, &clean, &tail, &mid] {
+            let mut ctx = Context::new();
+            ctx.push(make_user_item(vec![PromptContent::text(sample.as_str())]));
+            let req = SerializationRequest::new(&ctx, &cfg);
+            let fast = serialize_request(ApiProtocol::OpenAiResponses, &req).unwrap();
+            let reference = serde_json::to_vec(&req.view(ApiProtocol::OpenAiResponses)).unwrap();
+            assert_eq!(fast, reference, "SIMD/escape drift at len={len}");
+        }
+    }
+
+    // Surrogate pair handling on raw_arguments: valid pair passes verbatim, lone surrogate falls back
+    let call_ok = ToolCallId::try_new(Arc::<str>::from("call_surr_ok")).unwrap();
+    let call_bad = ToolCallId::try_new(Arc::<str>::from("call_surr_bad")).unwrap();
+    let tname = ToolName::try_new(Arc::<str>::from("echo")).unwrap();
+    let mut ctx = Context::new();
+    ctx.push(make_user_item(vec![PromptContent::text("go")]));
+    ctx.push(ConversationItem::Assistant(make_assistant(vec![
+        ContentBlock::ToolUse(
+            ToolUse::new(
+                call_ok,
+                tname.clone(),
+                ToolInput::new(json!({"fallback": true})),
+            )
+            .with_raw_arguments(r#"{"emoji":"\uD83D\uDE00"}"#),
+        ),
+        ContentBlock::ToolUse(
+            ToolUse::new(call_bad, tname, ToolInput::new(json!({"fallback": true})))
+                .with_raw_arguments(r#"{"bad":"\uD800"}"#),
+        ),
+    ])));
+    let req = SerializationRequest::new(&ctx, &cfg);
+    let out = parse_bytes(&serialize_request(ApiProtocol::OpenAiChatCompletions, &req).unwrap());
+    let tcs = out["messages"][1]["tool_calls"].as_array().unwrap();
+    assert_eq!(
+        tcs[0]["function"]["arguments"],
+        r#"{"emoji":"\uD83D\uDE00"}"#
+    );
+    assert_eq!(tcs[1]["function"]["arguments"], r#"{"fallback":true}"#);
+}
+
+#[derive(Debug)]
+struct PanickingTools;
+
+impl ToolDefSource for PanickingTools {
+    fn tool_len(&self) -> usize {
+        1
+    }
+    fn tool_at(&self, _index: usize) -> ToolDefinition<'_> {
+        panic!("simulated tool source panic")
+    }
+}
+
+#[test]
+fn serialize_request_into_rolls_back_buffer_on_panic_unwind() {
+    let mut ctx = Context::new();
+    ctx.push(make_user_item(vec![PromptContent::text("hello")]));
+    let m = model_id("gpt-5.4");
+    let panicking = PanickingTools;
+    let tools_cfg = ToolsConfig::from_custom(&panicking);
+    let cfg = InferenceConfig::new(&m, max_tok(1024)).with_tools(tools_cfg);
+    let req = SerializationRequest::new(&ctx, &cfg);
+
+    let mut buf = b"PREFIX:".to_vec();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        drop(serialize_request_into(
+            ApiProtocol::OpenAiResponses,
+            &req,
+            &mut buf,
+        ));
+    }));
+    assert!(res.is_err());
+    assert_eq!(buf.as_slice(), b"PREFIX:");
+}
+
+#[test]
+fn shell_output_chunk_strips_created_by_on_replay() {
+    let mut ctx = Context::new();
+    ctx.push(ConversationItem::ResponsesOutput(
+        ResponsesOutputHistory::new(
+            vec![OutputItem::ShellCallOutput(ShellToolCallOutput {
+                id: "sco_strip".to_owned(),
+                call_id: "call_strip".to_owned(),
+                max_output_length: None,
+                output: vec![ShellOutputChunk {
+                    outcome: ShellOutcome::Exit { exit_code: 0 },
+                    stderr: String::new(),
+                    stdout: "ok\n".to_owned(),
+                    created_by: Some("chunk_server_field".to_owned()),
+                }],
+                status: Some("completed".to_owned()),
+                caller: None,
+                created_by: Some("outer_server_field".to_owned()),
+            })],
+            Vec::new(),
+        ),
+    ));
+    let m = model_id("gpt-5.4");
+    let cfg = InferenceConfig::new(&m, max_tok(1024));
+    let out = parse_bytes(
+        &serialize_request(
+            ApiProtocol::OpenAiResponses,
+            &SerializationRequest::new(&ctx, &cfg),
+        )
+        .unwrap(),
+    );
+    let sco = &out["input"][0];
+    assert_eq!(sco["type"], "shell_call_output");
+    assert!(sco.get("created_by").is_none());
+    assert!(sco["output"][0].get("created_by").is_none());
+    assert_eq!(sco["output"][0]["stdout"], "ok\n");
+}
+
+#[test]
+fn anthropic_never_emits_empty_messages_and_handles_consecutive_reasoning() {
+    let m = model_id("claude-opus-4-6");
+    let cfg = InferenceConfig::new(&m, max_tok(4096));
+
+    // 1. Blank reasoning + blank messages_content must fail instead of emitting `"messages": []`
+    let mut ctx_empty = Context::new();
+    ctx_empty.push(ConversationItem::Reasoning(ReasoningItem::from_anthropic(
+        ThinkingBlock::new("   ", None),
+    )));
+    ctx_empty.push(ConversationItem::Assistant(
+        make_assistant(Vec::new()).with_messages_content(vec![
+            MessagesContentBlock::Thinking(ThinkingBlock::new("   ", None)),
+            MessagesContentBlock::Text(TextBlock {
+                text: "   ".to_owned(),
+                citations: None,
+                cache_control: None,
+            }),
+        ]),
+    ));
+    assert!(
+        serialize_request(
+            ApiProtocol::AnthropicMessages,
+            &SerializationRequest::new(&ctx_empty, &cfg),
+        )
+        .is_err()
+    );
+
+    // 2. Valid preceding reasoning is NOT falsely covered by an unsendable messages_content thinking block
+    let mut ctx_uncovered = Context::new();
+    ctx_uncovered.push(ConversationItem::Reasoning(ReasoningItem::from_anthropic(
+        ThinkingBlock::new("real thought", Some("sig_real".to_owned())),
+    )));
+    ctx_uncovered.push(ConversationItem::Assistant(
+        make_assistant(Vec::new()).with_messages_content(vec![MessagesContentBlock::Thinking(
+            ThinkingBlock::new("   ", None),
+        )]),
+    ));
+    let out_uncovered = parse_bytes(
+        &serialize_request(
+            ApiProtocol::AnthropicMessages,
+            &SerializationRequest::new(&ctx_uncovered, &cfg),
+        )
+        .unwrap(),
+    );
+    assert_eq!(out_uncovered["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        out_uncovered["messages"][0]["content"][0]["type"],
+        "thinking"
+    );
+    assert_eq!(
+        out_uncovered["messages"][0]["content"][0]["thinking"],
+        "real thought"
+    );
+
+    // 3. Consecutive reasoning items covered by following messages_content are deduplicated cleanly
+    let mut ctx_covered = Context::new();
+    ctx_covered.push(make_user_item(vec![PromptContent::text("q")]));
+    ctx_covered.push(ConversationItem::Reasoning(ReasoningItem::from_anthropic(
+        ThinkingBlock::new("r1", Some("s1".to_owned())),
+    )));
+    ctx_covered.push(ConversationItem::Reasoning(ReasoningItem::from_anthropic(
+        ThinkingBlock::new("r2", Some("s2".to_owned())),
+    )));
+    ctx_covered.push(ConversationItem::Assistant(
+        make_assistant(Vec::new()).with_messages_content(vec![
+            MessagesContentBlock::Thinking(ThinkingBlock::new("r1", Some("s1".to_owned()))),
+            MessagesContentBlock::Text(TextBlock {
+                text: "final".to_owned(),
+                citations: None,
+                cache_control: None,
+            }),
+        ]),
+    ));
+    let out_covered = parse_bytes(
+        &serialize_request(
+            ApiProtocol::AnthropicMessages,
+            &SerializationRequest::new(&ctx_covered, &cfg),
+        )
+        .unwrap(),
+    );
+    let content = out_covered["messages"][1]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2);
+    assert_eq!(content[0]["thinking"], "r1");
+    assert_eq!(content[1]["text"], "final");
+}
+
+#[test]
+fn empty_tools_omit_tool_choice_and_messages_content_fallback_and_instructions_blanks() {
+    let mut ctx = Context::new();
+    ctx.push(ConversationItem::System(SystemItem::primary("   ")));
+    ctx.push(ConversationItem::System(SystemItem::primary("SYS_C")));
+    ctx.push(make_user_item(vec![PromptContent::text("hi")]));
+    // Assistant whose generic content has ONLY non-sendable Anthropic thinking, while messages_content has text
+    ctx.push(ConversationItem::Assistant(
+        make_assistant(vec![ContentBlock::Thinking(Thinking::from_anthropic(
+            "anth_thought",
+            Some("sig_1"),
+        ))])
+        .with_messages_content(vec![MessagesContentBlock::Text(TextBlock {
+            text: "fallback_text".to_owned(),
+            citations: None,
+            cache_control: None,
+        })]),
+    ));
+
+    let sp = SystemPrompt::new(vec![
+        SystemPromptSegment::new(
+            PromptSegmentSource::try_new(Arc::<str>::from("a")).unwrap(),
+            "SYS_A",
+        ),
+        SystemPromptSegment::new(
+            PromptSegmentSource::try_new(Arc::<str>::from("blank")).unwrap(),
+            "   ",
+        ),
+        SystemPromptSegment::new(
+            PromptSegmentSource::try_new(Arc::<str>::from("b")).unwrap(),
+            "SYS_B",
+        ),
+    ]);
+    let m = model_id("gpt-5.4");
+    let choice = ToolChoice::Auto;
+    let empty_tools = ToolsConfig::try_new(None, &[], Some(&choice), Some(false)).unwrap();
+    let cfg = InferenceConfig::new(&m, max_tok(1024))
+        .with_system(&sp)
+        .with_tools(empty_tools);
+    let req = SerializationRequest::new(&ctx, &cfg);
+
+    // 1. All 3 protocols omit tools, tool_choice, and parallel_tool_calls when tools is empty
+    for proto in [
+        ApiProtocol::OpenAiResponses,
+        ApiProtocol::OpenAiChatCompletions,
+        ApiProtocol::AnthropicMessages,
+    ] {
+        let out = parse_bytes(&serialize_request(proto, &req).unwrap());
+        assert!(out.get("tools").is_none(), "{proto:?} emitted tools");
+        assert!(
+            out.get("tool_choice").is_none(),
+            "{proto:?} emitted tool_choice"
+        );
+        assert!(
+            out.get("parallel_tool_calls").is_none(),
+            "{proto:?} emitted parallel_tool_calls"
+        );
+    }
+
+    // 2. Responses instructions skip blank segments/items without empty gaps, and assistant falls back to messages_content
+    let resp = parse_bytes(&serialize_request(ApiProtocol::OpenAiResponses, &req).unwrap());
+    assert_eq!(resp["instructions"], "SYS_A\n\nSYS_B\n\nSYS_C");
+    assert_eq!(resp["input"][1]["role"], "assistant");
+    assert_eq!(resp["input"][1]["content"], "fallback_text");
+
+    // 3. Chat Completions also falls back to messages_content when generic content has zero chat-sendable blocks
+    let chat = parse_bytes(&serialize_request(ApiProtocol::OpenAiChatCompletions, &req).unwrap());
+    let assistant_msg = chat["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|msg| msg["role"] == "assistant")
+        .unwrap();
+    assert_eq!(assistant_msg["content"], "fallback_text");
 }

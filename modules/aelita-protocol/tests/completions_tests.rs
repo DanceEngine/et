@@ -4,9 +4,13 @@ use aelita_protocol::openai::completions::types::{
     ChatCompletionAnnotation, ChatCompletionDeleted, ChatCompletionMessageToolCall,
     ChatCompletionResponse, ChatCompletionStreamResponse, FinishReason, Role, ServiceTier,
 };
-use aelita_protocol::openai::errors::{ErrorCode, ErrorResponse, MisalignmentErrorType};
+use aelita_protocol::openai::errors::{
+    ErrorCode, ErrorResponse, MisalignmentErrorType, RetryAfterHeaders,
+};
 use aelita_protocol::openai::models::{ModelDeleted, ModelsListResponse};
+use aelita_protocol::openai::responses::events::RoutingHeaders;
 use aelita_protocol::openai::utils::ModerationOutcome;
+use serde_json::Value;
 
 #[test]
 fn real_openai_chat_completion_recorded_snapshot_field_by_field() {
@@ -68,7 +72,11 @@ fn real_openai_chat_completion_recorded_snapshot_field_by_field() {
     assert_eq!(usage.completion_tokens, 13);
     assert_eq!(usage.total_tokens, 180);
     assert_eq!(
-        usage.completion_tokens_details.as_ref().unwrap().reasoning_tokens,
+        usage
+            .completion_tokens_details
+            .as_ref()
+            .unwrap()
+            .reasoning_tokens,
         Some(0)
     );
 }
@@ -93,7 +101,16 @@ fn real_openai_chat_completion_streaming_logprobs_and_refusal_snapshots() {
     assert_eq!(parsed[0].created, 1_723_031_665);
     assert_eq!(parsed[0].choices[0].delta.role, Some(Role::Assistant));
     assert_eq!(parsed[0].choices[0].delta.content.as_deref(), Some(""));
-    assert!(parsed[0].choices[0].logprobs.as_ref().unwrap().content.as_ref().unwrap().is_empty());
+    assert!(
+        parsed[0].choices[0]
+            .logprobs
+            .as_ref()
+            .unwrap()
+            .content
+            .as_ref()
+            .unwrap()
+            .is_empty()
+    );
 
     let tok = &parsed[1].choices[0]
         .logprobs
@@ -235,7 +252,14 @@ fn real_openai_chat_completion_full_fields_tool_calls_audio_annotations_moderati
 
     let resp: ChatCompletionResponse = serde_json::from_str(raw).unwrap();
     assert_eq!(resp.service_tier, Some(ServiceTier::Priority));
-    assert_eq!(resp.metadata.as_ref().unwrap().get("env").map(String::as_str), Some("prod"));
+    assert_eq!(
+        resp.metadata
+            .as_ref()
+            .unwrap()
+            .get("env")
+            .map(String::as_str),
+        Some("prod")
+    );
 
     let mod_info = resp.moderation.as_ref().unwrap();
     match &mod_info.input {
@@ -311,7 +335,10 @@ fn real_openai_chat_completion_full_fields_tool_calls_audio_annotations_moderati
     assert_eq!(cc.obfuscation.as_deref(), Some("ab12"));
     let tc = &cc.choices[0].delta.tool_calls.as_ref().unwrap()[0];
     assert_eq!(tc.r#type.as_deref(), Some("custom"));
-    assert_eq!(tc.custom.as_ref().unwrap().name.as_deref(), Some("sql_exec"));
+    assert_eq!(
+        tc.custom.as_ref().unwrap().name.as_deref(),
+        Some("sql_exec")
+    );
     assert_eq!(tc.custom.as_ref().unwrap().input.as_deref(), Some("SELECT"));
 }
 
@@ -364,7 +391,10 @@ fn real_openai_models_deleted_and_error_with_misalignment() {
         Some(ErrorCode::Text("misalignment_policy_violation".to_owned()))
     );
     assert_eq!(err.error.param.as_deref(), Some("input"));
-    assert_eq!(err.error.error_type.as_deref(), Some("invalid_request_error"));
+    assert_eq!(
+        err.error.error_type.as_deref(),
+        Some("invalid_request_error")
+    );
     let mis = err.error.misalignment.as_ref().unwrap();
     assert_eq!(
         mis.error_type,
@@ -378,4 +408,65 @@ fn real_openai_models_deleted_and_error_with_misalignment() {
     let hdr = err.error.headers.as_ref().unwrap();
     assert_eq!(hdr.retry_after.as_deref(), Some("12"));
     assert_eq!(hdr.x_ratelimit_reset_tokens.as_deref(), Some("4s"));
+}
+
+#[test]
+fn retry_after_and_routing_headers_json_roundtrip_preserves_all_fields() {
+    let original = RetryAfterHeaders {
+        retry_after: Some("12".to_owned()),
+        retry_after_ms: Some("1250".to_owned()),
+        x_ratelimit_reset_requests: Some("2s".to_owned()),
+        x_ratelimit_reset_tokens: Some("4s".to_owned()),
+    };
+
+    let serialized_val: Value = serde_json::to_value(&original).unwrap();
+    let obj = serialized_val.as_object().unwrap();
+    assert_eq!(obj.len(), 4);
+    assert_eq!(obj.get("retry-after").and_then(Value::as_str), Some("12"));
+    assert_eq!(
+        obj.get("retry-after-ms").and_then(Value::as_str),
+        Some("1250")
+    );
+    assert_eq!(
+        obj.get("x-ratelimit-reset-requests")
+            .and_then(Value::as_str),
+        Some("2s")
+    );
+    assert_eq!(
+        obj.get("x-ratelimit-reset-tokens").and_then(Value::as_str),
+        Some("4s")
+    );
+
+    let json = serde_json::to_string(&original).unwrap();
+    let roundtripped: RetryAfterHeaders = serde_json::from_str(&json).unwrap();
+    assert_eq!(roundtripped, original);
+
+    let mixed_case = r#"{
+        "Retry-After": "12",
+        "RETRY-AFTER-MS": "1250",
+        "X-RateLimit-Reset-Requests": "2s",
+        "X-RateLimit-Reset-Tokens": "4s",
+        "X-Unknown-Header": "ignored"
+    }"#;
+    let parsed_mixed: RetryAfterHeaders = serde_json::from_str(mixed_case).unwrap();
+    assert_eq!(parsed_mixed, original);
+
+    let partial = RetryAfterHeaders {
+        retry_after: Some("5".to_owned()),
+        ..RetryAfterHeaders::default()
+    };
+    let partial_val: Value = serde_json::to_value(&partial).unwrap();
+    assert_eq!(partial_val.as_object().unwrap().len(), 1);
+    assert_eq!(
+        serde_json::from_value::<RetryAfterHeaders>(partial_val).unwrap(),
+        partial
+    );
+
+    let routing = RoutingHeaders {
+        turn_state: Some("turn_xyz".to_owned()),
+    };
+    let routing_json = serde_json::to_string(&routing).unwrap();
+    assert_eq!(routing_json, r#"{"x-codex-turn-state":"turn_xyz"}"#);
+    let routing_rt: RoutingHeaders = serde_json::from_str(&routing_json).unwrap();
+    assert_eq!(routing_rt, routing);
 }

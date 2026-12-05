@@ -1,24 +1,7 @@
-use serde::{Deserialize, Serialize};
+use crate::macros::wire_structs;
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct Model {
-    pub id: String,
-    pub created: u64,
-    pub object: String,
-    pub owned_by: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shutdown_date: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct ModelsListResponse {
-    pub object: String,
-    pub data: Vec<Model>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct ModelDeleted {
-    pub id: String,
-    pub deleted: bool,
-    pub object: String,
+wire_structs! {
+    pub struct Model { id: String, created: u64, object: String, owned_by: String, ? shutdown_date: String, }
+    pub struct ModelsListResponse { object: String, data: Vec<Model>, }
+    pub struct ModelDeleted { id: String, deleted: bool, object: String, }
 }

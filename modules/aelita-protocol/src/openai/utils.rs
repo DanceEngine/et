@@ -1,58 +1,40 @@
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
-
-use crate::macros::define_open_string_enum;
+use crate::macros::{define_open_string_enum, wire_structs, wire_tagged_enum};
 
 define_open_string_enum! {
     pub enum ServiceTier {
-        Auto => "auto",
-        Default => "default",
-        Flex => "flex",
-        Scale => "scale",
-        Priority => "priority",
-        Fast => "fast",
-        Ultrafast => "ultrafast",
+        Auto => "auto", Default => "default", Flex => "flex", Scale => "scale",
+        Priority => "priority", Fast => "fast", Ultrafast => "ultrafast",
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
-pub struct ModerationResult {
-    pub categories: BTreeMap<String, bool>,
-    pub category_applied_input_types: BTreeMap<String, Vec<String>>,
-    pub category_scores: BTreeMap<String, f64>,
-    pub flagged: bool,
-    pub model: String,
-    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
-    pub ty: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ModerationOutcome {
-    ModerationResults {
-        model: String,
-        results: Vec<ModerationResult>,
-    },
-    ModerationResult {
+wire_structs! {
+    @no_eq
+    pub struct ModerationResult {
         categories: BTreeMap<String, bool>,
         category_applied_input_types: BTreeMap<String, Vec<String>>,
         category_scores: BTreeMap<String, f64>,
-        flagged: bool,
-        model: String,
-    },
-    Error {
-        code: String,
-        message: String,
-    },
-    #[serde(other)]
-    Unknown,
+        flagged: bool, model: String,
+        ? #[serde(rename = "type")] ty: String,
+    }
+
+    pub struct Moderation { input: ModerationOutcome, output: ModerationOutcome, }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
-pub struct Moderation {
-    pub input: ModerationOutcome,
-    pub output: ModerationOutcome,
+wire_tagged_enum! {
+    @no_eq
+    #[serde(tag = "type", rename_all = "snake_case")]
+    pub enum ModerationOutcome {
+        ModerationResults { model: String, results: Vec<ModerationResult>, },
+        ModerationResult {
+            categories: BTreeMap<String, bool>,
+            category_applied_input_types: BTreeMap<String, Vec<String>>,
+            category_scores: BTreeMap<String, f64>,
+            flagged: bool, model: String,
+        },
+        Error { code: String, message: String, },
+    }
 }
 
 #[must_use]

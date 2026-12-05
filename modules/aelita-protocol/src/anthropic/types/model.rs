@@ -1,73 +1,68 @@
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::macros::define_open_string_enum;
+use crate::macros::{define_open_string_enum, wire_structs};
 
 define_open_string_enum! {
-    pub enum ModelLifecycle {
-        Active => "active",
-        Deprecated => "deprecated",
-        Retired => "retired",
+    pub enum ModelLifecycle { Active => "active", Deprecated => "deprecated", Retired => "retired", }
+    pub enum ModelLine { Haiku => "haiku", Sonnet => "sonnet", Opus => "opus", Fable => "fable", Mythos => "mythos", }
+}
+
+wire_structs! {
+    pub struct ModelsListResponse {
+        data: Vec<ModelInfo>, has_more: bool, ? object: String, ? first_id: String, ? last_id: String,
     }
-}
 
-define_open_string_enum! {
-    pub enum ModelLine {
-        Haiku => "haiku",
-        Sonnet => "sonnet",
-        Opus => "opus",
-        Fable => "fable",
-        Mythos => "mythos",
+    pub struct ModelInfo {
+        id: String, created_at: String, display_name: String, #[serde(rename = "type")] ty: String,
+        ? capabilities: ModelCapabilities, ? created: u64, ? deprecated_at: String,
+        ? lifecycle: ModelLifecycle, ? line: ModelLine, ? object: String,
+        ? context_length: u64, ? max_input_tokens: u64, ? max_tokens: u64, ? retires_at: String,
+        ? supports_reasoning: bool, ? supports_image_in: bool, ? supports_video_in: bool,
     }
-}
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct ModelsListResponse {
-    pub data: Vec<ModelInfo>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub object: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub first_id: Option<String>,
-    pub has_more: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_id: Option<String>,
-}
+    pub struct CapabilitySupport { supported: bool, }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct ModelInfo {
-    pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capabilities: Option<ModelCapabilities>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub created: Option<u64>,
-    pub created_at: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub deprecated_at: Option<String>,
-    pub display_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lifecycle: Option<ModelLifecycle>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub line: Option<ModelLine>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub object: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context_length: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_input_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retires_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub supports_reasoning: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub supports_image_in: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub supports_video_in: Option<bool>,
-    #[serde(rename = "type")]
-    pub ty: String,
+    #[derive(Default)]
+    pub struct ThinkingTypes {
+        #[serde(flatten)] extra: BTreeMap<String, Value>,
+        ? adaptive: CapabilitySupport, ? between_tools: CapabilitySupport,
+        ? disabled: CapabilitySupport, ? enabled: CapabilitySupport,
+    }
+
+    #[derive(Default)]
+    pub struct ThinkingCapability { #[serde(default)] supported: bool, ? types: ThinkingTypes, }
+
+    #[derive(Default)]
+    pub struct ContextManagementCapability {
+        #[serde(default)] supported: bool, #[serde(flatten)] extra: BTreeMap<String, Value>,
+        ? clear_thinking_20251015: CapabilitySupport, ? clear_tool_uses_20250919: CapabilitySupport,
+        ? compact_20260112: CapabilitySupport,
+    }
+
+    #[derive(Default)]
+    pub struct EffortCapability {
+        #[serde(default)] supported: bool, #[serde(flatten)] extra: BTreeMap<String, Value>,
+        ? low: CapabilitySupport, ? medium: CapabilitySupport, ? high: CapabilitySupport,
+        ? max: CapabilitySupport, ? xhigh: CapabilitySupport,
+    }
+
+    #[derive(Default)]
+    pub struct ServerToolsCapability {
+        #[serde(default)] supported: bool, #[serde(flatten)] extra: BTreeMap<String, Value>,
+        ? code_execution: CapabilitySupport, ? web_search: CapabilitySupport,
+    }
+
+    #[derive(Default)]
+    pub struct ModelCapabilities {
+        #[serde(flatten)] extra: BTreeMap<String, Value>,
+        ? batch: CapabilitySupport, ? citations: CapabilitySupport, ? code_execution: CapabilitySupport,
+        ? context_management: ContextManagementCapability, ? effort: EffortCapability,
+        ? image_input: CapabilitySupport, ? pdf_input: CapabilitySupport,
+        ? server_tools: ServerToolsCapability, ? structured_outputs: CapabilitySupport,
+        ? thinking: ThinkingCapability,
+    }
 }
 
 impl ModelInfo {
@@ -90,101 +85,4 @@ impl ModelInfo {
                 .is_some_and(|cap| cap.supported)
         })
     }
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct CapabilitySupport {
-    pub supported: bool,
-}
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub struct ThinkingTypes {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adaptive: Option<CapabilitySupport>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub between_tools: Option<CapabilitySupport>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub disabled: Option<CapabilitySupport>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enabled: Option<CapabilitySupport>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub struct ThinkingCapability {
-    #[serde(default)]
-    pub supported: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub types: Option<ThinkingTypes>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub struct ContextManagementCapability {
-    #[serde(default)]
-    pub supported: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub clear_thinking_20251015: Option<CapabilitySupport>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub clear_tool_uses_20250919: Option<CapabilitySupport>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compact_20260112: Option<CapabilitySupport>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub struct EffortCapability {
-    #[serde(default)]
-    pub supported: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub low: Option<CapabilitySupport>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub medium: Option<CapabilitySupport>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub high: Option<CapabilitySupport>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max: Option<CapabilitySupport>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub xhigh: Option<CapabilitySupport>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub struct ServerToolsCapability {
-    #[serde(default)]
-    pub supported: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub code_execution: Option<CapabilitySupport>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub web_search: Option<CapabilitySupport>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub struct ModelCapabilities {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub batch: Option<CapabilitySupport>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub citations: Option<CapabilitySupport>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub code_execution: Option<CapabilitySupport>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context_management: Option<ContextManagementCapability>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effort: Option<EffortCapability>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image_input: Option<CapabilitySupport>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pdf_input: Option<CapabilitySupport>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub server_tools: Option<ServerToolsCapability>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub structured_outputs: Option<CapabilitySupport>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thinking: Option<ThinkingCapability>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
 }

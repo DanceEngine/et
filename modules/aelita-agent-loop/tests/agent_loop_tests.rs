@@ -466,7 +466,10 @@ async fn t01_config_validation_rejects_invalid_before_loop_starts() {
         )
         .await;
         assert!(matches!(res, Err(LoopError::InvalidConfig { .. })));
-        assert!(obs_rx.try_recv().is_err(), "no events should be emitted on invalid config");
+        assert!(
+            obs_rx.try_recv().is_err(),
+            "no events should be emitted on invalid config"
+        );
     }
 
     // 构造期强类型守卫：空白请求路径 / 空停止序列 / 非法 SchemaName 无法绕过构造
@@ -549,22 +552,30 @@ async fn t02_classifier_boundaries_tpm_billing_image_priority_and_zero_wait() {
         model_metadata: None,
     };
     assert_eq!(
-        classify_transport_error(&status_err(401, b"unauthorized"), now).error.kind,
+        classify_transport_error(&status_err(401, b"unauthorized"), now)
+            .error
+            .kind,
         ModelErrorKind::Authentication
     );
     assert_eq!(
-        classify_transport_error(&status_err(403, b"forbidden"), now).error.kind,
+        classify_transport_error(&status_err(403, b"forbidden"), now)
+            .error
+            .kind,
         ModelErrorKind::PermissionDenied
     );
     assert_eq!(
-        classify_transport_error(&status_err(404, b"not found"), now).error.kind,
+        classify_transport_error(&status_err(404, b"not found"), now)
+            .error
+            .kind,
         ModelErrorKind::ModelNotFound
     );
     let c413 = classify_transport_error(&status_err(413, b"payload too large"), now);
     assert_eq!(c413.error.kind, ModelErrorKind::ContextOverflow);
     assert_eq!(c413.hint, RecoveryHint::ByteSizeOverflow);
     assert_eq!(
-        classify_transport_error(&status_err(529, b"overloaded"), now).error.kind,
+        classify_transport_error(&status_err(529, b"overloaded"), now)
+            .error
+            .kind,
         ModelErrorKind::Overloaded
     );
     let c525 = classify_transport_error(&status_err(525, b"ssl handshake failed"), now);
@@ -654,8 +665,15 @@ async fn t02_classifier_boundaries_tpm_billing_image_priority_and_zero_wait() {
         },
     )
     .await;
-    assert!(t0.elapsed() < Duration::from_secs(2), "BillingOrQuota must abort with zero wait");
-    assert_eq!(calls.load(Ordering::SeqCst), 1, "BillingOrQuota must never retry or fallback");
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "BillingOrQuota must abort with zero wait"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "BillingOrQuota must never retry or fallback"
+    );
     assert!(matches!(
         res,
         Err(LoopError::Model { ref error, .. }) if error.kind == ModelErrorKind::BillingOrQuota
@@ -812,8 +830,18 @@ async fn t03_observation_fail_closed_backpressure_and_none_mode() {
     drop(obs_tx2);
     assert!(matches!(res2, LoopEnd::Natural));
     let events = collector.await.unwrap();
-    assert!(events.iter().any(|e| matches!(e, Event::AgentLoopStarted { .. })));
-    assert!(events.iter().any(|e| matches!(e, Event::AgentLoopFinished { outcome: LoopOutcome::Completed, .. })));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::AgentLoopStarted { .. }))
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::AgentLoopFinished {
+            outcome: LoopOutcome::Completed,
+            ..
+        }
+    )));
 
     // 3. observation: None 正常运行
     let sampler3 = spawn_mock_sampler(vec![reply_completed(make_completed_text(
@@ -1025,8 +1053,14 @@ async fn t04_streaming_tool_admission_preserves_original_and_propagates_permissi
     .await
     .unwrap();
     assert!(matches!(end, LoopEnd::Natural));
-    assert!(started_before_stream_close.load(Ordering::SeqCst), "streaming ToolCallCompleted must pre-execute before stream close");
-    assert!(saw_rewritten.load(Ordering::SeqCst), "executor must receive rewritten input");
+    assert!(
+        started_before_stream_close.load(Ordering::SeqCst),
+        "streaming ToolCallCompleted must pre-execute before stream close"
+    );
+    assert!(
+        saw_rewritten.load(Ordering::SeqCst),
+        "executor must receive rewritten input"
+    );
 
     // 验证不变量 L2：Context 中 AssistantItem 原样保留模型原始 ToolUse
     let assistant_call = ctx
@@ -1443,7 +1477,11 @@ async fn t06_defer_single_tool_suspends_and_multi_tool_downgrades() {
         other => panic!("expected Deferred, got {other:?}"),
     }
     assert_eq!(loop_state_a.outcome, Some(LoopOutcome::Deferred));
-    assert_eq!(executed.load(Ordering::SeqCst), 0, "deferred single tool must not execute");
+    assert_eq!(
+        executed.load(Ordering::SeqCst),
+        0,
+        "deferred single tool must not execute"
+    );
     assert!(
         matches!(ctx_a.last(), Some(ConversationItem::ToolResult(tr)) if tr.tool_call_id == single_call.id),
         "1:1 placeholder ToolResult must be written"
@@ -1454,7 +1492,11 @@ async fn t06_defer_single_tool_suspends_and_multi_tool_downgrades() {
     let c1 = make_tool_use("m1", "t_op", json!({}));
     let sampler_b = spawn_mock_sampler(vec![
         reply_completed(make_completed_tools(vec![c0, c1], make_usage(10, 5))),
-        reply_completed(make_completed_text("done", StopReason::EndTurn, make_usage(15, 3))),
+        reply_completed(make_completed_text(
+            "done",
+            StopReason::EndTurn,
+            make_usage(15, 3),
+        )),
     ]);
     let mut ctx_b = Context::new();
     let (ptx_b, mut prx_b) = prompt_queue();
@@ -1499,7 +1541,11 @@ async fn t06_defer_single_tool_suspends_and_multi_tool_downgrades() {
     .await
     .unwrap();
     assert!(matches!(end_b, LoopEnd::Natural));
-    assert_eq!(executed.load(Ordering::SeqCst), 2, "both tools must execute after multi-tool Defer downgrade");
+    assert_eq!(
+        executed.load(Ordering::SeqCst),
+        2,
+        "both tools must execute after multi-tool Defer downgrade"
+    );
 }
 
 // ============================================================================
@@ -1516,7 +1562,10 @@ impl AgentLoopHook for StopInspectorHook {
         "stop-inspector"
     }
 
-    fn on_turn_end<'a>(&'a mut self, _ctx: TurnEndContext<'a>) -> HookFuture<'a, TurnEndHookOutcome> {
+    fn on_turn_end<'a>(
+        &'a mut self,
+        _ctx: TurnEndContext<'a>,
+    ) -> HookFuture<'a, TurnEndHookOutcome> {
         self.turn_end_count += 1;
         HookFuture::ok(TurnEndHookOutcome::default())
     }
@@ -1554,7 +1603,9 @@ async fn t07_empty_response_retries_while_pure_thinking_commits_cleanly() {
             Timestamp::new(200),
             ModelId::try_new(Arc::<str>::from("m1")).unwrap(),
             ReasoningEffort::High,
-            vec![ContentBlock::Thinking(Thinking::from_text("internal chain of thought"))],
+            vec![ContentBlock::Thinking(Thinking::from_text(
+                "internal chain of thought",
+            ))],
         ))],
         malformed_tool_calls: Vec::new(),
         usage: Some(make_usage(10, 42)),
@@ -1633,12 +1684,22 @@ async fn t07_empty_response_retries_while_pure_thinking_commits_cleanly() {
 
     assert!(matches!(end, LoopEnd::Natural));
     assert_eq!(hook.turn_end_count, 1);
-    assert_eq!(hook.saw_last_text, Some(None), "pure thinking must pass last_assistant_text=None");
-    assert_eq!(loop_state.final_output_index, None, "pure thinking must keep final_output_index=None");
+    assert_eq!(
+        hook.saw_last_text,
+        Some(None),
+        "pure thinking must pass last_assistant_text=None"
+    );
+    assert_eq!(
+        loop_state.final_output_index, None,
+        "pure thinking must keep final_output_index=None"
+    );
     // Context 中恰好只有 1 条 User + 1 条纯思考 Assistant（空包绝未写入，且无内核催促词）
     assert_eq!(ctx.len(), 2);
     assert!(matches!(ctx.last(), Some(ConversationItem::Assistant(a)) if a.content.len() == 1));
-    assert_eq!(loop_state.total_usage.prompt_tokens, 20, "failed empty packet usage must still be accounted");
+    assert_eq!(
+        loop_state.total_usage.prompt_tokens, 20,
+        "failed empty packet usage must still be accounted"
+    );
 }
 
 // ============================================================================
@@ -1704,7 +1765,10 @@ impl CompactionStrategy for SwitchTestCompaction {
         let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
         let tx = self.compact_endpoints_tx.clone();
         Box::pin(async move {
-            assert!(portable, "model switch compaction must require portable summary");
+            assert!(
+                portable,
+                "model switch compaction must require portable summary"
+            );
             let _ = tx.send(ep_url);
             if attempt == 1 {
                 // 旧模型端点失败（瞬态服务端错误），应自动回退以新模型端点再试一次
@@ -1945,7 +2009,11 @@ async fn t09_prefire_slot_launches_installs_and_separates_usage() {
                             make_usage(4_500, 100),
                         )
                     } else {
-                        make_completed_text("done after prefire", StopReason::EndTurn, make_usage(1_200, 40))
+                        make_completed_text(
+                            "done after prefire",
+                            StopReason::EndTurn,
+                            make_usage(1_200, 40),
+                        )
                     };
                     let _ = req
                         .response_tx
@@ -2044,7 +2112,10 @@ async fn t09_prefire_slot_launches_installs_and_separates_usage() {
 
     // 给后台 prefire 任务短窗口完成，使 Turn 2 直接命中零等待安装
     assert!(matches!(end, LoopEnd::Natural));
-    assert!(loop_state.context_compacted, "compaction should have installed or completed");
+    assert!(
+        loop_state.context_compacted,
+        "compaction should have installed or completed"
+    );
     assert_eq!(
         prefire_req_seen.load(Ordering::SeqCst),
         1,
@@ -2110,9 +2181,17 @@ async fn t10_prompt_queue_steering_followup_preempt_and_irreversible_cancel() {
             })
         }),
         // Turn 2: 优先消费 preempt-target
-        reply_completed(make_completed_text("handled preempt", StopReason::EndTurn, make_usage(10, 5))),
+        reply_completed(make_completed_text(
+            "handled preempt",
+            StopReason::EndTurn,
+            make_usage(10, 5),
+        )),
         // Turn 3: 收敛后自动消费剩余的 other-followup
-        reply_completed(make_completed_text("handled other", StopReason::EndTurn, make_usage(12, 6))),
+        reply_completed(make_completed_text(
+            "handled other",
+            StopReason::EndTurn,
+            make_usage(12, 6),
+        )),
     ]);
 
     let rt = DefaultToolRuntime::new();
@@ -2169,9 +2248,16 @@ async fn t10_prompt_queue_steering_followup_preempt_and_irreversible_cancel() {
         })
         .collect();
     // 顺序必须为：initial -> preempt-target（抢占优先） -> other-followup（其余保留原序）
-    assert_eq!(user_texts, vec!["initial", "preempt-target", "other-followup"]);
+    assert_eq!(
+        user_texts,
+        vec!["initial", "preempt-target", "other-followup"]
+    );
     // 半截文本 "half-sentence" 绝不写入 Context
-    assert!(!ctx.conversations().iter().any(|i| i.text_content().contains("half-sentence")));
+    assert!(
+        !ctx.conversations()
+            .iter()
+            .any(|i| i.text_content().contains("half-sentence"))
+    );
 
     // Part B: 不可逆取消契约 — 首帧前取消，已领取 Prompt 仍留存在 Context 与 consumed 中
     let p_cancel = user_prompt("irreversible-msg", Delivery::Steering);
@@ -2232,7 +2318,11 @@ async fn t10_prompt_queue_steering_followup_preempt_and_irreversible_cancel() {
         }
     ));
     assert!(pending_c.consumed.contains(&p_cancel_id));
-    assert_eq!(ctx_c.len(), 1, "only the irreversibly claimed prompt must remain");
+    assert_eq!(
+        ctx_c.len(),
+        1,
+        "only the irreversibly claimed prompt must remain"
+    );
     assert_eq!(ctx_c.conversations()[0].text_content(), "irreversible-msg");
 }
 
@@ -2272,7 +2362,11 @@ async fn t11_semantic_recovery_image_strip_max_tokens_pause_doom_and_unary_fallb
             },
             None,
         ),
-        reply_completed(make_completed_text("stripped ok", StopReason::EndTurn, make_usage(10, 5))),
+        reply_completed(make_completed_text(
+            "stripped ok",
+            StopReason::EndTurn,
+            make_usage(10, 5),
+        )),
     ]);
     let mut ctx = Context::new();
     let img_prompt = Prompt {
@@ -2339,7 +2433,10 @@ async fn t11_semantic_recovery_image_strip_max_tokens_pause_doom_and_unary_fallb
             saw_stripped = true;
         }
     }
-    assert!(saw_stripped, "ImageStripped event must be emitted for base64 image");
+    assert!(
+        saw_stripped,
+        "ImageStripped event must be emitted for base64 image"
+    );
 
     // 2. 流式重试耗尽 -> 自动触发 ResponseMode::UnaryBytes 非流式回退并成功
     let (mode_tx, mut mode_rx) = mpsc::unbounded_channel::<ResponseMode>();
@@ -2728,8 +2825,15 @@ async fn t12_discard_stream_isolation_vs_salvage_interrupted_turn() {
     .await
     .unwrap();
     assert!(matches!(end_a, LoopEnd::Natural));
-    assert!(!outer_cancel.is_cancelled(), "discard_stream must never cancel outer token");
-    assert_eq!(ctx_a.len(), 2, "no half-history written from discarded stream");
+    assert!(
+        !outer_cancel.is_cancelled(),
+        "discard_stream must never cancel outer token"
+    );
+    assert_eq!(
+        ctx_a.len(),
+        2,
+        "no half-history written from discarded stream"
+    );
 
     // 路径 B：中断抢救 — Tool 0 (Read) 已完成，Tool 1 (Write) 在等待审批，此时 Interrupt 到达：
     // 必须发 ToolApprovalWithdrawn、保留 Tool 0 真实结果、为 Tool 1 合成 Cancelled 1:1 配对
@@ -2960,10 +3064,7 @@ impl TurnToolExecutor for MockStopExecutor {
         Poll::Ready(self.outcomes.pop_front())
     }
 
-    fn poll_discard_stream(
-        mut self: Pin<&mut Self>,
-        _cx: &mut TaskContext<'_>,
-    ) -> Poll<()> {
+    fn poll_discard_stream(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<()> {
         self.outcomes.clear();
         Poll::Ready(())
     }
@@ -3057,8 +3158,16 @@ async fn t13_stop_guard_cap_breaker_plugin_tool_stopped_and_final_output_index()
     };
 
     let sampler_cap = spawn_mock_sampler(vec![
-        reply_completed(make_completed_text("try 1", StopReason::EndTurn, make_usage(5, 2))),
-        reply_completed(make_completed_text("try 2", StopReason::EndTurn, make_usage(5, 2))),
+        reply_completed(make_completed_text(
+            "try 1",
+            StopReason::EndTurn,
+            make_usage(5, 2),
+        )),
+        reply_completed(make_completed_text(
+            "try 2",
+            StopReason::EndTurn,
+            make_usage(5, 2),
+        )),
         reply_completed(final_multi_phase),
     ]);
     let mut chain = HookChain::new();
@@ -3113,7 +3222,10 @@ async fn t13_stop_guard_cap_breaker_plugin_tool_stopped_and_final_output_index()
     .await
     .unwrap();
     assert!(matches!(end_cap, LoopEnd::Natural));
-    assert_eq!(loop_state.turn_count, 3, "1 initial + 2 StopGuard continuations then capped to Allow");
+    assert_eq!(
+        loop_state.turn_count, 3,
+        "1 initial + 2 StopGuard continuations then capped to Allow"
+    );
     let final_idx = loop_state
         .final_output_index
         .expect("final_output_index must be computed for Natural");
@@ -3494,7 +3606,11 @@ async fn t14_overflow_compaction_non_retryable_400_perm_ends_turn_and_force_stop
         },
     )
     .await;
-    assert_eq!(bad_calls.load(Ordering::SeqCst), 1, "HTTP 400 must never retry or fallback to UnaryBytes");
+    assert_eq!(
+        bad_calls.load(Ordering::SeqCst),
+        1,
+        "HTTP 400 must never retry or fallback to UnaryBytes"
+    );
     assert!(matches!(
         res_400,
         Err(LoopError::Model { ref error, .. }) if error.kind == ModelErrorKind::BadRequest
@@ -3885,4 +4001,384 @@ async fn t15_max_tokens_truncated_tool_call_and_post_commit_fatal_salvage() {
         })
         .collect();
     assert_eq!(result_ids, vec!["c0", "c1", "c2"]);
+}
+
+/// T16 (TA-2): 最后一个 pending ask 被用户以 `ends_turn: true` 拒绝后，即使无剩余 ask 与在途执行，
+/// 也必须立即中断本轮并返回 `LoopEnd::Interrupted { reason: PermissionRejected }`，绝不续跑下一轮。
+#[tokio::test]
+async fn t16_ta2_final_ask_deny_ends_turn_interrupts_immediately() {
+    let reg = registry_with_tools(vec![(
+        "write_it",
+        ToolKind::Write,
+        false,
+        Arc::new(|_, _| Box::pin(async { Ok(ToolOutput::ok_text("should-not-run")) })),
+    )]);
+    let rt = DefaultToolRuntime::default();
+    let second_turn_called = Arc::new(AtomicBool::new(false));
+    let second_flag = Arc::clone(&second_turn_called);
+
+    let sampler = spawn_mock_sampler(vec![
+        reply_completed(make_completed_tools(
+            vec![make_tool_use("c_end", "write_it", json!({"arg": "x"}))],
+            make_usage(20, 10),
+        )),
+        Box::new(move |req| {
+            Box::pin(async move {
+                second_flag.store(true, Ordering::SeqCst);
+                let _ = req
+                    .response_tx
+                    .send(SamplerEvent::Completed {
+                        request_id: req.request_id,
+                        response: Box::new(make_completed_text(
+                            "unexpected turn 2",
+                            StopReason::EndTurn,
+                            make_usage(10, 5),
+                        )),
+                    })
+                    .await;
+            })
+        }),
+    ]);
+
+    let (perm_tx, mut perm_rx) = mpsc::channel::<PermissionRequest>(4);
+    let approver = tokio::spawn(async move {
+        let req = perm_rx.recv().await.unwrap();
+        let _ = req.respond_to.send(PermissionAnswer::Deny {
+            feedback: Some("stop now".to_owned()),
+            ends_turn: true,
+        });
+    });
+
+    let mut ctx = Context::new();
+    let (ptx, mut prx) = prompt_queue();
+    ptx.send(QueueRecord::Push {
+        prompt: user_prompt("write something", Delivery::Steering),
+        follow_up: FollowUpMode::Single,
+    })
+    .unwrap();
+    let mut pending = PromptPendingQueue::default();
+    let (_ctrl_tx, mut ctrl_rx) = loop_control_channel();
+    let mut model = test_active_model("m-t16", "https://t16.test", 128_000);
+    let mut tool_state = ToolSessionState::new(Arc::clone(&reg));
+    let mut comp_state = CompactionState::default();
+    let mut stop_guard = StopGuard::default();
+    let mut loop_state = LoopState::default();
+    let mut hooks = NoopAgentLoopHook;
+    let mut perm = default_permission();
+    let cancel = CancellationToken::new();
+    let cfg = AgentLoopConfig {
+        enable_streaming_tool_dispatch: false,
+        ..AgentLoopConfig::default()
+    };
+
+    let end = run_agent_loop(
+        LoopDeps {
+            session_id: SessionId::now_v7(),
+            system_prompt: None,
+            sampler: &sampler,
+            tool_runtime: &rt,
+            compaction: &NoopCompactionStrategy,
+            hooks: &mut hooks,
+            permission: &mut perm,
+            permission_tx: Some(&perm_tx),
+            observation: None,
+            services: Arc::new(ServiceMap::new()),
+            cancel: &cancel,
+            config: &cfg,
+            reconstruction_provider: None,
+        },
+        LoopIo {
+            context: &mut ctx,
+            prompt_rx: &mut prx,
+            pending_queue: &mut pending,
+            control_rx: &mut ctrl_rx,
+            active_model: &mut model,
+            tool_state: &mut tool_state,
+            compaction_state: &mut comp_state,
+            stop_guard: &mut stop_guard,
+            loop_state: &mut loop_state,
+        },
+    )
+    .await
+    .unwrap();
+    approver.await.unwrap();
+
+    assert!(matches!(
+        end,
+        LoopEnd::Interrupted {
+            reason: TurnInterruptReason::PermissionRejected
+        }
+    ));
+    assert_eq!(loop_state.turn_count, 1);
+    assert!(!second_turn_called.load(Ordering::SeqCst));
+    let denied_result = ctx.conversations().iter().find_map(|item| match item {
+        ConversationItem::ToolResult(tr) if tr.tool_call_id.as_str() == "c_end" => Some(tr),
+        _ => None,
+    });
+    assert!(denied_result.is_some_and(|tr| tr.is_error));
+}
+
+struct AskFirstDropObsFailSecondPermission {
+    inner: PermissionEngine,
+    obs_rx: Option<aelita_events::ObservationReceiver>,
+    seen: usize,
+}
+
+impl ToolPermission for AskFirstDropObsFailSecondPermission {
+    async fn request_tool_call(&mut self, req: PermissionCheckRequest<'_>) -> AdmissionDecision {
+        self.seen += 1;
+        if self.seen == 1 {
+            return self.inner.request_tool_call(req).await;
+        }
+        self.obs_rx = None;
+        AdmissionDecision::Failed {
+            source: ToolPermissionError::AnalyzerFailed {
+                tool_name: Arc::from("write_b"),
+                message: Arc::from("injected fatal permission failure after obs closed"),
+            },
+        }
+    }
+
+    async fn record_answer(
+        &mut self,
+        pending: PendingAsk,
+        answer: PermissionAnswer,
+        cancel: &CancellationToken,
+    ) -> Result<AnswerResolution, ToolPermissionError> {
+        self.inner.record_answer(pending, answer, cancel).await
+    }
+}
+
+/// T17 (TA-1b): 已提交 `AssistantItem` 后若 `Observation` 通道在撤回审批前关闭，
+/// `salvage_committed_fatal` 仍必须完成全部 pending ask 撤回并按模型原序写入 1:1 `ToolResultItem`。
+#[tokio::test]
+async fn t17_ta1b_committed_salvage_writes_ordered_results_when_obs_closed() {
+    let reg = registry_with_tools(vec![
+        (
+            "write_a",
+            ToolKind::Write,
+            false,
+            Arc::new(|_, _| Box::pin(async { Ok(ToolOutput::ok_text("a")) })),
+        ),
+        (
+            "write_b",
+            ToolKind::Write,
+            false,
+            Arc::new(|_, _| Box::pin(async { Ok(ToolOutput::ok_text("b")) })),
+        ),
+    ]);
+    let rt = DefaultToolRuntime::default();
+    let sampler = spawn_mock_sampler(vec![reply_completed(make_completed_tools(
+        vec![
+            make_tool_use("c0", "write_a", json!({})),
+            make_tool_use("c1", "write_b", json!({})),
+            make_tool_use("c2", "write_a", json!({})),
+        ],
+        make_usage(25, 15),
+    ))]);
+
+    let (obs_tx, obs_rx) = observation_channel(ChannelCapacity::try_new(16).unwrap());
+    let (perm_tx, _perm_rx) = mpsc::channel::<PermissionRequest>(4);
+
+    let mut ctx = Context::new();
+    let (ptx, mut prx) = prompt_queue();
+    ptx.send(QueueRecord::Push {
+        prompt: user_prompt("three writes", Delivery::Steering),
+        follow_up: FollowUpMode::Single,
+    })
+    .unwrap();
+    let mut pending = PromptPendingQueue::default();
+    let (_ctrl_tx, mut ctrl_rx) = loop_control_channel();
+    let mut model = test_active_model("m-t17", "https://t17.test", 128_000);
+    let mut tool_state = ToolSessionState::new(Arc::clone(&reg));
+    let mut comp_state = CompactionState::default();
+    let mut stop_guard = StopGuard::default();
+    let mut loop_state = LoopState::default();
+    let mut hooks = NoopAgentLoopHook;
+    let mut perm = AskFirstDropObsFailSecondPermission {
+        inner: default_permission(),
+        obs_rx: Some(obs_rx),
+        seen: 0,
+    };
+    let cancel = CancellationToken::new();
+    let cfg = AgentLoopConfig {
+        enable_streaming_tool_dispatch: false,
+        ..AgentLoopConfig::default()
+    };
+
+    let err = run_agent_loop(
+        LoopDeps {
+            session_id: SessionId::now_v7(),
+            system_prompt: None,
+            sampler: &sampler,
+            tool_runtime: &rt,
+            compaction: &NoopCompactionStrategy,
+            hooks: &mut hooks,
+            permission: &mut perm,
+            permission_tx: Some(&perm_tx),
+            observation: Some(&obs_tx),
+            services: Arc::new(ServiceMap::new()),
+            cancel: &cancel,
+            config: &cfg,
+            reconstruction_provider: None,
+        },
+        LoopIo {
+            context: &mut ctx,
+            prompt_rx: &mut prx,
+            pending_queue: &mut pending,
+            control_rx: &mut ctrl_rx,
+            active_model: &mut model,
+            tool_state: &mut tool_state,
+            compaction_state: &mut comp_state,
+            stop_guard: &mut stop_guard,
+            loop_state: &mut loop_state,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, LoopError::Permission { .. }));
+
+    let result_ids: Vec<&str> = ctx
+        .conversations()
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::ToolResult(tr) => Some(tr.tool_call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(result_ids, vec!["c0", "c1", "c2"]);
+}
+
+/// T18 (OB-1): 消费端收到 `Event::AgentLoopFinished` 后立即 drop `ObservationReceiver`，
+/// 主循环不得因发送后的竞态 `is_closed()` 复检误报 `Err(LoopError::ObservationClosed)`。
+#[tokio::test]
+async fn t18_ob1_dropping_obs_rx_after_finished_event_does_not_fail_loop() {
+    let rt = DefaultToolRuntime::default();
+    let reg = empty_registry();
+    let cancel = CancellationToken::new();
+    let cfg = AgentLoopConfig::default();
+
+    for _ in 0..16 {
+        let (obs_tx, mut obs_rx) = observation_channel(ChannelCapacity::try_new(16).unwrap());
+        let consumer = tokio::spawn(async move {
+            let mut saw_finished = false;
+            while let Some(ev) = obs_rx.recv().await {
+                if matches!(
+                    ev,
+                    Event::AgentLoopFinished {
+                        outcome: LoopOutcome::Completed,
+                        ..
+                    }
+                ) {
+                    saw_finished = true;
+                    break;
+                }
+            }
+            drop(obs_rx);
+            saw_finished
+        });
+
+        let sampler = spawn_mock_sampler(vec![reply_completed(make_completed_text(
+            "done",
+            StopReason::EndTurn,
+            make_usage(10, 5),
+        ))]);
+        let mut ctx = Context::new();
+        let (ptx, mut prx) = prompt_queue();
+        ptx.send(QueueRecord::Push {
+            prompt: user_prompt("hi", Delivery::Steering),
+            follow_up: FollowUpMode::Single,
+        })
+        .unwrap();
+        let mut pending = PromptPendingQueue::default();
+        let (_ctrl_tx, mut ctrl_rx) = loop_control_channel();
+        let mut model = test_active_model("m-t18", "https://t18.test", 128_000);
+        let mut tool_state = ToolSessionState::new(Arc::clone(&reg));
+        let mut comp_state = CompactionState::default();
+        let mut stop_guard = StopGuard::default();
+        let mut loop_state = LoopState::default();
+        let mut hooks = NoopAgentLoopHook;
+        let mut perm = bypass_permission();
+
+        let end = run_agent_loop(
+            LoopDeps {
+                session_id: SessionId::now_v7(),
+                system_prompt: None,
+                sampler: &sampler,
+                tool_runtime: &rt,
+                compaction: &NoopCompactionStrategy,
+                hooks: &mut hooks,
+                permission: &mut perm,
+                permission_tx: None,
+                observation: Some(&obs_tx),
+                services: Arc::new(ServiceMap::new()),
+                cancel: &cancel,
+                config: &cfg,
+                reconstruction_provider: None,
+            },
+            LoopIo {
+                context: &mut ctx,
+                prompt_rx: &mut prx,
+                pending_queue: &mut pending,
+                control_rx: &mut ctrl_rx,
+                active_model: &mut model,
+                tool_state: &mut tool_state,
+                compaction_state: &mut comp_state,
+                stop_guard: &mut stop_guard,
+                loop_state: &mut loop_state,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(end, LoopEnd::Natural));
+        assert!(consumer.await.unwrap());
+    }
+}
+
+/// T19 (CL-1): `503 load_balancer_error` 与 `400 billing_address` 不得误判为 `BillingOrQuota`。
+#[test]
+fn t19_cl1_no_false_billing_on_load_balancer_503_or_billing_address_400() {
+    let now = Instant::now();
+
+    let lb_503 = TransportError::HttpStatus {
+        status: HttpStatusCode::try_new(503).unwrap(),
+        headers: Vec::new(),
+        body: Bytes::new(),
+        sent_credential: SentCredentialState::PresentRedacted,
+        should_retry: None,
+        retry_after_secs: None,
+        error_code: Some(Box::new(ApiErrorCode::parse("load_balancer_error"))),
+        model_metadata: None,
+    };
+    let c_lb = classify_transport_error(&lb_503, now);
+    assert_eq!(c_lb.error.kind, ModelErrorKind::Overloaded);
+    assert!(c_lb.retryable);
+
+    let addr_400 = TransportError::HttpStatus {
+        status: HttpStatusCode::try_new(400).unwrap(),
+        headers: Vec::new(),
+        body: Bytes::from_static(b"invalid billing_address field"),
+        sent_credential: SentCredentialState::PresentRedacted,
+        should_retry: None,
+        retry_after_secs: None,
+        error_code: None,
+        model_metadata: None,
+    };
+    let c_addr = classify_transport_error(&addr_400, now);
+    assert_eq!(c_addr.error.kind, ModelErrorKind::BadRequest);
+    assert!(!c_addr.retryable);
+
+    let real_billing = TransportError::HttpStatus {
+        status: HttpStatusCode::try_new(400).unwrap(),
+        headers: Vec::new(),
+        body: Bytes::from_static(b"Your credit balance is too low"),
+        sent_credential: SentCredentialState::PresentRedacted,
+        should_retry: None,
+        retry_after_secs: None,
+        error_code: None,
+        model_metadata: None,
+    };
+    let c_bill = classify_transport_error(&real_billing, now);
+    assert_eq!(c_bill.error.kind, ModelErrorKind::BillingOrQuota);
+    assert!(!c_bill.retryable);
 }

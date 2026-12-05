@@ -83,8 +83,7 @@ use serde_json::{Value, json};
 
 const SCHEMA_OPENAI_CHAT: &str =
     include_str!("official_schemas/openai_chat_completions.schema.json");
-const SCHEMA_OPENAI_RESPONSES: &str =
-    include_str!("official_schemas/openai_responses.schema.json");
+const SCHEMA_OPENAI_RESPONSES: &str = include_str!("official_schemas/openai_responses.schema.json");
 const SCHEMA_OPENAI_RESPONSES_COMPACT: &str =
     include_str!("official_schemas/openai_responses_compact.schema.json");
 const SCHEMA_OPENAI_RESPONSES_WS: &str =
@@ -119,7 +118,10 @@ fn assert_anthropic_semantic_invariants(val: &Value, label: &str) {
     let messages = val["messages"]
         .as_array()
         .unwrap_or_else(|| panic!("{label}: missing messages array"));
-    assert!(!messages.is_empty(), "{label}: Anthropic messages must not be empty");
+    assert!(
+        !messages.is_empty(),
+        "{label}: Anthropic messages must not be empty"
+    );
     for (idx, msg) in messages.iter().enumerate() {
         let role = msg["role"].as_str().unwrap();
         if role == "assistant"
@@ -245,7 +247,9 @@ fn full_three_protocol_matrix_validates_against_official_schemas() {
     let tool_write = ToolName::try_new(Arc::<str>::from("write_file")).unwrap();
 
     let mut ctx = Context::new();
-    ctx.push(ConversationItem::System(SystemItem::primary("Session rules.")));
+    ctx.push(ConversationItem::System(SystemItem::primary(
+        "Session rules.",
+    )));
     ctx.push(ConversationItem::Compaction(CompactionItem::summary(
         CompactionSummaryText::try_new(Arc::<str>::from("Prior summary.")).unwrap(),
         None,
@@ -254,7 +258,10 @@ fn full_three_protocol_matrix_validates_against_official_schemas() {
     ctx.push(make_user(vec![
         PromptContent::Text(Text::new("Line 1", Some(CacheControl::ephemeral()))),
         PromptContent::text("Line 2"),
-        PromptContent::Image(Image::base64_png("iVBORw0KGgo=", Some(CacheControl::ephemeral())).with_detail(ImageDetail::High)),
+        PromptContent::Image(
+            Image::base64_png("iVBORw0KGgo=", Some(CacheControl::ephemeral()))
+                .with_detail(ImageDetail::High),
+        ),
         PromptContent::Image(
             Image::new(
                 ImageSource::Base64(Base64Image {
@@ -315,8 +322,12 @@ fn full_three_protocol_matrix_validates_against_official_schemas() {
             }),
             ContentBlock::Refusal(RefusalContent::new("Policy note")),
             ContentBlock::ToolUse(
-                ToolUse::new(call_1.clone(), tool_read.clone(), ToolInput::new(json!({"path": "a.rs"})))
-                    .with_raw_arguments(r#"{"path":"a.rs"}"#),
+                ToolUse::new(
+                    call_1.clone(),
+                    tool_read.clone(),
+                    ToolInput::new(json!({"path": "a.rs"})),
+                )
+                .with_raw_arguments(r#"{"path":"a.rs"}"#),
             ),
             ContentBlock::ToolUse(ToolUse::new(
                 call_2.clone(),
@@ -394,7 +405,9 @@ fn full_three_protocol_matrix_validates_against_official_schemas() {
         ToolChoice::Auto,
         ToolChoice::Required,
         ToolChoice::None,
-        ToolChoice::Function { name: tool_read.clone() },
+        ToolChoice::Function {
+            name: tool_read.clone(),
+        },
     ]
     .iter()
     .enumerate()
@@ -563,7 +576,11 @@ fn full_three_protocol_matrix_validates_against_official_schemas() {
         schema: &schema,
         strict: false,
     };
-    for verb in [TextVerbosity::Low, TextVerbosity::Medium, TextVerbosity::High] {
+    for verb in [
+        TextVerbosity::Low,
+        TextVerbosity::Medium,
+        TextVerbosity::High,
+    ] {
         let cfg = InferenceConfig::new(&m, max_tok(2048))
             .with_tools(ToolsConfig::from_custom(&tools_spec))
             .with_output_format(&fmt_text)
@@ -824,7 +841,7 @@ fn all_30_responses_output_items_and_24_tool_calls_validate_against_official_sch
                 outcome: ShellOutcome::Exit { exit_code: 0 },
                 stderr: String::new(),
                 stdout: "/tmp\n".to_owned(),
-                created_by: None,
+                created_by: Some("server_strip_me".to_owned()),
             }],
             status: Some("completed".to_owned()),
             caller: None,
@@ -1162,10 +1179,9 @@ fn all_30_responses_output_items_and_24_tool_calls_validate_against_official_sch
     ];
 
     let mut ctx = Context::new();
-    ctx.push(ConversationItem::ResponsesOutput(ResponsesOutputHistory::new(
-        all_output_items,
-        Vec::new(),
-    )));
+    ctx.push(ConversationItem::ResponsesOutput(
+        ResponsesOutputHistory::new(all_output_items, Vec::new()),
+    ));
     for call in all_backend_calls {
         ctx.push(ConversationItem::BackendToolCall(BackendToolCallItem::new(
             BackendToolKind::Responses {
@@ -1178,12 +1194,23 @@ fn all_30_responses_output_items_and_24_tool_calls_validate_against_official_sch
     let cfg = InferenceConfig::new(&gpt5, max_tok(4096));
     let val = validate_bytes(
         &v_resp,
-        &serialize_request(ApiProtocol::OpenAiResponses, &SerializationRequest::new(&ctx, &cfg))
-            .unwrap(),
+        &serialize_request(
+            ApiProtocol::OpenAiResponses,
+            &SerializationRequest::new(&ctx, &cfg),
+        )
+        .unwrap(),
         "responses_all_30_output_and_24_backend_calls",
     );
     // 28 valid OutputItems + 22 valid ResponsesToolCalls = 50 items (AgentMessage/MultiAgent*/Unknown filtered)
     assert_eq!(val["input"].as_array().unwrap().len(), 50);
+    let sco = val["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == "sco_1")
+        .unwrap();
+    assert!(sco.get("created_by").is_none());
+    assert!(sco["output"][0].get("created_by").is_none());
 }
 
 #[test]
@@ -1361,8 +1388,11 @@ fn all_19_anthropic_messages_content_blocks_validate_against_official_beta_schem
     let cfg = InferenceConfig::new(&sonnet, max_tok(4096)).with_endpoint_url(&ep_anth);
     let val = validate_bytes(
         &v_anth_beta,
-        &serialize_request(ApiProtocol::AnthropicMessages, &SerializationRequest::new(&ctx, &cfg))
-            .unwrap(),
+        &serialize_request(
+            ApiProtocol::AnthropicMessages,
+            &SerializationRequest::new(&ctx, &cfg),
+        )
+        .unwrap(),
         "anthropic_all_19_beta_blocks",
     );
     assert_anthropic_semantic_invariants(&val, "anthropic_all_19_beta_blocks");
@@ -1391,8 +1421,11 @@ fn all_19_anthropic_messages_content_blocks_validate_against_official_beta_schem
     ctx_cmp.push(make_user(vec![PromptContent::text("next")]));
     validate_bytes(
         &v_anth_beta,
-        &serialize_request(ApiProtocol::AnthropicMessages, &SerializationRequest::new(&ctx_cmp, &cfg))
-            .unwrap(),
+        &serialize_request(
+            ApiProtocol::AnthropicMessages,
+            &SerializationRequest::new(&ctx_cmp, &cfg),
+        )
+        .unwrap(),
         "anthropic_beta_compaction_item",
     );
 }
@@ -1411,10 +1444,16 @@ fn semantic_rejections_and_cross_protocol_invariants() {
     let empty_ctx = Context::new();
     let cfg = InferenceConfig::new(&m, max_tok(1024));
     let empty_req = SerializationRequest::new(&empty_ctx, &cfg);
-    for proto in [ApiProtocol::AnthropicMessages, ApiProtocol::OpenAiChatCompletions] {
+    for proto in [
+        ApiProtocol::AnthropicMessages,
+        ApiProtocol::OpenAiChatCompletions,
+    ] {
         let mut sink = Vec::new();
         assert!(serialize_request_to_writer(proto, &empty_req, &mut sink).is_err());
-        assert!(sink.is_empty(), "{proto:?} emitted partial JSON on empty context");
+        assert!(
+            sink.is_empty(),
+            "{proto:?} emitted partial JSON on empty context"
+        );
     }
 
     // 2. Chat rejects > 4 stop sequences and unsupported audio formats
@@ -1431,7 +1470,9 @@ fn semantic_rejections_and_cross_protocol_invariants() {
     );
 
     let mut ctx_bad_audio = Context::new();
-    ctx_bad_audio.push(make_user(vec![PromptContent::Audio(Audio::new("AAAA", "ogg"))]));
+    ctx_bad_audio.push(make_user(vec![PromptContent::Audio(Audio::new(
+        "AAAA", "ogg",
+    ))]));
     assert!(
         serialize_request(
             ApiProtocol::OpenAiChatCompletions,

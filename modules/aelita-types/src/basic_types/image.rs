@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::anthropic::CacheControl;
 use crate::id::{FileId, MediaUrl};
+use crate::macros::{impl_with_opt, wire_structs};
 
-/// 支持的图片 MIME 类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ImageMediaType {
     #[serde(rename = "image/png")]
@@ -32,11 +32,9 @@ impl ImageMediaType {
     }
 }
 
-/// Base64 编码的内联图片载荷。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Base64Image {
-    pub data: Arc<str>,
-    pub media_type: ImageMediaType,
+wire_structs! {
+    pub struct Base64Image { pub data: Arc<str>, pub media_type: ImageMediaType }
+    pub struct Image { pub source: ImageSource, pub detail?: ImageDetail, pub cache_control?: CacheControl }
 }
 
 impl Base64Image {
@@ -48,14 +46,12 @@ impl Base64Image {
         }
     }
 
-    /// 组装为标准 `data:<mime>;base64,<data>` URI（用于 OpenAI 协议序列化）。
     #[must_use]
     pub fn to_data_uri(&self) -> String {
         format!("data:{};base64,{}", self.media_type.as_mime(), self.data)
     }
 }
 
-/// 图片来源：内联 Base64、URL 或服务端已上传文件 ID。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "content", rename_all = "snake_case")]
 pub enum ImageSource {
@@ -69,18 +65,14 @@ impl ImageSource {
     pub fn base64(data: impl Into<Arc<str>>, media_type: ImageMediaType) -> Self {
         Self::Base64(Base64Image::new(data, media_type))
     }
-
     #[must_use]
     pub fn url(url: MediaUrl) -> Self {
         Self::Url(url)
     }
-
     #[must_use]
     pub fn file_id(file_id: FileId) -> Self {
         Self::FileId(file_id)
     }
-
-    /// 返回 URL 字符串（若来源为 `Url`）。
     #[must_use]
     pub fn as_url(&self) -> Option<&MediaUrl> {
         match self {
@@ -90,7 +82,6 @@ impl ImageSource {
     }
 }
 
-/// 图片视觉渲染精度提示。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ImageDetail {
@@ -99,16 +90,6 @@ pub enum ImageDetail {
     Low,
     High,
     Original,
-}
-
-/// 通用图片内容块（跨 Anthropic 与 OpenAI 协议）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Image {
-    pub source: ImageSource,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<ImageDetail>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_control: Option<CacheControl>,
 }
 
 impl Image {
@@ -120,38 +101,27 @@ impl Image {
             cache_control,
         }
     }
-
-    #[must_use]
-    pub fn with_detail(mut self, detail: ImageDetail) -> Self {
-        self.detail = Some(detail);
-        self
-    }
-
+    impl_with_opt! { with_detail => detail: ImageDetail; }
     #[must_use]
     pub fn from_url(url: MediaUrl, cache_control: Option<CacheControl>) -> Self {
         Self::new(ImageSource::Url(url), cache_control)
     }
-
     #[must_use]
     pub fn base64_jpeg(data: impl Into<Arc<str>>, cache_control: Option<CacheControl>) -> Self {
         Self::base64(data, ImageMediaType::Jpeg, cache_control)
     }
-
     #[must_use]
     pub fn base64_png(data: impl Into<Arc<str>>, cache_control: Option<CacheControl>) -> Self {
         Self::base64(data, ImageMediaType::Png, cache_control)
     }
-
     #[must_use]
     pub fn base64_webp(data: impl Into<Arc<str>>, cache_control: Option<CacheControl>) -> Self {
         Self::base64(data, ImageMediaType::Webp, cache_control)
     }
-
     #[must_use]
     pub fn base64_gif(data: impl Into<Arc<str>>, cache_control: Option<CacheControl>) -> Self {
         Self::base64(data, ImageMediaType::Gif, cache_control)
     }
-
     #[must_use]
     pub fn base64(
         data: impl Into<Arc<str>>,

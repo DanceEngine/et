@@ -6,7 +6,6 @@ use serde::{Deserialize, Deserializer, Serialize, de::Error as DeError};
 
 use crate::openai::responses::ReasoningItem as ResponsesReasoning;
 
-/// 通用思考内容块：同时保留可读文本、Anthropic `signature` 及 OpenAI Responses 原生状态。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Thinking {
     pub thinking: Arc<str>,
@@ -40,9 +39,8 @@ impl Thinking {
 
     #[must_use]
     pub fn from_responses(native: ResponsesReasoning) -> Self {
-        let thinking = Arc::<str>::from(native.plain_text());
         Self {
-            thinking,
+            thinking: Arc::<str>::from(native.plain_text()),
             signature: None,
             responses: Some(native),
         }
@@ -72,26 +70,18 @@ struct ThinkingRecord {
 }
 
 impl<'de> Deserialize<'de> for Thinking {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let ThinkingRecord {
             thinking,
             signature,
             responses,
         } = ThinkingRecord::deserialize(deserializer)?;
-
-        let mut text = match thinking {
-            Some(value) => value,
-            None if responses.is_some() => String::new(),
-            None => return Err(D::Error::missing_field("thinking")),
+        let text = match (thinking, responses.as_ref()) {
+            (Some(value), _) if !value.is_empty() => value,
+            (_, Some(native)) => native.plain_text(),
+            (Some(value), None) => value,
+            (None, None) => return Err(D::Error::missing_field("thinking")),
         };
-
-        if let Some(native) = responses.as_ref() {
-            native.write_plain_text(&mut text);
-        }
-
         Ok(Self {
             thinking: Arc::<str>::from(text),
             signature,

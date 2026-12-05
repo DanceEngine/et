@@ -12,20 +12,12 @@ use aelita_types::id::{PromptId, Timestamp, ToolCallId};
 use aelita_types::prompt::{Delivery, Prompt};
 use uuid::Uuid;
 
-/// 确定性合成工具输出 ID 所使用的固定 UUIDv5 命名空间。
 pub const SYNTHETIC_TOOL_RESULT_NAMESPACE: Uuid =
     Uuid::from_u128(0x90d3_8d3e_6a5b_4d52_bfe2_2f1e_634b_fac4);
-
-/// 缺失工具结果的合成占位文本。
 pub const SYNTHETIC_MISSING_TOOL_RESULT: &str = "[tool execution interrupted — no result recorded]";
-
-/// 头部截断后首条非系统消息落到助手/工具角色时前置的合法 user 占位文案。
 pub const HEAD_TRUNCATION_PLACEHOLDER: &str = "[earlier conversation omitted for compaction]";
-
-/// 栈上零分配工具配对快检容量上限（单轮并行工具调用 `<= 8` 全程零堆分配）。
 const STACK_TOOL_PAIR_CAP: usize = 8;
 
-/// 不可切分的上下文原子切片单元（保证 `ToolUse` ↔ `ToolResult` 与同轮推理永不被撕裂）。
 #[derive(Debug, PartialEq, Eq)]
 pub struct TurnGroup {
     pub range: Range<usize>,
@@ -33,16 +25,13 @@ pub struct TurnGroup {
     pub has_assistant: bool,
 }
 
-/// 配对修复统计结果。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RepairReport {
     pub deduplicated_results: usize,
     pub inserted_synthetic_results: usize,
     pub removed_orphan_results: usize,
 }
-
 impl RepairReport {
-    /// 累计修改总条目数。
     #[must_use]
     pub const fn total_changes(self) -> usize {
         self.deduplicated_results
@@ -51,51 +40,44 @@ impl RepairReport {
     }
 }
 
-/// 生成跨重试/恢复字节级稳定的确定性 UUIDv5 标识（短键走 128 字节栈缓冲，零堆分配）。
 #[must_use]
 pub fn deterministic_synthetic_id(prefix: &str, call_id: &str) -> Uuid {
-    let total_len = prefix.len().saturating_add(1).saturating_add(call_id.len());
-    if total_len <= 128 {
-        let mut stack_buf = [0_u8; 128];
-        let p_bytes = prefix.as_bytes();
-        let c_bytes = call_id.as_bytes();
-        if let Some(head) = stack_buf.get_mut(..p_bytes.len()) {
-            head.copy_from_slice(p_bytes);
+    let total = prefix.len().saturating_add(1).saturating_add(call_id.len());
+    if total <= 128 {
+        let mut buf = [0_u8; 128];
+        let p = prefix.as_bytes();
+        if let Some(h) = buf.get_mut(..p.len()) {
+            h.copy_from_slice(p);
         }
-        if let Some(colon) = stack_buf.get_mut(p_bytes.len()) {
-            *colon = b':';
+        if let Some(c) = buf.get_mut(p.len()) {
+            *c = b':';
         }
-        if let Some(tail) = stack_buf.get_mut(p_bytes.len().saturating_add(1)..total_len) {
-            tail.copy_from_slice(c_bytes);
+        if let Some(t) = buf.get_mut(p.len().saturating_add(1)..total) {
+            t.copy_from_slice(call_id.as_bytes());
         }
-        return Uuid::new_v5(
-            &SYNTHETIC_TOOL_RESULT_NAMESPACE,
-            stack_buf.split_at(total_len).0,
-        );
+        return Uuid::new_v5(&SYNTHETIC_TOOL_RESULT_NAMESPACE, buf.split_at(total).0);
     }
-
-    let mut seed = Vec::with_capacity(total_len);
+    let mut seed = Vec::with_capacity(total);
     seed.extend_from_slice(prefix.as_bytes());
     seed.push(b':');
     seed.extend_from_slice(call_id.as_bytes());
     Uuid::new_v5(&SYNTHETIC_TOOL_RESULT_NAMESPACE, &seed)
 }
 
-/// 零分配借用遍历单个条目中发起的全部本地工具调用 ID 字符串。
 pub(crate) fn for_each_tool_use_id_str<'a>(
     item: &'a ConversationItem,
     visit: &mut impl FnMut(&'a str),
 ) {
     match item {
-        ConversationItem::Assistant(assistant) => {
-            let mut found_in_content = false;
-            for tool_use in assistant.tool_uses() {
-                found_in_content = true;
-                visit(tool_use.id.as_str());
+        ConversationItem::Assistant(a) => {
+            let mut found = false;
+            for tu in a.tool_uses() {
+                found = true;
+                visit(tu.id.as_str());
             }
-            if !found_in_content && let Some(blocks) = assistant.messages_content.as_ref() {
-                for block in blocks.iter() {
-                    if let MessagesContentBlock::ToolUse(tu) = block
+            if !found && let Some(blocks) = a.messages_content.as_ref() {
+                for b in blocks.iter() {
+                    if let MessagesContentBlock::ToolUse(tu) = b
                         && !tu.id.trim().is_empty()
                     {
                         visit(tu.id.as_str());
@@ -103,277 +85,219 @@ pub(crate) fn for_each_tool_use_id_str<'a>(
                 }
             }
         }
-        ConversationItem::ResponsesOutput(history) => {
-            for inner in &history.items {
+        ConversationItem::ResponsesOutput(h) => {
+            for inner in &h.items {
                 for_each_tool_use_id_str(inner, visit);
             }
         }
-        ConversationItem::MessagesPause(pause) => {
-            for block in pause.content.iter() {
-                if let MessagesContentBlock::ToolUse(tu) = block
+        ConversationItem::MessagesPause(p) => {
+            for b in p.content.iter() {
+                if let MessagesContentBlock::ToolUse(tu) = b
                     && !tu.id.trim().is_empty()
                 {
                     visit(tu.id.as_str());
                 }
             }
         }
-        ConversationItem::System(_)
-        | ConversationItem::User(_)
-        | ConversationItem::ToolResult(_)
-        | ConversationItem::BackendToolCall(_)
-        | ConversationItem::Reasoning(_)
-        | ConversationItem::Compaction(_) => {}
+        _ => {}
     }
 }
 
-/// 提取单个条目中发起的全部本地工具调用 ID（去重并保持原始发射顺序）。
 #[must_use]
 pub fn collect_tool_use_ids(item: &ConversationItem) -> Vec<ToolCallId> {
-    let mut ids = Vec::new();
-    let mut seen: HashSet<&str> = HashSet::new();
-    collect_tool_use_ids_into(item, &mut ids, &mut seen);
+    let (mut ids, mut seen) = (Vec::new(), HashSet::new());
+    for_each_tool_use_id_str(item, &mut |raw| {
+        if seen.insert(raw) {
+            match ToolCallId::try_new(Arc::<str>::from(raw)) {
+                Ok(id) => ids.push(id),
+                Err(err) => {
+                    tracing::warn!(raw_id = raw, error = %err, "ignoring invalid tool_use id while pairing")
+                }
+            }
+        }
+    });
     ids
 }
 
-fn collect_tool_use_ids_into<'a>(
-    item: &'a ConversationItem,
-    out: &mut Vec<ToolCallId>,
-    seen: &mut HashSet<&'a str>,
-) {
-    match item {
-        ConversationItem::Assistant(assistant) => {
-            let before = out.len();
-            for tool_use in assistant.tool_uses() {
-                if seen.insert(tool_use.id.as_str()) {
-                    out.push(tool_use.id.clone());
-                }
-            }
-            if out.len() == before
-                && let Some(blocks) = assistant.messages_content.as_ref()
-            {
-                for block in blocks.iter() {
-                    if let MessagesContentBlock::ToolUse(tu) = block
-                        && seen.insert(tu.id.as_str())
-                    {
-                        match ToolCallId::try_new(Arc::<str>::from(tu.id.as_str())) {
-                            Ok(id) => out.push(id),
-                            Err(err) => {
-                                tracing::warn!(
-                                    raw_id = %tu.id,
-                                    error = %err,
-                                    "ignoring invalid anthropic tool_use id while pairing"
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        ConversationItem::ResponsesOutput(history) => {
-            for inner in &history.items {
-                collect_tool_use_ids_into(inner, out, seen);
-            }
-        }
-        ConversationItem::MessagesPause(pause) => {
-            for block in pause.content.iter() {
-                if let MessagesContentBlock::ToolUse(tu) = block
-                    && seen.insert(tu.id.as_str())
-                {
-                    match ToolCallId::try_new(Arc::<str>::from(tu.id.as_str())) {
-                        Ok(id) => out.push(id),
-                        Err(err) => {
-                            tracing::warn!(
-                                raw_id = %tu.id,
-                                error = %err,
-                                "ignoring invalid messages_pause tool_use id while pairing"
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        ConversationItem::System(_)
-        | ConversationItem::User(_)
-        | ConversationItem::ToolResult(_)
-        | ConversationItem::BackendToolCall(_)
-        | ConversationItem::Reasoning(_)
-        | ConversationItem::Compaction(_) => {}
-    }
-}
-
-/// 将扁平上下文序列切分为不可破坏工具配对与同轮推理的原子 [`TurnGroup`] 列表（借用 `&str` 追踪未闭合调用，零 `ToolCallId` 克隆）。
 #[must_use]
 pub fn group_conversations(items: &[ConversationItem]) -> Vec<TurnGroup> {
     if items.is_empty() {
         return Vec::new();
     }
-
-    let mut groups = Vec::new();
-    let mut group_start = 0_usize;
-    let mut has_human_user = false;
-    let mut has_assistant = false;
-    let mut pending_calls: HashSet<&str> = HashSet::new();
-
+    let (mut groups, mut start, mut has_human, mut has_asst) = (Vec::new(), 0_usize, false, false);
+    let mut pending: HashSet<&str> = HashSet::new();
     for (idx, item) in items.iter().enumerate() {
-        let should_split = if idx == group_start {
-            false
-        } else {
-            match item {
-                ConversationItem::System(_) => false,
-                ConversationItem::Compaction(_) => pending_calls.is_empty(),
-                ConversationItem::User(user) => {
-                    pending_calls.is_empty() && user.synthetic_reason.starts_prompt_turn()
-                }
+        let split = idx != start
+            && pending.is_empty()
+            && match item {
+                ConversationItem::Compaction(_) => true,
+                ConversationItem::User(u) => u.synthetic_reason.starts_prompt_turn(),
                 ConversationItem::Assistant(_)
                 | ConversationItem::ResponsesOutput(_)
                 | ConversationItem::MessagesPause(_)
                 | ConversationItem::Reasoning(_)
-                | ConversationItem::BackendToolCall(_) => has_assistant && pending_calls.is_empty(),
-                ConversationItem::ToolResult(_) => false,
-            }
-        };
-
-        if should_split {
+                | ConversationItem::BackendToolCall(_) => has_asst,
+                ConversationItem::System(_) | ConversationItem::ToolResult(_) => false,
+            };
+        if split {
             groups.push(TurnGroup {
-                range: group_start..idx,
-                has_human_user,
-                has_assistant,
+                range: start..idx,
+                has_human_user: has_human,
+                has_assistant: has_asst,
             });
-            group_start = idx;
-            has_human_user = false;
-            has_assistant = false;
+            start = idx;
+            has_human = false;
+            has_asst = false;
         }
-
         match item {
-            ConversationItem::User(user) => {
-                if user.synthetic_reason.is_human() {
-                    has_human_user = true;
-                }
-            }
+            ConversationItem::User(u) if u.synthetic_reason.is_human() => has_human = true,
             ConversationItem::Assistant(_)
             | ConversationItem::ResponsesOutput(_)
             | ConversationItem::MessagesPause(_) => {
-                has_assistant = true;
+                has_asst = true;
                 for_each_tool_use_id_str(item, &mut |id| {
-                    pending_calls.insert(id);
+                    pending.insert(id);
                 });
             }
-            ConversationItem::ToolResult(result) => {
-                pending_calls.remove(result.tool_call_id.as_str());
+            ConversationItem::ToolResult(r) => {
+                pending.remove(r.tool_call_id.as_str());
             }
-            ConversationItem::System(_)
-            | ConversationItem::BackendToolCall(_)
-            | ConversationItem::Reasoning(_)
-            | ConversationItem::Compaction(_) => {}
+            _ => {}
         }
     }
-
     groups.push(TurnGroup {
-        range: group_start..items.len(),
-        has_human_user,
-        has_assistant,
+        range: start..items.len(),
+        has_human_user: has_human,
+        has_assistant: has_asst,
     });
     groups
 }
 
-/// 零堆分配快检上下文序列是否已经满足严格的 1:1 工具调用-结果配对，无重复且无孤儿。
-///
-/// 单轮并行调用 `<= 8` 条时全程使用栈数组与位掩码，零堆分配。
-#[must_use]
-pub fn needs_tool_pair_repair(items: &[ConversationItem]) -> bool {
-    let mut idx = 0_usize;
-    while let Some(item) = items.get(idx) {
-        idx = idx.saturating_add(1);
-        match item {
-            ConversationItem::ToolResult(_) => return true,
-            ConversationItem::Assistant(_)
+#[inline]
+fn is_tool_caller(item: &ConversationItem) -> bool {
+    matches!(
+        item,
+        ConversationItem::Assistant(_)
             | ConversationItem::ResponsesOutput(_)
-            | ConversationItem::MessagesPause(_) => {}
-            ConversationItem::System(_)
-            | ConversationItem::User(_)
-            | ConversationItem::BackendToolCall(_)
-            | ConversationItem::Reasoning(_)
-            | ConversationItem::Compaction(_) => continue,
+            | ConversationItem::MessagesPause(_)
+    )
+}
+
+/// 零堆分配单遍流式工具配对检查器（`<= 8` 并行调用走栈数组，超限无缝回退 `HashSet`）。
+#[derive(Default)]
+pub(crate) struct ToolPairScanner<'a> {
+    stack: [&'a str; STACK_TOOL_PAIR_CAP],
+    len: usize,
+    seen_mask: u8,
+    seen_count: usize,
+    pub(crate) overflow: bool,
+    pub(crate) needs_repair: bool,
+}
+
+impl<'a> ToolPairScanner<'a> {
+    #[inline]
+    pub(crate) fn step(&mut self, item: &'a ConversationItem) {
+        if self.needs_repair || self.overflow {
+            return;
         }
-
-        let mut stack_ids = [""; STACK_TOOL_PAIR_CAP];
-        let mut stack_len = 0_usize;
-        let mut overflow = false;
-        for_each_tool_use_id_str(item, &mut |id| {
-            if overflow {
+        if let ConversationItem::ToolResult(r) = item {
+            let Some(pos) = self
+                .stack
+                .split_at(self.len)
+                .0
+                .iter()
+                .position(|&e| e == r.tool_call_id.as_str())
+            else {
+                self.needs_repair = true;
+                return;
+            };
+            let bit = 1_u8 << pos;
+            if (self.seen_mask & bit) != 0 {
+                self.needs_repair = true;
                 return;
             }
-            if let Some(existing) = stack_ids.get(..stack_len)
-                && existing.contains(&id)
-            {
-                return;
-            }
-            if let Some(slot) = stack_ids.get_mut(stack_len) {
-                *slot = id;
-                stack_len = stack_len.saturating_add(1);
-            } else {
-                overflow = true;
-            }
-        });
-
-        if !overflow {
-            if stack_len == 0 {
-                continue;
-            }
-            let expected = stack_ids.split_at(stack_len).0;
-            let mut seen_mask = 0_u8;
-            let mut seen_count = 0_usize;
-            while let Some(ConversationItem::ToolResult(result)) = items.get(idx) {
-                let res_id = result.tool_call_id.as_str();
-                let Some(pos) = expected.iter().position(|&e| e == res_id) else {
-                    return true;
-                };
-                let bit = 1_u8 << pos;
-                if (seen_mask & bit) != 0 {
-                    return true;
+            self.seen_mask |= bit;
+            self.seen_count = self.seen_count.saturating_add(1);
+            return;
+        }
+        if self.seen_count != self.len {
+            self.needs_repair = true;
+            return;
+        }
+        self.len = 0;
+        self.seen_mask = 0;
+        self.seen_count = 0;
+        if is_tool_caller(item) {
+            for_each_tool_use_id_str(item, &mut |id| {
+                if self.overflow || self.stack.split_at(self.len).0.contains(&id) {
+                    return;
                 }
-                seen_mask |= bit;
-                seen_count = seen_count.saturating_add(1);
-                idx = idx.saturating_add(1);
-            }
-            if seen_count != stack_len {
+                if let Some(slot) = self.stack.get_mut(self.len) {
+                    *slot = id;
+                    self.len = self.len.saturating_add(1);
+                } else {
+                    self.overflow = true;
+                }
+            });
+        }
+    }
+
+    #[inline]
+    pub(crate) fn finish(&self, full_items: &[ConversationItem]) -> bool {
+        if self.needs_repair {
+            true
+        } else if self.overflow {
+            needs_tool_pair_repair_slow(full_items)
+        } else {
+            self.seen_count != self.len
+        }
+    }
+}
+
+fn needs_tool_pair_repair_slow(items: &[ConversationItem]) -> bool {
+    let (mut expected, mut seen) = (HashSet::new(), HashSet::new());
+    for item in items {
+        if let ConversationItem::ToolResult(r) = item {
+            let id = r.tool_call_id.as_str();
+            if !expected.contains(id) || !seen.insert(id) {
                 return true;
             }
             continue;
         }
-
-        // > 8 并行调用回退：零 `ToolCallId` 克隆，仅借用 `&str`。
-        let mut expected_set: HashSet<&str> = HashSet::new();
-        for_each_tool_use_id_str(item, &mut |id| {
-            expected_set.insert(id);
-        });
-        let mut seen: HashSet<&str> = HashSet::with_capacity(expected_set.len());
-        while let Some(ConversationItem::ToolResult(result)) = items.get(idx) {
-            let res_id = result.tool_call_id.as_str();
-            if !expected_set.contains(res_id) || !seen.insert(res_id) {
-                return true;
-            }
-            idx = idx.saturating_add(1);
-        }
-        if seen.len() != expected_set.len() {
+        if seen.len() != expected.len() {
             return true;
         }
+        expected.clear();
+        seen.clear();
+        if is_tool_caller(item) {
+            for_each_tool_use_id_str(item, &mut |id| {
+                expected.insert(id);
+            });
+        }
     }
-    false
+    seen.len() != expected.len()
 }
 
-/// 原地修复上下文中的工具调用-结果配对完整性（合法序列 O(N) 零分配直接返回）：
-/// 1. 同一 `tool_call_id` 出现重复 `ToolResult` 时仅保留最后一条；
-/// 2. 缺失 `ToolResult` 的调用按原始调用顺序补全合成错误结果；
-/// 3. 剔除找不到对应前置调用的孤立 `ToolResult`。
+#[must_use]
+pub fn needs_tool_pair_repair(items: &[ConversationItem]) -> bool {
+    let mut s = ToolPairScanner::default();
+    for item in items {
+        s.step(item);
+        if s.needs_repair {
+            return true;
+        }
+        if s.overflow {
+            return needs_tool_pair_repair_slow(items);
+        }
+    }
+    s.finish(items)
+}
+
 pub fn repair_tool_pairs(items: &mut Vec<ConversationItem>) -> RepairReport {
     if !needs_tool_pair_repair(items) {
         return RepairReport::default();
     }
-
-    let mut repaired = Vec::with_capacity(items.len());
-    let mut report = RepairReport::default();
-
+    let (mut repaired, mut report) = (Vec::with_capacity(items.len()), RepairReport::default());
     {
         let mut iter = items.drain(..).peekable();
         while let Some(item) = iter.next() {
@@ -381,48 +305,44 @@ pub fn repair_tool_pairs(items: &mut Vec<ConversationItem>) -> RepairReport {
                 report.removed_orphan_results = report.removed_orphan_results.saturating_add(1);
                 continue;
             }
-
             let expected = collect_tool_use_ids(&item);
             repaired.push(item);
             if expected.is_empty() {
                 continue;
             }
-
-            let expected_index: HashMap<&str, usize> = expected
+            let index: HashMap<&str, usize> = expected
                 .iter()
                 .enumerate()
                 .map(|(i, id)| (id.as_str(), i))
                 .collect();
-            let mut matched: Vec<ToolResultItem> = Vec::with_capacity(expected.len());
-            let mut slot_to_matched: Vec<Option<usize>> = vec![None; expected.len()];
-
+            let (mut matched, mut slots) = (
+                Vec::with_capacity(expected.len()),
+                vec![None; expected.len()],
+            );
             while matches!(iter.peek(), Some(ConversationItem::ToolResult(_))) {
-                let Some(ConversationItem::ToolResult(result)) = iter.next() else {
+                let Some(ConversationItem::ToolResult(res)) = iter.next() else {
                     break;
                 };
-                let Some(&slot_idx) = expected_index.get(result.tool_call_id.as_str()) else {
+                let Some(&slot) = index.get(res.tool_call_id.as_str()) else {
                     report.removed_orphan_results = report.removed_orphan_results.saturating_add(1);
                     continue;
                 };
-                if let Some(pos_slot) = slot_to_matched.get_mut(slot_idx) {
+                if let Some(pos_slot) = slots.get_mut(slot) {
                     if let Some(pos) = *pos_slot {
                         if let Some(existing) = matched.get_mut(pos) {
-                            *existing = result;
+                            *existing = res;
                         }
                         report.deduplicated_results = report.deduplicated_results.saturating_add(1);
                     } else {
                         *pos_slot = Some(matched.len());
-                        matched.push(result);
+                        matched.push(res);
                     }
                 }
             }
-            drop(expected_index);
-
-            for result in matched {
-                repaired.push(ConversationItem::ToolResult(result));
-            }
-            for (slot_idx, id) in expected.into_iter().enumerate() {
-                if matches!(slot_to_matched.get(slot_idx), Some(None)) {
+            drop(index);
+            repaired.extend(matched.into_iter().map(ConversationItem::ToolResult));
+            for (slot, id) in expected.into_iter().enumerate() {
+                if matches!(slots.get(slot), Some(None)) {
                     repaired.push(ConversationItem::ToolResult(ToolResultItem::error_text(
                         id,
                         SYNTHETIC_MISSING_TOOL_RESULT,
@@ -433,27 +353,26 @@ pub fn repair_tool_pairs(items: &mut Vec<ConversationItem>) -> RepairReport {
             }
         }
     }
-
     *items = repaired;
     report
 }
 
-/// 检查切片是否需要头部合法性修补（首条非系统消息是否落到 `Assistant` 或 `Tool`）。
-#[must_use]
-pub(crate) fn needs_valid_head_insert(items: &[ConversationItem]) -> bool {
-    let Some(first_item) = items
+fn find_invalid_head_idx(items: &[ConversationItem]) -> Option<usize> {
+    let idx = items
         .iter()
-        .find(|item| !matches!(item, ConversationItem::System(_)))
-    else {
-        return false;
-    };
+        .position(|i| !matches!(i, ConversationItem::System(_)))?;
     matches!(
-        first_item.role(),
+        items.get(idx)?.role(),
         ConversationRole::Assistant | ConversationRole::Tool
     )
+    .then_some(idx)
 }
 
-/// 构造带确定性 UUIDv5 `PromptId` 的合成压缩/重建用户条目（遵循 G9，跨重放逐字节一致）。
+#[must_use]
+pub(crate) fn needs_valid_head_insert(items: &[ConversationItem]) -> bool {
+    find_invalid_head_idx(items).is_some()
+}
+
 #[must_use]
 pub(crate) fn synthetic_compaction_user(
     key_prefix: &str,
@@ -470,34 +389,19 @@ pub(crate) fn synthetic_compaction_user(
     ))
 }
 
-/// 确保上下文中首条非系统消息不落到 `Assistant` 或 `Tool` 角色；否则自动前置合成 `User` 占位消息。
 pub fn ensure_valid_head(items: &mut Vec<ConversationItem>, now: Timestamp) -> bool {
-    let Some(first_non_system_idx) = items
-        .iter()
-        .position(|item| !matches!(item, ConversationItem::System(_)))
-    else {
+    let Some(idx) = find_invalid_head_idx(items) else {
         return false;
     };
-
-    let Some(first_item) = items.get(first_non_system_idx) else {
-        return false;
-    };
-
-    if matches!(
-        first_item.role(),
-        ConversationRole::Assistant | ConversationRole::Tool
-    ) {
-        items.insert(
-            first_non_system_idx,
-            synthetic_compaction_user(
-                "head_placeholder",
-                "0",
-                HEAD_TRUNCATION_PLACEHOLDER,
-                SyntheticReason::CompactionMeta,
-                now,
-            ),
-        );
-        return true;
-    }
-    false
+    items.insert(
+        idx,
+        synthetic_compaction_user(
+            "head_placeholder",
+            "0",
+            HEAD_TRUNCATION_PLACEHOLDER,
+            SyntheticReason::CompactionMeta,
+            now,
+        ),
+    );
+    true
 }

@@ -14,9 +14,9 @@ use std::task::{Context as TaskContext, Poll, Waker};
 
 use aelita_hooks::{
     AgentLoopHook, CoreHookPoint, HookChain, HookEntryConfig, HookFuture, HookPointSet,
-    NoopAgentLoopHook, StopGuard, StopHookAction, StreamEventContext, TurnEndClaim,
-    cap_denial_reason, replacement_output_bytes, truncate_utf8_bytes, validate_entry_config,
-    validate_post_tool_replacement,
+    NoopAgentLoopHook, PreToolUseContext, PreToolUseHookOutcome, StopGuard, StopHookAction,
+    StreamEventContext, TurnEndClaim, cap_denial_reason, replacement_output_bytes,
+    truncate_utf8_bytes, validate_entry_config, validate_post_tool_replacement,
 };
 use aelita_tools::{ServiceMap, ToolDescriptor, ToolKind};
 use aelita_types::basic_types::{ToolExecOutput, ToolInput};
@@ -96,6 +96,25 @@ impl AgentLoopHook for SyncStreamCounterHook {
     fn on_stream_event<'a>(&'a mut self, _ctx: StreamEventContext<'a>) -> HookFuture<'a, ()> {
         self.tokens += 1;
         HookFuture::ok(())
+    }
+}
+
+struct SyncPreToolCounterHook {
+    name: &'static str,
+    hits: Arc<AtomicUsize>,
+}
+
+impl AgentLoopHook for SyncPreToolCounterHook {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn on_pre_tool_use<'a>(
+        &'a mut self,
+        _ctx: PreToolUseContext<'a>,
+    ) -> HookFuture<'a, PreToolUseHookOutcome> {
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        HookFuture::ok(PreToolUseHookOutcome::default())
     }
 }
 
@@ -225,7 +244,10 @@ fn hotpaths_perform_zero_heap_allocations() {
             },
         );
         assert_eq!(truncate_utf8_bytes("中文安全截断测试", 6), "中文");
-        assert_eq!(cap_denial_reason(Arc::clone(&short_reason)).as_ref(), "denied");
+        assert_eq!(
+            cap_denial_reason(Arc::clone(&short_reason)).as_ref(),
+            "denied"
+        );
         assert_eq!(replacement_output_bytes(&outputs), 9);
         validate_post_tool_replacement(&outputs).unwrap();
         validate_entry_config(HookEntryConfig {
@@ -236,4 +258,45 @@ fn hotpaths_perform_zero_heap_allocations() {
         write!(&mut dbg_buf, "{stream_chain:?}").unwrap();
     });
     assert_eq!((count, bytes), (0, 0));
+
+    // 7. 含 19 条非订阅干扰 Hook + 1 条同步 PreToolUse Hook（B8 形态）：1000 次分发零堆分配！
+    let pre_hits = Arc::new(AtomicUsize::new(0));
+    let mut pre_chain = HookChain::new();
+    for _ in 0..19 {
+        pre_chain
+            .try_push_for_point(
+                Box::new(SyncStreamCounterHook {
+                    name: "other_point",
+                    tokens: 0,
+                }),
+                CoreHookPoint::TurnEnd,
+                HookEntryConfig::default(),
+            )
+            .unwrap();
+    }
+    pre_chain
+        .try_push_for_point(
+            Box::new(SyncPreToolCounterHook {
+                name: "sync_pre",
+                hits: Arc::clone(&pre_hits),
+            }),
+            CoreHookPoint::PreToolUse,
+            HookEntryConfig::default(),
+        )
+        .unwrap();
+    let (_, count, bytes) = measure_allocs(|| {
+        for _ in 0..1000 {
+            poll_ready_now(pre_chain.on_pre_tool_use(sample_pre_tool_ctx(
+                &call_id,
+                &name,
+                &descriptor,
+                &input,
+                &context,
+                &services,
+            )))
+            .unwrap();
+        }
+    });
+    assert_eq!((count, bytes), (0, 0));
+    assert_eq!(pre_hits.load(Ordering::Relaxed), 1000);
 }

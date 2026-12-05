@@ -11,9 +11,7 @@ use aelita_types::protocol::{ApiProtocol, Usage};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
-use crate::types::{
-    HookContextInjection, LoopStateSnapshot, SubagentContext, TurnStateSnapshot,
-};
+use crate::types::{HookContextInjection, LoopStateSnapshot, SubagentContext, TurnStateSnapshot};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -36,14 +34,14 @@ pub struct SessionStartContext<'a> {
     pub subagent: Option<SubagentContext<'a>>,
     pub services: &'a ServiceMap,
 }
-
 #[derive(Debug, Default)]
 pub enum SessionStartAction {
     #[default]
     Proceed,
-    Abort { reason: Arc<str> },
+    Abort {
+        reason: Arc<str>,
+    },
 }
-
 #[derive(Debug, Default)]
 pub struct SessionStartHookOutcome {
     pub action: SessionStartAction,
@@ -69,15 +67,17 @@ pub struct UserPromptSubmitContext<'a> {
     pub subagent: Option<SubagentContext<'a>>,
     pub services: &'a ServiceMap,
 }
-
 #[derive(Debug, Default)]
 pub enum UserPromptSubmitAction {
     #[default]
     Proceed,
-    Block { reason: Arc<str> },
-    Abort { reason: Arc<str> },
+    Block {
+        reason: Arc<str>,
+    },
+    Abort {
+        reason: Arc<str>,
+    },
 }
-
 #[derive(Debug, Default)]
 pub struct UserPromptSubmitHookOutcome {
     pub action: UserPromptSubmitAction,
@@ -119,14 +119,14 @@ pub struct TurnStartContext<'a> {
     pub subagent: Option<SubagentContext<'a>>,
     pub services: &'a ServiceMap,
 }
-
 #[derive(Debug, Default)]
 pub enum TurnStartAction {
     #[default]
     Proceed,
-    Abort { reason: Arc<str> },
+    Abort {
+        reason: Arc<str>,
+    },
 }
-
 #[derive(Debug, Default)]
 pub struct TurnStartHookOutcome {
     pub action: TurnStartAction,
@@ -143,14 +143,14 @@ pub struct TurnEndContext<'a> {
     pub subagent: Option<SubagentContext<'a>>,
     pub services: &'a ServiceMap,
 }
-
 #[derive(Debug, Default)]
 pub enum TurnEndAction {
     #[default]
     Proceed,
-    AbortLoop { reason: Arc<str> },
+    AbortLoop {
+        reason: Arc<str>,
+    },
 }
-
 #[derive(Debug, Default)]
 pub struct TurnEndHookOutcome {
     pub action: TurnEndAction,
@@ -180,38 +180,50 @@ pub struct TurnErrorContext<'a> {
     pub subagent: Option<SubagentContext<'a>>,
     pub services: &'a ServiceMap,
 }
-
 #[derive(Debug, Default)]
 pub enum TurnErrorHookAction {
     #[default]
     Pass,
-    Retry { delay_ms: Option<DurationMs> },
+    Retry {
+        delay_ms: Option<DurationMs>,
+    },
     CompactAndRetry,
-    Abort { reason: Arc<str> },
+    Abort {
+        reason: Arc<str>,
+    },
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct StopHookContext<'a> {
-    pub session_id: SessionId,
-    pub turn_state: TurnStateSnapshot<'a>,
-    pub loop_state: LoopStateSnapshot<'a>,
-    pub context: &'a Context,
-    pub stop_hook_active: bool,
-    pub continuation_count: u32,
-    pub max_continuations: u32,
-    pub last_assistant_text: Option<&'a str>,
-    pub services: &'a ServiceMap,
+macro_rules! stop_ctx {
+    ($( $name:ident < $lt:lifetime > { $( $f:ident : $ty:ty ),* $(,)? } );* $(;)?) => {
+        $(
+            #[derive(Debug, Clone, Copy)]
+            pub struct $name<$lt> {
+                $( pub $f: $ty, )*
+                pub turn_state: TurnStateSnapshot<$lt>, pub loop_state: LoopStateSnapshot<$lt>,
+                pub context: &$lt Context, pub stop_hook_active: bool,
+                pub continuation_count: u32, pub max_continuations: u32,
+                pub last_assistant_text: Option<&$lt str>, pub services: &$lt ServiceMap,
+            }
+        )*
+    };
 }
 
-/// 停止门禁决策（优先级恒为 `ForceStop > Continue > Allow`）。
+stop_ctx! {
+    StopHookContext<'a> { session_id: SessionId };
+    SubagentStopContext<'a> { parent_session_id: SessionId, agent_session_id: SessionId, agent_type: &'a str };
+}
+
 #[derive(Debug, Default)]
 pub enum StopHookAction {
     #[default]
     Allow,
-    Continue { feedback: Arc<str> },
-    ForceStop { reason: Arc<str> },
+    Continue {
+        feedback: Arc<str>,
+    },
+    ForceStop {
+        reason: Arc<str>,
+    },
 }
-
 #[derive(Debug, Default)]
 pub struct StopHookOutcome {
     pub action: StopHookAction,
@@ -228,32 +240,17 @@ pub struct SubagentStartContext<'a> {
     pub model_id: &'a ModelId,
     pub services: &'a ServiceMap,
 }
-
 #[derive(Debug, Default)]
 pub enum SubagentStartAction {
     #[default]
     Proceed,
-    Deny { reason: Arc<str> },
+    Deny {
+        reason: Arc<str>,
+    },
 }
-
 #[derive(Debug, Default)]
 pub struct SubagentStartHookOutcome {
     pub action: SubagentStartAction,
     pub additional_context: SmallVec<[HookContextInjection; 1]>,
     pub system_message: Option<Arc<str>>,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct SubagentStopContext<'a> {
-    pub parent_session_id: SessionId,
-    pub agent_session_id: SessionId,
-    pub agent_type: &'a str,
-    pub turn_state: TurnStateSnapshot<'a>,
-    pub loop_state: LoopStateSnapshot<'a>,
-    pub context: &'a Context,
-    pub stop_hook_active: bool,
-    pub continuation_count: u32,
-    pub max_continuations: u32,
-    pub last_assistant_text: Option<&'a str>,
-    pub services: &'a ServiceMap,
 }

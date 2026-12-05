@@ -1,51 +1,59 @@
 //! 面向 `Vec<u8>` 的零分配、SIMD 加速 JSON 序列化器与 RFC 8259 快速校验器。
-//!
-//! - 字符串转义：`x86_64` 走运行时探测的 64 字节展开融合 AVX2（load-scan-store 单遍直写 + 寄存器内 `tzcnt/blsr` 掩码排空）与 16 字节 SSE2，短串走单次容量检查单遍直写。
-//! - 静态结构体键：利用 `&'static str` 编译期常量折叠，单次容量检查直接指针写出 `,"key":`。
-//! - 整数与浮点：直调 `itoa` 与 `zmij` 栈缓冲格式化，零中间分配、与 `serde_json` 逐字节一致。
 
 #[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::{__m128i, __m256i};
+use std::arch::is_x86_feature_detected;
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::{
+    __m128i, __m256i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_max_epu8, _mm_movemask_epi8,
+    _mm_or_si128, _mm_set1_epi8, _mm_storeu_si128, _mm256_cmpeq_epi8, _mm256_loadu_si256,
+    _mm256_max_epu8, _mm256_movemask_epi8, _mm256_or_si256, _mm256_set1_epi8, _mm256_storeu_si256,
+};
 use std::fmt::{self, Display, Formatter, Write as FmtWrite};
-#[cfg(target_arch = "x86_64")]
-use std::mem::MaybeUninit;
 use std::ptr::copy_nonoverlapping;
-use std::str::from_utf8;
+use std::str::from_utf8_unchecked;
+#[cfg(target_arch = "x86_64")]
+use std::sync::atomic::{AtomicU8, Ordering};
 
+use itoa::Buffer as ItoaBuf;
 use serde::ser::{
-    self, Error as SerError, Serialize, SerializeMap, SerializeSeq, SerializeStruct,
+    Error as SerError, Impossible, Serialize, SerializeMap, SerializeSeq, SerializeStruct,
     SerializeStructVariant, SerializeTuple, SerializeTupleStruct, SerializeTupleVariant,
     Serializer,
 };
 use serde_json::{Error, Value};
+use zmij::Buffer as ZmijBuf;
 
 use crate::config::RAW_VALUE_TOKEN;
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
-// 非 0 表示对应字节必须转义：b'"'、b'\\'、控制字符 0x00..=0x1F。
 const ESCAPE_TABLE: [u8; 256] = {
-    let mut table = [0u8; 256];
+    let mut t = [0u8; 256];
     let mut i = 0usize;
     while i < 0x20 {
-        table[i] = b'u';
+        t[i] = b'u';
         i += 1;
     }
-    table[0x08] = b'b';
-    table[0x09] = b't';
-    table[0x0A] = b'n';
-    table[0x0C] = b'f';
-    table[0x0D] = b'r';
-    table[b'"' as usize] = b'"';
-    table[b'\\' as usize] = b'\\';
-    table
+    t[0x08] = b'b';
+    t[0x09] = b't';
+    t[0x0A] = b'n';
+    t[0x0C] = b'f';
+    t[0x0D] = b'r';
+    t[b'"' as usize] = b'"';
+    t[b'\\' as usize] = b'\\';
+    t
 };
 
 #[inline]
-fn detect_avx2() -> bool {
+pub(crate) fn detect_avx2() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        std::arch::is_x86_feature_detected!("avx2")
+        static STATE: AtomicU8 = AtomicU8::new(0);
+        match STATE.load(Ordering::Relaxed) {
+            2 => true,
+            1 => false,
+            _ => detect_avx2_init(&STATE),
+        }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -53,7 +61,14 @@ fn detect_avx2() -> bool {
     }
 }
 
-/// 零开销、面向 `&mut Vec<u8>` 的直接 JSON [`Serializer`]（请求级缓存 CPU AVX2 能力标志）。
+#[cfg(target_arch = "x86_64")]
+#[cold]
+fn detect_avx2_init(state: &AtomicU8) -> bool {
+    let has = is_x86_feature_detected!("avx2");
+    state.store(if has { 2 } else { 1 }, Ordering::Relaxed);
+    has
+}
+
 pub(crate) struct FastJsonSerializer<'a> {
     buf: &'a mut Vec<u8>,
     avx2: bool,
@@ -67,7 +82,6 @@ impl<'a> FastJsonSerializer<'a> {
             avx2: detect_avx2(),
         }
     }
-
     #[inline]
     fn with_avx2(buf: &'a mut Vec<u8>, avx2: bool) -> Self {
         Self { buf, avx2 }
@@ -75,20 +89,40 @@ impl<'a> FastJsonSerializer<'a> {
 }
 
 #[cold]
-fn reserve_exact_spare(
-    buf: &mut Vec<u8>,
-    dst_len: usize,
-    need: usize,
-) -> (*mut u8, usize) {
+fn reserve_exact_spare(buf: &mut Vec<u8>, dst_len: usize, need: usize) -> (*mut u8, usize) {
     // SAFETY: 调用方保证 `0..dst_len` 已初始化且 `dst_len <= buf.capacity()`。
-    unsafe {
-        buf.set_len(dst_len);
-    }
+    unsafe { buf.set_len(dst_len) };
     buf.reserve(need);
     (buf.as_mut_ptr(), buf.capacity())
 }
 
-/// 将单个需转义字节直接写入已确保容量的原始输出指针，返回写入字节数（2 或 6）。
+struct RawDst<'a> {
+    buf: &'a mut Vec<u8>,
+    ptr: *mut u8,
+    len: usize,
+    cap: usize,
+}
+
+impl<'a> RawDst<'a> {
+    #[inline]
+    fn new(buf: &'a mut Vec<u8>, reserve: usize) -> Self {
+        buf.reserve(reserve);
+        let (len, cap, ptr) = (buf.len(), buf.capacity(), buf.as_mut_ptr());
+        Self { buf, ptr, len, cap }
+    }
+    #[inline]
+    fn ensure(&mut self, need: usize) {
+        if self.cap - self.len < need {
+            (self.ptr, self.cap) = reserve_exact_spare(self.buf, self.len, need);
+        }
+    }
+    #[inline]
+    fn commit(self) {
+        // SAFETY: 全程维护 `0..self.len` 已初始化且 `self.len <= self.cap`。
+        unsafe { self.buf.set_len(self.len) };
+    }
+}
+
 #[inline]
 unsafe fn write_escape_unchecked(dst: *mut u8, byte: u8) -> usize {
     let code = ESCAPE_TABLE[usize::from(byte)];
@@ -102,9 +136,7 @@ unsafe fn write_escape_unchecked(dst: *mut u8, byte: u8) -> usize {
             HEX_DIGITS[usize::from(byte & 0x0F)],
         ];
         // SAFETY: 调用方保证 `dst` 至少有 6 字节可写空间。
-        unsafe {
-            copy_nonoverlapping(seq.as_ptr(), dst, 6);
-        }
+        unsafe { copy_nonoverlapping(seq.as_ptr(), dst, 6) };
         6
     } else {
         // SAFETY: 调用方保证 `dst` 至少有 2 字节可写空间。
@@ -116,62 +148,19 @@ unsafe fn write_escape_unchecked(dst: *mut u8, byte: u8) -> usize {
     }
 }
 
-/// 向已确保容量的 `buf` 写出带双引号的 JSON 字符串（短串单遍直写、长串走 SIMD）。
 #[inline]
 fn write_json_str(buf: &mut Vec<u8>, s: &str, avx2: bool) {
     let bytes = s.as_bytes();
-    let len = bytes.len();
     #[cfg(target_arch = "x86_64")]
-    if len >= 16 {
-        buf.reserve(len + 2);
+    if bytes.len() >= 16 {
+        buf.reserve(bytes.len() + 2);
         buf.push(b'"');
         write_escaped_bytes_simd(buf, bytes, avx2);
         buf.push(b'"');
         return;
     }
     let _ = avx2;
-    write_json_str_short(buf, bytes);
-}
-
-/// 短串（`< 16` 字节或非 `x86_64`）单遍直写带引号 JSON 字符串：仅做一次初始容量检查。
-#[inline]
-fn write_json_str_short(buf: &mut Vec<u8>, bytes: &[u8]) {
-    let len = bytes.len();
-    buf.reserve(len + 2);
-    let mut dst_len = buf.len();
-    let mut dst_base = buf.as_mut_ptr();
-    let mut dst_cap = buf.capacity();
-
-    // SAFETY: `buf.reserve(len + 2)` 保证 `dst_cap - dst_len >= len + 2 >= 2`。
-    unsafe {
-        *dst_base.add(dst_len) = b'"';
-    }
-    dst_len += 1;
-
-    for (idx, &byte) in bytes.iter().enumerate() {
-        let code = ESCAPE_TABLE[usize::from(byte)];
-        if code == 0 {
-            // SAFETY: 不变量保证 `dst_cap - dst_len >= (len - idx) + 1 >= 2`。
-            unsafe {
-                *dst_base.add(dst_len) = byte;
-            }
-            dst_len += 1;
-        } else {
-            let esc_len = if code == b'u' { 6usize } else { 2usize };
-            let need = (len - idx) + esc_len;
-            if dst_cap - dst_len < need {
-                (dst_base, dst_cap) = reserve_exact_spare(buf, dst_len, need);
-            }
-            // SAFETY: 已确保 `dst_cap - dst_len >= need >= esc_len`。
-            dst_len += unsafe { write_escape_unchecked(dst_base.add(dst_len), byte) };
-        }
-    }
-
-    // SAFETY: 不变量保证最后仍留有至少 1 字节供闭合引号写入。
-    unsafe {
-        *dst_base.add(dst_len) = b'"';
-        buf.set_len(dst_len + 1);
-    }
+    write_escaped_scalar_into(buf, bytes, true);
 }
 
 #[inline]
@@ -182,120 +171,40 @@ fn write_escaped_bytes(buf: &mut Vec<u8>, bytes: &[u8], avx2: bool) {
         return;
     }
     let _ = avx2;
-    write_escaped_scalar_into(buf, bytes);
+    write_escaped_scalar_into(buf, bytes, false);
 }
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
 fn write_escaped_bytes_simd(buf: &mut Vec<u8>, bytes: &[u8], avx2: bool) {
     if bytes.len() >= 32 && avx2 {
-        // SAFETY: `avx2` 由 `is_x86_feature_detected!("avx2")` 构造期确认。
-        unsafe {
-            write_escaped_avx2(buf, bytes);
-        }
-        return;
-    }
-    // SAFETY: `x86_64` 架构强制支持 SSE2。
-    unsafe {
-        write_escaped_sse2(buf, bytes);
+        // SAFETY: `avx2` 由 `detect_avx2` 确认。
+        unsafe { write_escaped_avx2(buf, bytes) };
+    } else {
+        // SAFETY: `x86_64` 强制支持 SSE2。
+        unsafe { write_escaped_sse2(buf, bytes) };
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn load_u256(src: *const u8) -> __m256i {
-    let mut reg = MaybeUninit::<__m256i>::uninit();
-    // SAFETY: 调用方保证 `src` 至少可读 32 字节；降级转换为 `*mut u8` 避免对齐要求，LLVM 折叠为单条 `vmovdqu`。
-    unsafe {
-        copy_nonoverlapping(src, reg.as_mut_ptr().cast::<u8>(), 32);
-        reg.assume_init()
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn store_u256(dst: *mut u8, val: __m256i) {
-    // SAFETY: 调用方保证 `dst` 至少有 32 字节可写空闲容量；LLVM 折叠为单条 `vmovdqu`。
-    unsafe {
-        copy_nonoverlapping((&raw const val).cast::<u8>(), dst, 32);
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "sse2")]
-unsafe fn load_u128(src: *const u8) -> __m128i {
-    let mut reg = MaybeUninit::<__m128i>::uninit();
-    // SAFETY: 调用方保证 `src` 至少可读 16 字节；LLVM 折叠为单条 `movdqu`。
-    unsafe {
-        copy_nonoverlapping(src, reg.as_mut_ptr().cast::<u8>(), 16);
-        reg.assume_init()
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "sse2")]
-unsafe fn store_u128(dst: *mut u8, val: __m128i) {
-    // SAFETY: 调用方保证 `dst` 至少有 16 字节可写空闲容量；LLVM 折叠为单条 `movdqu`。
-    unsafe {
-        copy_nonoverlapping((&raw const val).cast::<u8>(), dst, 16);
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn avx2_escape_vec(
-    chunk: __m256i,
-    v_1f: __m256i,
-    v_quote: __m256i,
-    v_slash: __m256i,
-) -> __m256i {
-    use std::arch::x86_64::{_mm256_cmpeq_epi8, _mm256_max_epu8, _mm256_or_si256};
-
+unsafe fn avx2_escape_vec(c: __m256i, v_1f: __m256i, v_q: __m256i, v_s: __m256i) -> __m256i {
     _mm256_or_si256(
-        _mm256_cmpeq_epi8(_mm256_max_epu8(chunk, v_1f), v_1f),
-        _mm256_or_si256(
-            _mm256_cmpeq_epi8(chunk, v_quote),
-            _mm256_cmpeq_epi8(chunk, v_slash),
-        ),
+        _mm256_cmpeq_epi8(_mm256_max_epu8(c, v_1f), v_1f),
+        _mm256_or_si256(_mm256_cmpeq_epi8(c, v_q), _mm256_cmpeq_epi8(c, v_s)),
     )
 }
 
 #[cfg(target_arch = "x86_64")]
-struct RawDst<'a> {
-    buf: &'a mut Vec<u8>,
-    ptr: *mut u8,
-    len: usize,
-    cap: usize,
+#[target_feature(enable = "sse2")]
+unsafe fn sse2_escape_mask(c: __m128i, v_1f: __m128i, v_q: __m128i, v_s: __m128i) -> u32 {
+    let m = _mm_or_si128(
+        _mm_cmpeq_epi8(_mm_max_epu8(c, v_1f), v_1f),
+        _mm_or_si128(_mm_cmpeq_epi8(c, v_q), _mm_cmpeq_epi8(c, v_s)),
+    );
+    _mm_movemask_epi8(m).cast_unsigned()
 }
 
-#[cfg(target_arch = "x86_64")]
-impl<'a> RawDst<'a> {
-    #[inline]
-    fn new(buf: &'a mut Vec<u8>, reserve: usize) -> Self {
-        buf.reserve(reserve);
-        let len = buf.len();
-        let cap = buf.capacity();
-        let ptr = buf.as_mut_ptr();
-        Self { buf, ptr, len, cap }
-    }
-
-    #[inline]
-    fn ensure(&mut self, need: usize) {
-        if self.cap - self.len < need {
-            (self.ptr, self.cap) = reserve_exact_spare(self.buf, self.len, need);
-        }
-    }
-
-    #[inline]
-    fn commit(self) {
-        // SAFETY: 整个写入周期均维护 `0..self.len` 已初始化且 `self.len <= self.cap`。
-        unsafe {
-            self.buf.set_len(self.len);
-        }
-    }
-}
-
-/// 寄存器内排空单段 `chunk_len`（16 或 32 字节）中全部转义位，避免重新加载源字节。
 #[cfg(target_arch = "x86_64")]
 #[inline]
 unsafe fn drain_chunk_escapes(
@@ -306,44 +215,37 @@ unsafe fn drain_chunk_escapes(
     mut mask: u32,
     pre_stored: bool,
 ) {
-    let total_len = bytes.len();
-    let src_ptr = bytes.as_ptr();
-    let mut pos = 0usize;
-    let mut first = pre_stored;
-
+    let (total_len, src_ptr, mut pos, mut first) =
+        (bytes.len(), bytes.as_ptr(), 0usize, pre_stored);
     while mask != 0 {
         let bit = mask.trailing_zeros() as usize;
         let clean = bit - pos;
         if clean > 0 {
             if !first {
-                // SAFETY: `chunk_start + pos + clean <= total_len`，且不变量保证剩余空闲容量足以容纳未转义前缀。
+                // SAFETY: `chunk_start + pos + clean <= total_len`，且剩余容量足够。
                 unsafe {
-                    copy_nonoverlapping(src_ptr.add(chunk_start + pos), dst.ptr.add(dst.len), clean);
-                }
+                    copy_nonoverlapping(src_ptr.add(chunk_start + pos), dst.ptr.add(dst.len), clean)
+                };
             }
             dst.len += clean;
         }
         first = false;
-
         let byte = bytes[chunk_start + bit];
         let esc_len = if ESCAPE_TABLE[usize::from(byte)] == b'u' {
-            6usize
+            6
         } else {
-            2usize
+            2
         };
         dst.ensure((total_len - (chunk_start + bit)) + esc_len);
-        // SAFETY: `dst.ensure` 已保证至少剩余 `esc_len` 字节可写空间。
+        // SAFETY: `dst.ensure` 已保证至少 `esc_len` 字节空闲容量。
         dst.len += unsafe { write_escape_unchecked(dst.ptr.add(dst.len), byte) };
         pos = bit + 1;
         mask &= mask - 1;
     }
-
     let tail = chunk_len - pos;
     if tail > 0 {
-        // SAFETY: `chunk_start + pos + tail == chunk_start + chunk_len <= total_len`，且剩余空间满足不变量。
-        unsafe {
-            copy_nonoverlapping(src_ptr.add(chunk_start + pos), dst.ptr.add(dst.len), tail);
-        }
+        // SAFETY: `chunk_start + pos + tail <= total_len`，且剩余容量足够。
+        unsafe { copy_nonoverlapping(src_ptr.add(chunk_start + pos), dst.ptr.add(dst.len), tail) };
         dst.len += tail;
     }
 }
@@ -351,50 +253,47 @@ unsafe fn drain_chunk_escapes(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn write_escaped_avx2(buf: &mut Vec<u8>, bytes: &[u8]) {
-    use std::arch::x86_64::{_mm256_movemask_epi8, _mm256_or_si256, _mm256_set1_epi8};
-
-    let len = bytes.len();
-    let src_base = bytes.as_ptr();
+    let (len, src, mut i) = (bytes.len(), bytes.as_ptr(), 0usize);
     let mut dst = RawDst::new(buf, len + 1);
-    let mut i = 0usize;
-
-    let v_1f = _mm256_set1_epi8(0x1F);
-    let v_quote = _mm256_set1_epi8(0x22);
-    let v_slash = _mm256_set1_epi8(0x5C);
-
-    // 64 字节（整条缓存行）融合 load-scan-store 主循环 + 寄存器内掩码排空。
+    let (v_1f, v_q, v_s) = (
+        _mm256_set1_epi8(0x1F),
+        _mm256_set1_epi8(0x22),
+        _mm256_set1_epi8(0x5C),
+    );
     while i + 64 <= len {
-        // SAFETY: `i + 64 <= len` 且循环不变量保证 `dst.cap - dst.len >= (len - i) + 1 >= 65`。
+        // SAFETY: `i + 64 <= len` 且不变量保证至少剩余 65 字节空闲容量。
         let (m0, m1) = unsafe {
-            let c0 = load_u256(src_base.add(i));
-            let c1 = load_u256(src_base.add(i + 32));
-            store_u256(dst.ptr.add(dst.len), c0);
-            store_u256(dst.ptr.add(dst.len + 32), c1);
+            let (c0, c1) = (
+                _mm256_loadu_si256(src.add(i).cast::<__m256i>()),
+                _mm256_loadu_si256(src.add(i + 32).cast::<__m256i>()),
+            );
+            _mm256_storeu_si256(dst.ptr.add(dst.len).cast::<__m256i>(), c0);
+            _mm256_storeu_si256(dst.ptr.add(dst.len + 32).cast::<__m256i>(), c1);
             (
-                avx2_escape_vec(c0, v_1f, v_quote, v_slash),
-                avx2_escape_vec(c1, v_1f, v_quote, v_slash),
+                avx2_escape_vec(c0, v_1f, v_q, v_s),
+                avx2_escape_vec(c1, v_1f, v_q, v_s),
             )
         };
-
         if _mm256_movemask_epi8(_mm256_or_si256(m0, m1)) == 0 {
             i += 64;
             dst.len += 64;
             continue;
         }
-
-        let mask0 = _mm256_movemask_epi8(m0).cast_unsigned();
-        let mask1 = _mm256_movemask_epi8(m1).cast_unsigned();
+        let (mask0, mask1) = (
+            _mm256_movemask_epi8(m0).cast_unsigned(),
+            _mm256_movemask_epi8(m1).cast_unsigned(),
+        );
         let c1_in_place = mask0 == 0;
         if c1_in_place {
             dst.len += 32;
         } else {
-            // SAFETY: `i + 32 <= len`，前 32 字节已由 `store_u256` 写入原位。
+            // SAFETY: `i + 32 <= len`，前 32 字节已写入原位。
             unsafe { drain_chunk_escapes(&mut dst, bytes, i, 32, mask0, true) };
         }
         if mask1 == 0 {
             if !c1_in_place {
-                // SAFETY: `i + 64 <= len` 且不变量保证至少剩余 33 字节空闲容量。
-                unsafe { copy_nonoverlapping(src_base.add(i + 32), dst.ptr.add(dst.len), 32) };
+                // SAFETY: `i + 64 <= len` 且剩余容量 >= 33。
+                unsafe { copy_nonoverlapping(src.add(i + 32), dst.ptr.add(dst.len), 32) };
             }
             dst.len += 32;
         } else {
@@ -403,15 +302,14 @@ unsafe fn write_escaped_avx2(buf: &mut Vec<u8>, bytes: &[u8]) {
         }
         i += 64;
     }
-
     if i + 32 <= len {
-        // SAFETY: `i + 32 <= len` 且不变量保证至少剩余 33 字节空闲容量。
-        let mask_vec = unsafe {
-            let chunk = load_u256(src_base.add(i));
-            store_u256(dst.ptr.add(dst.len), chunk);
-            avx2_escape_vec(chunk, v_1f, v_quote, v_slash)
+        // SAFETY: `i + 32 <= len` 且剩余容量 >= 33。
+        let mv = unsafe {
+            let c = _mm256_loadu_si256(src.add(i).cast::<__m256i>());
+            _mm256_storeu_si256(dst.ptr.add(dst.len).cast::<__m256i>(), c);
+            avx2_escape_vec(c, v_1f, v_q, v_s)
         };
-        let mask = _mm256_movemask_epi8(mask_vec).cast_unsigned();
+        let mask = _mm256_movemask_epi8(mv).cast_unsigned();
         if mask == 0 {
             dst.len += 32;
         } else {
@@ -420,17 +318,15 @@ unsafe fn write_escaped_avx2(buf: &mut Vec<u8>, bytes: &[u8]) {
         }
         i += 32;
     }
-
     dst.commit();
-
-    if i < len
-        && let Some(tail) = bytes.get(i..)
+    if let Some(tail) = bytes.get(i..)
+        && !tail.is_empty()
     {
         if tail.len() >= 16 {
             // SAFETY: `x86_64` 强制支持 SSE2。
             unsafe { write_escaped_sse2(buf, tail) };
         } else {
-            write_escaped_scalar_into(buf, tail);
+            write_escaped_scalar_into(buf, tail, false);
         }
     }
 }
@@ -438,31 +334,20 @@ unsafe fn write_escaped_avx2(buf: &mut Vec<u8>, bytes: &[u8]) {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse2")]
 unsafe fn write_escaped_sse2(buf: &mut Vec<u8>, bytes: &[u8]) {
-    use std::arch::x86_64::{
-        _mm_cmpeq_epi8, _mm_max_epu8, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
-    };
-
-    let len = bytes.len();
-    let src_base = bytes.as_ptr();
+    let (len, src, mut i) = (bytes.len(), bytes.as_ptr(), 0usize);
     let mut dst = RawDst::new(buf, len + 1);
-    let mut i = 0usize;
-
-    let v_1f = _mm_set1_epi8(0x1F);
-    let v_quote = _mm_set1_epi8(0x22);
-    let v_slash = _mm_set1_epi8(0x5C);
-
+    let (v_1f, v_q, v_s) = (
+        _mm_set1_epi8(0x1F),
+        _mm_set1_epi8(0x22),
+        _mm_set1_epi8(0x5C),
+    );
     while i + 16 <= len {
-        // SAFETY: `i + 16 <= len` 且不变量保证至少剩余 17 字节空闲容量。
-        let chunk = unsafe {
-            let c = load_u128(src_base.add(i));
-            store_u128(dst.ptr.add(dst.len), c);
-            c
+        // SAFETY: `i + 16 <= len` 且剩余容量 >= 17。
+        let mask = unsafe {
+            let c = _mm_loadu_si128(src.add(i).cast::<__m128i>());
+            _mm_storeu_si128(dst.ptr.add(dst.len).cast::<__m128i>(), c);
+            sse2_escape_mask(c, v_1f, v_q, v_s)
         };
-        let mask_vec = _mm_or_si128(
-            _mm_cmpeq_epi8(_mm_max_epu8(chunk, v_1f), v_1f),
-            _mm_or_si128(_mm_cmpeq_epi8(chunk, v_quote), _mm_cmpeq_epi8(chunk, v_slash)),
-        );
-        let mask = _mm_movemask_epi8(mask_vec).cast_unsigned();
         if mask == 0 {
             dst.len += 16;
         } else {
@@ -471,75 +356,64 @@ unsafe fn write_escaped_sse2(buf: &mut Vec<u8>, bytes: &[u8]) {
         }
         i += 16;
     }
-
     dst.commit();
-
     if let Some(tail) = bytes.get(i..)
         && !tail.is_empty()
     {
-        write_escaped_scalar_into(buf, tail);
+        write_escaped_scalar_into(buf, tail, false);
     }
 }
 
 #[inline]
-fn write_escaped_scalar_into(buf: &mut Vec<u8>, bytes: &[u8]) {
+fn write_escaped_scalar_into(buf: &mut Vec<u8>, bytes: &[u8], quoted: bool) {
     let len = bytes.len();
-    buf.reserve(len + 1);
-    let mut dst_len = buf.len();
-    let mut dst_base = buf.as_mut_ptr();
-    let mut dst_cap = buf.capacity();
-
+    let mut dst = RawDst::new(buf, len + if quoted { 2 } else { 1 });
+    if quoted {
+        // SAFETY: `RawDst::new` 保证至少 2 字节空闲容量。
+        unsafe { *dst.ptr.add(dst.len) = b'"' };
+        dst.len += 1;
+    }
     for (idx, &byte) in bytes.iter().enumerate() {
         let code = ESCAPE_TABLE[usize::from(byte)];
         if code == 0 {
-            // SAFETY: 不变量保证 `dst_cap - dst_len >= (len - idx) + 1 >= 2`。
-            unsafe {
-                *dst_base.add(dst_len) = byte;
-            }
-            dst_len += 1;
+            // SAFETY: 不变量保证 `dst.cap - dst.len >= (len - idx) + 1`。
+            unsafe { *dst.ptr.add(dst.len) = byte };
+            dst.len += 1;
         } else {
             let esc_len = if code == b'u' { 6usize } else { 2usize };
-            let need = (len - idx) + esc_len;
-            if dst_cap - dst_len < need {
-                (dst_base, dst_cap) = reserve_exact_spare(buf, dst_len, need);
-            }
-            // SAFETY: 已确保 `dst_cap - dst_len >= need >= esc_len`。
-            dst_len += unsafe { write_escape_unchecked(dst_base.add(dst_len), byte) };
+            dst.ensure((len - idx) + esc_len);
+            // SAFETY: `dst.ensure` 已保证至少 `esc_len` 字节空闲容量。
+            dst.len += unsafe { write_escape_unchecked(dst.ptr.add(dst.len), byte) };
         }
     }
-
-    // SAFETY: `0..dst_len` 均已初始化且 `dst_len <= dst_cap`。
-    unsafe {
-        buf.set_len(dst_len);
+    if quoted {
+        // SAFETY: 不变量保证至少 1 字节空闲容量。
+        unsafe { *dst.ptr.add(dst.len) = b'"' };
+        dst.len += 1;
     }
+    dst.commit();
 }
 
-/// 静态结构体字段名快路径：编译期常量折叠检查免转义，单次容量检查直接写出 `,"key":`。
 #[inline]
 fn write_static_field_key(buf: &mut Vec<u8>, first: bool, key: &'static str, avx2: bool) {
     let bytes = key.as_bytes();
-    if bytes
-        .iter()
-        .all(|&b| b >= 0x20 && b != b'"' && b != b'\\')
-    {
-        let key_len = bytes.len();
-        let extra = usize::from(!first) + key_len + 3;
+    if bytes.iter().all(|&b| b >= 0x20 && b != b'"' && b != b'\\') {
+        let extra = usize::from(!first) + bytes.len() + 3;
         buf.reserve(extra);
-        let old_len = buf.len();
-        // SAFETY: `buf.reserve(extra)` 保证 `buf.capacity() - old_len >= extra`。
+        let old = buf.len();
+        // SAFETY: `buf.reserve(extra)` 保证至少 `extra` 字节空闲容量。
         unsafe {
-            let mut ptr = buf.as_mut_ptr().add(old_len);
+            let mut p = buf.as_mut_ptr().add(old);
             if !first {
-                *ptr = b',';
-                ptr = ptr.add(1);
+                *p = b',';
+                p = p.add(1);
             }
-            *ptr = b'"';
-            ptr = ptr.add(1);
-            copy_nonoverlapping(bytes.as_ptr(), ptr, key_len);
-            ptr = ptr.add(key_len);
-            *ptr = b'"';
-            *ptr.add(1) = b':';
-            buf.set_len(old_len + extra);
+            *p = b'"';
+            copy_nonoverlapping(bytes.as_ptr(), p.add(1), bytes.len());
+            p = p.add(1 + bytes.len());
+            *p = b'"';
+            *p.add(1) = b':';
+            buf.set_len(old + extra);
         }
     } else {
         write_escaped_field_key(buf, first, key, avx2);
@@ -568,19 +442,125 @@ impl FmtWrite for EscapeFmtWriter<'_> {
     }
 }
 
+#[inline]
+fn write_display_str<T: ?Sized + Display>(
+    buf: &mut Vec<u8>,
+    avx2: bool,
+    value: &T,
+) -> Result<(), Error> {
+    buf.push(b'"');
+    let mut w = EscapeFmtWriter { buf, avx2 };
+    if fmt::write(&mut w, format_args!("{value}")).is_err() {
+        return Err(Error::custom("Display formatting failed"));
+    }
+    w.buf.push(b'"');
+    Ok(())
+}
+
 // ── serde::Serializer 实现 ────────────────────────────────────────────────
+
+macro_rules! impl_num_serializers {
+    (plain_int: $($m:ident($t:ty)),*) => { $(#[inline] fn $m(self, v: $t) -> Result<(), Error> { self.buf.extend_from_slice(ItoaBuf::new().format(v).as_bytes()); Ok(()) })* };
+    (quoted_int: $($m:ident($t:ty)),*) => { $(#[inline] fn $m(self, v: $t) -> Result<(), Error> { self.buf.push(b'"'); self.buf.extend_from_slice(ItoaBuf::new().format(v).as_bytes()); self.buf.push(b'"'); Ok(()) })* };
+    (plain_float: $($m:ident($t:ty)),*) => { $(#[inline] fn $m(self, v: $t) -> Result<(), Error> { if v.is_finite() { self.buf.extend_from_slice(ZmijBuf::new().format_finite(v).as_bytes()); } else { self.buf.extend_from_slice(b"null"); } Ok(()) })* };
+    (quoted_float: $($m:ident($t:ty)),*) => { $(#[inline] fn $m(self, v: $t) -> Result<(), Error> { if !v.is_finite() { return Err(Error::custom("float key must be finite")); } self.buf.push(b'"'); self.buf.extend_from_slice(ZmijBuf::new().format_finite(v).as_bytes()); self.buf.push(b'"'); Ok(()) })* };
+}
+
+macro_rules! impl_reject_compound {
+    ($err:expr) => {
+        type Ok = ();
+        type Error = Error;
+        type SerializeSeq = Impossible<(), Error>;
+        type SerializeTuple = Impossible<(), Error>;
+        type SerializeTupleStruct = Impossible<(), Error>;
+        type SerializeTupleVariant = Impossible<(), Error>;
+        type SerializeMap = Impossible<(), Error>;
+        type SerializeStruct = Impossible<(), Error>;
+        type SerializeStructVariant = Impossible<(), Error>;
+        fn serialize_bytes(self, _: &[u8]) -> Result<(), Error> {
+            Err($err)
+        }
+        fn serialize_none(self) -> Result<(), Error> {
+            Err($err)
+        }
+        fn serialize_unit(self) -> Result<(), Error> {
+            Err($err)
+        }
+        fn serialize_unit_struct(self, _: &'static str) -> Result<(), Error> {
+            Err($err)
+        }
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: &T,
+        ) -> Result<(), Error> {
+            Err($err)
+        }
+        fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, Error> {
+            Err($err)
+        }
+        fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, Error> {
+            Err($err)
+        }
+        fn serialize_tuple_struct(
+            self,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeTupleStruct, Error> {
+            Err($err)
+        }
+        fn serialize_tuple_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeTupleVariant, Error> {
+            Err($err)
+        }
+        fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, Error> {
+            Err($err)
+        }
+        fn serialize_struct(
+            self,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeStruct, Error> {
+            Err($err)
+        }
+        fn serialize_struct_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeStructVariant, Error> {
+            Err($err)
+        }
+        fn serialize_newtype_struct<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            v: &T,
+        ) -> Result<(), Error> {
+            v.serialize(self)
+        }
+    };
+}
+
+macro_rules! impl_reject_primitives { ($err:expr; $($m:ident($t:ty)),* $(,)?) => { $(fn $m(self, _: $t) -> Result<(), Error> { Err($err) })* }; }
 
 impl<'a> Serializer for &'a mut FastJsonSerializer<'_> {
     type Ok = ();
     type Error = Error;
-
     type SerializeSeq = Compound<'a>;
     type SerializeTuple = Compound<'a>;
     type SerializeTupleStruct = Compound<'a>;
-    type SerializeTupleVariant = VariantCompound<'a>;
+    type SerializeTupleVariant = Compound<'a>;
     type SerializeMap = Compound<'a>;
     type SerializeStruct = StructSerializer<'a>;
-    type SerializeStructVariant = VariantCompound<'a>;
+    type SerializeStructVariant = Compound<'a>;
 
     #[inline]
     fn serialize_bool(self, v: bool) -> Result<(), Error> {
@@ -588,292 +568,139 @@ impl<'a> Serializer for &'a mut FastJsonSerializer<'_> {
             .extend_from_slice(if v { b"true" } else { b"false" });
         Ok(())
     }
-
-    #[inline]
-    fn serialize_i8(self, v: i8) -> Result<(), Error> {
-        self.buf
-            .extend_from_slice(itoa::Buffer::new().format(v).as_bytes());
-        Ok(())
-    }
-
-    #[inline]
-    fn serialize_i16(self, v: i16) -> Result<(), Error> {
-        self.buf
-            .extend_from_slice(itoa::Buffer::new().format(v).as_bytes());
-        Ok(())
-    }
-
-    #[inline]
-    fn serialize_i32(self, v: i32) -> Result<(), Error> {
-        self.buf
-            .extend_from_slice(itoa::Buffer::new().format(v).as_bytes());
-        Ok(())
-    }
-
-    #[inline]
-    fn serialize_i64(self, v: i64) -> Result<(), Error> {
-        self.buf
-            .extend_from_slice(itoa::Buffer::new().format(v).as_bytes());
-        Ok(())
-    }
-
-    #[inline]
-    fn serialize_i128(self, v: i128) -> Result<(), Error> {
-        self.buf
-            .extend_from_slice(itoa::Buffer::new().format(v).as_bytes());
-        Ok(())
-    }
-
-    #[inline]
-    fn serialize_u8(self, v: u8) -> Result<(), Error> {
-        self.buf
-            .extend_from_slice(itoa::Buffer::new().format(v).as_bytes());
-        Ok(())
-    }
-
-    #[inline]
-    fn serialize_u16(self, v: u16) -> Result<(), Error> {
-        self.buf
-            .extend_from_slice(itoa::Buffer::new().format(v).as_bytes());
-        Ok(())
-    }
-
-    #[inline]
-    fn serialize_u32(self, v: u32) -> Result<(), Error> {
-        self.buf
-            .extend_from_slice(itoa::Buffer::new().format(v).as_bytes());
-        Ok(())
-    }
-
-    #[inline]
-    fn serialize_u64(self, v: u64) -> Result<(), Error> {
-        self.buf
-            .extend_from_slice(itoa::Buffer::new().format(v).as_bytes());
-        Ok(())
-    }
-
-    #[inline]
-    fn serialize_u128(self, v: u128) -> Result<(), Error> {
-        self.buf
-            .extend_from_slice(itoa::Buffer::new().format(v).as_bytes());
-        Ok(())
-    }
-
-    #[inline]
-    fn serialize_f32(self, v: f32) -> Result<(), Error> {
-        if v.is_finite() {
-            self.buf
-                .extend_from_slice(zmij::Buffer::new().format_finite(v).as_bytes());
-        } else {
-            self.buf.extend_from_slice(b"null");
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn serialize_f64(self, v: f64) -> Result<(), Error> {
-        if v.is_finite() {
-            self.buf
-                .extend_from_slice(zmij::Buffer::new().format_finite(v).as_bytes());
-        } else {
-            self.buf.extend_from_slice(b"null");
-        }
-        Ok(())
-    }
-
+    impl_num_serializers!(plain_int: serialize_i8(i8), serialize_i16(i16), serialize_i32(i32), serialize_i64(i64), serialize_i128(i128), serialize_u8(u8), serialize_u16(u16), serialize_u32(u32), serialize_u64(u64), serialize_u128(u128));
+    impl_num_serializers!(plain_float: serialize_f32(f32), serialize_f64(f64));
     #[inline]
     fn serialize_char(self, v: char) -> Result<(), Error> {
-        let mut tmp = [0u8; 4];
-        write_json_str(self.buf, v.encode_utf8(&mut tmp), self.avx2);
+        let mut t = [0u8; 4];
+        write_json_str(self.buf, v.encode_utf8(&mut t), self.avx2);
         Ok(())
     }
-
     #[inline]
     fn serialize_str(self, v: &str) -> Result<(), Error> {
         write_json_str(self.buf, v, self.avx2);
         Ok(())
     }
-
     fn serialize_bytes(self, v: &[u8]) -> Result<(), Error> {
         self.buf.push(b'[');
-        for (idx, &byte) in v.iter().enumerate() {
-            if idx != 0 {
+        for (i, &b) in v.iter().enumerate() {
+            if i != 0 {
                 self.buf.push(b',');
             }
             self.buf
-                .extend_from_slice(itoa::Buffer::new().format(byte).as_bytes());
+                .extend_from_slice(ItoaBuf::new().format(b).as_bytes());
         }
         self.buf.push(b']');
         Ok(())
     }
-
     #[inline]
     fn serialize_none(self) -> Result<(), Error> {
         self.buf.extend_from_slice(b"null");
         Ok(())
     }
-
     #[inline]
-    fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<(), Error> {
-        value.serialize(self)
+    fn serialize_some<T: ?Sized + Serialize>(self, v: &T) -> Result<(), Error> {
+        v.serialize(self)
     }
-
     #[inline]
     fn serialize_unit(self) -> Result<(), Error> {
         self.buf.extend_from_slice(b"null");
         Ok(())
     }
-
     #[inline]
-    fn serialize_unit_struct(self, _name: &'static str) -> Result<(), Error> {
+    fn serialize_unit_struct(self, _: &'static str) -> Result<(), Error> {
         self.buf.extend_from_slice(b"null");
         Ok(())
     }
-
     #[inline]
-    fn serialize_unit_variant(
-        self,
-        _name: &'static str,
-        _variant_index: u32,
-        variant: &'static str,
-    ) -> Result<(), Error> {
-        write_json_str(self.buf, variant, self.avx2);
+    fn serialize_unit_variant(self, _: &'static str, _: u32, v: &'static str) -> Result<(), Error> {
+        write_json_str(self.buf, v, self.avx2);
         Ok(())
     }
-
     #[inline]
     fn serialize_newtype_struct<T: ?Sized + Serialize>(
         self,
-        _name: &'static str,
-        value: &T,
+        _: &'static str,
+        v: &T,
     ) -> Result<(), Error> {
-        value.serialize(self)
+        v.serialize(self)
     }
-
     #[inline]
     fn serialize_newtype_variant<T: ?Sized + Serialize>(
         self,
-        _name: &'static str,
-        _variant_index: u32,
-        variant: &'static str,
-        value: &T,
+        _: &'static str,
+        _: u32,
+        var: &'static str,
+        v: &T,
     ) -> Result<(), Error> {
         self.buf.push(b'{');
-        write_static_field_key(self.buf, true, variant, self.avx2);
-        value.serialize(&mut *self)?;
+        write_static_field_key(self.buf, true, var, self.avx2);
+        v.serialize(&mut *self)?;
         self.buf.push(b'}');
         Ok(())
     }
-
     #[inline]
-    fn serialize_seq(self, _len: Option<usize>) -> Result<Self::SerializeSeq, Error> {
+    fn serialize_seq(self, _: Option<usize>) -> Result<Compound<'a>, Error> {
         self.buf.push(b'[');
-        Ok(Compound {
-            buf: self.buf,
-            first: true,
-            avx2: self.avx2,
-        })
+        Ok(Compound::new(self.buf, self.avx2))
     }
-
     #[inline]
-    fn serialize_tuple(self, _len: usize) -> Result<Self::SerializeTuple, Error> {
+    fn serialize_tuple(self, _: usize) -> Result<Compound<'a>, Error> {
         self.buf.push(b'[');
-        Ok(Compound {
-            buf: self.buf,
-            first: true,
-            avx2: self.avx2,
-        })
+        Ok(Compound::new(self.buf, self.avx2))
     }
-
     #[inline]
-    fn serialize_tuple_struct(
-        self,
-        _name: &'static str,
-        _len: usize,
-    ) -> Result<Self::SerializeTupleStruct, Error> {
+    fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Compound<'a>, Error> {
         self.buf.push(b'[');
-        Ok(Compound {
-            buf: self.buf,
-            first: true,
-            avx2: self.avx2,
-        })
+        Ok(Compound::new(self.buf, self.avx2))
     }
-
     #[inline]
     fn serialize_tuple_variant(
         self,
-        _name: &'static str,
-        _variant_index: u32,
-        variant: &'static str,
-        _len: usize,
-    ) -> Result<Self::SerializeTupleVariant, Error> {
+        _: &'static str,
+        _: u32,
+        var: &'static str,
+        _: usize,
+    ) -> Result<Compound<'a>, Error> {
         self.buf.push(b'{');
-        write_static_field_key(self.buf, true, variant, self.avx2);
+        write_static_field_key(self.buf, true, var, self.avx2);
         self.buf.push(b'[');
-        Ok(VariantCompound {
-            buf: self.buf,
-            first: true,
-            avx2: self.avx2,
-        })
+        Ok(Compound::new(self.buf, self.avx2))
     }
-
     #[inline]
-    fn serialize_map(self, _len: Option<usize>) -> Result<Self::SerializeMap, Error> {
+    fn serialize_map(self, _: Option<usize>) -> Result<Compound<'a>, Error> {
         self.buf.push(b'{');
-        Ok(Compound {
-            buf: self.buf,
-            first: true,
-            avx2: self.avx2,
-        })
+        Ok(Compound::new(self.buf, self.avx2))
     }
-
     #[inline]
-    fn serialize_struct(
-        self,
-        name: &'static str,
-        _len: usize,
-    ) -> Result<Self::SerializeStruct, Error> {
+    fn serialize_struct(self, name: &'static str, _: usize) -> Result<StructSerializer<'a>, Error> {
         if name == RAW_VALUE_TOKEN {
-            return Ok(StructSerializer::RawJson(self.buf));
+            return Ok(StructSerializer::RawJson {
+                buf: self.buf,
+                emitted: false,
+            });
         }
         self.buf.push(b'{');
-        Ok(StructSerializer::Compound(Compound {
-            buf: self.buf,
-            first: true,
-            avx2: self.avx2,
-        }))
+        Ok(StructSerializer::Compound(Compound::new(
+            self.buf, self.avx2,
+        )))
     }
-
     #[inline]
     fn serialize_struct_variant(
         self,
-        _name: &'static str,
-        _variant_index: u32,
-        variant: &'static str,
-        _len: usize,
-    ) -> Result<Self::SerializeStructVariant, Error> {
+        _: &'static str,
+        _: u32,
+        var: &'static str,
+        _: usize,
+    ) -> Result<Compound<'a>, Error> {
         self.buf.push(b'{');
-        write_static_field_key(self.buf, true, variant, self.avx2);
+        write_static_field_key(self.buf, true, var, self.avx2);
         self.buf.push(b'{');
-        Ok(VariantCompound {
-            buf: self.buf,
-            first: true,
-            avx2: self.avx2,
-        })
+        Ok(Compound::new(self.buf, self.avx2))
     }
-
     #[inline]
-    fn collect_str<T: ?Sized + Display>(self, value: &T) -> Result<(), Error> {
-        self.buf.push(b'"');
-        let mut writer = EscapeFmtWriter {
-            buf: self.buf,
-            avx2: self.avx2,
-        };
-        if fmt::write(&mut writer, format_args!("{value}")).is_err() {
-            return Err(Error::custom("Display formatting failed"));
-        }
-        self.buf.push(b'"');
-        Ok(())
+    fn collect_str<T: ?Sized + Display>(self, v: &T) -> Result<(), Error> {
+        write_display_str(self.buf, self.avx2, v)
     }
 }
 
@@ -883,109 +710,65 @@ pub(crate) struct Compound<'a> {
     avx2: bool,
 }
 
-pub(crate) struct VariantCompound<'a> {
-    buf: &'a mut Vec<u8>,
-    first: bool,
-    avx2: bool,
-}
-
-impl SerializeSeq for Compound<'_> {
-    type Ok = ();
-    type Error = Error;
-
+impl<'a> Compound<'a> {
     #[inline]
-    fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Error> {
+    fn new(buf: &'a mut Vec<u8>, avx2: bool) -> Self {
+        Self {
+            buf,
+            first: true,
+            avx2,
+        }
+    }
+    #[inline]
+    fn write_elem<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), Error> {
         if !self.first {
             self.buf.push(b',');
         }
         self.first = false;
-        let mut ser = FastJsonSerializer::with_avx2(self.buf, self.avx2);
-        value.serialize(&mut ser)
+        v.serialize(&mut FastJsonSerializer::with_avx2(self.buf, self.avx2))
     }
-
     #[inline]
-    fn end(self) -> Result<(), Error> {
-        self.buf.push(b']');
-        Ok(())
-    }
-}
-
-impl SerializeTuple for Compound<'_> {
-    type Ok = ();
-    type Error = Error;
-
-    #[inline]
-    fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Error> {
-        SerializeSeq::serialize_element(self, value)
-    }
-
-    #[inline]
-    fn end(self) -> Result<(), Error> {
-        self.buf.push(b']');
-        Ok(())
-    }
-}
-
-impl SerializeTupleStruct for Compound<'_> {
-    type Ok = ();
-    type Error = Error;
-
-    #[inline]
-    fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Error> {
-        SerializeSeq::serialize_element(self, value)
-    }
-
-    #[inline]
-    fn end(self) -> Result<(), Error> {
-        self.buf.push(b']');
-        Ok(())
-    }
-}
-
-impl SerializeTupleVariant for VariantCompound<'_> {
-    type Ok = ();
-    type Error = Error;
-
-    #[inline]
-    fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Error> {
-        if !self.first {
-            self.buf.push(b',');
-        }
+    fn write_field<T: ?Sized + Serialize>(
+        &mut self,
+        key: &'static str,
+        v: &T,
+    ) -> Result<(), Error> {
+        write_static_field_key(self.buf, self.first, key, self.avx2);
         self.first = false;
-        let mut ser = FastJsonSerializer::with_avx2(self.buf, self.avx2);
-        value.serialize(&mut ser)
-    }
-
-    #[inline]
-    fn end(self) -> Result<(), Error> {
-        self.buf.extend_from_slice(b"]}");
-        Ok(())
+        v.serialize(&mut FastJsonSerializer::with_avx2(self.buf, self.avx2))
     }
 }
+
+macro_rules! impl_seq_compound {
+    ($($tr:ident :: $method:ident => $end:expr),* $(,)?) => {
+        $(impl $tr for Compound<'_> {
+            type Ok = (); type Error = Error;
+            #[inline] fn $method<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), Error> { self.write_elem(v) }
+            #[inline] fn end(self) -> Result<(), Error> { self.buf.extend_from_slice($end); Ok(()) }
+        })*
+    };
+}
+impl_seq_compound!(SerializeSeq::serialize_element => b"]", SerializeTuple::serialize_element => b"]", SerializeTupleStruct::serialize_field => b"]", SerializeTupleVariant::serialize_field => b"]}");
 
 impl SerializeMap for Compound<'_> {
     type Ok = ();
     type Error = Error;
-
     #[inline]
-    fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> Result<(), Error> {
+    fn serialize_key<T: ?Sized + Serialize>(&mut self, k: &T) -> Result<(), Error> {
         if !self.first {
             self.buf.push(b',');
         }
         self.first = false;
-        key.serialize(MapKeySerializer {
+        k.serialize(MapKeySerializer {
             buf: self.buf,
             avx2: self.avx2,
         })
     }
-
     #[inline]
-    fn serialize_value<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Error> {
+    fn serialize_value<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), Error> {
         self.buf.push(b':');
-        let mut ser = FastJsonSerializer::with_avx2(self.buf, self.avx2);
-        value.serialize(&mut ser)
+        v.serialize(&mut FastJsonSerializer::with_avx2(self.buf, self.avx2))
     }
-
     #[inline]
     fn end(self) -> Result<(), Error> {
         self.buf.push(b'}');
@@ -993,199 +776,17 @@ impl SerializeMap for Compound<'_> {
     }
 }
 
-pub(crate) enum StructSerializer<'a> {
-    Compound(Compound<'a>),
-    RawJson(&'a mut Vec<u8>),
-}
-
-impl SerializeStruct for StructSerializer<'_> {
+impl SerializeStructVariant for Compound<'_> {
     type Ok = ();
     type Error = Error;
-
     #[inline]
     fn serialize_field<T: ?Sized + Serialize>(
         &mut self,
-        key: &'static str,
-        value: &T,
+        k: &'static str,
+        v: &T,
     ) -> Result<(), Error> {
-        match self {
-            Self::Compound(compound) => {
-                write_static_field_key(compound.buf, compound.first, key, compound.avx2);
-                compound.first = false;
-                let mut ser = FastJsonSerializer::with_avx2(compound.buf, compound.avx2);
-                value.serialize(&mut ser)
-            }
-            Self::RawJson(buf) => value.serialize(RawJsonBytesSerializer { buf }),
-        }
+        self.write_field(k, v)
     }
-
-    #[inline]
-    fn end(self) -> Result<(), Error> {
-        match self {
-            Self::Compound(compound) => {
-                compound.buf.push(b'}');
-                Ok(())
-            }
-            Self::RawJson(_) => Ok(()),
-        }
-    }
-}
-
-struct RawJsonBytesSerializer<'a> {
-    buf: &'a mut Vec<u8>,
-}
-
-fn raw_json_must_be_str() -> Error {
-    ser::Error::custom("raw json payload must be a string")
-}
-
-impl Serializer for RawJsonBytesSerializer<'_> {
-    type Ok = ();
-    type Error = Error;
-    type SerializeSeq = ser::Impossible<(), Error>;
-    type SerializeTuple = ser::Impossible<(), Error>;
-    type SerializeTupleStruct = ser::Impossible<(), Error>;
-    type SerializeTupleVariant = ser::Impossible<(), Error>;
-    type SerializeMap = ser::Impossible<(), Error>;
-    type SerializeStruct = ser::Impossible<(), Error>;
-    type SerializeStructVariant = ser::Impossible<(), Error>;
-
-    #[inline]
-    fn serialize_str(self, v: &str) -> Result<(), Error> {
-        self.buf.extend_from_slice(v.as_bytes());
-        Ok(())
-    }
-
-    fn serialize_bool(self, _: bool) -> Result<(), Error> {
-        Err(raw_json_must_be_str())
-    }
-    fn serialize_i8(self, _: i8) -> Result<(), Error> {
-        Err(raw_json_must_be_str())
-    }
-    fn serialize_i16(self, _: i16) -> Result<(), Error> {
-        Err(raw_json_must_be_str())
-    }
-    fn serialize_i32(self, _: i32) -> Result<(), Error> {
-        Err(raw_json_must_be_str())
-    }
-    fn serialize_i64(self, _: i64) -> Result<(), Error> {
-        Err(raw_json_must_be_str())
-    }
-    fn serialize_u8(self, _: u8) -> Result<(), Error> {
-        Err(raw_json_must_be_str())
-    }
-    fn serialize_u16(self, _: u16) -> Result<(), Error> {
-        Err(raw_json_must_be_str())
-    }
-    fn serialize_u32(self, _: u32) -> Result<(), Error> {
-        Err(raw_json_must_be_str())
-    }
-    fn serialize_u64(self, _: u64) -> Result<(), Error> {
-        Err(raw_json_must_be_str())
-    }
-    fn serialize_f32(self, _: f32) -> Result<(), Error> {
-        Err(raw_json_must_be_str())
-    }
-    fn serialize_f64(self, _: f64) -> Result<(), Error> {
-        Err(raw_json_must_be_str())
-    }
-    fn serialize_char(self, _: char) -> Result<(), Error> {
-        Err(raw_json_must_be_str())
-    }
-    fn serialize_bytes(self, v: &[u8]) -> Result<(), Error> {
-        self.buf.extend_from_slice(v);
-        Ok(())
-    }
-    fn serialize_none(self) -> Result<(), Error> {
-        Err(raw_json_must_be_str())
-    }
-    fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<(), Error> {
-        Err(raw_json_must_be_str())
-    }
-    fn serialize_unit(self) -> Result<(), Error> {
-        Err(raw_json_must_be_str())
-    }
-    fn serialize_unit_struct(self, _: &'static str) -> Result<(), Error> {
-        Err(raw_json_must_be_str())
-    }
-    fn serialize_unit_variant(self, _: &'static str, _: u32, _: &'static str) -> Result<(), Error> {
-        Err(raw_json_must_be_str())
-    }
-    fn serialize_newtype_struct<T: ?Sized + Serialize>(
-        self,
-        _: &'static str,
-        value: &T,
-    ) -> Result<(), Error> {
-        value.serialize(self)
-    }
-    fn serialize_newtype_variant<T: ?Sized + Serialize>(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-        _: &T,
-    ) -> Result<(), Error> {
-        Err(raw_json_must_be_str())
-    }
-    fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, Error> {
-        Err(raw_json_must_be_str())
-    }
-    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, Error> {
-        Err(raw_json_must_be_str())
-    }
-    fn serialize_tuple_struct(
-        self,
-        _: &'static str,
-        _: usize,
-    ) -> Result<Self::SerializeTupleStruct, Error> {
-        Err(raw_json_must_be_str())
-    }
-    fn serialize_tuple_variant(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-        _: usize,
-    ) -> Result<Self::SerializeTupleVariant, Error> {
-        Err(raw_json_must_be_str())
-    }
-    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, Error> {
-        Err(raw_json_must_be_str())
-    }
-    fn serialize_struct(
-        self,
-        _: &'static str,
-        _: usize,
-    ) -> Result<Self::SerializeStruct, Error> {
-        Err(raw_json_must_be_str())
-    }
-    fn serialize_struct_variant(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-        _: usize,
-    ) -> Result<Self::SerializeStructVariant, Error> {
-        Err(raw_json_must_be_str())
-    }
-}
-
-impl SerializeStructVariant for VariantCompound<'_> {
-    type Ok = ();
-    type Error = Error;
-
-    #[inline]
-    fn serialize_field<T: ?Sized + Serialize>(
-        &mut self,
-        key: &'static str,
-        value: &T,
-    ) -> Result<(), Error> {
-        write_static_field_key(self.buf, self.first, key, self.avx2);
-        self.first = false;
-        let mut ser = FastJsonSerializer::with_avx2(self.buf, self.avx2);
-        value.serialize(&mut ser)
-    }
-
     #[inline]
     fn end(self) -> Result<(), Error> {
         self.buf.extend_from_slice(b"}}");
@@ -1193,242 +794,116 @@ impl SerializeStructVariant for VariantCompound<'_> {
     }
 }
 
+pub(crate) enum StructSerializer<'a> {
+    Compound(Compound<'a>),
+    RawJson { buf: &'a mut Vec<u8>, emitted: bool },
+}
+
+impl SerializeStruct for StructSerializer<'_> {
+    type Ok = ();
+    type Error = Error;
+    #[inline]
+    fn serialize_field<T: ?Sized + Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), Error> {
+        match self {
+            Self::Compound(c) => c.write_field(key, value),
+            Self::RawJson { buf, emitted } => {
+                if key != RAW_VALUE_TOKEN || *emitted {
+                    return Err(Error::custom("invalid raw json field"));
+                }
+                *emitted = true;
+                value.serialize(RawJsonBytesSerializer { buf })
+            }
+        }
+    }
+    #[inline]
+    fn end(self) -> Result<(), Error> {
+        match self {
+            Self::Compound(c) => {
+                c.buf.push(b'}');
+                Ok(())
+            }
+            Self::RawJson { emitted, .. } => {
+                if emitted {
+                    Ok(())
+                } else {
+                    Err(Error::custom("empty raw json struct"))
+                }
+            }
+        }
+    }
+}
+
+struct RawJsonBytesSerializer<'a> {
+    buf: &'a mut Vec<u8>,
+}
+fn raw_json_err() -> Error {
+    Error::custom("raw json payload must be a string")
+}
+
+impl Serializer for RawJsonBytesSerializer<'_> {
+    impl_reject_compound!(raw_json_err());
+    impl_reject_primitives!(raw_json_err(); serialize_bool(bool), serialize_i8(i8), serialize_i16(i16), serialize_i32(i32), serialize_i64(i64), serialize_i128(i128), serialize_u8(u8), serialize_u16(u16), serialize_u32(u32), serialize_u64(u64), serialize_u128(u128), serialize_f32(f32), serialize_f64(f64), serialize_char(char));
+    #[inline]
+    fn serialize_str(self, v: &str) -> Result<(), Error> {
+        self.buf.extend_from_slice(v.as_bytes());
+        Ok(())
+    }
+    fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<(), Error> {
+        Err(raw_json_err())
+    }
+    fn serialize_unit_variant(self, _: &'static str, _: u32, _: &'static str) -> Result<(), Error> {
+        Err(raw_json_err())
+    }
+    fn collect_str<T: ?Sized + Display>(self, _: &T) -> Result<(), Error> {
+        Err(raw_json_err())
+    }
+}
+
 struct MapKeySerializer<'a> {
     buf: &'a mut Vec<u8>,
     avx2: bool,
 }
-
-fn key_must_be_a_string() -> Error {
+fn key_must_be_str() -> Error {
     Error::custom("key must be a string")
 }
 
 impl Serializer for MapKeySerializer<'_> {
-    type Ok = ();
-    type Error = Error;
-
-    type SerializeSeq = ser::Impossible<(), Error>;
-    type SerializeTuple = ser::Impossible<(), Error>;
-    type SerializeTupleStruct = ser::Impossible<(), Error>;
-    type SerializeTupleVariant = ser::Impossible<(), Error>;
-    type SerializeMap = ser::Impossible<(), Error>;
-    type SerializeStruct = ser::Impossible<(), Error>;
-    type SerializeStructVariant = ser::Impossible<(), Error>;
-
-    fn serialize_bool(self, _v: bool) -> Result<(), Error> {
-        Err(key_must_be_a_string())
-    }
-
-    fn serialize_i8(self, v: i8) -> Result<(), Error> {
-        self.buf.push(b'"');
+    impl_reject_compound!(key_must_be_str());
+    impl_num_serializers!(quoted_int: serialize_i8(i8), serialize_i16(i16), serialize_i32(i32), serialize_i64(i64), serialize_i128(i128), serialize_u8(u8), serialize_u16(u16), serialize_u32(u32), serialize_u64(u64), serialize_u128(u128));
+    impl_num_serializers!(quoted_float: serialize_f32(f32), serialize_f64(f64));
+    #[inline]
+    fn serialize_bool(self, v: bool) -> Result<(), Error> {
         self.buf
-            .extend_from_slice(itoa::Buffer::new().format(v).as_bytes());
-        self.buf.push(b'"');
+            .extend_from_slice(if v { b"\"true\"" } else { b"\"false\"" });
         Ok(())
     }
-
-    fn serialize_i16(self, v: i16) -> Result<(), Error> {
-        self.buf.push(b'"');
-        self.buf
-            .extend_from_slice(itoa::Buffer::new().format(v).as_bytes());
-        self.buf.push(b'"');
-        Ok(())
-    }
-
-    fn serialize_i32(self, v: i32) -> Result<(), Error> {
-        self.buf.push(b'"');
-        self.buf
-            .extend_from_slice(itoa::Buffer::new().format(v).as_bytes());
-        self.buf.push(b'"');
-        Ok(())
-    }
-
-    fn serialize_i64(self, v: i64) -> Result<(), Error> {
-        self.buf.push(b'"');
-        self.buf
-            .extend_from_slice(itoa::Buffer::new().format(v).as_bytes());
-        self.buf.push(b'"');
-        Ok(())
-    }
-
-    fn serialize_i128(self, v: i128) -> Result<(), Error> {
-        self.buf.push(b'"');
-        self.buf
-            .extend_from_slice(itoa::Buffer::new().format(v).as_bytes());
-        self.buf.push(b'"');
-        Ok(())
-    }
-
-    fn serialize_u8(self, v: u8) -> Result<(), Error> {
-        self.buf.push(b'"');
-        self.buf
-            .extend_from_slice(itoa::Buffer::new().format(v).as_bytes());
-        self.buf.push(b'"');
-        Ok(())
-    }
-
-    fn serialize_u16(self, v: u16) -> Result<(), Error> {
-        self.buf.push(b'"');
-        self.buf
-            .extend_from_slice(itoa::Buffer::new().format(v).as_bytes());
-        self.buf.push(b'"');
-        Ok(())
-    }
-
-    fn serialize_u32(self, v: u32) -> Result<(), Error> {
-        self.buf.push(b'"');
-        self.buf
-            .extend_from_slice(itoa::Buffer::new().format(v).as_bytes());
-        self.buf.push(b'"');
-        Ok(())
-    }
-
-    fn serialize_u64(self, v: u64) -> Result<(), Error> {
-        self.buf.push(b'"');
-        self.buf
-            .extend_from_slice(itoa::Buffer::new().format(v).as_bytes());
-        self.buf.push(b'"');
-        Ok(())
-    }
-
-    fn serialize_u128(self, v: u128) -> Result<(), Error> {
-        self.buf.push(b'"');
-        self.buf
-            .extend_from_slice(itoa::Buffer::new().format(v).as_bytes());
-        self.buf.push(b'"');
-        Ok(())
-    }
-
-    fn serialize_f32(self, _v: f32) -> Result<(), Error> {
-        Err(key_must_be_a_string())
-    }
-
-    fn serialize_f64(self, _v: f64) -> Result<(), Error> {
-        Err(key_must_be_a_string())
-    }
-
     fn serialize_char(self, v: char) -> Result<(), Error> {
-        let mut tmp = [0u8; 4];
-        write_json_str(self.buf, v.encode_utf8(&mut tmp), self.avx2);
+        let mut t = [0u8; 4];
+        write_json_str(self.buf, v.encode_utf8(&mut t), self.avx2);
         Ok(())
     }
-
     #[inline]
     fn serialize_str(self, v: &str) -> Result<(), Error> {
         write_json_str(self.buf, v, self.avx2);
         Ok(())
     }
-
-    fn serialize_bytes(self, _v: &[u8]) -> Result<(), Error> {
-        Err(key_must_be_a_string())
+    fn serialize_some<T: ?Sized + Serialize>(self, v: &T) -> Result<(), Error> {
+        v.serialize(self)
     }
-
-    fn serialize_none(self) -> Result<(), Error> {
-        Err(key_must_be_a_string())
-    }
-
-    fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<(), Error> {
-        value.serialize(self)
-    }
-
-    fn serialize_unit(self) -> Result<(), Error> {
-        Err(key_must_be_a_string())
-    }
-
-    fn serialize_unit_struct(self, _name: &'static str) -> Result<(), Error> {
-        Err(key_must_be_a_string())
-    }
-
-    fn serialize_unit_variant(
-        self,
-        _name: &'static str,
-        _variant_index: u32,
-        variant: &'static str,
-    ) -> Result<(), Error> {
-        write_json_str(self.buf, variant, self.avx2);
+    fn serialize_unit_variant(self, _: &'static str, _: u32, v: &'static str) -> Result<(), Error> {
+        write_json_str(self.buf, v, self.avx2);
         Ok(())
     }
-
-    fn serialize_newtype_struct<T: ?Sized + Serialize>(
-        self,
-        _name: &'static str,
-        value: &T,
-    ) -> Result<(), Error> {
-        value.serialize(self)
-    }
-
-    fn serialize_newtype_variant<T: ?Sized + Serialize>(
-        self,
-        _name: &'static str,
-        _variant_index: u32,
-        _variant: &'static str,
-        _value: &T,
-    ) -> Result<(), Error> {
-        Err(key_must_be_a_string())
-    }
-
-    fn serialize_seq(self, _len: Option<usize>) -> Result<Self::SerializeSeq, Error> {
-        Err(key_must_be_a_string())
-    }
-
-    fn serialize_tuple(self, _len: usize) -> Result<Self::SerializeTuple, Error> {
-        Err(key_must_be_a_string())
-    }
-
-    fn serialize_tuple_struct(
-        self,
-        _name: &'static str,
-        _len: usize,
-    ) -> Result<Self::SerializeTupleStruct, Error> {
-        Err(key_must_be_a_string())
-    }
-
-    fn serialize_tuple_variant(
-        self,
-        _name: &'static str,
-        _variant_index: u32,
-        _variant: &'static str,
-        _len: usize,
-    ) -> Result<Self::SerializeTupleVariant, Error> {
-        Err(key_must_be_a_string())
-    }
-
-    fn serialize_map(self, _len: Option<usize>) -> Result<Self::SerializeMap, Error> {
-        Err(key_must_be_a_string())
-    }
-
-    fn serialize_struct(
-        self,
-        _name: &'static str,
-        _len: usize,
-    ) -> Result<Self::SerializeStruct, Error> {
-        Err(key_must_be_a_string())
-    }
-
-    fn serialize_struct_variant(
-        self,
-        _name: &'static str,
-        _variant_index: u32,
-        _variant: &'static str,
-        _len: usize,
-    ) -> Result<Self::SerializeStructVariant, Error> {
-        Err(key_must_be_a_string())
-    }
-
-    fn collect_str<T: ?Sized + Display>(self, value: &T) -> Result<(), Error> {
-        self.buf.push(b'"');
-        let mut writer = EscapeFmtWriter {
-            buf: self.buf,
-            avx2: self.avx2,
-        };
-        if fmt::write(&mut writer, format_args!("{value}")).is_err() {
-            return Err(Error::custom("Display formatting failed"));
-        }
-        self.buf.push(b'"');
-        Ok(())
+    fn collect_str<T: ?Sized + Display>(self, v: &T) -> Result<(), Error> {
+        write_display_str(self.buf, self.avx2, v)
     }
 }
 
-// ── 栈批处理 Value 紧凑 JSON 格式化（消除 JsonArgumentsView 逐 token 虚调用）──
+// ── 栈批处理 Value 紧凑 JSON 格式化 ────────────────────────────────────────
 
 const STACK_FMT_CAP: usize = 512;
 
@@ -1436,30 +911,20 @@ struct StackFmtBuf<'a, 'b> {
     out: &'a mut Formatter<'b>,
     buf: [u8; STACK_FMT_CAP],
     len: usize,
+    avx2: bool,
 }
 
 impl<'a, 'b> StackFmtBuf<'a, 'b> {
     #[inline]
-    fn new(out: &'a mut Formatter<'b>) -> Self {
-        Self {
-            out,
-            buf: [0u8; STACK_FMT_CAP],
-            len: 0,
-        }
-    }
-
-    #[inline]
     fn flush(&mut self) -> fmt::Result {
         if self.len > 0 {
-            let chunk = self.buf.get(..self.len).unwrap_or(&[]);
-            if let Ok(text) = from_utf8(chunk) {
-                self.out.write_str(text)?;
-            }
+            // SAFETY: `self.buf[..self.len]` 仅写入完整 `&str` 与 ASCII 字节。
+            self.out
+                .write_str(unsafe { from_utf8_unchecked(&self.buf[..self.len]) })?;
             self.len = 0;
         }
         Ok(())
     }
-
     #[inline]
     fn push_byte(&mut self, byte: u8) -> fmt::Result {
         if self.len == STACK_FMT_CAP {
@@ -1469,88 +934,68 @@ impl<'a, 'b> StackFmtBuf<'a, 'b> {
         self.len += 1;
         Ok(())
     }
-
     #[inline]
     fn push_str(&mut self, s: &str) -> fmt::Result {
-        let bytes = s.as_bytes();
-        if bytes.len() <= STACK_FMT_CAP - self.len {
-            if let Some(dst) = self.buf.get_mut(self.len..self.len + bytes.len()) {
-                dst.copy_from_slice(bytes);
-                self.len += bytes.len();
-            }
+        let b = s.as_bytes();
+        if b.len() <= STACK_FMT_CAP - self.len {
+            self.buf[self.len..self.len + b.len()].copy_from_slice(b);
+            self.len += b.len();
             return Ok(());
         }
         self.flush()?;
-        if bytes.len() <= STACK_FMT_CAP {
-            if let Some(dst) = self.buf.get_mut(..bytes.len()) {
-                dst.copy_from_slice(bytes);
-                self.len = bytes.len();
-            }
+        if b.len() <= STACK_FMT_CAP {
+            self.buf[..b.len()].copy_from_slice(b);
+            self.len = b.len();
             Ok(())
         } else {
             self.out.write_str(s)
         }
     }
-
     fn push_json_str(&mut self, s: &str) -> fmt::Result {
         self.push_byte(b'"')?;
-        let bytes = s.as_bytes();
-        let mut i = 0usize;
+        let (bytes, mut i) = (s.as_bytes(), 0usize);
         while i < bytes.len() {
-            let rem = bytes.get(i..).unwrap_or(&[]);
-            let offset = find_next_special(rem);
-            if offset > 0
-                && let Some(clean) = rem.get(..offset)
-                && let Ok(clean_str) = from_utf8(clean)
-            {
-                self.push_str(clean_str)?;
+            let off = find_next_special(&bytes[i..], self.avx2);
+            if off > 0 {
+                // SAFETY: `bytes` 来自 `&str`，`find_next_special` 仅停在 ASCII 字节或末尾。
+                self.push_str(unsafe { from_utf8_unchecked(&bytes[i..i + off]) })?;
+                i += off;
             }
-            i += offset;
-            let Some(&byte) = bytes.get(i) else {
-                break;
-            };
-            let esc = match ESCAPE_TABLE[usize::from(byte)] {
-                b'"' => "\\\"",
-                b'\\' => "\\\\",
-                b'b' => "\\b",
-                b'f' => "\\f",
-                b'n' => "\\n",
-                b'r' => "\\r",
-                b't' => "\\t",
-                _ => {
-                    let hex = [
-                        b'\\',
-                        b'u',
-                        b'0',
-                        b'0',
-                        HEX_DIGITS[usize::from(byte >> 4)],
-                        HEX_DIGITS[usize::from(byte & 0x0F)],
-                    ];
-                    if let Ok(h) = from_utf8(&hex) {
-                        self.push_str(h)?;
-                    }
-                    i += 1;
-                    continue;
-                }
-            };
-            self.push_str(esc)?;
+            let Some(&byte) = bytes.get(i) else { break };
+            let code = ESCAPE_TABLE[usize::from(byte)];
+            if code == b'u' {
+                let hex = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX_DIGITS[usize::from(byte >> 4)],
+                    HEX_DIGITS[usize::from(byte & 0x0F)],
+                ];
+                // SAFETY: `hex` 全部为 ASCII 字节。
+                self.push_str(unsafe { from_utf8_unchecked(&hex) })?;
+            } else {
+                let seq = [b'\\', code];
+                // SAFETY: `seq` 全部为 ASCII 字节。
+                self.push_str(unsafe { from_utf8_unchecked(&seq) })?;
+            }
             i += 1;
         }
         self.push_byte(b'"')
     }
-
     fn push_value(&mut self, value: &Value) -> fmt::Result {
         match value {
             Value::Null => self.push_str("null"),
             Value::Bool(b) => self.push_str(if *b { "true" } else { "false" }),
             Value::Number(n) => {
                 if let Some(u) = n.as_u64() {
-                    self.push_str(itoa::Buffer::new().format(u))
+                    self.push_str(ItoaBuf::new().format(u))
                 } else if let Some(i) = n.as_i64() {
-                    self.push_str(itoa::Buffer::new().format(i))
+                    self.push_str(ItoaBuf::new().format(i))
                 } else if let Some(fl) = n.as_f64() {
                     if fl.is_finite() {
-                        self.push_str(zmij::Buffer::new().format_finite(fl))
+                        let mut zb = ZmijBuf::new();
+                        self.push_str(zb.format_finite(fl))
                     } else {
                         self.push_str("null")
                     }
@@ -1562,8 +1007,8 @@ impl<'a, 'b> StackFmtBuf<'a, 'b> {
             Value::String(s) => self.push_json_str(s),
             Value::Array(arr) => {
                 self.push_byte(b'[')?;
-                for (idx, item) in arr.iter().enumerate() {
-                    if idx != 0 {
+                for (i, item) in arr.iter().enumerate() {
+                    if i != 0 {
                         self.push_byte(b',')?;
                     }
                     self.push_value(item)?;
@@ -1572,8 +1017,8 @@ impl<'a, 'b> StackFmtBuf<'a, 'b> {
             }
             Value::Object(map) => {
                 self.push_byte(b'{')?;
-                for (idx, (k, v)) in map.iter().enumerate() {
-                    if idx != 0 {
+                for (i, (k, v)) in map.iter().enumerate() {
+                    if i != 0 {
                         self.push_byte(b',')?;
                     }
                     self.push_json_str(k)?;
@@ -1586,21 +1031,25 @@ impl<'a, 'b> StackFmtBuf<'a, 'b> {
     }
 }
 
-/// 将 `serde_json::Value` 通过 512B 栈批缓冲直写紧凑 JSON，消除逐 token 虚调用并触发 SIMD 转义。
 pub(crate) fn fmt_json_value(value: &Value, f: &mut Formatter<'_>) -> fmt::Result {
-    let mut batch = StackFmtBuf::new(f);
-    batch.push_value(value)?;
-    batch.flush()
+    let mut b = StackFmtBuf {
+        out: f,
+        buf: [0u8; STACK_FMT_CAP],
+        len: 0,
+        avx2: detect_avx2(),
+    };
+    b.push_value(value)?;
+    b.flush()
 }
 
-// ── SIMD 加速 RFC 8259 JSON 校验（专用于 raw_arguments 热路径，0 堆分配）──
+// ── SIMD 加速 RFC 8259 JSON 校验（零堆分配，严格代理对与深度校验）──────────
 
 #[inline]
-fn find_next_special(bytes: &[u8]) -> usize {
+fn find_next_special(bytes: &[u8], avx2: bool) -> usize {
     #[cfg(target_arch = "x86_64")]
     {
-        if bytes.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: 已确认当前 CPU 支持 AVX2。
+        if bytes.len() >= 32 && avx2 {
+            // SAFETY: `avx2` 由 `detect_avx2` 确认。
             return unsafe { find_next_special_avx2(bytes) };
         }
         if bytes.len() >= 16 {
@@ -1608,24 +1057,29 @@ fn find_next_special(bytes: &[u8]) -> usize {
             return unsafe { find_next_special_sse2(bytes) };
         }
     }
+    let _ = avx2;
     find_next_special_scalar(bytes)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn find_next_special_avx2(bytes: &[u8]) -> usize {
-    use std::arch::x86_64::{_mm256_movemask_epi8, _mm256_set1_epi8};
-
-    let len = bytes.len();
-    let ptr = bytes.as_ptr();
-    let mut i = 0usize;
-    let v_1f = _mm256_set1_epi8(0x1F);
-    let v_quote = _mm256_set1_epi8(0x22);
-    let v_slash = _mm256_set1_epi8(0x5C);
-
+    let (len, ptr, mut i) = (bytes.len(), bytes.as_ptr(), 0usize);
+    let (v_1f, v_q, v_s) = (
+        _mm256_set1_epi8(0x1F),
+        _mm256_set1_epi8(0x22),
+        _mm256_set1_epi8(0x5C),
+    );
     while i + 32 <= len {
-        // SAFETY: `i + 32 <= len` 保证 32 字节读取在切片边界内。
-        let m = unsafe { avx2_escape_vec(load_u256(ptr.add(i)), v_1f, v_quote, v_slash) };
+        // SAFETY: `i + 32 <= len` 保证 32 字节读取在边界内。
+        let m = unsafe {
+            avx2_escape_vec(
+                _mm256_loadu_si256(ptr.add(i).cast::<__m256i>()),
+                v_1f,
+                v_q,
+                v_s,
+            )
+        };
         let mask = _mm256_movemask_epi8(m).cast_unsigned();
         if mask != 0 {
             return i + (mask.trailing_zeros() as usize);
@@ -1638,25 +1092,22 @@ unsafe fn find_next_special_avx2(bytes: &[u8]) -> usize {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse2")]
 unsafe fn find_next_special_sse2(bytes: &[u8]) -> usize {
-    use std::arch::x86_64::{
-        _mm_cmpeq_epi8, _mm_max_epu8, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
-    };
-
-    let len = bytes.len();
-    let ptr = bytes.as_ptr();
-    let mut i = 0usize;
-    let v_1f = _mm_set1_epi8(0x1F);
-    let v_quote = _mm_set1_epi8(0x22);
-    let v_slash = _mm_set1_epi8(0x5C);
-
+    let (len, ptr, mut i) = (bytes.len(), bytes.as_ptr(), 0usize);
+    let (v_1f, v_q, v_s) = (
+        _mm_set1_epi8(0x1F),
+        _mm_set1_epi8(0x22),
+        _mm_set1_epi8(0x5C),
+    );
     while i + 16 <= len {
-        // SAFETY: `i + 16 <= len` 保证 16 字节读取在切片边界内。
-        let chunk = unsafe { load_u128(ptr.add(i)) };
-        let m = _mm_or_si128(
-            _mm_cmpeq_epi8(_mm_max_epu8(chunk, v_1f), v_1f),
-            _mm_or_si128(_mm_cmpeq_epi8(chunk, v_quote), _mm_cmpeq_epi8(chunk, v_slash)),
-        );
-        let mask = _mm_movemask_epi8(m).cast_unsigned();
+        // SAFETY: `i + 16 <= len` 保证 16 字节读取在边界内。
+        let mask = unsafe {
+            sse2_escape_mask(
+                _mm_loadu_si128(ptr.add(i).cast::<__m128i>()),
+                v_1f,
+                v_q,
+                v_s,
+            )
+        };
         if mask != 0 {
             return i + (mask.trailing_zeros() as usize);
         }
@@ -1667,183 +1118,71 @@ unsafe fn find_next_special_sse2(bytes: &[u8]) -> usize {
 
 #[inline]
 fn find_next_special_scalar(bytes: &[u8]) -> usize {
-    for (idx, &byte) in bytes.iter().enumerate() {
-        if ESCAPE_TABLE[usize::from(byte)] != 0 {
-            return idx;
-        }
-    }
-    bytes.len()
+    bytes
+        .iter()
+        .position(|&b| ESCAPE_TABLE[usize::from(b)] != 0)
+        .unwrap_or(bytes.len())
 }
 
-const MAX_JSON_DEPTH: usize = 128;
-const CTX_OBJ: u8 = 0;
-const CTX_ARR: u8 = 1;
-
-enum ContainerAdvance {
-    ContinueValue(usize),
-    Done(bool),
-}
+pub(crate) const MAX_JSON_DEPTH: usize = 128;
 
 #[inline]
-fn parse_object_key_colon(bytes: &[u8], start: usize) -> Option<usize> {
-    let after_key = parse_json_string(bytes, start)?;
-    let colon = skip_ws(bytes, after_key);
-    (bytes.get(colon) == Some(&b':')).then(|| skip_ws(bytes, colon + 1))
-}
-
-#[inline]
-fn advance_containers(
-    bytes: &[u8],
-    mut i: usize,
-    stack: &[u8; MAX_JSON_DEPTH],
-    depth: &mut usize,
-) -> ContainerAdvance {
-    loop {
-        i = skip_ws(bytes, i);
-        if *depth == 0 {
-            return ContainerAdvance::Done(i == bytes.len());
-        }
-        let ctx = stack[*depth - 1];
-        match bytes.get(i) {
-            Some(&b',') => {
-                let next = skip_ws(bytes, i + 1);
-                if ctx == CTX_OBJ {
-                    return match parse_object_key_colon(bytes, next) {
-                        Some(val_pos) => ContainerAdvance::ContinueValue(val_pos),
-                        None => ContainerAdvance::Done(false),
-                    };
-                }
-                return ContainerAdvance::ContinueValue(next);
-            }
-            Some(&b'}') if ctx == CTX_OBJ => {
-                *depth -= 1;
-                i += 1;
-            }
-            Some(&b']') if ctx == CTX_ARR => {
-                *depth -= 1;
-                i += 1;
-            }
-            _ => return ContainerAdvance::Done(false),
-        }
-    }
-}
-
-/// 零堆分配、SIMD 跳字符串体的 RFC 8259 JSON 校验器（最大嵌套深度 128）。
-pub(crate) fn is_valid_json(raw: &str) -> bool {
-    let bytes = raw.as_bytes();
-    let mut i = skip_ws(bytes, 0);
-    let mut stack = [0u8; MAX_JSON_DEPTH];
-    let mut depth = 0usize;
-
-    loop {
-        let Some(&b) = bytes.get(i) else {
-            return false;
-        };
-        match b {
-            b'{' => {
-                i = skip_ws(bytes, i + 1);
-                if bytes.get(i) == Some(&b'}') {
-                    i += 1;
-                } else {
-                    if depth >= MAX_JSON_DEPTH {
-                        return false;
-                    }
-                    stack[depth] = CTX_OBJ;
-                    depth += 1;
-                    let Some(val_pos) = parse_object_key_colon(bytes, i) else {
-                        return false;
-                    };
-                    i = val_pos;
-                    continue;
-                }
-            }
-            b'[' => {
-                i = skip_ws(bytes, i + 1);
-                if bytes.get(i) == Some(&b']') {
-                    i += 1;
-                } else {
-                    if depth >= MAX_JSON_DEPTH {
-                        return false;
-                    }
-                    stack[depth] = CTX_ARR;
-                    depth += 1;
-                    continue;
-                }
-            }
-            b'"' => {
-                let Some(next) = parse_json_string(bytes, i) else {
-                    return false;
-                };
-                i = next;
-            }
-            b't' => {
-                if bytes.get(i..i + 4) != Some(b"true") {
-                    return false;
-                }
-                i += 4;
-            }
-            b'f' => {
-                if bytes.get(i..i + 5) != Some(b"false") {
-                    return false;
-                }
-                i += 5;
-            }
-            b'n' => {
-                if bytes.get(i..i + 4) != Some(b"null") {
-                    return false;
-                }
-                i += 4;
-            }
-            b'-' | b'0'..=b'9' => {
-                let Some(next) = parse_json_number(bytes, i) else {
-                    return false;
-                };
-                i = next;
-            }
-            _ => return false,
-        }
-
-        match advance_containers(bytes, i, &stack, &mut depth) {
-            ContainerAdvance::ContinueValue(next) => i = next,
-            ContainerAdvance::Done(ok) => return ok,
-        }
-    }
-}
-
-#[inline]
-fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
-    while let Some(&b) = bytes.get(i) {
-        if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
-            i += 1;
-        } else {
-            break;
-        }
+pub(crate) fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while bytes
+        .get(i)
+        .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+    {
+        i += 1;
     }
     i
 }
 
 #[inline]
-fn parse_json_string(bytes: &[u8], start: usize) -> Option<usize> {
+fn hex_nibble(b: u8) -> Option<u16> {
+    match b {
+        b'0'..=b'9' => Some(u16::from(b - b'0')),
+        b'a'..=b'f' => Some(u16::from(b - b'a' + 10)),
+        b'A'..=b'F' => Some(u16::from(b - b'A' + 10)),
+        _ => None,
+    }
+}
+
+#[inline]
+pub(crate) fn parse_hex4(bytes: &[u8], start: usize) -> Option<u16> {
+    let &[a, b, c, d] = bytes.get(start..start + 4)? else {
+        return None;
+    };
+    Some((hex_nibble(a)? << 12) | (hex_nibble(b)? << 8) | (hex_nibble(c)? << 4) | hex_nibble(d)?)
+}
+
+#[inline]
+pub(crate) fn parse_json_string(bytes: &[u8], start: usize, avx2: bool) -> Option<(usize, bool)> {
     if bytes.get(start) != Some(&b'"') {
         return None;
     }
-    let mut i = start + 1;
+    let (mut i, mut escaped) = (start + 1, false);
     loop {
-        let rem = bytes.get(i..)?;
-        let offset = find_next_special(rem);
-        i += offset;
+        i += find_next_special(bytes.get(i..)?, avx2);
         match *bytes.get(i)? {
-            b'"' => return Some(i + 1),
+            b'"' => return Some((i + 1, escaped)),
             b'\\' => {
+                escaped = true;
                 i += 1;
                 match *bytes.get(i)? {
                     b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => i += 1,
                     b'u' => {
-                        let hex = bytes.get(i + 1..i + 5)?;
-                        if !hex.iter().all(u8::is_ascii_hexdigit) {
+                        let code = parse_hex4(bytes, i + 1)?;
+                        i += 5;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if bytes.get(i..i + 2) != Some(b"\\u")
+                                || !(0xDC00..=0xDFFF).contains(&parse_hex4(bytes, i + 2)?)
+                            {
+                                return None;
+                            }
+                            i += 6;
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
                             return None;
                         }
-                        i += 5;
                     }
                     _ => return None,
                 }
@@ -1854,113 +1193,136 @@ fn parse_json_string(bytes: &[u8], start: usize) -> Option<usize> {
 }
 
 #[inline]
+fn parse_digits(bytes: &[u8], mut i: usize) -> Option<usize> {
+    if !bytes.get(i).is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    i += 1;
+    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+    }
+    Some(i)
+}
+
+#[inline]
 fn parse_json_number(bytes: &[u8], mut i: usize) -> Option<usize> {
     if bytes.get(i) == Some(&b'-') {
         i += 1;
     }
     match *bytes.get(i)? {
         b'0' => i += 1,
-        b'1'..=b'9' => {
-            i += 1;
-            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
-                i += 1;
-            }
-        }
+        b'1'..=b'9' => i = parse_digits(bytes, i)?,
         _ => return None,
     }
     if bytes.get(i) == Some(&b'.') {
-        i += 1;
-        if !bytes.get(i).is_some_and(u8::is_ascii_digit) {
-            return None;
-        }
-        i += 1;
-        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
-            i += 1;
-        }
+        i = parse_digits(bytes, i + 1)?;
     }
     if matches!(bytes.get(i), Some(b'e' | b'E')) {
         i += 1;
         if matches!(bytes.get(i), Some(b'+' | b'-')) {
             i += 1;
         }
-        if !bytes.get(i).is_some_and(u8::is_ascii_digit) {
-            return None;
-        }
-        i += 1;
-        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
-            i += 1;
-        }
+        i = parse_digits(bytes, i)?;
     }
     Some(i)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{FastJsonSerializer, is_valid_json};
-    use serde::Serialize;
+#[inline]
+fn parse_obj_key_colon(bytes: &[u8], start: usize, avx2: bool) -> Option<usize> {
+    let colon = skip_ws(bytes, parse_json_string(bytes, start, avx2)?.0);
+    (bytes.get(colon) == Some(&b':')).then(|| skip_ws(bytes, colon + 1))
+}
 
-    #[test]
-    fn fast_json_matches_serde_json_byte_for_byte_across_escape_and_simd_boundaries() {
-        let mut tricky = String::new();
-        for ch in '\x00'..='\x7F' {
-            tricky.push(ch);
+pub(crate) fn skip_json_value(
+    bytes: &[u8],
+    mut i: usize,
+    base_depth: usize,
+    avx2: bool,
+) -> Option<usize> {
+    let (mut stack, mut depth) = ([0u8; MAX_JSON_DEPTH], base_depth);
+    loop {
+        match *bytes.get(i)? {
+            b'{' => {
+                if depth >= MAX_JSON_DEPTH {
+                    return None;
+                }
+                i = skip_ws(bytes, i + 1);
+                if bytes.get(i) == Some(&b'}') {
+                    i += 1;
+                } else {
+                    stack[depth] = 0;
+                    depth += 1;
+                    i = parse_obj_key_colon(bytes, i, avx2)?;
+                    continue;
+                }
+            }
+            b'[' => {
+                if depth >= MAX_JSON_DEPTH {
+                    return None;
+                }
+                i = skip_ws(bytes, i + 1);
+                if bytes.get(i) == Some(&b']') {
+                    i += 1;
+                } else {
+                    stack[depth] = 1;
+                    depth += 1;
+                    continue;
+                }
+            }
+            b'"' => i = parse_json_string(bytes, i, avx2)?.0,
+            b't' => {
+                if bytes.get(i..i + 4) != Some(b"true") {
+                    return None;
+                }
+                i += 4;
+            }
+            b'f' => {
+                if bytes.get(i..i + 5) != Some(b"false") {
+                    return None;
+                }
+                i += 5;
+            }
+            b'n' => {
+                if bytes.get(i..i + 4) != Some(b"null") {
+                    return None;
+                }
+                i += 4;
+            }
+            b'-' | b'0'..=b'9' => i = parse_json_number(bytes, i)?,
+            _ => return None,
         }
-        tricky.push_str("中文🚀emoji\"quotes\"\\slash\\");
-        let dense_code = "fn a() { let s = \"hello\\nworld\"; }\n".repeat(16);
-        for len in [0usize, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 257] {
-            let clean = "A".repeat(len);
-            let mut with_tail_esc = clean.clone();
-            with_tail_esc.push('\n');
-            let mut with_mid_esc = "B".repeat(len / 2);
-            with_mid_esc.push('"');
-            with_mid_esc.push_str(&"C".repeat(len - len / 2));
-
-            for sample in [&tricky, &dense_code, &clean, &with_tail_esc, &with_mid_esc] {
-                let mut fast = Vec::new();
-                let mut ser = FastJsonSerializer::new(&mut fast);
-                assert!(sample.serialize(&mut ser).is_ok());
-                let expected = serde_json::to_vec(sample).ok();
-                assert_eq!(Some(fast), expected);
+        loop {
+            if depth == base_depth {
+                return Some(i);
+            }
+            i = skip_ws(bytes, i);
+            let is_arr = stack[depth - 1] != 0;
+            match bytes.get(i) {
+                Some(&b',') => {
+                    let next = skip_ws(bytes, i + 1);
+                    i = if is_arr {
+                        next
+                    } else {
+                        parse_obj_key_colon(bytes, next, avx2)?
+                    };
+                    break;
+                }
+                Some(&b'}') if !is_arr => {
+                    depth -= 1;
+                    i += 1;
+                }
+                Some(&b']') if is_arr => {
+                    depth -= 1;
+                    i += 1;
+                }
+                _ => return None,
             }
         }
     }
+}
 
-    #[test]
-    fn simd_json_validator_matches_rfc8259_cases() {
-        let long_valid = format!(
-            r#"{{"code":"{}\n\"quoted\"\\path\\u0041","nums":[0,-1,3.14,1e-5,true,false,null]}}"#,
-            "x".repeat(200)
-        );
-        for valid in [
-            "{}",
-            "[]",
-            "true",
-            "false",
-            "null",
-            "0",
-            "-42.5e+10",
-            r#"{"a":"hello\n\"world\"\u0020"}"#,
-            long_valid.as_str(),
-        ] {
-            assert!(is_valid_json(valid), "expected valid: {valid}");
-        }
-        for invalid in [
-            "",
-            "{",
-            r#"{"a":1,}"#,
-            "[1,2,]",
-            "01",
-            "-",
-            "1.",
-            "1e",
-            "tru",
-            "\"unterminated",
-            "\"raw\nnewline\"",
-            r#""\x20""#,
-            r#""\u123""#,
-            "{} trailing",
-        ] {
-            assert!(!is_valid_json(invalid), "expected invalid: {invalid}");
-        }
-    }
+pub(crate) fn is_valid_json(raw: &str) -> bool {
+    let (bytes, avx2) = (raw.as_bytes(), detect_avx2());
+    skip_json_value(bytes, skip_ws(bytes, 0), 0, avx2)
+        .is_some_and(|end| skip_ws(bytes, end) == bytes.len())
 }

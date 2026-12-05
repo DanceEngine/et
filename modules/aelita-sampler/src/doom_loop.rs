@@ -1,52 +1,41 @@
-//! 传输层服务端 Doom-Loop 检测：请求头注入、SSE 帧零开销窥探、有界去重与高置信提前中止。
+//! 传输层服务端 Doom-Loop 检测：请求头注入、SWAR 前置过滤、单趟流式去重与高置信提前中止。
 
-use serde::de::IgnoredAny;
+use std::borrow::Cow;
+use std::fmt::{self, Formatter};
+
+use serde::de::{
+    DeserializeSeed, Deserializer, Error as DeError, IgnoredAny, MapAccess, SeqAccess, Visitor,
+};
 use serde::{Deserialize, Serialize};
+use serde_json::Deserializer as JsonDeserializer;
 
 use crate::types::{DoomLoopThreshold, DoomLoopWindowTokens, ExactRepetitionMinTokens};
 
-/// 尾部重复检测窗口请求头（十进制 token 数）。
 pub const DOOM_LOOP_CHECK_HEADER: &str = "x-grok-doom-loop-check";
-
-/// 精确重复检测最小序列长度请求头。
 pub const EXACT_REPETITION_CHECK_HEADER: &str = "x-grok-exact-repetition-check";
-
-/// 非标准流中检测事件的 `type` 与 SSE `event:` 名称。
 pub const DOOM_LOOP_CHECK_EVENT_TYPE: &str = "response.doom_loop_check";
-
-/// 触发高置信提前中止的思考通道名称。
 pub const THINKING_CHANNEL: &str = "thinking";
-
-/// 单次请求最多保留的去重信号条数。
 pub const MAX_COLLECTED_DOOM_LOOP_SIGNALS: usize = 64;
-
-/// 单条原始信号标签允许的最大字节数。
 pub const MAX_DOOM_LOOP_SIGNAL_BYTES: usize = 256;
+const DOOM_LOOP_SUBSTRING: &[u8] = b"doom_loop_check";
 
-/// 传输层 Doom-Loop 检测配置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoomLoopConfig {
-    /// 仅对 `tail_repetition:{t}@thinking` 且 `t <= max_threshold` 判定为高置信。
     #[serde(default)]
     pub max_threshold: DoomLoopThreshold,
-    /// 通过请求头下发的尾部重复检测器窗口大小（token 数，512..=4096）。
     #[serde(default)]
     pub window_tokens: DoomLoopWindowTokens,
-    /// 通过请求头下发的精确重复检测最小序列长度（`None` 表示不注入该头）。
-    #[serde(default = "default_exact_repetition_min_tokens")]
+    #[serde(default = "default_exact_min")]
     pub exact_repetition_min_tokens: Option<ExactRepetitionMinTokens>,
-    /// 是否在发包前自动注入检测请求头（默认 `true`）。
     #[serde(default = "default_true")]
     pub inject_headers: bool,
-    /// 命中高置信触发条件时是否立即中止流（`true` 主动中止，`false` 仅被动上报）。
     #[serde(default = "default_true")]
     pub abort_on_confident: bool,
 }
 
-fn default_exact_repetition_min_tokens() -> Option<ExactRepetitionMinTokens> {
+fn default_exact_min() -> Option<ExactRepetitionMinTokens> {
     Some(ExactRepetitionMinTokens::default())
 }
-
 const fn default_true() -> bool {
     true
 }
@@ -56,7 +45,7 @@ impl Default for DoomLoopConfig {
         Self {
             max_threshold: DoomLoopThreshold::default(),
             window_tokens: DoomLoopWindowTokens::default(),
-            exact_repetition_min_tokens: default_exact_repetition_min_tokens(),
+            exact_repetition_min_tokens: default_exact_min(),
             inject_headers: true,
             abort_on_confident: true,
         }
@@ -64,88 +53,73 @@ impl Default for DoomLoopConfig {
 }
 
 impl DoomLoopConfig {
-    /// 判断单条信号是否满足高置信条件（`thinking` 通道且 `tail_repetition` 阈值不超过上限）。
     #[must_use]
     pub fn is_confident(&self, signal: &DoomLoopSignal) -> bool {
         signal.channel == THINKING_CHANNEL
-            && matches!(
-                signal.kind,
-                DoomLoopSignalKind::TailRepetition(threshold)
-                    if threshold <= self.max_threshold.into_inner()
-            )
+            && matches!(signal.kind, DoomLoopSignalKind::TailRepetition(t) if t <= self.max_threshold.into_inner())
     }
 
-    /// 过滤出信号集合中的全部高置信信号。
     #[must_use]
     pub fn confident_triggers(&self, signals: &[DoomLoopSignal]) -> Vec<DoomLoopSignal> {
         signals
             .iter()
-            .filter(|signal| self.is_confident(signal))
+            .filter(|s| self.is_confident(s))
             .cloned()
             .collect()
     }
 }
 
-/// 单条触发器标签的结构化分类。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DoomLoopSignalKind {
-    /// `tail_repetition:{threshold}@{channel}`。
     TailRepetition(u32),
-    /// `exact_repetition:{sequence_tokens}x{repeat_count}@{channel}`。
     ExactRepetition {
-        /// 重复片段 token 长度。
         sequence_tokens: u32,
-        /// 连续重复次数。
         repeat_count: u32,
     },
-    /// `low_logprob@{channel}`。
     LowLogprob,
-    /// 未识别的扩展检测器标签前缀。
     Unknown(String),
 }
 
-/// 服务端上报的单条循环检测触发器。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoomLoopSignal {
-    /// 解析后的触发器分类。
     pub kind: DoomLoopSignalKind,
-    /// 所属通道（如 `thinking`、`response`）。
     pub channel: String,
-    /// 原始触发器标签（用于去重与遥测）。
     pub raw: String,
 }
 
+fn parse_strict_u32(raw: &str, min: u32) -> Option<u32> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    match raw.parse::<u32>() {
+        Ok(val) if val >= min => Some(val),
+        Ok(_) => None,
+        Err(err) => {
+            tracing::trace!(raw, %err, "invalid doom_loop numeric parameter");
+            None
+        }
+    }
+}
+
 impl DoomLoopSignal {
-    /// 宽容解析触发器标签；语法不匹配时归入 [`DoomLoopSignalKind::Unknown`]。
     #[must_use]
     pub fn parse(raw: &str) -> Self {
-        let (head, channel) = match raw.split_once('@') {
-            Some((head, channel)) => (head, channel),
-            None => (raw, ""),
-        };
+        let (head, channel) = raw.split_once('@').unwrap_or((raw, ""));
         let kind = match head.split_once(':') {
-            Some(("tail_repetition", threshold)) => match threshold.parse::<u32>() {
-                Ok(t) => DoomLoopSignalKind::TailRepetition(t),
-                Err(err) => {
-                    tracing::trace!(raw, %err, "invalid tail_repetition threshold");
-                    DoomLoopSignalKind::Unknown(head.to_owned())
-                }
-            },
-            Some(("exact_repetition", dimensions)) => match dimensions.split_once('x') {
-                Some((sequence, count)) => match (sequence.parse::<u32>(), count.parse::<u32>()) {
-                    (Ok(sequence_tokens), Ok(repeat_count)) => {
-                        DoomLoopSignalKind::ExactRepetition {
-                            sequence_tokens,
-                            repeat_count,
-                        }
-                    }
-                    (Err(err), _) | (_, Err(err)) => {
-                        tracing::trace!(raw, %err, "invalid exact_repetition dimensions");
-                        DoomLoopSignalKind::Unknown(head.to_owned())
-                    }
-                },
-                None => DoomLoopSignalKind::Unknown(head.to_owned()),
-            },
+            Some(("tail_repetition", t)) => parse_strict_u32(t, 2).map_or_else(
+                || DoomLoopSignalKind::Unknown(head.to_owned()),
+                DoomLoopSignalKind::TailRepetition,
+            ),
+            Some(("exact_repetition", dims)) => dims
+                .split_once('x')
+                .and_then(|(s, c)| Some((parse_strict_u32(s, 1)?, parse_strict_u32(c, 1)?)))
+                .map_or_else(
+                    || DoomLoopSignalKind::Unknown(head.to_owned()),
+                    |(sequence_tokens, repeat_count)| DoomLoopSignalKind::ExactRepetition {
+                        sequence_tokens,
+                        repeat_count,
+                    },
+                ),
             None if head == "low_logprob" => DoomLoopSignalKind::LowLogprob,
             _ => DoomLoopSignalKind::Unknown(head.to_owned()),
         };
@@ -156,11 +130,9 @@ impl DoomLoopSignal {
         }
     }
 
-    /// 选取置信度最强（`tail_repetition` 阈值最小）的标签；无尾部重复标签时返回首条。
     #[must_use]
     pub fn tightest(raws: impl IntoIterator<Item = impl AsRef<str>>) -> Option<String> {
-        let mut first: Option<String> = None;
-        let mut best: Option<(u32, String)> = None;
+        let (mut first, mut best): (Option<String>, Option<(u32, String)>) = (None, None);
         for raw in raws {
             let raw = raw.as_ref();
             if first.is_none() {
@@ -172,163 +144,251 @@ impl DoomLoopSignal {
                 best = Some((t, raw.to_owned()));
             }
         }
-        best.map(|(_, raw)| raw).or(first)
+        best.map(|(_, r)| r).or(first)
     }
 }
 
-/// 对原始 SSE `data:` 载荷执行循环检测窥探的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DoomLoopPeek {
-    /// 非标准 `response.doom_loop_check` 事件，传输层必须吞掉以免破坏下游强类型解析。
-    /// `None` 表示 `triggers` 缺失或非数组。
     CheckEvent(Option<Vec<DoomLoopSignal>>),
-    /// 普通/终态事件附带 `/response/doom_loop_check/triggers`，记录信号后继续转发。
     ResponseField(Vec<DoomLoopSignal>),
-    /// 与循环检测无关，原样转发。
     None,
 }
 
-const DOOM_LOOP_SUBSTRING: &[u8] = b"doom_loop_check";
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum TriggerEntry {
-    Text(String),
-    Other(IgnoredAny),
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum RawTriggers {
-    Array(Vec<TriggerEntry>),
-    Other(IgnoredAny),
-}
-
-#[derive(Deserialize)]
-struct CheckBodyProbe {
-    #[serde(default)]
-    triggers: Option<RawTriggers>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum RawCheckField {
-    Object(CheckBodyProbe),
-    Other(IgnoredAny),
-}
-
-#[derive(Deserialize)]
-struct ResponseFieldProbe {
-    #[serde(default)]
-    doom_loop_check: Option<RawCheckField>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum RawResponseField {
-    Object(ResponseFieldProbe),
-    Other(IgnoredAny),
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum RawTypeField {
-    Text(String),
-    Other(IgnoredAny),
-}
-
-#[derive(Deserialize)]
-struct DoomLoopEnvelopeProbe {
-    #[serde(default, rename = "type")]
-    event_type: Option<RawTypeField>,
-    #[serde(default)]
-    doom_loop_check: Option<RawCheckField>,
-    #[serde(default)]
-    response: Option<RawResponseField>,
-}
-
-fn extract_triggers(field: Option<RawCheckField>) -> Option<Vec<DoomLoopSignal>> {
-    let RawCheckField::Object(body) = field? else {
-        return None;
+#[inline]
+fn contains_doom_loop_check(haystack: &[u8]) -> bool {
+    const N: usize = DOOM_LOOP_SUBSTRING.len();
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const K: u64 = 0x6B6B_6B6B_6B6B_6B6B;
+    let Some(tail) = haystack.get(N - 1..) else {
+        return false;
     };
-    let RawTriggers::Array(entries) = body.triggers? else {
-        return None;
+    let hits = |a: [u8; 8]| -> u64 {
+        let x = u64::from_le_bytes(a) ^ K;
+        x.wrapping_sub(LO) & !x & HI
     };
-    Some(
-        entries
-            .into_iter()
-            .filter_map(|entry| match entry {
-                TriggerEntry::Text(text) => Some(DoomLoopSignal::parse(&text)),
-                TriggerEntry::Other(_) => None,
-            })
-            .collect(),
-    )
+    let check = |mut m: u64, base: usize| -> bool {
+        while m != 0 {
+            let s = base + (m.trailing_zeros() as usize >> 3);
+            if haystack.get(s..s + N) == Some(DOOM_LOOP_SUBSTRING) {
+                return true;
+            }
+            m &= m - 1;
+        }
+        false
+    };
+    let mut off = 0;
+    let (blocks, rem32) = tail.as_chunks::<32>();
+    for block in blocks {
+        let (w, _) = block.as_chunks::<8>();
+        let [w0, w1, w2, w3] = *w else { continue };
+        let (h0, h1, h2, h3) = (hits(w0), hits(w1), hits(w2), hits(w3));
+        if (h0 | h1 | h2 | h3) != 0
+            && (check(h0, off) || check(h1, off + 8) || check(h2, off + 16) || check(h3, off + 24))
+        {
+            return true;
+        }
+        off += 32;
+    }
+    let (words, rem8) = rem32.as_chunks::<8>();
+    for &w in words {
+        let h = hits(w);
+        if h != 0 && check(h, off) {
+            return true;
+        }
+        off += 8;
+    }
+    rem8.iter()
+        .enumerate()
+        .any(|(i, &b)| b == b'k' && haystack.get(off + i..off + i + N) == Some(DOOM_LOOP_SUBSTRING))
 }
 
-/// 前置子串过滤并解析原始 SSE `data:` 载荷。
+trait LenientDefault<'de> {
+    type Out;
+    fn fallback(&self) -> Self::Out;
+}
+
+macro_rules! impl_lenient_seed {
+    ($de:lifetime, $ty:ty, $($body:tt)*) => {
+        impl<$de> DeserializeSeed<$de> for $ty {
+            type Value = <Self as LenientDefault<$de>>::Out;
+            fn deserialize<D: Deserializer<$de>>(self, d: D) -> Result<Self::Value, D::Error> { d.deserialize_any(self) }
+        }
+        impl<$de> Visitor<$de> for $ty {
+            type Value = <Self as LenientDefault<$de>>::Out;
+            fn expecting(&self, f: &mut Formatter<'_>) -> fmt::Result { f.write_str("any JSON value") }
+            fn visit_bool<E: DeError>(self, _: bool) -> Result<Self::Value, E> { Ok(self.fallback()) }
+            fn visit_i64<E: DeError>(self, _: i64) -> Result<Self::Value, E> { Ok(self.fallback()) }
+            fn visit_u64<E: DeError>(self, _: u64) -> Result<Self::Value, E> { Ok(self.fallback()) }
+            fn visit_f64<E: DeError>(self, _: f64) -> Result<Self::Value, E> { Ok(self.fallback()) }
+            fn visit_unit<E: DeError>(self) -> Result<Self::Value, E> { Ok(self.fallback()) }
+            fn visit_none<E: DeError>(self) -> Result<Self::Value, E> { Ok(self.fallback()) }
+            fn visit_some<D: Deserializer<$de>>(self, d: D) -> Result<Self::Value, D::Error> { d.deserialize_any(self) }
+            $($body)*
+        }
+    };
+}
+
+struct LenientStr;
+impl<'de> LenientDefault<'de> for LenientStr {
+    type Out = Option<Cow<'de, str>>;
+    fn fallback(&self) -> Self::Out {
+        None
+    }
+}
+impl_lenient_seed!('de, LenientStr,
+    fn visit_borrowed_str<E: DeError>(self, v: &'de str) -> Result<Self::Value, E> { Ok(Some(Cow::Borrowed(v))) }
+    fn visit_str<E: DeError>(self, v: &str) -> Result<Self::Value, E> { Ok(Some(Cow::Owned(v.to_owned()))) }
+    fn visit_string<E: DeError>(self, v: String) -> Result<Self::Value, E> { Ok(Some(Cow::Owned(v))) }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> Result<Self::Value, A::Error> { while s.next_element::<IgnoredAny>()?.is_some() {} Ok(None) }
+    fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> { while m.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {} Ok(None) }
+);
+
+struct TriggersSeed<'a>(Option<&'a DoomLoopConfig>);
+impl<'de> LenientDefault<'de> for TriggersSeed<'_> {
+    type Out = Option<Vec<DoomLoopSignal>>;
+    fn fallback(&self) -> Self::Out {
+        None
+    }
+}
+impl_lenient_seed!('de, TriggersSeed<'_>,
+    fn visit_str<E: DeError>(self, _: &str) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> { while m.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {} Ok(None) }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let (mut out, mut normal, mut confident) = (Vec::new(), 0usize, 0usize);
+        while let Some(opt_raw) = seq.next_element_seed(LenientStr)? {
+            let Some(raw) = opt_raw else { continue };
+            let Some(cfg) = self.0 else { out.push(DoomLoopSignal::parse(&raw)); continue };
+            if raw.len() > MAX_DOOM_LOOP_SIGNAL_BYTES || out.iter().any(|s: &DoomLoopSignal| s.raw == raw.as_ref()) { continue; }
+            let sig = DoomLoopSignal::parse(&raw);
+            if cfg.abort_on_confident && cfg.is_confident(&sig) {
+                if confident < MAX_COLLECTED_DOOM_LOOP_SIGNALS { confident += 1; out.push(sig); }
+            } else if normal + confident < MAX_COLLECTED_DOOM_LOOP_SIGNALS {
+                normal += 1;
+                out.push(sig);
+            }
+            if normal + confident >= MAX_COLLECTED_DOOM_LOOP_SIGNALS && (!cfg.abort_on_confident || confident >= MAX_COLLECTED_DOOM_LOOP_SIGNALS) {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                break;
+            }
+        }
+        Ok(Some(out))
+    }
+);
+
+#[derive(Clone, Copy)]
+struct CheckSeed<'a> {
+    config: Option<&'a DoomLoopConfig>,
+    nested_response: bool,
+}
+impl<'de> LenientDefault<'de> for CheckSeed<'_> {
+    type Out = Option<Vec<DoomLoopSignal>>;
+    fn fallback(&self) -> Self::Out {
+        None
+    }
+}
+impl_lenient_seed!('de, CheckSeed<'_>,
+    fn visit_str<E: DeError>(self, _: &str) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> Result<Self::Value, A::Error> { while s.next_element::<IgnoredAny>()?.is_some() {} Ok(None) }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let target = if self.nested_response { "doom_loop_check" } else { "triggers" };
+        let mut triggers = None;
+        while let Some(key) = map.next_key_seed(LenientStr)? {
+            if key.as_deref() == Some(target) {
+                triggers = if self.nested_response {
+                    map.next_value_seed(CheckSeed { config: self.config, nested_response: false })?
+                } else {
+                    map.next_value_seed(TriggersSeed(self.config))?
+                };
+            } else {
+                let _: IgnoredAny = map.next_value()?;
+            }
+        }
+        Ok(triggers)
+    }
+);
+
+struct EnvelopeSeed<'a> {
+    config: Option<&'a DoomLoopConfig>,
+    named_check: bool,
+}
+impl EnvelopeSeed<'_> {
+    fn empty_peek(&self) -> DoomLoopPeek {
+        if self.named_check {
+            DoomLoopPeek::CheckEvent(None)
+        } else {
+            DoomLoopPeek::None
+        }
+    }
+}
+impl<'de> LenientDefault<'de> for EnvelopeSeed<'_> {
+    type Out = DoomLoopPeek;
+    fn fallback(&self) -> Self::Out {
+        self.empty_peek()
+    }
+}
+impl_lenient_seed!('de, EnvelopeSeed<'_>,
+    fn visit_str<E: DeError>(self, _: &str) -> Result<Self::Value, E> { Ok(self.empty_peek()) }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> Result<Self::Value, A::Error> { while s.next_element::<IgnoredAny>()?.is_some() {} Ok(self.empty_peek()) }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let (mut event_type, mut top, mut resp) = (None, None, None);
+        while let Some(key) = map.next_key_seed(LenientStr)? {
+            match key.as_deref() {
+                Some("type") => event_type = map.next_value_seed(LenientStr)?,
+                Some("doom_loop_check") => top = map.next_value_seed(CheckSeed { config: self.config, nested_response: false })?,
+                Some("response") if !self.named_check => resp = map.next_value_seed(CheckSeed { config: self.config, nested_response: true })?,
+                _ => { let _: IgnoredAny = map.next_value()?; }
+            }
+        }
+        Ok(if self.named_check || event_type.as_deref() == Some(DOOM_LOOP_CHECK_EVENT_TYPE) {
+            DoomLoopPeek::CheckEvent(top)
+        } else if let Some(signals) = resp {
+            DoomLoopPeek::ResponseField(signals)
+        } else {
+            DoomLoopPeek::None
+        })
+    }
+);
+
+fn parse_envelope(data: &[u8], config: Option<&DoomLoopConfig>, named_check: bool) -> DoomLoopPeek {
+    let mut de = JsonDeserializer::from_slice(data);
+    let seed = EnvelopeSeed {
+        config,
+        named_check,
+    };
+    let fallback = seed.empty_peek();
+    match seed
+        .deserialize(&mut de)
+        .and_then(|peek| de.end().map(|()| peek))
+    {
+        Ok(peek) => peek,
+        Err(err) => {
+            tracing::trace!(%err, "doom_loop_check payload is not valid JSON");
+            fallback
+        }
+    }
+}
+
 #[must_use]
 pub fn peek_doom_loop(data: &str) -> DoomLoopPeek {
     peek_doom_loop_bytes(data.as_bytes())
 }
-
-/// 原始字节版前置子串过滤并解析 SSE `data:` 载荷。
 #[must_use]
 pub fn peek_doom_loop_bytes(data: &[u8]) -> DoomLoopPeek {
-    if !data
-        .windows(DOOM_LOOP_SUBSTRING.len())
-        .any(|window| window == DOOM_LOOP_SUBSTRING)
-    {
+    if !contains_doom_loop_check(data) {
         return DoomLoopPeek::None;
     }
-    let probe = match serde_json::from_slice::<DoomLoopEnvelopeProbe>(data) {
-        Ok(probe) => probe,
-        Err(err) => {
-            tracing::trace!(%err, "doom_loop_check substring present in non-JSON SSE payload");
-            return DoomLoopPeek::None;
-        }
-    };
-    if matches!(
-        probe.event_type,
-        Some(RawTypeField::Text(ref ty)) if ty == DOOM_LOOP_CHECK_EVENT_TYPE
-    ) {
-        return DoomLoopPeek::CheckEvent(extract_triggers(probe.doom_loop_check));
-    }
-    let response_check = match probe.response {
-        Some(RawResponseField::Object(resp)) => resp.doom_loop_check,
-        _ => None,
-    };
-    match extract_triggers(response_check) {
-        Some(signals) => DoomLoopPeek::ResponseField(signals),
-        None => DoomLoopPeek::None,
-    }
+    parse_envelope(data, None, false)
 }
 
-fn peek_doom_loop_for_event_bytes(event_name: &str, data: &[u8]) -> DoomLoopPeek {
-    if event_name == DOOM_LOOP_CHECK_EVENT_TYPE {
-        let probe = match serde_json::from_slice::<DoomLoopEnvelopeProbe>(data) {
-            Ok(probe) => probe,
-            Err(err) => {
-                tracing::trace!(%err, "malformed JSON in named doom_loop_check SSE event");
-                return DoomLoopPeek::CheckEvent(None);
-            }
-        };
-        return DoomLoopPeek::CheckEvent(extract_triggers(probe.doom_loop_check));
-    }
-    peek_doom_loop_bytes(data)
-}
-
-/// 单条 SSE 帧经 [`DoomLoopDetector::inspect`] 处理后的动作结果。
 #[derive(Debug, Default)]
 pub struct DoomLoopInspection {
-    /// 为 `true` 时调用方必须吞掉该帧，不得以 `SamplerEvent::Sse` 转发。
     pub swallow_frame: bool,
-    /// 本帧新增的去重信号（非空时应发出 `SamplerEvent::DoomLoopSignals`）。
     pub new_signals: Vec<DoomLoopSignal>,
-    /// 开启 `abort_on_confident` 且命中高置信触发器时返回触发集合以立即中止流。
     pub abort_triggers: Option<Vec<DoomLoopSignal>>,
 }
 
-/// 单请求独占的无锁 Doom-Loop 信号检测与去重收集器。
 #[derive(Debug)]
 pub struct DoomLoopDetector {
     config: DoomLoopConfig,
@@ -337,7 +397,6 @@ pub struct DoomLoopDetector {
 }
 
 impl DoomLoopDetector {
-    /// 按给定检测配置构造收集器。
     #[must_use]
     pub fn new(config: DoomLoopConfig) -> Self {
         Self {
@@ -347,87 +406,71 @@ impl DoomLoopDetector {
         }
     }
 
-    /// 返回需注入出站 HTTP 请求头的检测头列表。
     #[must_use]
     pub fn request_headers(&self) -> Vec<(&'static str, String)> {
         if !self.config.inject_headers {
             return Vec::new();
         }
-        let mut headers = Vec::with_capacity(2);
-        headers.push((
+        let mut h = vec![(
             DOOM_LOOP_CHECK_HEADER,
             self.config.window_tokens.into_inner().to_string(),
-        ));
-        if let Some(min_tokens) = self.config.exact_repetition_min_tokens {
-            headers.push((
-                EXACT_REPETITION_CHECK_HEADER,
-                min_tokens.into_inner().to_string(),
-            ));
+        )];
+        if let Some(min) = self.config.exact_repetition_min_tokens {
+            h.push((EXACT_REPETITION_CHECK_HEADER, min.into_inner().to_string()));
         }
-        headers
+        h
     }
 
-    /// 检查单条原始 SSE 帧并返回吞帧、新增信号与是否提前中止的决策。
     pub fn inspect(&mut self, event_name: &str, data: &str) -> DoomLoopInspection {
         self.inspect_bytes(event_name, data.as_bytes())
     }
 
-    /// 零拷贝原始字节版检查单条 SSE 帧。
     pub fn inspect_bytes(&mut self, event_name: &str, data: &[u8]) -> DoomLoopInspection {
         let named = event_name == DOOM_LOOP_CHECK_EVENT_TYPE;
-        let (signals, swallow) = match peek_doom_loop_for_event_bytes(event_name, data) {
-            DoomLoopPeek::CheckEvent(Some(signals)) => (signals, true),
+        if !named && !contains_doom_loop_check(data) {
+            return DoomLoopInspection::default();
+        }
+        let (signals, swallow) = match parse_envelope(data, Some(&self.config), named) {
+            DoomLoopPeek::CheckEvent(Some(s)) => (s, true),
             DoomLoopPeek::CheckEvent(None) => {
                 self.log_malformed_once();
                 return DoomLoopInspection {
                     swallow_frame: true,
-                    new_signals: Vec::new(),
-                    abort_triggers: None,
+                    ..Default::default()
                 };
             }
-            DoomLoopPeek::ResponseField(signals) => (signals, false),
-            DoomLoopPeek::None => {
-                return DoomLoopInspection {
-                    swallow_frame: false,
-                    new_signals: Vec::new(),
-                    abort_triggers: None,
-                };
-            }
+            DoomLoopPeek::ResponseField(s) => (s, false),
+            DoomLoopPeek::None => return DoomLoopInspection::default(),
         };
-
-        let mut new_signals = Vec::new();
-        let mut frame_confident = Vec::new();
+        let (mut new_signals, mut frame_confident) = (Vec::new(), Vec::new());
         if signals.is_empty() {
             self.log_malformed_once();
         } else {
-            for signal in signals {
-                if signal.raw.len() > MAX_DOOM_LOOP_SIGNAL_BYTES {
-                    continue;
-                }
+            for sig in signals {
                 if self.config.abort_on_confident
-                    && self.config.is_confident(&signal)
-                    && !frame_confident
-                        .iter()
-                        .any(|existing: &DoomLoopSignal| existing.raw == signal.raw)
+                    && frame_confident.len() < MAX_COLLECTED_DOOM_LOOP_SIGNALS
+                    && self.config.is_confident(&sig)
                 {
-                    frame_confident.push(signal.clone());
+                    frame_confident.push(sig.clone());
                 }
                 if self.collected.len() < MAX_COLLECTED_DOOM_LOOP_SIGNALS
-                    && !self
-                        .collected
-                        .iter()
-                        .any(|existing| existing.raw == signal.raw)
+                    && !self.collected.iter().any(|s| s.raw == sig.raw)
                 {
-                    new_signals.push(signal.clone());
-                    self.collected.push(signal);
+                    new_signals.push(sig.clone());
+                    self.collected.push(sig);
                 }
             }
         }
-
-        let abort_triggers = if self.config.abort_on_confident {
+        let abort_triggers = if self.config.abort_on_confident
+            && (!frame_confident.is_empty()
+                || self.collected.iter().any(|s| self.config.is_confident(s)))
+        {
             let mut confident = self.config.confident_triggers(&self.collected);
             for sig in frame_confident {
-                if !confident.iter().any(|existing| existing.raw == sig.raw) {
+                if confident.len() >= MAX_COLLECTED_DOOM_LOOP_SIGNALS {
+                    break;
+                }
+                if !confident.iter().any(|s| s.raw == sig.raw) {
                     confident.push(sig);
                 }
             }
@@ -435,7 +478,6 @@ impl DoomLoopDetector {
         } else {
             None
         };
-
         DoomLoopInspection {
             swallow_frame: swallow || named,
             new_signals,
@@ -443,13 +485,10 @@ impl DoomLoopDetector {
         }
     }
 
-    /// 返回当前累计观测到的去重信号快照。
     #[must_use]
     pub fn signals(&self) -> &[DoomLoopSignal] {
         &self.collected
     }
-
-    /// 消费检测器并取出累计观测到的去重信号列表。
     #[must_use]
     pub fn into_signals(self) -> Vec<DoomLoopSignal> {
         self.collected

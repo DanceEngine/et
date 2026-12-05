@@ -3,377 +3,107 @@
 use aelita_protocol::anthropic::types::content as proto;
 use aelita_types::anthropic as types;
 
-fn convert_citation(citation: proto::Citation) -> types::Citation {
-    match citation {
-        proto::Citation::CharLocation(c) => {
-            types::Citation::CharLocation(types::CitationCharLocation {
-                cited_text: c.cited_text,
-                document_index: c.document_index,
-                document_title: c.document_title,
-                end_char_index: c.end_char_index,
-                file_id: c.file_id,
-                start_char_index: c.start_char_index,
-            })
-        }
-        proto::Citation::PageLocation(c) => {
-            types::Citation::PageLocation(types::CitationPageLocation {
-                cited_text: c.cited_text,
-                document_index: c.document_index,
-                document_title: c.document_title,
-                end_page_number: c.end_page_number,
-                file_id: c.file_id,
-                start_page_number: c.start_page_number,
-            })
-        }
+use crate::stream::map_vec;
+
+convert_open_enum!(proto => types;
+    convert_web_search_err: WebSearchToolResultErrorCode { InvalidToolInput, Unavailable, MaxUsesExceeded, TooManyRequests, QueryTooLong, RequestTooLarge };
+    convert_web_fetch_err: WebFetchToolResultErrorCode { InvalidToolInput, UrlTooLong, UrlNotAllowed, UrlNotInPriorContext, UrlNotAccessible, UnsupportedContentType, TooManyRequests, MaxUsesExceeded, Unavailable, ContentTooLarge };
+    convert_code_exec_err: CodeExecutionToolResultErrorCode { InvalidToolInput, Unavailable, TooManyRequests, ExecutionTimeExceeded };
+    convert_bash_err: BashCodeExecutionToolResultErrorCode { InvalidToolInput, Unavailable, TooManyRequests, ExecutionTimeExceeded, OutputFileTooLarge };
+    convert_text_editor_err: TextEditorCodeExecutionToolResultErrorCode { InvalidToolInput, Unavailable, TooManyRequests, ExecutionTimeExceeded, FileNotFound };
+    convert_text_editor_file_type: TextEditorFileType { Text, Image, Pdf };
+    convert_tool_search_err: ToolSearchToolResultErrorCode { InvalidToolInput, Unavailable, TooManyRequests, ExecutionTimeExceeded };
+    convert_advisor_err: AdvisorToolResultErrorCode { MaxUsesExceeded, PromptTooLong, TooManyRequests, Overloaded, Unavailable, ExecutionTimeExceeded, ModelNotFound };
+    convert_refusal_category: RefusalCategory { Cyber, Bio, FrontierLlm, ReasoningExtraction, GeneralHarms };
+);
+
+fn convert_citation(c: proto::Citation) -> types::Citation {
+    match c {
+        proto::Citation::CharLocation(c) => types::Citation::CharLocation(map_struct!(
+            c => types::CitationCharLocation { cited_text, document_index, document_title, end_char_index, file_id, start_char_index }
+        )),
+        proto::Citation::PageLocation(c) => types::Citation::PageLocation(map_struct!(
+            c => types::CitationPageLocation { cited_text, document_index, document_title, end_page_number, file_id, start_page_number }
+        )),
         proto::Citation::ContentBlockLocation(c) => {
-            types::Citation::ContentBlockLocation(types::CitationContentBlockLocation {
-                cited_text: c.cited_text,
-                document_index: c.document_index,
-                document_title: c.document_title,
-                end_block_index: c.end_block_index,
-                file_id: c.file_id,
-                start_block_index: c.start_block_index,
-            })
+            types::Citation::ContentBlockLocation(map_struct!(
+                c => types::CitationContentBlockLocation { cited_text, document_index, document_title, end_block_index, file_id, start_block_index }
+            ))
         }
         proto::Citation::WebSearchResultLocation(c) => {
-            types::Citation::WebSearchResultLocation(types::CitationWebSearchResultLocation {
-                cited_text: c.cited_text,
-                encrypted_index: c.encrypted_index,
-                title: c.title,
-                url: c.url,
-            })
+            types::Citation::WebSearchResultLocation(map_struct!(
+                c => types::CitationWebSearchResultLocation { cited_text, encrypted_index, title, url }
+            ))
         }
         proto::Citation::SearchResultLocation(c) => {
-            types::Citation::SearchResultLocation(types::CitationSearchResultLocation {
-                cited_text: c.cited_text,
-                end_block_index: c.end_block_index,
-                search_result_index: c.search_result_index,
-                source: c.source,
-                start_block_index: c.start_block_index,
-                title: c.title,
-            })
+            types::Citation::SearchResultLocation(map_struct!(
+                c => types::CitationSearchResultLocation { cited_text, end_block_index, search_result_index, source, start_block_index, title }
+            ))
         }
         proto::Citation::Unknown => types::Citation::Unknown,
     }
 }
 
-fn convert_citations(citations: Option<Vec<proto::Citation>>) -> Option<Vec<types::Citation>> {
-    citations.map(|items| items.into_iter().map(convert_citation).collect())
+fn convert_citations(c: Option<Vec<proto::Citation>>) -> Option<Vec<types::Citation>> {
+    c.map(|items| map_vec(items, convert_citation))
 }
 
-fn convert_tool_caller(caller: proto::ToolCaller) -> types::ToolCaller {
-    match caller {
-        proto::ToolCaller::Direct => types::ToolCaller::Direct,
-        proto::ToolCaller::CodeExecution20250825 { tool_id } => {
-            types::ToolCaller::CodeExecution20250825 { tool_id }
-        }
-        proto::ToolCaller::CodeExecution20260120 { tool_id } => {
-            types::ToolCaller::CodeExecution20260120 { tool_id }
-        }
-        proto::ToolCaller::CodeExecution20260521 { tool_id } => {
-            types::ToolCaller::CodeExecution20260521 { tool_id }
-        }
-        proto::ToolCaller::Unknown => types::ToolCaller::Unknown,
-    }
+fn convert_caller(caller: proto::ToolCaller) -> types::ToolCaller {
+    map_enum!(caller, proto => types, ToolCaller {
+        Direct, CodeExecution20250825 { tool_id; }, CodeExecution20260120 { tool_id; }, CodeExecution20260521 { tool_id; }, Unknown,
+    })
 }
 
-fn convert_web_search_error_code(
-    code: proto::WebSearchToolResultErrorCode,
-) -> types::WebSearchToolResultErrorCode {
-    match code {
-        proto::WebSearchToolResultErrorCode::InvalidToolInput => {
-            types::WebSearchToolResultErrorCode::InvalidToolInput
-        }
-        proto::WebSearchToolResultErrorCode::Unavailable => {
-            types::WebSearchToolResultErrorCode::Unavailable
-        }
-        proto::WebSearchToolResultErrorCode::MaxUsesExceeded => {
-            types::WebSearchToolResultErrorCode::MaxUsesExceeded
-        }
-        proto::WebSearchToolResultErrorCode::TooManyRequests => {
-            types::WebSearchToolResultErrorCode::TooManyRequests
-        }
-        proto::WebSearchToolResultErrorCode::QueryTooLong => {
-            types::WebSearchToolResultErrorCode::QueryTooLong
-        }
-        proto::WebSearchToolResultErrorCode::RequestTooLarge => {
-            types::WebSearchToolResultErrorCode::RequestTooLarge
-        }
-        proto::WebSearchToolResultErrorCode::Unknown(raw) => {
-            types::WebSearchToolResultErrorCode::Unknown(raw)
-        }
-    }
-}
-
-fn convert_web_fetch_error_code(
-    code: proto::WebFetchToolResultErrorCode,
-) -> types::WebFetchToolResultErrorCode {
-    match code {
-        proto::WebFetchToolResultErrorCode::InvalidToolInput => {
-            types::WebFetchToolResultErrorCode::InvalidToolInput
-        }
-        proto::WebFetchToolResultErrorCode::UrlTooLong => {
-            types::WebFetchToolResultErrorCode::UrlTooLong
-        }
-        proto::WebFetchToolResultErrorCode::UrlNotAllowed => {
-            types::WebFetchToolResultErrorCode::UrlNotAllowed
-        }
-        proto::WebFetchToolResultErrorCode::UrlNotInPriorContext => {
-            types::WebFetchToolResultErrorCode::UrlNotInPriorContext
-        }
-        proto::WebFetchToolResultErrorCode::UrlNotAccessible => {
-            types::WebFetchToolResultErrorCode::UrlNotAccessible
-        }
-        proto::WebFetchToolResultErrorCode::UnsupportedContentType => {
-            types::WebFetchToolResultErrorCode::UnsupportedContentType
-        }
-        proto::WebFetchToolResultErrorCode::TooManyRequests => {
-            types::WebFetchToolResultErrorCode::TooManyRequests
-        }
-        proto::WebFetchToolResultErrorCode::MaxUsesExceeded => {
-            types::WebFetchToolResultErrorCode::MaxUsesExceeded
-        }
-        proto::WebFetchToolResultErrorCode::Unavailable => {
-            types::WebFetchToolResultErrorCode::Unavailable
-        }
-        proto::WebFetchToolResultErrorCode::ContentTooLarge => {
-            types::WebFetchToolResultErrorCode::ContentTooLarge
-        }
-        proto::WebFetchToolResultErrorCode::Unknown(raw) => {
-            types::WebFetchToolResultErrorCode::Unknown(raw)
-        }
-    }
-}
-
-fn convert_code_exec_error_code(
-    code: proto::CodeExecutionToolResultErrorCode,
-) -> types::CodeExecutionToolResultErrorCode {
-    match code {
-        proto::CodeExecutionToolResultErrorCode::InvalidToolInput => {
-            types::CodeExecutionToolResultErrorCode::InvalidToolInput
-        }
-        proto::CodeExecutionToolResultErrorCode::Unavailable => {
-            types::CodeExecutionToolResultErrorCode::Unavailable
-        }
-        proto::CodeExecutionToolResultErrorCode::TooManyRequests => {
-            types::CodeExecutionToolResultErrorCode::TooManyRequests
-        }
-        proto::CodeExecutionToolResultErrorCode::ExecutionTimeExceeded => {
-            types::CodeExecutionToolResultErrorCode::ExecutionTimeExceeded
-        }
-        proto::CodeExecutionToolResultErrorCode::Unknown(raw) => {
-            types::CodeExecutionToolResultErrorCode::Unknown(raw)
-        }
-    }
-}
-
-fn convert_bash_error_code(
-    code: proto::BashCodeExecutionToolResultErrorCode,
-) -> types::BashCodeExecutionToolResultErrorCode {
-    match code {
-        proto::BashCodeExecutionToolResultErrorCode::InvalidToolInput => {
-            types::BashCodeExecutionToolResultErrorCode::InvalidToolInput
-        }
-        proto::BashCodeExecutionToolResultErrorCode::Unavailable => {
-            types::BashCodeExecutionToolResultErrorCode::Unavailable
-        }
-        proto::BashCodeExecutionToolResultErrorCode::TooManyRequests => {
-            types::BashCodeExecutionToolResultErrorCode::TooManyRequests
-        }
-        proto::BashCodeExecutionToolResultErrorCode::ExecutionTimeExceeded => {
-            types::BashCodeExecutionToolResultErrorCode::ExecutionTimeExceeded
-        }
-        proto::BashCodeExecutionToolResultErrorCode::OutputFileTooLarge => {
-            types::BashCodeExecutionToolResultErrorCode::OutputFileTooLarge
-        }
-        proto::BashCodeExecutionToolResultErrorCode::Unknown(raw) => {
-            types::BashCodeExecutionToolResultErrorCode::Unknown(raw)
-        }
-    }
-}
-
-fn convert_text_editor_error_code(
-    code: proto::TextEditorCodeExecutionToolResultErrorCode,
-) -> types::TextEditorCodeExecutionToolResultErrorCode {
-    match code {
-        proto::TextEditorCodeExecutionToolResultErrorCode::InvalidToolInput => {
-            types::TextEditorCodeExecutionToolResultErrorCode::InvalidToolInput
-        }
-        proto::TextEditorCodeExecutionToolResultErrorCode::Unavailable => {
-            types::TextEditorCodeExecutionToolResultErrorCode::Unavailable
-        }
-        proto::TextEditorCodeExecutionToolResultErrorCode::TooManyRequests => {
-            types::TextEditorCodeExecutionToolResultErrorCode::TooManyRequests
-        }
-        proto::TextEditorCodeExecutionToolResultErrorCode::ExecutionTimeExceeded => {
-            types::TextEditorCodeExecutionToolResultErrorCode::ExecutionTimeExceeded
-        }
-        proto::TextEditorCodeExecutionToolResultErrorCode::FileNotFound => {
-            types::TextEditorCodeExecutionToolResultErrorCode::FileNotFound
-        }
-        proto::TextEditorCodeExecutionToolResultErrorCode::Unknown(raw) => {
-            types::TextEditorCodeExecutionToolResultErrorCode::Unknown(raw)
-        }
-    }
-}
-
-fn convert_text_editor_file_type(ft: proto::TextEditorFileType) -> types::TextEditorFileType {
-    match ft {
-        proto::TextEditorFileType::Text => types::TextEditorFileType::Text,
-        proto::TextEditorFileType::Image => types::TextEditorFileType::Image,
-        proto::TextEditorFileType::Pdf => types::TextEditorFileType::Pdf,
-        proto::TextEditorFileType::Unknown(raw) => types::TextEditorFileType::Unknown(raw),
-    }
-}
-
-fn convert_tool_search_error_code(
-    code: proto::ToolSearchToolResultErrorCode,
-) -> types::ToolSearchToolResultErrorCode {
-    match code {
-        proto::ToolSearchToolResultErrorCode::InvalidToolInput => {
-            types::ToolSearchToolResultErrorCode::InvalidToolInput
-        }
-        proto::ToolSearchToolResultErrorCode::Unavailable => {
-            types::ToolSearchToolResultErrorCode::Unavailable
-        }
-        proto::ToolSearchToolResultErrorCode::TooManyRequests => {
-            types::ToolSearchToolResultErrorCode::TooManyRequests
-        }
-        proto::ToolSearchToolResultErrorCode::ExecutionTimeExceeded => {
-            types::ToolSearchToolResultErrorCode::ExecutionTimeExceeded
-        }
-        proto::ToolSearchToolResultErrorCode::Unknown(raw) => {
-            types::ToolSearchToolResultErrorCode::Unknown(raw)
-        }
-    }
-}
-
-fn convert_advisor_error_code(
-    code: proto::AdvisorToolResultErrorCode,
-) -> types::AdvisorToolResultErrorCode {
-    match code {
-        proto::AdvisorToolResultErrorCode::MaxUsesExceeded => {
-            types::AdvisorToolResultErrorCode::MaxUsesExceeded
-        }
-        proto::AdvisorToolResultErrorCode::PromptTooLong => {
-            types::AdvisorToolResultErrorCode::PromptTooLong
-        }
-        proto::AdvisorToolResultErrorCode::TooManyRequests => {
-            types::AdvisorToolResultErrorCode::TooManyRequests
-        }
-        proto::AdvisorToolResultErrorCode::Overloaded => {
-            types::AdvisorToolResultErrorCode::Overloaded
-        }
-        proto::AdvisorToolResultErrorCode::Unavailable => {
-            types::AdvisorToolResultErrorCode::Unavailable
-        }
-        proto::AdvisorToolResultErrorCode::ExecutionTimeExceeded => {
-            types::AdvisorToolResultErrorCode::ExecutionTimeExceeded
-        }
-        proto::AdvisorToolResultErrorCode::ModelNotFound => {
-            types::AdvisorToolResultErrorCode::ModelNotFound
-        }
-        proto::AdvisorToolResultErrorCode::Unknown(raw) => {
-            types::AdvisorToolResultErrorCode::Unknown(raw)
-        }
-    }
-}
-
-fn convert_refusal_category(cat: proto::RefusalCategory) -> types::RefusalCategory {
-    match cat {
-        proto::RefusalCategory::Cyber => types::RefusalCategory::Cyber,
-        proto::RefusalCategory::Bio => types::RefusalCategory::Bio,
-        proto::RefusalCategory::FrontierLlm => types::RefusalCategory::FrontierLlm,
-        proto::RefusalCategory::ReasoningExtraction => types::RefusalCategory::ReasoningExtraction,
-        proto::RefusalCategory::GeneralHarms => types::RefusalCategory::GeneralHarms,
-        proto::RefusalCategory::Unknown(raw) => types::RefusalCategory::Unknown(raw),
-    }
+fn convert_code_exec_out(o: proto::CodeExecutionOutputBlock) -> types::CodeExecutionOutputBlock {
+    map_struct!(o => types::CodeExecutionOutputBlock { ty, file_id })
 }
 
 pub(crate) fn convert_proto_block(block: proto::ContentBlock) -> types::MessagesContentBlock {
     match block {
-        proto::ContentBlock::Text(b) => types::MessagesContentBlock::Text(types::TextBlock {
-            text: b.text,
-            citations: convert_citations(b.citations),
-            cache_control: None,
-        }),
-        proto::ContentBlock::Thinking(b) => {
-            types::MessagesContentBlock::Thinking(types::ThinkingBlock {
-                thinking: b.thinking,
-                signature: b.signature,
-            })
-        }
-        proto::ContentBlock::RedactedThinking(b) => {
-            types::MessagesContentBlock::RedactedThinking(types::RedactedThinkingBlock {
-                data: b.data,
-            })
-        }
-        proto::ContentBlock::ToolUse(b) => {
-            types::MessagesContentBlock::ToolUse(types::ToolUseBlock {
-                id: b.id,
-                input: b.input,
-                name: b.name,
-                caller: b.caller.map(convert_tool_caller),
-                toolset_name: b.toolset_name,
-                cache_control: None,
-            })
-        }
+        proto::ContentBlock::Text(b) => types::MessagesContentBlock::Text(map_struct!(
+            b => types::TextBlock { text; citations: convert_citations(b.citations), cache_control: None }
+        )),
+        proto::ContentBlock::Thinking(b) => types::MessagesContentBlock::Thinking(
+            map_struct!(b => types::ThinkingBlock { thinking, signature }),
+        ),
+        proto::ContentBlock::RedactedThinking(b) => types::MessagesContentBlock::RedactedThinking(
+            map_struct!(b => types::RedactedThinkingBlock { data }),
+        ),
+        proto::ContentBlock::ToolUse(b) => types::MessagesContentBlock::ToolUse(map_struct!(
+            b => types::ToolUseBlock { id, input, name, toolset_name; caller: b.caller.map(convert_caller), cache_control: None }
+        )),
         proto::ContentBlock::ServerToolUse(b) => {
-            types::MessagesContentBlock::ServerToolUse(types::ServerToolUseBlock {
-                id: b.id,
-                input: b.input,
-                name: b.name,
-                caller: b.caller.map(convert_tool_caller),
-                cache_control: None,
-            })
+            types::MessagesContentBlock::ServerToolUse(map_struct!(
+                b => types::ServerToolUseBlock { id, input, name; caller: b.caller.map(convert_caller), cache_control: None }
+            ))
         }
         proto::ContentBlock::WebSearchToolResult(b) => {
             let content = match b.content {
-                proto::WebSearchToolResultContent::Error(err) => {
+                proto::WebSearchToolResultContent::Error(e) => {
                     types::WebSearchToolResultContent::Error(types::WebSearchToolResultError {
-                        ty: err.ty,
-                        error_code: convert_web_search_error_code(err.error_code),
+                        ty: e.ty,
+                        error_code: convert_web_search_err(e.error_code),
                     })
                 }
-                proto::WebSearchToolResultContent::Results(results) => {
-                    types::WebSearchToolResultContent::Results(
-                        results
-                            .into_iter()
-                            .map(|r| types::WebSearchResultBlock {
-                                ty: r.ty,
-                                encrypted_content: r.encrypted_content,
-                                title: r.title,
-                                url: r.url,
-                                page_age: r.page_age,
-                            })
-                            .collect(),
-                    )
+                proto::WebSearchToolResultContent::Results(rs) => {
+                    types::WebSearchToolResultContent::Results(map_vec(
+                        rs,
+                        |r| map_struct!(r => types::WebSearchResultBlock { ty, encrypted_content, title, url, page_age }),
+                    ))
                 }
             };
-            types::MessagesContentBlock::WebSearchToolResult(types::WebSearchToolResultBlock {
-                tool_use_id: b.tool_use_id,
-                content,
-                caller: b.caller.map(convert_tool_caller),
-                cache_control: None,
-            })
+            types::MessagesContentBlock::WebSearchToolResult(map_struct!(
+                b => types::WebSearchToolResultBlock { tool_use_id; content: content, caller: b.caller.map(convert_caller), cache_control: None }
+            ))
         }
         proto::ContentBlock::WebFetchToolResult(b) => {
             let content = match b.content {
-                proto::WebFetchToolResultContent::Error(err) => {
+                proto::WebFetchToolResultContent::Error(e) => {
                     types::WebFetchToolResultContent::Error(types::WebFetchToolResultErrorBlock {
-                        error_code: convert_web_fetch_error_code(err.error_code),
+                        error_code: convert_web_fetch_err(e.error_code),
                     })
                 }
                 proto::WebFetchToolResultContent::Result(res) => {
-                    let source = match res.content.source {
-                        proto::DocumentSource::Base64 { data, media_type } => {
-                            types::DocumentSource::Base64 { data, media_type }
-                        }
-                        proto::DocumentSource::Text { data, media_type } => {
-                            types::DocumentSource::Text { data, media_type }
-                        }
-                        proto::DocumentSource::Unknown => types::DocumentSource::Unknown,
-                    };
                     types::WebFetchToolResultContent::Result(types::WebFetchBlock {
                         content: types::DocumentBlock {
                             ty: res.content.ty,
@@ -381,7 +111,7 @@ pub(crate) fn convert_proto_block(block: proto::ContentBlock) -> types::Messages
                                 .content
                                 .citations
                                 .map(|c| types::CitationsConfig { enabled: c.enabled }),
-                            source,
+                            source: map_enum!(res.content.source, proto => types, DocumentSource { Base64 { data, media_type; }, Text { data, media_type; }, Unknown }),
                             title: res.content.title,
                         },
                         url: res.url,
@@ -392,174 +122,106 @@ pub(crate) fn convert_proto_block(block: proto::ContentBlock) -> types::Messages
                     types::WebFetchToolResultContent::Unknown
                 }
             };
-            types::MessagesContentBlock::WebFetchToolResult(types::WebFetchToolResultBlock {
-                tool_use_id: b.tool_use_id,
-                content,
-                caller: b.caller.map(convert_tool_caller),
-                cache_control: None,
-            })
+            types::MessagesContentBlock::WebFetchToolResult(map_struct!(
+                b => types::WebFetchToolResultBlock { tool_use_id; content: content, caller: b.caller.map(convert_caller), cache_control: None }
+            ))
         }
         proto::ContentBlock::CodeExecutionToolResult(b) => {
             let content = match b.content {
-                proto::CodeExecutionToolResultContent::Error(err) => {
+                proto::CodeExecutionToolResultContent::Error(e) => {
                     types::CodeExecutionToolResultContent::Error(
                         types::CodeExecutionToolResultError {
-                            error_code: convert_code_exec_error_code(err.error_code),
+                            error_code: convert_code_exec_err(e.error_code),
                         },
                     )
                 }
-                proto::CodeExecutionToolResultContent::Result(res) => {
-                    types::CodeExecutionToolResultContent::Result(types::CodeExecutionResultBlock {
-                        content: res
-                            .content
-                            .into_iter()
-                            .map(|o| types::CodeExecutionOutputBlock {
-                                ty: o.ty,
-                                file_id: o.file_id,
-                            })
-                            .collect(),
-                        return_code: res.return_code,
-                        stderr: res.stderr,
-                        stdout: res.stdout,
-                    })
+                proto::CodeExecutionToolResultContent::Result(r) => {
+                    types::CodeExecutionToolResultContent::Result(map_struct!(
+                        r => types::CodeExecutionResultBlock { return_code, stderr, stdout; content: map_vec(r.content, convert_code_exec_out) }
+                    ))
                 }
-                proto::CodeExecutionToolResultContent::EncryptedResult(res) => {
-                    types::CodeExecutionToolResultContent::EncryptedResult(
-                        types::EncryptedCodeExecutionResultBlock {
-                            content: res
-                                .content
-                                .into_iter()
-                                .map(|o| types::CodeExecutionOutputBlock {
-                                    ty: o.ty,
-                                    file_id: o.file_id,
-                                })
-                                .collect(),
-                            encrypted_stdout: res.encrypted_stdout,
-                            return_code: res.return_code,
-                            stderr: res.stderr,
-                        },
-                    )
+                proto::CodeExecutionToolResultContent::EncryptedResult(r) => {
+                    types::CodeExecutionToolResultContent::EncryptedResult(map_struct!(
+                        r => types::EncryptedCodeExecutionResultBlock { encrypted_stdout, return_code, stderr; content: map_vec(r.content, convert_code_exec_out) }
+                    ))
                 }
                 proto::CodeExecutionToolResultContent::Unknown => {
                     types::CodeExecutionToolResultContent::Unknown
                 }
             };
             types::MessagesContentBlock::CodeExecutionToolResult(
-                types::CodeExecutionToolResultBlock {
-                    tool_use_id: b.tool_use_id,
-                    content,
-                    cache_control: None,
-                },
+                map_struct!(b => types::CodeExecutionToolResultBlock { tool_use_id; content: content, cache_control: None }),
             )
         }
         proto::ContentBlock::BashCodeExecutionToolResult(b) => {
             let content = match b.content {
-                proto::BashCodeExecutionToolResultContent::Error(err) => {
+                proto::BashCodeExecutionToolResultContent::Error(e) => {
                     types::BashCodeExecutionToolResultContent::Error(
                         types::BashCodeExecutionToolResultError {
-                            error_code: convert_bash_error_code(err.error_code),
+                            error_code: convert_bash_err(e.error_code),
                         },
                     )
                 }
-                proto::BashCodeExecutionToolResultContent::Result(res) => {
-                    types::BashCodeExecutionToolResultContent::Result(
-                        types::BashCodeExecutionResultBlock {
-                            content: res
-                                .content
-                                .into_iter()
-                                .map(|o| types::BashCodeExecutionOutputBlock {
-                                    ty: o.ty,
-                                    file_id: o.file_id,
-                                })
-                                .collect(),
-                            return_code: res.return_code,
-                            stderr: res.stderr,
-                            stdout: res.stdout,
-                        },
-                    )
+                proto::BashCodeExecutionToolResultContent::Result(r) => {
+                    types::BashCodeExecutionToolResultContent::Result(map_struct!(
+                        r => types::BashCodeExecutionResultBlock {
+                            return_code, stderr, stdout;
+                            content: map_vec(r.content, |o| map_struct!(o => types::BashCodeExecutionOutputBlock { ty, file_id }))
+                        }
+                    ))
                 }
                 proto::BashCodeExecutionToolResultContent::Unknown => {
                     types::BashCodeExecutionToolResultContent::Unknown
                 }
             };
             types::MessagesContentBlock::BashCodeExecutionToolResult(
-                types::BashCodeExecutionToolResultBlock {
-                    tool_use_id: b.tool_use_id,
-                    content,
-                    cache_control: None,
-                },
+                map_struct!(b => types::BashCodeExecutionToolResultBlock { tool_use_id; content: content, cache_control: None }),
             )
         }
         proto::ContentBlock::TextEditorCodeExecutionToolResult(b) => {
             let content = match b.content {
-                proto::TextEditorCodeExecutionToolResultContent::Error(err) => {
-                    types::TextEditorCodeExecutionToolResultContent::Error(
-                        types::TextEditorCodeExecutionToolResultError {
-                            error_code: convert_text_editor_error_code(err.error_code),
-                            error_message: err.error_message,
-                        },
-                    )
+                proto::TextEditorCodeExecutionToolResultContent::Error(e) => {
+                    types::TextEditorCodeExecutionToolResultContent::Error(map_struct!(
+                        e => types::TextEditorCodeExecutionToolResultError { error_message; error_code: convert_text_editor_err(e.error_code) }
+                    ))
                 }
-                proto::TextEditorCodeExecutionToolResultContent::ViewResult(res) => {
-                    types::TextEditorCodeExecutionToolResultContent::ViewResult(
-                        types::TextEditorCodeExecutionViewResultBlock {
-                            content: res.content,
-                            file_type: convert_text_editor_file_type(res.file_type),
-                            num_lines: res.num_lines,
-                            start_line: res.start_line,
-                            total_lines: res.total_lines,
-                        },
-                    )
+                proto::TextEditorCodeExecutionToolResultContent::ViewResult(r) => {
+                    types::TextEditorCodeExecutionToolResultContent::ViewResult(map_struct!(
+                        r => types::TextEditorCodeExecutionViewResultBlock { content, num_lines, start_line, total_lines; file_type: convert_text_editor_file_type(r.file_type) }
+                    ))
                 }
-                proto::TextEditorCodeExecutionToolResultContent::CreateResult(res) => {
-                    types::TextEditorCodeExecutionToolResultContent::CreateResult(
-                        types::TextEditorCodeExecutionCreateResultBlock {
-                            is_file_update: res.is_file_update,
-                        },
-                    )
+                proto::TextEditorCodeExecutionToolResultContent::CreateResult(r) => {
+                    types::TextEditorCodeExecutionToolResultContent::CreateResult(map_struct!(
+                        r => types::TextEditorCodeExecutionCreateResultBlock { is_file_update }
+                    ))
                 }
-                proto::TextEditorCodeExecutionToolResultContent::StrReplaceResult(res) => {
-                    types::TextEditorCodeExecutionToolResultContent::StrReplaceResult(
-                        types::TextEditorCodeExecutionStrReplaceResultBlock {
-                            lines: res.lines,
-                            new_lines: res.new_lines,
-                            new_start: res.new_start,
-                            old_lines: res.old_lines,
-                            old_start: res.old_start,
-                        },
-                    )
+                proto::TextEditorCodeExecutionToolResultContent::StrReplaceResult(r) => {
+                    types::TextEditorCodeExecutionToolResultContent::StrReplaceResult(map_struct!(
+                        r => types::TextEditorCodeExecutionStrReplaceResultBlock { lines, new_lines, new_start, old_lines, old_start }
+                    ))
                 }
                 proto::TextEditorCodeExecutionToolResultContent::Unknown => {
                     types::TextEditorCodeExecutionToolResultContent::Unknown
                 }
             };
             types::MessagesContentBlock::TextEditorCodeExecutionToolResult(
-                types::TextEditorCodeExecutionToolResultBlock {
-                    tool_use_id: b.tool_use_id,
-                    content,
-                    cache_control: None,
-                },
+                map_struct!(b => types::TextEditorCodeExecutionToolResultBlock { tool_use_id; content: content, cache_control: None }),
             )
         }
         proto::ContentBlock::ToolSearchToolResult(b) => {
             let content = match b.content {
-                proto::ToolSearchToolResultContent::Error(err) => {
-                    types::ToolSearchToolResultContent::Error(types::ToolSearchToolResultError {
-                        error_code: convert_tool_search_error_code(err.error_code),
-                        error_message: err.error_message,
-                    })
+                proto::ToolSearchToolResultContent::Error(e) => {
+                    types::ToolSearchToolResultContent::Error(map_struct!(
+                        e => types::ToolSearchToolResultError { error_message; error_code: convert_tool_search_err(e.error_code) }
+                    ))
                 }
-                proto::ToolSearchToolResultContent::Result(res) => {
+                proto::ToolSearchToolResultContent::Result(r) => {
                     types::ToolSearchToolResultContent::Result(
                         types::ToolSearchToolSearchResultBlock {
-                            tool_references: res
-                                .tool_references
-                                .into_iter()
-                                .map(|r| types::ToolReferenceBlock {
-                                    ty: r.ty,
-                                    tool_name: r.tool_name,
-                                })
-                                .collect(),
+                            tool_references: map_vec(
+                                r.tool_references,
+                                |t| map_struct!(t => types::ToolReferenceBlock { ty, tool_name }),
+                            ),
                         },
                     )
                 }
@@ -567,101 +229,63 @@ pub(crate) fn convert_proto_block(block: proto::ContentBlock) -> types::Messages
                     types::ToolSearchToolResultContent::Unknown
                 }
             };
-            types::MessagesContentBlock::ToolSearchToolResult(types::ToolSearchToolResultBlock {
-                tool_use_id: b.tool_use_id,
-                content,
-                cache_control: None,
-            })
+            types::MessagesContentBlock::ToolSearchToolResult(
+                map_struct!(b => types::ToolSearchToolResultBlock { tool_use_id; content: content, cache_control: None }),
+            )
         }
-        proto::ContentBlock::ContainerUpload(b) => {
-            types::MessagesContentBlock::ContainerUpload(types::ContainerUploadBlock {
-                file_id: b.file_id,
-                cache_control: None,
-            })
-        }
+        proto::ContentBlock::ContainerUpload(b) => types::MessagesContentBlock::ContainerUpload(
+            map_struct!(b => types::ContainerUploadBlock { file_id; cache_control: None }),
+        ),
         proto::ContentBlock::AdvisorToolResult(b) => {
             let content = match b.content {
-                proto::AdvisorToolResultContent::Error(err) => {
+                proto::AdvisorToolResultContent::Error(e) => {
                     types::AdvisorToolResultContent::Error(types::AdvisorToolResultError {
-                        error_code: convert_advisor_error_code(err.error_code),
+                        error_code: convert_advisor_err(e.error_code),
                     })
                 }
-                proto::AdvisorToolResultContent::Result(res) => {
-                    types::AdvisorToolResultContent::Result(types::AdvisorResultBlock {
-                        stop_reason: res.stop_reason,
-                        text: res.text,
-                    })
+                proto::AdvisorToolResultContent::Result(r) => {
+                    types::AdvisorToolResultContent::Result(
+                        map_struct!(r => types::AdvisorResultBlock { stop_reason, text }),
+                    )
                 }
-                proto::AdvisorToolResultContent::RedactedResult(res) => {
+                proto::AdvisorToolResultContent::RedactedResult(r) => {
                     types::AdvisorToolResultContent::RedactedResult(
-                        types::AdvisorRedactedResultBlock {
-                            encrypted_content: res.encrypted_content,
-                            stop_reason: res.stop_reason,
-                        },
+                        map_struct!(r => types::AdvisorRedactedResultBlock { encrypted_content, stop_reason }),
                     )
                 }
                 proto::AdvisorToolResultContent::Unknown => {
                     types::AdvisorToolResultContent::Unknown
                 }
             };
-            types::MessagesContentBlock::AdvisorToolResult(types::AdvisorToolResultBlock {
-                tool_use_id: b.tool_use_id,
-                content,
-                cache_control: None,
-            })
+            types::MessagesContentBlock::AdvisorToolResult(
+                map_struct!(b => types::AdvisorToolResultBlock { tool_use_id; content: content, cache_control: None }),
+            )
         }
-        proto::ContentBlock::McpToolUse(b) => {
-            types::MessagesContentBlock::McpToolUse(types::McpToolUseBlock {
-                id: b.id,
-                input: b.input,
-                name: b.name,
-                server_name: b.server_name,
-                cache_control: None,
-            })
-        }
+        proto::ContentBlock::McpToolUse(b) => types::MessagesContentBlock::McpToolUse(
+            map_struct!(b => types::McpToolUseBlock { id, input, name, server_name; cache_control: None }),
+        ),
         proto::ContentBlock::McpToolResult(b) => {
             let content = match b.content {
-                proto::McpToolResultContent::Text(text) => types::McpToolResultContent::Text(text),
-                proto::McpToolResultContent::Blocks(blocks) => types::McpToolResultContent::Blocks(
-                    blocks
-                        .into_iter()
-                        .map(|t| types::McpToolResultTextBlock {
-                            ty: t.ty,
-                            text: t.text,
-                            citations: convert_citations(t.citations),
-                        })
-                        .collect(),
-                ),
+                proto::McpToolResultContent::Text(t) => types::McpToolResultContent::Text(t),
+                proto::McpToolResultContent::Blocks(bs) => {
+                    types::McpToolResultContent::Blocks(map_vec(
+                        bs,
+                        |t| map_struct!(t => types::McpToolResultTextBlock { ty, text; citations: convert_citations(t.citations) }),
+                    ))
+                }
             };
-            types::MessagesContentBlock::McpToolResult(types::McpToolResultBlock {
-                content,
-                is_error: b.is_error,
-                tool_use_id: b.tool_use_id,
-                cache_control: None,
-            })
+            types::MessagesContentBlock::McpToolResult(
+                map_struct!(b => types::McpToolResultBlock { is_error, tool_use_id; content: content, cache_control: None }),
+            )
         }
         proto::ContentBlock::McpToolListing(b) => {
-            types::MessagesContentBlock::McpToolListing(types::McpToolListingBlock {
-                mcp_server_name: b.mcp_server_name,
-                tools: b
-                    .tools
-                    .into_iter()
-                    .map(|t| types::McpToolDefinition {
-                        input_schema: t.input_schema,
-                        name: t.name,
-                        description: t.description,
-                    })
-                    .collect(),
-            })
+            types::MessagesContentBlock::McpToolListing(map_struct!(
+                b => types::McpToolListingBlock { mcp_server_name; tools: map_vec(b.tools, |t| map_struct!(t => types::McpToolDefinition { input_schema, name, description })) }
+            ))
         }
-        proto::ContentBlock::Compaction(b) => {
-            types::MessagesContentBlock::Compaction(types::CompactionBlock {
-                content: b.content,
-                encrypted_content: b.encrypted_content,
-                signature: b.signature,
-                tool_changes: b.tool_changes,
-            })
-        }
+        proto::ContentBlock::Compaction(b) => types::MessagesContentBlock::Compaction(
+            map_struct!(b => types::CompactionBlock { content, encrypted_content, signature, tool_changes }),
+        ),
         proto::ContentBlock::Fallback(b) => {
             types::MessagesContentBlock::Fallback(types::FallbackBlock {
                 from: types::FallbackInfo {

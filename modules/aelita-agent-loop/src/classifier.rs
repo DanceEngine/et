@@ -1,85 +1,176 @@
 //! `TransportError -> ModelError` 15 类确定性语义分类器、单调 `RetryAfter` 锚定与确定性 LCG 抖动退避。
 
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-
-use aelita_events::{ModelError, ModelErrorKind, RetryReason};
-use aelita_sampler::{ApiErrorCode, SentCredentialState, TransportError};
-use aelita_types::id::{DurationMs, HttpStatusCode, MediaUrl, ToolName};
-
 use crate::config::{MAX_RETRY_AFTER_WAIT_MS, MAX_RETRY_BACKOFF_MS};
+use aelita_events::{ModelError, ModelErrorKind, RetryReason};
+use aelita_sampler::{
+    ApiErrorCode, RetryReason as SamplerRetryReason, SentCredentialState, TransportError,
+};
+use aelita_types::id::{DurationMs, HttpStatusCode, MediaUrl, ToolName};
+use bytes::Bytes;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-/// 错误响应正文提取用于关键词匹配与诊断消息的最大字节数。
 const MAX_ERROR_BODY_PREVIEW_BYTES: usize = 4_096;
 
-/// 内部恢复动作细分提示（不膨胀公开 `ModelErrorKind` 15 变体）。
+const BILLING_CODE_PATTERNS: &[&str] = &[
+    "insufficient_quota",
+    "quota_exceeded",
+    "billing_hard_limit",
+    "billing_not_active",
+    "billing_limit",
+    "billing_error",
+    "credit_balance",
+    "insufficient_balance",
+    "zero_balance",
+    "gousagelimiterror",
+    "spending_limit",
+    "payment_required",
+];
+const BILLING_BODY_PATTERNS: &[&str] = &[
+    "insufficient_quota",
+    "quota_exceeded",
+    "billing_hard_limit",
+    "billing hard limit",
+    "billing_not_active",
+    "billing is not active",
+    "billing limit",
+    "credit balance is too low",
+    "insufficient balance",
+    "insufficient_balance",
+    "zero balance",
+    "gousagelimiterror",
+    "out of credits",
+    "spending limit",
+    "spending_limit",
+    "exceeded your current quota",
+    "check your plan and billing",
+];
+const IMAGE_REJECT_PATTERNS: &[&str] = &[
+    "invalid_image",
+    "could not process image",
+    "image_parse_error",
+    "unsupported image",
+    "invalid image",
+];
+const CONTEXT_OVERFLOW_PATTERNS: &[&str] = &[
+    "context_length_exceeded",
+    "maximum context length",
+    "prompt is too long",
+    "input is too long",
+    "exceeds the context window",
+    "context window",
+    "too many tokens",
+    "reduce the length of the messages",
+    "string_above_max_length",
+    "request_too_large",
+    "payload_too_large",
+    "max_prompt_tokens",
+];
+const CONTENT_POLICY_CODE_PATTERNS: &[&str] = &["content_policy", "safety", "moderation"];
+const CONTENT_POLICY_BODY_PATTERNS: &[&str] = &[
+    "content_policy_violation",
+    "content policy",
+    "usage policy",
+    "safety filter",
+    "safety policy",
+];
+const MALFORMED_TOOL_PATTERNS: &[&str] = &[
+    "tool_use json",
+    "tool arguments",
+    "function_call",
+    "invalid function call",
+    "malformed tool",
+    "invalid anthropic tool_use",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoveryHint {
     None,
-    /// 服务端高置信 Doom-Loop 中止（走独立 `doom_loop_max_retries` 预算）。
     DoomLoop,
-    /// `max_tokens` 截断导致末尾工具调用残缺（走 `max_tokens_continuations` 预算）。
     MaxTokensToolCut,
-    /// 模型输出了非法工具参数 JSON（走 `malformed_tool_retries` 预算反馈自纠）。
     MalformedToolArguments,
-    /// 字节级载荷超限（413 / `payload_too_large` / `RequestTooLarge`，优先剥离内联图）。
     ByteSizeOverflow,
 }
 
-/// 语义分类结果：统一 [`ModelError`] + 内部恢复提示 + 单调 `RetryAfter` 截止时间。
 #[derive(Debug)]
 pub struct ClassifiedModelError {
     pub error: ModelError,
     pub hint: RecoveryHint,
-    /// 是否允许进入语义重试 / 非流式回退路径（排除 400/401/402/403/404、Cloudflare 525/526、明确 `x-should-retry: false` 等）。
     pub retryable: bool,
-    /// 错误到达瞬间锚定的单调 `Retry-After` 截止时刻（已按 `MAX_RETRY_AFTER_WAIT_MS` 封顶）。
     pub retry_after_deadline: Option<Instant>,
-    /// 服务端明确通过 `x-should-retry` 声明的重试意见（如有）。
     pub should_retry: Option<bool>,
 }
 
-/// 将彻底空响应（无正文、无思考、无工具、无拒答、无托管块）归类为可重试 `StreamIncomplete`。
-#[must_use]
-pub fn classify_empty_response() -> ClassifiedModelError {
+#[inline]
+pub(crate) fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+    n.is_empty() || h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+#[inline]
+fn any_ascii_ci(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|&n| contains_ascii_ci(haystack, n))
+}
+
+#[inline]
+fn overflow_hint(code: Option<&ApiErrorCode>) -> RecoveryHint {
+    if code.is_some_and(ApiErrorCode::is_byte_size_overflow) {
+        RecoveryHint::ByteSizeOverflow
+    } else {
+        RecoveryHint::None
+    }
+}
+
+fn classified(
+    kind: ModelErrorKind,
+    provider_code: Option<&str>,
+    message: String,
+    hint: RecoveryHint,
+    retryable: bool,
+) -> ClassifiedModelError {
     ClassifiedModelError {
         error: ModelError {
-            kind: ModelErrorKind::StreamIncomplete,
+            kind,
             http_status: None,
-            provider_code: None,
+            provider_code: provider_code.map(str::to_owned),
             retry_after_ms: None,
-            message: "model returned an empty response with no text, thinking, refusal, or tool blocks"
-                .to_owned(),
+            message,
         },
-        hint: RecoveryHint::None,
-        retryable: true,
+        hint,
+        retryable,
         retry_after_deadline: None,
         should_retry: None,
     }
 }
 
-/// 将解码器检出的畸形工具参数归类为可自纠 `ProtocolDecode`（保留强类型 `ToolName`）。
+#[must_use]
+pub fn classify_empty_response() -> ClassifiedModelError {
+    classified(
+        ModelErrorKind::StreamIncomplete,
+        None,
+        "model returned an empty response with no text, thinking, refusal, or tool blocks"
+            .to_owned(),
+        RecoveryHint::None,
+        true,
+    )
+}
+
 #[must_use]
 pub fn classify_malformed_tool_arguments(
     tool_name: &ToolName,
     detail: &str,
 ) -> ClassifiedModelError {
-    ClassifiedModelError {
-        error: ModelError {
-            kind: ModelErrorKind::ProtocolDecode,
-            http_status: None,
-            provider_code: None,
-            retry_after_ms: None,
-            message: format!("malformed JSON arguments for tool `{tool_name}`: {detail}"),
-        },
-        hint: RecoveryHint::MalformedToolArguments,
-        retryable: false,
-        retry_after_deadline: None,
-        should_retry: None,
-    }
+    classified(
+        ModelErrorKind::ProtocolDecode,
+        None,
+        format!("malformed JSON arguments for tool `{tool_name}`: {detail}"),
+        RecoveryHint::MalformedToolArguments,
+        false,
+    )
 }
 
-/// 将逃逸到语义层的 [`TransportError`] 确定性映射为 15 类 [`ModelError`]。
 #[must_use]
 pub fn classify_transport_error(err: &TransportError, now: Instant) -> ClassifiedModelError {
     match err {
@@ -93,429 +184,293 @@ pub fn classify_transport_error(err: &TransportError, now: Instant) -> Classifie
             error_code,
             ..
         } => classify_http_status(
-            HttpErrorInput {
-                status: *status,
-                headers,
-                body,
-                sent_credential,
-                should_retry: *should_retry,
-                retry_after_secs: *retry_after_secs,
-                error_code: error_code.as_deref(),
-            },
+            *status,
+            headers,
+            body,
+            sent_credential,
+            *should_retry,
+            *retry_after_secs,
+            error_code.as_deref(),
             now,
         ),
         TransportError::RequestTooLarge {
             actual_bytes,
             max_bytes,
-        } => ClassifiedModelError {
-            error: ModelError {
-                kind: ModelErrorKind::ContextOverflow,
-                http_status: None,
-                provider_code: Some("request_too_large".to_owned()),
-                retry_after_ms: None,
-                message: format!(
-                    "request body {actual_bytes} bytes exceeds limit {max_bytes} bytes"
-                ),
-            },
-            hint: RecoveryHint::ByteSizeOverflow,
-            retryable: false,
-            retry_after_deadline: None,
-            should_retry: None,
-        },
-        TransportError::Credential(cred) => ClassifiedModelError {
-            error: ModelError {
-                kind: ModelErrorKind::Authentication,
-                http_status: None,
-                provider_code: None,
-                retry_after_ms: None,
-                message: cred.to_string(),
-            },
-            hint: RecoveryHint::None,
-            retryable: false,
-            retry_after_deadline: None,
-            should_retry: None,
-        },
-        TransportError::InvalidRequest { detail } => ClassifiedModelError {
-            error: ModelError {
-                kind: ModelErrorKind::BadRequest,
-                http_status: None,
-                provider_code: None,
-                retry_after_ms: None,
-                message: detail.clone(),
-            },
-            hint: RecoveryHint::None,
-            retryable: false,
-            retry_after_deadline: None,
-            should_retry: None,
-        },
-        TransportError::Connect { detail } => ClassifiedModelError {
-            error: ModelError {
-                kind: ModelErrorKind::Network,
-                http_status: None,
-                provider_code: None,
-                retry_after_ms: None,
-                message: format!("connect failed: {detail}"),
-            },
-            hint: RecoveryHint::None,
-            retryable: true,
-            retry_after_deadline: None,
-            should_retry: None,
-        },
-        TransportError::ConnectTimeout { timeout_ms } => ClassifiedModelError {
-            error: ModelError {
-                kind: ModelErrorKind::Network,
-                http_status: None,
-                provider_code: None,
-                retry_after_ms: None,
-                message: format!("connect timed out after {}ms", timeout_ms.into_inner()),
-            },
-            hint: RecoveryHint::None,
-            retryable: true,
-            retry_after_deadline: None,
-            should_retry: None,
-        },
+        } => classified(
+            ModelErrorKind::ContextOverflow,
+            Some("request_too_large"),
+            format!("request body {actual_bytes} bytes exceeds limit {max_bytes} bytes"),
+            RecoveryHint::ByteSizeOverflow,
+            false,
+        ),
+        TransportError::Credential(cred) => classified(
+            ModelErrorKind::Authentication,
+            None,
+            cred.to_string(),
+            RecoveryHint::None,
+            false,
+        ),
+        TransportError::InvalidRequest { detail } => classified(
+            ModelErrorKind::BadRequest,
+            None,
+            detail.clone(),
+            RecoveryHint::None,
+            false,
+        ),
+        TransportError::Connect { detail } => classified(
+            ModelErrorKind::Network,
+            None,
+            format!("connect failed: {detail}"),
+            RecoveryHint::None,
+            true,
+        ),
+        TransportError::ConnectTimeout { timeout_ms } => classified(
+            ModelErrorKind::Network,
+            None,
+            format!("connect timed out after {}ms", timeout_ms.into_inner()),
+            RecoveryHint::None,
+            true,
+        ),
         TransportError::IdleTimeout {
             timeout_ms,
             frames_delivered,
-        } => ClassifiedModelError {
-            error: ModelError {
-                kind: ModelErrorKind::Timeout,
-                http_status: None,
-                provider_code: None,
-                retry_after_ms: None,
-                message: format!(
-                    "stream idle timed out after {}ms (frames_delivered={frames_delivered})",
-                    timeout_ms.into_inner()
-                ),
-            },
-            hint: RecoveryHint::None,
-            retryable: true,
-            retry_after_deadline: None,
-            should_retry: None,
-        },
+        } => classified(
+            ModelErrorKind::Timeout,
+            None,
+            format!(
+                "stream idle timed out after {}ms (frames_delivered={frames_delivered})",
+                timeout_ms.into_inner()
+            ),
+            RecoveryHint::None,
+            true,
+        ),
         TransportError::StreamBroken {
             frames_delivered,
             detail,
-        } => ClassifiedModelError {
-            error: ModelError {
-                kind: ModelErrorKind::StreamIncomplete,
-                http_status: None,
-                provider_code: None,
-                retry_after_ms: None,
-                message: format!("stream broken after {frames_delivered} frames: {detail}"),
-            },
-            hint: RecoveryHint::None,
-            retryable: true,
-            retry_after_deadline: None,
-            should_retry: None,
-        },
+        } => classified(
+            ModelErrorKind::StreamIncomplete,
+            None,
+            format!("stream broken after {frames_delivered} frames: {detail}"),
+            RecoveryHint::None,
+            true,
+        ),
         TransportError::IncompleteStream {
             frames_delivered,
             detail,
-        } => ClassifiedModelError {
-            error: ModelError {
-                kind: ModelErrorKind::StreamIncomplete,
-                http_status: None,
-                provider_code: None,
-                retry_after_ms: None,
-                message: format!(
-                    "incomplete protocol stream after {frames_delivered} frames: {detail}"
-                ),
-            },
-            hint: RecoveryHint::None,
-            retryable: true,
-            retry_after_deadline: None,
-            should_retry: None,
-        },
+        } => classified(
+            ModelErrorKind::StreamIncomplete,
+            None,
+            format!("incomplete protocol stream after {frames_delivered} frames: {detail}"),
+            RecoveryHint::None,
+            true,
+        ),
         TransportError::DoomLoopAborted {
             triggers,
             aborted_at_frame,
-        } => ClassifiedModelError {
-            error: ModelError {
-                kind: ModelErrorKind::StreamIncomplete,
-                http_status: None,
-                provider_code: Some("doom_loop_aborted".to_owned()),
-                retry_after_ms: None,
-                message: format!(
-                    "doom loop detected ({} triggers) and aborted at frame {aborted_at_frame}",
-                    triggers.len()
-                ),
-            },
-            hint: RecoveryHint::DoomLoop,
-            retryable: true,
-            retry_after_deadline: None,
-            should_retry: None,
-        },
-        TransportError::MaxTokensTruncation => ClassifiedModelError {
-            error: ModelError {
-                kind: ModelErrorKind::StreamIncomplete,
-                http_status: None,
-                provider_code: Some("max_tokens_truncation".to_owned()),
-                retry_after_ms: None,
-                message: "response truncated by max_tokens during tool call generation".to_owned(),
-            },
-            hint: RecoveryHint::MaxTokensToolCut,
-            retryable: true,
-            retry_after_deadline: None,
-            should_retry: None,
-        },
+        } => classified(
+            ModelErrorKind::StreamIncomplete,
+            Some("doom_loop_aborted"),
+            format!(
+                "doom loop detected ({} triggers) and aborted at frame {aborted_at_frame}",
+                triggers.len()
+            ),
+            RecoveryHint::DoomLoop,
+            true,
+        ),
+        TransportError::MaxTokensTruncation => classified(
+            ModelErrorKind::StreamIncomplete,
+            Some("max_tokens_truncation"),
+            "response truncated by max_tokens during tool call generation".to_owned(),
+            RecoveryHint::MaxTokensToolCut,
+            true,
+        ),
         TransportError::StreamError {
             error_type,
             message,
             code,
             retryable,
         } => classify_stream_error(error_type, message, code.as_ref(), *retryable),
-        TransportError::ProtocolDecode { detail } => {
-            let hint = if is_malformed_tool_decode(detail) {
+        TransportError::ProtocolDecode { detail } => classified(
+            ModelErrorKind::ProtocolDecode,
+            None,
+            detail.clone(),
+            if any_ascii_ci(detail, MALFORMED_TOOL_PATTERNS) {
                 RecoveryHint::MalformedToolArguments
             } else {
                 RecoveryHint::None
-            };
-            ClassifiedModelError {
-                error: ModelError {
-                    kind: ModelErrorKind::ProtocolDecode,
-                    http_status: None,
-                    provider_code: None,
-                    retry_after_ms: None,
-                    message: detail.clone(),
-                },
-                hint,
-                retryable: false,
-                retry_after_deadline: None,
-                should_retry: None,
-            }
-        }
-        TransportError::BufferOverflow { limit } => ClassifiedModelError {
-            error: ModelError {
-                kind: ModelErrorKind::ProtocolDecode,
-                http_status: None,
-                provider_code: Some("buffer_overflow".to_owned()),
-                retry_after_ms: None,
-                message: format!("stream buffer exceeded {limit} byte limit"),
             },
-            hint: RecoveryHint::None,
-            retryable: false,
-            retry_after_deadline: None,
-            should_retry: None,
-        },
+            false,
+        ),
+        TransportError::BufferOverflow { limit } => classified(
+            ModelErrorKind::ProtocolDecode,
+            Some("buffer_overflow"),
+            format!("stream buffer exceeded {limit} byte limit"),
+            RecoveryHint::None,
+            false,
+        ),
         TransportError::QueueFull { .. }
         | TransportError::EvictedFromQueue
         | TransportError::ActorClosed
-        | TransportError::Cancelled => ClassifiedModelError {
-            error: ModelError {
-                kind: ModelErrorKind::Network,
-                http_status: None,
-                provider_code: None,
-                retry_after_ms: None,
-                message: err.to_string(),
-            },
-            hint: RecoveryHint::None,
-            retryable: false,
-            retry_after_deadline: None,
-            should_retry: None,
-        },
+        | TransportError::Cancelled => classified(
+            ModelErrorKind::Network,
+            None,
+            err.to_string(),
+            RecoveryHint::None,
+            false,
+        ),
     }
 }
 
-struct HttpErrorInput<'a> {
+#[allow(clippy::too_many_arguments)]
+fn classify_http_status(
     status: HttpStatusCode,
-    headers: &'a [(String, String)],
-    body: &'a bytes::Bytes,
-    sent_credential: &'a SentCredentialState,
+    headers: &[(String, String)],
+    body: &Bytes,
+    sent_credential: &SentCredentialState,
     should_retry: Option<bool>,
     retry_after_secs: Option<u64>,
-    error_code: Option<&'a ApiErrorCode>,
-}
-
-fn classify_http_status(input: HttpErrorInput<'_>, now: Instant) -> ClassifiedModelError {
-    let HttpErrorInput {
-        status,
-        headers,
-        body,
-        sent_credential,
-        should_retry,
-        retry_after_secs,
-        error_code,
-    } = input;
+    error_code: Option<&ApiErrorCode>,
+    now: Instant,
+) -> ClassifiedModelError {
     let code = status.into_inner();
     let provider_code = error_code.map(|c| c.as_str().to_owned());
     let body_preview = preview_body(body);
-    let body_lower = body_preview.to_ascii_lowercase();
     let raw_retry_after_ms = extract_retry_after_ms(retry_after_secs, headers);
-    let clamped_retry_after_ms = raw_retry_after_ms.map(|ms| ms.min(MAX_RETRY_AFTER_WAIT_MS));
-    let deadline = clamped_retry_after_ms.map(|ms| now + Duration::from_millis(ms));
-    let retry_after_duration = clamped_retry_after_ms.map(DurationMs::new);
+    let clamped_ms = raw_retry_after_ms.map(|ms| ms.min(MAX_RETRY_AFTER_WAIT_MS));
+    let retry_allowed = should_retry != Some(false);
+    let mut message = if body_preview.is_empty() {
+        format!("HTTP {code}")
+    } else {
+        format!("HTTP {code}: {body_preview}")
+    };
 
-    let (kind, hint, retryable, include_retry_after, message) =
-        // 1. InvalidImage 优先于 5xx 与 x-should-retry: false（§8.1）
-        if matches!(error_code, Some(ApiErrorCode::InvalidImage))
-            || (matches!(code, 400 | 500) && is_image_rejection_message(&body_lower))
-        {
-            (
-                ModelErrorKind::ImageRejected,
-                RecoveryHint::None,
-                false,
-                false,
-                format_http_message(code, &body_preview),
-            )
-        } else if code == 401 {
-            // 2. 401 鉴权失败（绝不与 403 混淆，绝不盲目重试）
-            let cred_note = match sent_credential {
-                SentCredentialState::Missing => "credential=missing".to_owned(),
-                SentCredentialState::Present(suffix) => format!("credential=...{}", suffix.as_str()),
-                SentCredentialState::PresentRedacted => "credential=redacted".to_owned(),
-            };
-            let msg = if body_preview.is_empty() {
-                format!("HTTP 401 authentication failed ({cred_note})")
-            } else {
-                format!("HTTP 401 authentication failed ({cred_note}): {body_preview}")
-            };
-            (ModelErrorKind::Authentication, RecoveryHint::None, false, false, msg)
-        } else if code == 403 {
-            // 3. 403 权限不足（不可恢复）
-            (
-                ModelErrorKind::PermissionDenied,
-                RecoveryHint::None,
-                false,
-                false,
-                format_http_message(code, &body_preview),
-            )
-        } else if code == 402 || is_billing_or_quota(provider_code.as_deref(), &body_lower) {
-            // 4. 402 或账单/额度耗尽关键词（含带超长 Retry-After 的 429）：零等待、绝不重试
-            (
-                ModelErrorKind::BillingOrQuota,
-                RecoveryHint::None,
-                false,
-                false,
-                format_http_message(code, &body_preview),
-            )
-        } else if code == 404 {
-            // 5. 404 模型不存在
-            (
-                ModelErrorKind::ModelNotFound,
-                RecoveryHint::None,
-                false,
-                false,
-                format_http_message(code, &body_preview),
-            )
-        } else if code == 413 {
-            // 6. 413 字节级超限
-            (
-                ModelErrorKind::ContextOverflow,
-                RecoveryHint::ByteSizeOverflow,
-                false,
-                false,
-                format_http_message(code, &body_preview),
-            )
-        } else if code == 429 {
-            // 7. 429 TPM 隔离：非额度耗尽且无结构化 size overflow code（尤其带 Retry-After）严格归 RateLimited
-            if raw_retry_after_ms.is_none()
-                && error_code.is_some_and(ApiErrorCode::is_size_overflow)
-            {
-                let hint = if error_code.is_some_and(ApiErrorCode::is_byte_size_overflow) {
-                    RecoveryHint::ByteSizeOverflow
-                } else {
-                    RecoveryHint::None
-                };
-                (
-                    ModelErrorKind::ContextOverflow,
-                    hint,
-                    false,
-                    false,
-                    format_http_message(code, &body_preview),
-                )
-            } else {
-                (
-                    ModelErrorKind::RateLimited,
-                    RecoveryHint::None,
-                    should_retry != Some(false),
-                    true,
-                    format_http_message(code, &body_preview),
-                )
-            }
-        } else if error_code.is_some_and(ApiErrorCode::is_size_overflow)
-            || (matches!(code, 400 | 422) && is_context_overflow_message(&body_lower))
-        {
-            // 8. 结构化溢出码或 400/422 溢出文本模式
-            let hint = if error_code.is_some_and(ApiErrorCode::is_byte_size_overflow) {
-                RecoveryHint::ByteSizeOverflow
-            } else {
-                RecoveryHint::None
-            };
+    let (kind, hint, retryable, keep_ra) = if matches!(error_code, Some(ApiErrorCode::InvalidImage))
+        || (matches!(code, 400 | 500) && any_ascii_ci(&body_preview, IMAGE_REJECT_PATTERNS))
+    {
+        (
+            ModelErrorKind::ImageRejected,
+            RecoveryHint::None,
+            false,
+            false,
+        )
+    } else if code == 401 {
+        let cred = match sent_credential {
+            SentCredentialState::Missing => "credential=missing".to_owned(),
+            SentCredentialState::Present(s) => format!("credential=...{}", s.as_str()),
+            SentCredentialState::PresentRedacted => "credential=redacted".to_owned(),
+        };
+        message = if body_preview.is_empty() {
+            format!("HTTP 401 authentication failed ({cred})")
+        } else {
+            format!("HTTP 401 authentication failed ({cred}): {body_preview}")
+        };
+        (
+            ModelErrorKind::Authentication,
+            RecoveryHint::None,
+            false,
+            false,
+        )
+    } else if code == 403 {
+        (
+            ModelErrorKind::PermissionDenied,
+            RecoveryHint::None,
+            false,
+            false,
+        )
+    } else if code == 402 || is_billing_or_quota(provider_code.as_deref(), &body_preview) {
+        (
+            ModelErrorKind::BillingOrQuota,
+            RecoveryHint::None,
+            false,
+            false,
+        )
+    } else if code == 404 {
+        (
+            ModelErrorKind::ModelNotFound,
+            RecoveryHint::None,
+            false,
+            false,
+        )
+    } else if code == 413 {
+        (
+            ModelErrorKind::ContextOverflow,
+            RecoveryHint::ByteSizeOverflow,
+            false,
+            false,
+        )
+    } else if code == 429 {
+        if raw_retry_after_ms.is_none() && error_code.is_some_and(ApiErrorCode::is_size_overflow) {
             (
                 ModelErrorKind::ContextOverflow,
-                hint,
+                overflow_hint(error_code),
                 false,
                 false,
-                format_http_message(code, &body_preview),
-            )
-        } else if code == 400 && is_content_policy(provider_code.as_deref(), &body_lower) {
-            // 9. 400 内容安全/审核策略拒绝
-            (
-                ModelErrorKind::ContentPolicy,
-                RecoveryHint::None,
-                false,
-                false,
-                format_http_message(code, &body_preview),
-            )
-        } else if code == 529
-            || code == 503
-            || provider_code
-                .as_deref()
-                .is_some_and(|c| c.eq_ignore_ascii_case("overloaded_error"))
-        {
-            // 10. 529 / 503 或显式 overloaded_error -> 独立 Overloaded 预算
-            (
-                ModelErrorKind::Overloaded,
-                RecoveryHint::None,
-                should_retry != Some(false),
-                true,
-                format_http_message(code, &body_preview),
-            )
-        } else if code == 525 || code == 526 {
-            // 11. Cloudflare TLS 525 / 526 不可恢复
-            (
-                ModelErrorKind::ServerError,
-                RecoveryHint::None,
-                false,
-                false,
-                format_http_message(code, &body_preview),
-            )
-        } else if (500..600).contains(&code) {
-            // 12. 其余 5xx 服务端错误
-            (
-                ModelErrorKind::ServerError,
-                RecoveryHint::None,
-                should_retry != Some(false),
-                true,
-                format_http_message(code, &body_preview),
             )
         } else {
-            // 13. 其余 4xx 归 BadRequest
             (
-                ModelErrorKind::BadRequest,
+                ModelErrorKind::RateLimited,
                 RecoveryHint::None,
-                false,
-                false,
-                format_http_message(code, &body_preview),
+                retry_allowed,
+                true,
             )
-        };
+        }
+    } else if error_code.is_some_and(ApiErrorCode::is_size_overflow)
+        || (matches!(code, 400 | 422) && any_ascii_ci(&body_preview, CONTEXT_OVERFLOW_PATTERNS))
+    {
+        (
+            ModelErrorKind::ContextOverflow,
+            overflow_hint(error_code),
+            false,
+            false,
+        )
+    } else if code == 400 && is_content_policy(provider_code.as_deref(), &body_preview) {
+        (
+            ModelErrorKind::ContentPolicy,
+            RecoveryHint::None,
+            false,
+            false,
+        )
+    } else if matches!(code, 529 | 503)
+        || provider_code
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case("overloaded_error"))
+    {
+        (
+            ModelErrorKind::Overloaded,
+            RecoveryHint::None,
+            retry_allowed,
+            true,
+        )
+    } else if matches!(code, 525 | 526) {
+        (
+            ModelErrorKind::ServerError,
+            RecoveryHint::None,
+            false,
+            false,
+        )
+    } else if (500..600).contains(&code) {
+        (
+            ModelErrorKind::ServerError,
+            RecoveryHint::None,
+            retry_allowed,
+            true,
+        )
+    } else {
+        (ModelErrorKind::BadRequest, RecoveryHint::None, false, false)
+    };
 
+    let eff_ra = keep_ra.then_some(clamped_ms).flatten();
     ClassifiedModelError {
         error: ModelError {
             kind,
             http_status: Some(status),
             provider_code,
-            retry_after_ms: if include_retry_after {
-                retry_after_duration
-            } else {
-                None
-            },
+            retry_after_ms: eff_ra.map(DurationMs::new),
             message,
         },
         hint,
         retryable,
-        retry_after_deadline: if include_retry_after { deadline } else { None },
+        retry_after_deadline: eff_ra.map(|ms| now + Duration::from_millis(ms)),
         should_retry,
     }
 }
@@ -529,59 +484,54 @@ fn classify_stream_error(
     let provider_code = code
         .map(|c| c.as_str().to_owned())
         .or_else(|| (!error_type.is_empty()).then(|| error_type.to_owned()));
-    let msg_lower = message.to_ascii_lowercase();
-    let type_lower = error_type.to_ascii_lowercase();
-
+    let code_str = provider_code.as_deref();
     let (kind, hint, retryable) = if matches!(code, Some(ApiErrorCode::InvalidImage))
-        || is_image_rejection_message(&msg_lower)
+        || any_ascii_ci(message, IMAGE_REJECT_PATTERNS)
     {
         (ModelErrorKind::ImageRejected, RecoveryHint::None, false)
-    } else if is_billing_or_quota(provider_code.as_deref(), &msg_lower)
-        || is_billing_or_quota(Some(type_lower.as_str()), &msg_lower)
+    } else if is_billing_or_quota(code_str, message)
+        || is_billing_or_quota(Some(error_type), message)
     {
         (ModelErrorKind::BillingOrQuota, RecoveryHint::None, false)
     } else if code.is_some_and(ApiErrorCode::is_size_overflow)
-        || (type_lower != "rate_limit_error" && is_context_overflow_message(&msg_lower))
+        || (!error_type.eq_ignore_ascii_case("rate_limit_error")
+            && any_ascii_ci(message, CONTEXT_OVERFLOW_PATTERNS))
     {
-        let hint = if code.is_some_and(ApiErrorCode::is_byte_size_overflow) {
-            RecoveryHint::ByteSizeOverflow
-        } else {
-            RecoveryHint::None
-        };
-        (ModelErrorKind::ContextOverflow, hint, false)
-    } else if type_lower == "overloaded_error"
-        || provider_code
-            .as_deref()
-            .is_some_and(|c| c.eq_ignore_ascii_case("overloaded_error"))
+        (ModelErrorKind::ContextOverflow, overflow_hint(code), false)
+    } else if error_type.eq_ignore_ascii_case("overloaded_error")
+        || code_str.is_some_and(|c| c.eq_ignore_ascii_case("overloaded_error"))
     {
         (ModelErrorKind::Overloaded, RecoveryHint::None, true)
-    } else if type_lower == "rate_limit_error"
-        || provider_code.as_deref().is_some_and(|c| {
+    } else if error_type.eq_ignore_ascii_case("rate_limit_error")
+        || code_str.is_some_and(|c| {
             c.eq_ignore_ascii_case("rate_limit_exceeded") || c.eq_ignore_ascii_case("slow_down")
         })
     {
         (ModelErrorKind::RateLimited, RecoveryHint::None, true)
-    } else if type_lower == "timeout_error" {
+    } else if error_type.eq_ignore_ascii_case("timeout_error") {
         (ModelErrorKind::Timeout, RecoveryHint::None, true)
-    } else if matches!(type_lower.as_str(), "server_error" | "api_error") || transport_retryable {
+    } else if error_type.eq_ignore_ascii_case("server_error")
+        || error_type.eq_ignore_ascii_case("api_error")
+        || transport_retryable
+    {
         (ModelErrorKind::ServerError, RecoveryHint::None, true)
-    } else if is_content_policy(provider_code.as_deref(), &msg_lower) {
+    } else if is_content_policy(code_str, message) {
         (ModelErrorKind::ContentPolicy, RecoveryHint::None, false)
     } else {
         (ModelErrorKind::BadRequest, RecoveryHint::None, false)
     };
-
+    let msg = if message.is_empty() {
+        format!("stream error ({error_type})")
+    } else {
+        format!("stream error ({error_type}): {message}")
+    };
     ClassifiedModelError {
         error: ModelError {
             kind,
             http_status: None,
             provider_code,
             retry_after_ms: None,
-            message: if message.is_empty() {
-                format!("stream error ({error_type})")
-            } else {
-                format!("stream error ({error_type}): {message}")
-            },
+            message: msg,
         },
         hint,
         retryable,
@@ -590,20 +540,11 @@ fn classify_stream_error(
     }
 }
 
-fn preview_body(body: &bytes::Bytes) -> String {
-    let slice = match body.get(..MAX_ERROR_BODY_PREVIEW_BYTES) {
-        Some(prefix) => prefix,
-        None => body.as_ref(),
-    };
+fn preview_body(body: &Bytes) -> String {
+    let slice = body
+        .get(..MAX_ERROR_BODY_PREVIEW_BYTES)
+        .unwrap_or(body.as_ref());
     String::from_utf8_lossy(slice).trim().to_owned()
-}
-
-fn format_http_message(code: u16, preview: &str) -> String {
-    if preview.is_empty() {
-        format!("HTTP {code}")
-    } else {
-        format!("HTTP {code}: {preview}")
-    }
 }
 
 fn extract_retry_after_ms(
@@ -614,87 +555,27 @@ fn extract_retry_after_ms(
         return Some(secs.saturating_mul(1_000));
     }
     for (name, value) in headers {
-        if name.eq_ignore_ascii_case("retry-after-ms")
-            && let Ok(ms) = value.trim().parse::<u64>()
-        {
-            return Some(ms);
+        if name.eq_ignore_ascii_case("retry-after-ms") {
+            match value.trim().parse::<u64>() {
+                Ok(ms) => return Some(ms),
+                Err(err) => tracing::debug!(%err, header = %value, "invalid retry-after-ms header"),
+            }
         }
     }
     None
 }
 
-fn is_billing_or_quota(code: Option<&str>, body_lower: &str) -> bool {
-    let code_hit = code.is_some_and(|raw| {
-        let lower = raw.to_ascii_lowercase();
-        lower.contains("insufficient_quota")
-            || lower.contains("quota_exceeded")
-            || lower.contains("billing")
-            || lower.contains("balance")
-            || lower.contains("gousagelimiterror")
-            || lower.contains("spending_limit")
-            || lower.contains("credit_balance")
-    });
-    code_hit
-        || body_lower.contains("insufficient_quota")
-        || body_lower.contains("quota_exceeded")
-        || body_lower.contains("billing_hard_limit")
-        || body_lower.contains("billing")
-        || body_lower.contains("credit balance is too low")
-        || body_lower.contains("insufficient balance")
-        || body_lower.contains("gousagelimiterror")
-        || body_lower.contains("out of credits")
-        || body_lower.contains("spending limit")
+fn is_billing_or_quota(code: Option<&str>, body: &str) -> bool {
+    code.is_some_and(|c| {
+        c.eq_ignore_ascii_case("billing") || any_ascii_ci(c, BILLING_CODE_PATTERNS)
+    }) || any_ascii_ci(body, BILLING_BODY_PATTERNS)
 }
 
-fn is_image_rejection_message(body_lower: &str) -> bool {
-    body_lower.contains("invalid_image")
-        || body_lower.contains("could not process image")
-        || body_lower.contains("image_parse_error")
-        || body_lower.contains("unsupported image")
-        || body_lower.contains("invalid image")
+fn is_content_policy(code: Option<&str>, body: &str) -> bool {
+    code.is_some_and(|c| any_ascii_ci(c, CONTENT_POLICY_CODE_PATTERNS))
+        || any_ascii_ci(body, CONTENT_POLICY_BODY_PATTERNS)
 }
 
-fn is_context_overflow_message(body_lower: &str) -> bool {
-    body_lower.contains("context_length_exceeded")
-        || body_lower.contains("maximum context length")
-        || body_lower.contains("prompt is too long")
-        || body_lower.contains("input is too long")
-        || body_lower.contains("exceeds the context window")
-        || body_lower.contains("context window")
-        || body_lower.contains("too many tokens")
-        || body_lower.contains("reduce the length of the messages")
-        || body_lower.contains("string_above_max_length")
-        || body_lower.contains("request_too_large")
-        || body_lower.contains("payload_too_large")
-        || body_lower.contains("max_prompt_tokens")
-}
-
-fn is_content_policy(code: Option<&str>, body_lower: &str) -> bool {
-    let code_hit = code.is_some_and(|raw| {
-        let lower = raw.to_ascii_lowercase();
-        lower.contains("content_policy")
-            || lower.contains("safety")
-            || lower.contains("moderation")
-    });
-    code_hit
-        || body_lower.contains("content_policy_violation")
-        || body_lower.contains("content policy")
-        || body_lower.contains("usage policy")
-        || body_lower.contains("safety filter")
-        || body_lower.contains("safety policy")
-}
-
-fn is_malformed_tool_decode(detail: &str) -> bool {
-    let lower = detail.to_ascii_lowercase();
-    lower.contains("tool_use json")
-        || lower.contains("tool arguments")
-        || lower.contains("function_call")
-        || lower.contains("invalid function call")
-        || lower.contains("malformed tool")
-        || lower.contains("invalid anthropic tool_use")
-}
-
-/// 从拒图错误消息中提取显式提及的 `http://` / `https://` 图片 URL（用于优先精准剥离）。
 #[must_use]
 pub fn extract_rejected_image_urls(message: &str) -> Vec<MediaUrl> {
     let mut urls = Vec::new();
@@ -715,63 +596,51 @@ pub fn extract_rejected_image_urls(message: &str) -> Vec<MediaUrl> {
     urls
 }
 
-/// 将 `aelita-sampler` 的传输重试原因映射为 `aelita-events` 观测事件重试原因。
 #[must_use]
-pub const fn map_sampler_retry_reason(reason: aelita_sampler::RetryReason) -> RetryReason {
+pub const fn map_sampler_retry_reason(reason: SamplerRetryReason) -> RetryReason {
     match reason {
-        aelita_sampler::RetryReason::RateLimited { retry_after_secs } => {
+        SamplerRetryReason::RateLimited { retry_after_secs } => {
             RetryReason::RateLimited { retry_after_secs }
         }
-        aelita_sampler::RetryReason::ServerError { status } => RetryReason::ServerError { status },
-        aelita_sampler::RetryReason::Connect => RetryReason::Connect,
-        aelita_sampler::RetryReason::ConnectTimeout => RetryReason::ConnectTimeout,
-        aelita_sampler::RetryReason::IdleTimeout => RetryReason::IdleTimeout,
-        aelita_sampler::RetryReason::PreBodyStreamError => RetryReason::PreBodyStreamError,
-        aelita_sampler::RetryReason::Http1RebuildRequired => RetryReason::Http1RebuildRequired,
+        SamplerRetryReason::ServerError { status } => RetryReason::ServerError { status },
+        SamplerRetryReason::Connect => RetryReason::Connect,
+        SamplerRetryReason::ConnectTimeout => RetryReason::ConnectTimeout,
+        SamplerRetryReason::IdleTimeout => RetryReason::IdleTimeout,
+        SamplerRetryReason::PreBodyStreamError => RetryReason::PreBodyStreamError,
+        SamplerRetryReason::Http1RebuildRequired => RetryReason::Http1RebuildRequired,
     }
 }
 
-/// 将语义层 [`ModelError`] 映射为 `Event::ModelRequestRetrying` 的 [`RetryReason`]。
 #[must_use]
 pub fn model_error_to_retry_reason(err: &ModelError) -> RetryReason {
     match err.kind {
         ModelErrorKind::RateLimited => RetryReason::RateLimited {
-            retry_after_secs: err
-                .retry_after_ms
-                .map(|ms| ms.into_inner().div_ceil(1_000)),
+            retry_after_secs: err.retry_after_ms.map(|ms| ms.into_inner().div_ceil(1_000)),
         },
         ModelErrorKind::Overloaded => RetryReason::Overloaded,
-        ModelErrorKind::ServerError => match err.http_status {
-            Some(status) => RetryReason::ServerError { status },
-            None => RetryReason::Other,
-        },
+        ModelErrorKind::ServerError => {
+            err.http_status
+                .map_or(RetryReason::Other, |status| RetryReason::ServerError {
+                    status,
+                })
+        }
         ModelErrorKind::Network => RetryReason::Connect,
         ModelErrorKind::Timeout => RetryReason::IdleTimeout,
         ModelErrorKind::StreamIncomplete => RetryReason::StreamIncomplete,
         ModelErrorKind::ContextOverflow => RetryReason::ContextOverflow,
         ModelErrorKind::ImageRejected => RetryReason::ImageRejected,
-        ModelErrorKind::Authentication
-        | ModelErrorKind::PermissionDenied
-        | ModelErrorKind::BillingOrQuota
-        | ModelErrorKind::ModelNotFound
-        | ModelErrorKind::ContentPolicy
-        | ModelErrorKind::BadRequest
-        | ModelErrorKind::ProtocolDecode => RetryReason::Other,
+        _ => RetryReason::Other,
     }
 }
 
-/// 确定性 LCG 25% 抖动指数退避：`min(base_ms << attempt.min(16), 60_000) + deterministic_jitter(0..=25%)`。
 #[must_use]
 pub fn compute_backoff_ms(base_ms: u64, attempt: u32, seed: u64) -> u64 {
-    let shift = attempt.min(16);
     let exp = base_ms
-        .saturating_mul(1_u64 << shift)
+        .saturating_mul(1_u64 << attempt.min(16))
         .min(MAX_RETRY_BACKOFF_MS);
     let mixed = seed
         .wrapping_add(u64::from(attempt))
         .wrapping_mul(6_364_136_223_846_793_005_u64)
         .wrapping_add(1_442_695_040_888_963_407_u64);
-    let permille = (mixed >> 32) % 251;
-    let jitter = exp.saturating_mul(permille) / 1_000;
-    exp.saturating_add(jitter)
+    exp.saturating_add(exp.saturating_mul((mixed >> 32) % 251) / 1_000)
 }

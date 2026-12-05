@@ -2,17 +2,10 @@
 
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
-
 use crate::anthropic::CacheControl;
+use crate::macros::wire_struct;
 
-/// 文本内容块（共享 `Arc<str>` 避免重复堆分配，支持可选 Anthropic 缓存控制）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Text {
-    pub text: Arc<str>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_control: Option<CacheControl>,
-}
+wire_struct! { pub struct Text { pub text: Arc<str>, pub cache_control?: CacheControl } }
 
 impl Text {
     #[must_use]
@@ -22,28 +15,18 @@ impl Text {
             cache_control,
         }
     }
-
     #[must_use]
     pub fn plain(text: impl Into<Arc<str>>) -> Self {
-        Self {
-            text: text.into(),
-            cache_control: None,
-        }
+        Self::new(text, None)
     }
-
     #[must_use]
     pub fn with_ephemeral_cache(text: impl Into<Arc<str>>) -> Self {
-        Self {
-            text: text.into(),
-            cache_control: Some(CacheControl::ephemeral()),
-        }
+        Self::new(text, Some(CacheControl::ephemeral()))
     }
-
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.text
     }
-
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.text.is_empty()

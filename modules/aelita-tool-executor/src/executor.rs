@@ -1,12 +1,9 @@
-//! 零锁单所有权流式屏障执行器（`DefaultTurnToolExecutor`）与 9 步单次调用流水线。
+//! 零锁单所有权流式屏障执行器（`DefaultTurnToolExecutor`）与单次调用流水线。
 
-use std::fmt::{self, Debug, Formatter};
-use std::future::{Future, pending};
-use std::pin::Pin;
-use std::sync::Arc;
-use std::task::{Context as TaskContext, Poll};
-use std::time::{Duration, Instant};
-
+use crate::truncation::{
+    TruncationConfig, apply_single_result_limit, collect_item_text_arc, item_text_chars,
+    replace_text_blocks_in_place, spill_or_truncate, str_chars, truncate_head_tail_arc,
+};
 use aelita_events::{Event, Observation, ToolInterruptReason};
 use aelita_tool_search::{
     TOOL_SEARCH_NAME, USE_TOOL_NAME, UseToolInput, coerce_arguments_by_schema,
@@ -15,56 +12,53 @@ use aelita_tool_search::{
 use aelita_tools::{
     BackgroundingPolicy, DynTool, OutputSpillStore, PreparedToolCall, ServiceMap, ToolBatchOutcome,
     ToolCallContext, ToolExecError, ToolOutput, ToolProgressSink, ToolRegistry, ToolResultStatus,
-    ToolSessionState, TurnBatchTail, TurnExecContext, TurnToolExecutor,
+    ToolSessionState, ToolValidationError, TurnBatchTail, TurnExecContext, TurnToolExecutor,
     format_validation_error_with_hint,
 };
-use aelita_types::basic_types::{ToolDenialSource, ToolExecOutput, ToolInput, ToolUse};
-use aelita_types::context::{ToolResultItem, UserItem};
-use aelita_types::id::{DurationMs, SessionId, TaskId, ToolCallId, ToolName, TurnIndex};
+use aelita_types::{
+    basic_types::{ToolDenialSource, ToolExecOutput, ToolInput, ToolUse},
+    context::{ToolResultItem, UserItem},
+    id::{DurationMs, SessionId, TaskId, ToolCallId, ToolName, TurnIndex},
+};
 use futures::future::BoxFuture;
 use serde::Deserialize as _;
 use serde_json::{Deserializer, Map, Value};
 use smallvec::SmallVec;
-use tokio::task::{Id as TokioTaskId, JoinError, JoinSet};
-use tokio::time::{sleep, timeout};
+use std::{
+    collections::VecDeque,
+    fmt::{self, Debug, Formatter},
+    future::{Future, pending},
+    pin::Pin,
+    sync::Arc,
+    task::{Context as TaskContext, Poll},
+    time::{Duration, Instant},
+};
+use tokio::{
+    task::{Id as TokioTaskId, JoinError, JoinSet},
+    time::{sleep, timeout},
+};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::truncation::{
-    TruncationConfig, apply_single_result_limit, collect_item_text_arc, item_text_bytes,
-    replace_text_blocks_in_place, spill_or_truncate, truncate_head_tail_arc,
-};
-
-/// 默认最大并发安全工具数。
 pub const DEFAULT_MAX_CONCURRENCY: usize = 10;
-/// 工具未显式声明超时时的默认执行超时（120 秒）。
 pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(120);
-/// `turn_token` 取消后等待运行中工具自然收尾的宽限期（500 毫秒）。
 pub const DEFAULT_CANCEL_GRACE: Duration = Duration::from_millis(500);
 
-/// 结果输出顺序策略。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum OutputOrder {
-    /// 按工具完成顺序交付结果。
     #[default]
     Completion,
-    /// 严格按模型提交顺序（`ordinal` 递增）交付结果。
     Submission,
 }
 
-/// 工具执行器配置。
 #[derive(Debug, Clone, Copy)]
 pub struct ToolExecutorConfig {
-    /// 最大并发安全工具数（默认 `DEFAULT_MAX_CONCURRENCY = 10`）。
     pub max_concurrency: usize,
-    /// 工具未显式声明超时时的默认执行超时（默认 `DEFAULT_TOOL_TIMEOUT = 120s`）。
     pub default_timeout: Option<Duration>,
-    /// `turn_token` 取消后等待运行中工具自然收尾的宽限期（默认 `DEFAULT_CANCEL_GRACE = 500ms`）。
     pub cancel_grace: Duration,
     pub output_order: OutputOrder,
     pub truncation: TruncationConfig,
 }
-
 impl Default for ToolExecutorConfig {
     fn default() -> Self {
         Self {
@@ -85,14 +79,30 @@ enum SlotState {
     Yielded,
 }
 
+enum QueuedPayload {
+    Ready {
+        call: ToolUse,
+        tool: Arc<dyn DynTool>,
+        prepared: PreparedToolCall,
+    },
+    Failed {
+        call: ToolUse,
+        error: Arc<str>,
+    },
+}
+impl QueuedPayload {
+    fn into_call(self) -> ToolUse {
+        match self {
+            Self::Ready { call, .. } | Self::Failed { call, .. } => call,
+        }
+    }
+}
+
 struct CallSlot {
     ordinal: u32,
     call_id: ToolCallId,
     call_name: ToolName,
-    call: Option<ToolUse>,
-    tool: Option<Arc<dyn DynTool>>,
-    prepared: Option<PreparedToolCall>,
-    prep_error: Option<Arc<str>>,
+    payload: Option<QueuedPayload>,
     concurrency_safe: bool,
     starts_after_response: bool,
     skip_aggregate_budget: bool,
@@ -100,34 +110,109 @@ struct CallSlot {
     task_id: Option<TokioTaskId>,
     completed: Option<ToolBatchOutcome>,
 }
+impl CallSlot {
+    fn new(
+        ordinal: u32,
+        call_id: ToolCallId,
+        call_name: ToolName,
+        payload: QueuedPayload,
+        safe: bool,
+        after_resp: bool,
+        skip_agg: bool,
+    ) -> Self {
+        Self {
+            ordinal,
+            call_id,
+            call_name,
+            payload: Some(payload),
+            concurrency_safe: safe,
+            starts_after_response: after_resp,
+            skip_aggregate_budget: skip_agg,
+            state: SlotState::Queued,
+            task_id: None,
+            completed: None,
+        }
+    }
+    fn failed(ordinal: u32, call: ToolUse, msg: impl Into<Arc<str>>) -> Self {
+        let (id, name) = (call.id.clone(), call.name.clone());
+        Self::new(
+            ordinal,
+            id,
+            name,
+            QueuedPayload::Failed {
+                call,
+                error: msg.into(),
+            },
+            false,
+            false,
+            false,
+        )
+    }
+    fn from_tool(
+        ordinal: u32,
+        mut call: ToolUse,
+        tool: Arc<dyn DynTool>,
+        services: &ServiceMap,
+        allow_coercion: bool,
+    ) -> Self {
+        let desc = tool.descriptor();
+        let (after_resp, skip_agg) = (
+            desc.starts_after_response,
+            desc.skip_aggregate_budget || desc.max_result_chars == Some(usize::MAX),
+        );
+        let (id, name) = (call.id.clone(), call.name.clone());
+        let (payload, safe) =
+            match prepare_with_recovery(&tool, &mut call, services, allow_coercion) {
+                Ok((prepared, safe)) => (
+                    QueuedPayload::Ready {
+                        call,
+                        tool,
+                        prepared,
+                    },
+                    safe,
+                ),
+                Err(error) => (QueuedPayload::Failed { call, error }, false),
+            };
+        Self::new(ordinal, id, name, payload, safe, after_resp, skip_agg)
+    }
+}
 
 struct SettledSlot {
     ordinal: u32,
     outcome: ToolBatchOutcome,
     skip_aggregate_budget: bool,
-    ends_turn: bool,
     discovered: SmallVec<[ToolName; 4]>,
-    followups: Vec<UserItem>,
+    followups: SmallVec<[UserItem; 1]>,
 }
-
 enum CompletedSlot {
     Settled(Box<SettledSlot>),
     AggregateSpillSettled {
         settled: Box<SettledSlot>,
         replacement: Arc<str>,
-        orig_len: usize,
+        orig_chars: usize,
     },
     Discarded {
         ordinal: u32,
     },
 }
+impl CompletedSlot {
+    fn ordinal(&self) -> u32 {
+        match self {
+            Self::Settled(s) | Self::AggregateSpillSettled { settled: s, .. } => s.ordinal,
+            Self::Discarded { ordinal } => *ordinal,
+        }
+    }
+}
 
+#[derive(Clone, Copy)]
+struct CallTag<'a> {
+    turn: TurnIndex,
+    ordinal: u32,
+    id: &'a ToolCallId,
+    name: &'a ToolName,
+}
 type SlotFuture = Pin<Box<dyn Future<Output = CompletedSlot> + Send + 'static>>;
 
-/// 零锁单所有权流式屏障工具执行器（`Unpin`，无任何 `Mutex` / `RwLock`，零 Hook / 零 Permission）。
-///
-/// 流式并发安全调用经 `push_call` 提交后立即通过 `tokio::task::JoinSet` 主动派发执行，
-/// 不必等待流闭合或调用方提前轮询 `next_outcome()` 才启动。
 pub struct DefaultTurnToolExecutor<'a> {
     config: ToolExecutorConfig,
     session_id: SessionId,
@@ -137,29 +222,22 @@ pub struct DefaultTurnToolExecutor<'a> {
     observation: Option<Observation>,
     spill_store: Option<Arc<dyn OutputSpillStore>>,
     state: &'a mut ToolSessionState,
-
-    /// 独立流回退取消令牌（取消它绝不影响外层 `turn_token`）。
     discard_token: CancellationToken,
-    /// 本批次子取消令牌（父为 `turn_token`，级联取消仅作用于本批）。
     batch_token: CancellationToken,
     stream_open: bool,
     discarding: bool,
-    batch_stopped: bool,
     in_flight_count: usize,
     in_flight_exclusive: bool,
     turn_text_chars: usize,
+    first_queued: usize,
+    ready_queue: VecDeque<usize>,
     next_submission_yield: usize,
-
-    /// 连续槽位数组，按 `ordinal: u32` 直接 O(1) 索引（零 `HashMap`）。
+    yielded_count: usize,
     slots: Vec<CallSlot>,
-    /// 单串行调用内联快路径（流闭合后单调用免去 `tokio::spawn` 调度开销）。
     inline_task: Option<SlotFuture>,
-    /// 主动并发在途任务集合（`push_call` 立即 `spawn` 在 Tokio 后台真流式预跑）。
     running: JoinSet<CompletedSlot>,
-    /// 批次末统一追加的伴生用户消息（保护协议邻接性）。
     tail_followups: SmallVec<[UserItem; 2]>,
 }
-
 impl Debug for DefaultTurnToolExecutor<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("DefaultTurnToolExecutor")
@@ -195,11 +273,13 @@ impl<'a> DefaultTurnToolExecutor<'a> {
             batch_token,
             stream_open: true,
             discarding: false,
-            batch_stopped: false,
             in_flight_count: 0,
             in_flight_exclusive: false,
             turn_text_chars: 0,
+            first_queued: 0,
+            ready_queue: VecDeque::new(),
             next_submission_yield: 0,
+            yielded_count: 0,
             slots: Vec::new(),
             inline_task: None,
             running: JoinSet::new(),
@@ -207,148 +287,276 @@ impl<'a> DefaultTurnToolExecutor<'a> {
         }
     }
 
-    /// 扫描队列并按并发安全与独占屏障规则启动全部就绪调用（零锁单所有权）。
     fn pump_queue(&mut self) {
         if self.discarding || self.in_flight_exclusive {
             return;
         }
-
-        let total_slots = self.slots.len();
-        let max_concurrency = self.config.max_concurrency.max(1);
-
-        for idx in 0..total_slots {
-            if self.slots.get(idx).map(|s| s.state) != Some(SlotState::Queued) {
+        let max_conc = self.config.max_concurrency.max(1);
+        while self.first_queued < self.slots.len() {
+            let idx = self.first_queued;
+            if self.slots[idx].state != SlotState::Queued {
+                self.first_queued += 1;
                 continue;
             }
-
-            if self.batch_stopped || self.batch_token.is_cancelled() {
+            if self.batch_token.is_cancelled() {
+                self.first_queued += 1;
                 self.cancel_queued_slot(idx);
                 continue;
             }
-
-            let (is_safe, after_resp) = match self.slots.get(idx) {
-                Some(slot) => (slot.concurrency_safe, slot.starts_after_response),
-                None => continue,
-            };
-
+            let (is_safe, after_resp) = (
+                self.slots[idx].concurrency_safe,
+                self.slots[idx].starts_after_response,
+            );
             if self.stream_open && (!is_safe || after_resp) {
-                // 流未闭合时，非并发安全或要求流闭合的工具阻塞自身及所有后续项。
                 break;
             }
-
-            if is_safe {
-                if self.in_flight_count >= max_concurrency {
-                    break;
-                }
-                self.launch_slot(idx, false);
-            } else {
-                // 独占屏障：必须等前方全部在途调用清空后方可启动，并立即阻断后续全部调用。
-                if self.in_flight_count > 0 {
-                    break;
-                }
-                self.launch_slot(idx, true);
+            if (is_safe && self.in_flight_count >= max_conc)
+                || (!is_safe && self.in_flight_count > 0)
+            {
+                break;
+            }
+            self.first_queued += 1;
+            self.launch_slot(idx, !is_safe);
+            if self.in_flight_exclusive {
                 break;
             }
         }
     }
 
-    fn cancel_queued_slot(&mut self, idx: usize) {
-        let Some(slot) = self.slots.get_mut(idx) else {
+    fn emit_and_complete(&mut self, idx: usize, status: ToolResultStatus, item: ToolResultItem) {
+        let Some(slot) = self.slots.get(idx) else {
             return;
         };
-        let Some(call) = slot.call.take() else {
-            return;
-        };
-        let reason_text = "Tool execution was cancelled before it started.";
-        let item = ToolResultItem::deny(
-            call.id.clone(),
-            ToolDenialSource::Cancelled,
-            reason_text,
+        let (ordinal, id, name) = (slot.ordinal, slot.call_id.clone(), slot.call_name.clone());
+        emit_terminal_event(
+            &self.observation,
+            CallTag {
+                turn: self.turn,
+                ordinal,
+                id: &id,
+                name: &name,
+            },
+            status,
+            &item.content,
+            DurationMs::from(0u64),
+            None,
         );
+        self.mark_slot_completed(
+            idx,
+            ToolBatchOutcome::Result {
+                ordinal,
+                status,
+                item,
+            },
+        );
+    }
+    fn cancel_queued_slot(&mut self, idx: usize) {
+        let Some(call) = self
+            .slots
+            .get_mut(idx)
+            .and_then(|s| s.payload.take())
+            .map(QueuedPayload::into_call)
+        else {
+            return;
+        };
         let _seen = self
             .state
             .content_replacements
             .seen_ids
             .insert(Arc::clone(call.id.as_ref()));
-        let ordinal = slot.ordinal;
-        emit_obs(&self.observation, || Event::ToolCallInterrupted {
-            turn: self.turn,
-            tool_call_id: call.id,
-            tool_name: call.name,
-            ordinal,
-            reason: ToolInterruptReason::Cancelled,
-            output: item.content.clone(),
-            duration_ms: DurationMs::from(0u64),
-        });
-        slot.completed = Some(ToolBatchOutcome::Result {
-            ordinal,
-            status: ToolResultStatus::Cancelled,
-            item,
-        });
-        slot.state = SlotState::Completed;
+        let item = ToolResultItem::deny(
+            call.id,
+            ToolDenialSource::Cancelled,
+            "Tool execution was cancelled before it started.",
+        );
+        self.emit_and_complete(idx, ToolResultStatus::Cancelled, item);
     }
-
     fn launch_slot(&mut self, idx: usize, exclusive: bool) {
-        let total_calls = self.slots.len();
-        let stream_open = self.stream_open;
-        let use_inline = !stream_open
-            && exclusive
-            && total_calls == 1
+        let use_inline = !self.stream_open
             && self.in_flight_count == 0
-            && self.inline_task.is_none();
-
+            && self.inline_task.is_none()
+            && (exclusive || self.slots.len().saturating_sub(idx) == 1);
         let Some(slot) = self.slots.get_mut(idx) else {
             return;
         };
-        let Some(call) = slot.call.take() else {
+        let (ordinal, skip_agg) = (slot.ordinal, slot.skip_aggregate_budget);
+        let Some(payload) = slot.payload.take() else {
             return;
         };
+        let (call, tool, prepared) = match payload {
+            QueuedPayload::Failed { call, error } => {
+                let item = ToolResultItem::error_text(call.id, error);
+                emit_terminal_event(
+                    &self.observation,
+                    CallTag {
+                        turn: self.turn,
+                        ordinal,
+                        id: &item.tool_call_id,
+                        name: &call.name,
+                    },
+                    ToolResultStatus::Error,
+                    &item.content,
+                    DurationMs::from(0u64),
+                    None,
+                );
+                self.settle_or_spill(
+                    SettledSlot {
+                        ordinal,
+                        outcome: ToolBatchOutcome::Result {
+                            ordinal,
+                            status: ToolResultStatus::Error,
+                            item,
+                        },
+                        skip_aggregate_budget: skip_agg,
+                        discovered: SmallVec::new(),
+                        followups: SmallVec::new(),
+                    },
+                    exclusive,
+                );
+                return;
+            }
+            QueuedPayload::Ready {
+                call,
+                tool,
+                prepared,
+            } => (call, tool, prepared),
+        };
         slot.state = SlotState::Running;
-        let ordinal = slot.ordinal;
-        let tool = slot.tool.as_ref().map(Arc::clone);
-        let prepared = slot.prepared.take();
-        let prep_error = slot.prep_error.as_ref().map(Arc::clone);
-        let skip_aggregate_budget = slot.skip_aggregate_budget;
-
         self.in_flight_count += 1;
         if exclusive {
             self.in_flight_exclusive = true;
         }
-
-        let fut_ctx = SlotExecEnv {
-            config: self.config,
-            session_id: self.session_id,
-            turn: self.turn,
-            services: Arc::clone(&self.services),
-            observation: self.observation.clone(),
-            spill_store: self.spill_store.as_ref().map(Arc::clone),
-            discard_token: self.discard_token.clone(),
-            batch_token: self.batch_token.clone(),
-        };
-
-        let inputs = SlotInputs {
-            ordinal,
-            call,
-            tool,
-            prepared,
-            prep_error,
-            skip_aggregate_budget,
-        };
-
+        let fut = self.build_exec_future(ordinal, call, tool, prepared, skip_agg);
         if use_inline {
-            self.inline_task = Some(Box::pin(execute_slot(fut_ctx, inputs)));
+            self.inline_task = Some(Box::pin(fut));
         } else {
-            // 立即 spawn 至 Tokio 运行时，流打开期间无需等调用方 poll next_outcome 即主动并行执行。
-            let abort_handle = self.running.spawn(execute_slot(fut_ctx, inputs));
+            let id = self.running.spawn(fut).id();
             if let Some(slot) = self.slots.get_mut(idx) {
-                slot.task_id = Some(abort_handle.id());
+                slot.task_id = Some(id);
             }
         }
     }
 
-    fn clear_slot_task_id(&mut self, ordinal: u32) {
-        if let Some(slot) = self.slots.get_mut(ordinal as usize) {
-            slot.task_id = None;
+    fn build_exec_future(
+        &self,
+        ordinal: u32,
+        call: ToolUse,
+        tool: Arc<dyn DynTool>,
+        prepared: PreparedToolCall,
+        skip_aggregate_budget: bool,
+    ) -> impl Future<Output = CompletedSlot> + Send + 'static {
+        let (config, session_id, turn) = (self.config, self.session_id, self.turn);
+        let (services, observation, spill_store) = (
+            Arc::clone(&self.services),
+            self.observation.clone(),
+            self.spill_store.as_ref().map(Arc::clone),
+        );
+        let (discard_token, batch_token) = (self.discard_token.clone(), self.batch_token.clone());
+        async move {
+            let started_at = Instant::now();
+            if discard_token.is_cancelled() {
+                return CompletedSlot::Discarded { ordinal };
+            }
+            let desc = tool.descriptor();
+            emit_obs(&observation, || Event::ToolCallStarted {
+                turn,
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                ordinal,
+                input: call.input.clone(),
+            });
+            let call_cancel = batch_token.child_token();
+            let bg_signal =
+                (desc.backgrounding != BackgroundingPolicy::Never).then(CancellationToken::new);
+            let call_ctx = ToolCallContext {
+                session_id,
+                turn,
+                call_id: call.id.clone(),
+                ordinal,
+                cancel: call_cancel.clone(),
+                background_signal: bg_signal.clone(),
+                services,
+                progress: ToolProgressSink::new(
+                    observation.clone(),
+                    turn,
+                    call.id.clone(),
+                    call.name.clone(),
+                    ordinal,
+                ),
+            };
+            let tag = CallTag {
+                turn,
+                ordinal,
+                id: &call.id,
+                name: &call.name,
+            };
+            let settled = match run_with_controls(
+                prepared.inner.execute(call_ctx),
+                desc.timeout.or(config.default_timeout),
+                desc.backgrounding,
+                bg_signal.as_ref(),
+                &discard_token,
+                &batch_token,
+                &call_cancel,
+                config.cancel_grace,
+            )
+            .await
+            {
+                Some((status, mut output)) => {
+                    let kept = if output.skip_truncation {
+                        !discard_token.is_cancelled()
+                    } else {
+                        tokio::select! {
+                            biased;
+                            () = discard_token.cancelled() => false,
+                            () = apply_single_result_limit(session_id, &call.id, &mut output.content, desc.max_result_chars, config.truncation, spill_store.as_deref()) => !discard_token.is_cancelled(),
+                        }
+                    };
+                    kept.then_some((status, output))
+                }
+                None => None,
+            };
+            let Some((status, mut output)) = settled else {
+                emit_terminal_event(
+                    &observation,
+                    tag,
+                    ToolResultStatus::Cancelled,
+                    &[],
+                    elapsed_ms(started_at),
+                    None,
+                );
+                return CompletedSlot::Discarded { ordinal };
+            };
+            if output.content.is_empty() {
+                output.content.push(ToolExecOutput::text(
+                    format!("({} completed with no output)", call.name),
+                    None,
+                ));
+            }
+            emit_terminal_event(
+                &observation,
+                tag,
+                status,
+                &output.content,
+                elapsed_ms(started_at),
+                output.background_task_id,
+            );
+            let item = ToolResultItem::with_outputs(
+                call.id,
+                output.content.into_vec(),
+                is_error_status(status),
+            );
+            CompletedSlot::Settled(Box::new(SettledSlot {
+                ordinal,
+                outcome: ToolBatchOutcome::Result {
+                    ordinal,
+                    status,
+                    item,
+                },
+                skip_aggregate_budget,
+                discovered: output.discovered_tools,
+                followups: output.followup_items,
+            }))
         }
     }
 
@@ -357,166 +565,141 @@ impl<'a> DefaultTurnToolExecutor<'a> {
         if self.in_flight_count == 0 {
             self.in_flight_exclusive = false;
         }
-        let failed_id = join_err.id();
-        if let Some(slot) = self
+        if let Some(idx) = self
             .slots
-            .iter_mut()
-            .find(|slot| slot.task_id == Some(failed_id))
+            .iter()
+            .position(|s| s.task_id == Some(join_err.id()))
         {
-            slot.task_id = None;
-            if self.discarding {
-                slot.state = SlotState::Yielded;
-                slot.completed = None;
-            } else {
-                let err_msg = format!("Tool execution task failed: {join_err}");
-                let item = ToolResultItem::error_text(slot.call_id.clone(), err_msg);
-                let ordinal = slot.ordinal;
-                emit_obs(&self.observation, || Event::ToolCallCompleted {
-                    turn: self.turn,
-                    tool_call_id: slot.call_id.clone(),
-                    tool_name: slot.call_name.clone(),
-                    ordinal,
-                    is_error: true,
-                    output: item.content.clone(),
-                    duration_ms: DurationMs::from(0u64),
-                    background_task_id: None,
-                });
-                slot.completed = Some(ToolBatchOutcome::Result {
-                    ordinal,
-                    status: ToolResultStatus::Error,
-                    item,
-                });
-                slot.state = SlotState::Completed;
+            self.slots[idx].task_id = None;
+            if self.discarding || self.discard_token.is_cancelled() {
+                self.mark_slot_yielded(idx);
+                return;
             }
+            let item = ToolResultItem::error_text(
+                self.slots[idx].call_id.clone(),
+                format!("Tool execution task failed: {join_err}"),
+            );
+            self.emit_and_complete(idx, ToolResultStatus::Error, item);
         }
         self.pump_queue();
     }
-
     fn handle_completion(&mut self, done: CompletedSlot) {
+        let was_exclusive = self.in_flight_exclusive;
         self.in_flight_count = self.in_flight_count.saturating_sub(1);
         if self.in_flight_count == 0 {
             self.in_flight_exclusive = false;
         }
-
+        let ord = done.ordinal() as usize;
+        if let Some(slot) = self.slots.get_mut(ord) {
+            slot.task_id = None;
+        }
+        if self.discarding || self.discard_token.is_cancelled() {
+            self.mark_slot_yielded(ord);
+            return;
+        }
         match done {
-            CompletedSlot::Discarded { ordinal } => {
-                self.clear_slot_task_id(ordinal);
-                if let Some(slot) = self.slots.get_mut(ordinal as usize) {
-                    slot.state = SlotState::Yielded;
-                }
-            }
+            CompletedSlot::Discarded { .. } => self.mark_slot_yielded(ord),
             CompletedSlot::AggregateSpillSettled {
                 mut settled,
                 replacement,
-                orig_len,
+                orig_chars,
             } => {
-                self.clear_slot_task_id(settled.ordinal);
                 if let ToolBatchOutcome::Result { ref mut item, .. } = settled.outcome {
-                    let id_arc = Arc::clone(item.tool_call_id.as_ref());
-                    if replacement.len() < orig_len {
-                        let new_len = replacement.len();
-                        replace_text_blocks_in_place(item, Arc::clone(&replacement));
-                        let _prev = self
-                            .state
-                            .content_replacements
-                            .replacements
-                            .insert(Arc::clone(&id_arc), replacement);
-                        let _seen = self.state.content_replacements.seen_ids.insert(id_arc);
-                        self.turn_text_chars = self.turn_text_chars.saturating_add(new_len);
-                    } else {
-                        let _seen = self.state.content_replacements.seen_ids.insert(id_arc);
-                        self.turn_text_chars = self.turn_text_chars.saturating_add(orig_len);
-                    }
+                    self.commit_replacement(item, replacement, orig_chars);
                 }
                 self.finalize_settled(*settled);
             }
-            CompletedSlot::Settled(mut settled) => {
-                self.clear_slot_task_id(settled.ordinal);
-                // 单 Turn 200K 聚合预算三桶实时记账（若配置了 spill_store 且超限则异步落盘，绝不反向膨胀小条目）。
-                if let ToolBatchOutcome::Result { ref mut item, .. } = settled.outcome
-                    && let Some((full_arc, orig_len)) =
-                        self.check_incremental_budget(item, settled.skip_aggregate_budget)
-                    && let Some(store) = self.spill_store.as_ref().map(Arc::clone)
-                {
-                    let ordinal = settled.ordinal;
-                    let session_id = self.session_id;
-                    let preview_chars = self.config.truncation.preview_chars;
-                    let call_id = item.tool_call_id.clone();
-                    self.in_flight_count += 1;
-                    let abort_handle = self.running.spawn(async move {
-                        let replacement = spill_or_truncate(
-                            session_id,
-                            &call_id,
-                            &full_arc,
-                            preview_chars,
-                            preview_chars,
-                            Some(store.as_ref()),
-                        )
-                        .await;
-                        CompletedSlot::AggregateSpillSettled {
-                            settled,
-                            replacement,
-                            orig_len,
-                        }
-                    });
-                    if let Some(slot) = self.slots.get_mut(ordinal as usize) {
-                        slot.task_id = Some(abort_handle.id());
-                    }
-                    return;
-                }
-                self.finalize_settled(*settled);
-            }
+            CompletedSlot::Settled(settled) => self.settle_or_spill(*settled, was_exclusive),
         }
-
         self.pump_queue();
     }
-
+    fn settle_or_spill(&mut self, mut settled: SettledSlot, preserve_exclusive: bool) {
+        let spill_req = if let ToolBatchOutcome::Result { ref mut item, .. } = settled.outcome
+            && let Some((full_arc, orig_chars)) =
+                self.check_incremental_budget(item, settled.skip_aggregate_budget)
+            && let Some(store) = self.spill_store.as_ref().map(Arc::clone)
+        {
+            Some((full_arc, orig_chars, item.tool_call_id.clone(), store))
+        } else {
+            None
+        };
+        if let Some((full_arc, orig_chars, call_id, store)) = spill_req {
+            let (ordinal, session_id, preview_chars) = (
+                settled.ordinal,
+                self.session_id,
+                self.config.truncation.preview_chars,
+            );
+            let (discard_token, settled) = (self.discard_token.clone(), Box::new(settled));
+            self.in_flight_count += 1;
+            if preserve_exclusive {
+                self.in_flight_exclusive = true;
+            }
+            let id = self.running.spawn(async move {
+                tokio::select! {
+                    biased;
+                    () = discard_token.cancelled() => CompletedSlot::Discarded { ordinal },
+                    replacement = spill_or_truncate(session_id, &call_id, &full_arc, preview_chars, preview_chars, Some(store.as_ref())) => CompletedSlot::AggregateSpillSettled { settled, replacement, orig_chars },
+                }
+            }).id();
+            if let Some(slot) = self.slots.get_mut(ordinal as usize) {
+                slot.state = SlotState::Running;
+                slot.task_id = Some(id);
+            }
+            return;
+        }
+        self.finalize_settled(settled);
+    }
     fn finalize_settled(&mut self, settled: SettledSlot) {
         let SettledSlot {
             ordinal,
             outcome,
-            ends_turn,
             discovered,
             followups,
             ..
         } = settled;
-
         if !discovered.is_empty() {
-            if self.observation.is_some() {
-                let mut newly_activated = Vec::new();
-                for tool_name in discovered {
-                    if self.state.mark_discovered(Arc::clone(tool_name.as_ref())) {
-                        newly_activated.push(tool_name);
-                    }
-                }
-                if !newly_activated.is_empty() {
-                    emit_obs(&self.observation, || Event::DynamicToolsActivated {
-                        turn: Some(self.turn),
-                        activated: newly_activated,
-                        deactivated: Vec::new(),
-                    });
-                }
-            } else {
-                for tool_name in discovered {
-                    let _added = self.state.mark_discovered(Arc::clone(tool_name.as_ref()));
+            let mut activated = Vec::new();
+            for name in discovered {
+                if self.state.mark_discovered(Arc::clone(name.as_ref()))
+                    && self.observation.is_some()
+                {
+                    activated.push(name);
                 }
             }
+            if !activated.is_empty() {
+                emit_obs(&self.observation, || Event::DynamicToolsActivated {
+                    turn: Some(self.turn),
+                    activated,
+                    deactivated: Vec::new(),
+                });
+            }
         }
-
         self.tail_followups.extend(followups);
-
-        if ends_turn {
-            self.batch_stopped = true;
-            self.batch_token.cancel();
-        }
-
-        if let Some(slot) = self.slots.get_mut(ordinal as usize) {
-            slot.completed = Some(outcome);
-            slot.state = SlotState::Completed;
-        }
+        self.mark_slot_completed(ordinal as usize, outcome);
     }
-
-    /// 检查单 Turn 聚合预算；若需异步落盘返回 `Some((full_text, orig_len))`，否则就地完成记账或同步截断。
+    fn commit_replacement(
+        &mut self,
+        item: &mut ToolResultItem,
+        replacement: Arc<str>,
+        orig_chars: usize,
+    ) {
+        let (id_arc, new_chars) = (
+            Arc::clone(item.tool_call_id.as_ref()),
+            str_chars(&replacement),
+        );
+        if new_chars < orig_chars {
+            replace_text_blocks_in_place(item, Arc::clone(&replacement));
+            let _prev = self
+                .state
+                .content_replacements
+                .replacements
+                .insert(Arc::clone(&id_arc), replacement);
+            self.turn_text_chars = self.turn_text_chars.saturating_add(new_chars);
+        } else {
+            self.turn_text_chars = self.turn_text_chars.saturating_add(orig_chars);
+        }
+        let _seen = self.state.content_replacements.seen_ids.insert(id_arc);
+    }
     fn check_incremental_budget(
         &mut self,
         item: &mut ToolResultItem,
@@ -525,79 +708,90 @@ impl<'a> DefaultTurnToolExecutor<'a> {
         let id_str = item.tool_call_id.as_str();
         if let Some(cached) = self.state.content_replacements.replacements.get(id_str) {
             replace_text_blocks_in_place(item, Arc::clone(cached));
-            self.turn_text_chars = self.turn_text_chars.saturating_add(cached.len());
+            self.turn_text_chars = self.turn_text_chars.saturating_add(str_chars(cached));
             return None;
         }
-
         let has_media = item
             .content
             .iter()
             .any(|b| !matches!(b, ToolExecOutput::Text(_)));
-        let text_len = item_text_bytes(item);
-
-        let id_arc = Arc::clone(item.tool_call_id.as_ref());
+        let text_chars = item_text_chars(item);
         if skip_budget
             || has_media
             || self.state.content_replacements.seen_ids.contains(id_str)
-            || self.turn_text_chars.saturating_add(text_len)
+            || self.turn_text_chars.saturating_add(text_chars)
                 <= self.config.truncation.turn_aggregate_chars
-            || text_len <= self.config.truncation.preview_chars
+            || text_chars <= self.config.truncation.preview_chars
         {
-            let _seen = self.state.content_replacements.seen_ids.insert(id_arc);
-            self.turn_text_chars = self.turn_text_chars.saturating_add(text_len);
-            return None;
-        }
-
-        let full_arc = collect_item_text_arc(item);
-
-        if self.spill_store.is_some() {
-            return Some((full_arc, text_len));
-        }
-
-        let truncated = truncate_head_tail_arc(&full_arc, self.config.truncation.preview_chars);
-        if truncated.len() < text_len {
-            let new_len = truncated.len();
-            replace_text_blocks_in_place(item, Arc::clone(&truncated));
-            let _prev = self
+            let _seen = self
                 .state
                 .content_replacements
-                .replacements
-                .insert(Arc::clone(&id_arc), truncated);
-            let _seen = self.state.content_replacements.seen_ids.insert(id_arc);
-            self.turn_text_chars = self.turn_text_chars.saturating_add(new_len);
-        } else {
-            let _seen = self.state.content_replacements.seen_ids.insert(id_arc);
-            self.turn_text_chars = self.turn_text_chars.saturating_add(text_len);
+                .seen_ids
+                .insert(Arc::clone(item.tool_call_id.as_ref()));
+            self.turn_text_chars = self.turn_text_chars.saturating_add(text_chars);
+            return None;
         }
+        let full_arc = collect_item_text_arc(item);
+        if self.spill_store.is_some() {
+            return Some((full_arc, text_chars));
+        }
+        self.commit_replacement(
+            item,
+            truncate_head_tail_arc(&full_arc, self.config.truncation.preview_chars),
+            text_chars,
+        );
         None
     }
 
+    fn mark_slot_completed(&mut self, idx: usize, outcome: ToolBatchOutcome) {
+        if let Some(slot) = self.slots.get_mut(idx) {
+            slot.completed = Some(outcome);
+            slot.state = SlotState::Completed;
+            if self.config.output_order == OutputOrder::Completion {
+                self.ready_queue.push_back(idx);
+            }
+        }
+    }
+    fn mark_slot_yielded(&mut self, idx: usize) {
+        if let Some(slot) = self.slots.get_mut(idx)
+            && slot.state != SlotState::Yielded
+        {
+            slot.state = SlotState::Yielded;
+            slot.completed = None;
+            self.yielded_count += 1;
+        }
+    }
+    fn take_completed(&mut self, idx: usize) -> Option<ToolBatchOutcome> {
+        let slot = self.slots.get_mut(idx)?;
+        if slot.state != SlotState::Completed {
+            return None;
+        }
+        slot.state = SlotState::Yielded;
+        self.yielded_count += 1;
+        slot.completed.take()
+    }
     fn take_next_ready_outcome(&mut self) -> Option<ToolBatchOutcome> {
         match self.config.output_order {
             OutputOrder::Completion => {
-                for slot in &mut self.slots {
-                    if slot.state == SlotState::Completed {
-                        slot.state = SlotState::Yielded;
-                        if let Some(outcome) = slot.completed.take() {
-                            return Some(outcome);
-                        }
+                while let Some(idx) = self.ready_queue.pop_front() {
+                    if let Some(o) = self.take_completed(idx) {
+                        return Some(o);
                     }
                 }
                 None
             }
             OutputOrder::Submission => {
-                while let Some(slot) = self.slots.get_mut(self.next_submission_yield) {
-                    match slot.state {
+                while let Some(state) = self.slots.get(self.next_submission_yield).map(|s| s.state)
+                {
+                    match state {
                         SlotState::Completed => {
-                            slot.state = SlotState::Yielded;
+                            let i = self.next_submission_yield;
                             self.next_submission_yield += 1;
-                            if let Some(outcome) = slot.completed.take() {
-                                return Some(outcome);
+                            if let Some(o) = self.take_completed(i) {
+                                return Some(o);
                             }
                         }
-                        SlotState::Yielded => {
-                            self.next_submission_yield += 1;
-                        }
+                        SlotState::Yielded => self.next_submission_yield += 1,
                         SlotState::Queued | SlotState::Running => break,
                     }
                 }
@@ -605,232 +799,65 @@ impl<'a> DefaultTurnToolExecutor<'a> {
             }
         }
     }
-
-    fn all_yielded(&self) -> bool {
-        self.slots.iter().all(|s| s.state == SlotState::Yielded)
+    fn poll_active_tasks(&mut self, cx: &mut TaskContext<'_>) -> bool {
+        let mut progress = false;
+        if let Some(inline) = self.inline_task.as_mut()
+            && let Poll::Ready(done) = inline.as_mut().poll(cx)
+        {
+            self.inline_task = None;
+            self.handle_completion(done);
+            progress = true;
+        }
+        while let Poll::Ready(Some(res)) = self.running.poll_join_next(cx) {
+            match res {
+                Ok(done) => self.handle_completion(done),
+                Err(err) => self.handle_task_join_error(err),
+            }
+            progress = true;
+        }
+        progress
     }
 
-    /// 预处理与解析单次工具调用（包含 `use_tool` 透明解包至目标工具、连写 JSON 恢复与外部参数 Schema 纠偏）。
-    ///
-    /// 解包 `use_tool` 后，目标延迟工具以真实名称、真实 `ToolDescriptor` 与最终（含纠偏）参数进入
-    /// 完整执行流水线（`PreToolUse` / 并发屏障 / 超时 / 截断 / `PostToolUse`），
-    /// 同时保留原始 `call.id` 维系 1:1 协议配对。
     fn prepare_slot(&self, ordinal: u32, mut call: ToolUse) -> CallSlot {
         if call.name.as_str() == USE_TOOL_NAME && self.registry.find_by_str(USE_TOOL_NAME).is_some()
         {
-            return self.prepare_unwrapped_use_tool(ordinal, call);
+            let use_input = match parse_use_tool_input(&call) {
+                Ok(v) => v,
+                Err(e) => {
+                    return CallSlot::failed(
+                        ordinal,
+                        call,
+                        format!("Invalid arguments for {USE_TOOL_NAME}: {e}"),
+                    );
+                }
+            };
+            let target = match resolve_use_tool_target(&self.registry, &use_input.name) {
+                Ok(t) => t,
+                Err(m) => return CallSlot::failed(ordinal, call, m),
+            };
+            call.name = target.descriptor().name.clone();
+            call.input = ToolInput::new(match use_input.arguments {
+                Some(v) => v,
+                None => Value::Object(Map::new()),
+            });
+            call.raw_arguments = None;
+            return CallSlot::from_tool(ordinal, call, target, &self.services, true);
         }
-
-        let found = self.registry.find_by_str(call.name.as_str()).map(Arc::clone);
-        let Some(tool) = found else {
+        let Some(tool) = self
+            .registry
+            .find_by_str(call.name.as_str())
+            .map(Arc::clone)
+        else {
             let msg = format!(
                 "Unknown tool '{}'. Use {TOOL_SEARCH_NAME} to inspect available deferred tools.",
                 call.name
             );
-            return error_slot(ordinal, call, msg);
+            return CallSlot::failed(ordinal, call, msg);
         };
-
-        let desc = tool.descriptor();
-        let after_resp = desc.starts_after_response;
-        let skip_agg =
-            desc.skip_aggregate_budget || desc.max_result_chars == Some(usize::MAX);
-        let allow_coercion = desc.source.is_external() || desc.exposure.is_deferred();
-
-        let (prepared, prep_error, concurrency_safe) =
-            prepare_with_recovery(&tool, &mut call, &self.services, allow_coercion);
-
-        let call_id = call.id.clone();
-        let call_name = call.name.clone();
-        CallSlot {
-            ordinal,
-            call_id,
-            call_name,
-            call: Some(call),
-            tool: Some(tool),
-            prepared,
-            prep_error,
-            concurrency_safe,
-            starts_after_response: after_resp,
-            skip_aggregate_budget: skip_agg,
-            state: SlotState::Queued,
-            task_id: None,
-            completed: None,
-        }
+        let allow =
+            tool.descriptor().source.is_external() || tool.descriptor().exposure.is_deferred();
+        CallSlot::from_tool(ordinal, call, tool, &self.services, allow)
     }
-
-    fn prepare_unwrapped_use_tool(&self, ordinal: u32, mut call: ToolUse) -> CallSlot {
-        let use_input = match parse_use_tool_input(&mut call) {
-            Ok(v) => v,
-            Err(err_msg) => {
-                return error_slot(
-                    ordinal,
-                    call,
-                    format!("Invalid arguments for {USE_TOOL_NAME}: {err_msg}"),
-                );
-            }
-        };
-
-        let target = match resolve_use_tool_target(&self.registry, &use_input.name) {
-            Ok(t) => t,
-            Err(msg) => return error_slot(ordinal, call, msg),
-        };
-        let target_desc = target.descriptor();
-
-        // 保留原始 call.id，将名称与载荷切换为真实目标工具以便 Hook/权限/审计/并发屏障完整生效。
-        call.name = target_desc.name.clone();
-        let unwrapped_args = match use_input.arguments {
-            Some(v) => v,
-            None => Value::Object(Map::new()),
-        };
-        call.input = ToolInput::new(unwrapped_args);
-        call.raw_arguments = None;
-
-        let after_resp = target_desc.starts_after_response;
-        let skip_agg =
-            target_desc.skip_aggregate_budget || target_desc.max_result_chars == Some(usize::MAX);
-        let (prepared, prep_error, concurrency_safe) =
-            prepare_with_recovery(&target, &mut call, &self.services, true);
-
-        let call_id = call.id.clone();
-        let call_name = call.name.clone();
-        CallSlot {
-            ordinal,
-            call_id,
-            call_name,
-            call: Some(call),
-            tool: Some(target),
-            prepared,
-            prep_error,
-            concurrency_safe,
-            starts_after_response: after_resp,
-            skip_aggregate_budget: skip_agg,
-            state: SlotState::Queued,
-            task_id: None,
-            completed: None,
-        }
-    }
-}
-
-fn error_slot(ordinal: u32, call: ToolUse, msg: impl Into<Arc<str>>) -> CallSlot {
-    let call_id = call.id.clone();
-    let call_name = call.name.clone();
-    CallSlot {
-        ordinal,
-        call_id,
-        call_name,
-        call: Some(call),
-        tool: None,
-        prepared: None,
-        prep_error: Some(msg.into()),
-        concurrency_safe: false,
-        starts_after_response: false,
-        skip_aggregate_budget: false,
-        state: SlotState::Queued,
-        task_id: None,
-        completed: None,
-    }
-}
-
-fn parse_use_tool_input(call: &mut ToolUse) -> Result<UseToolInput, String> {
-    if let Some(raw) = call.raw_arguments.as_deref() {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err("empty raw arguments".to_owned());
-        }
-        match serde_json::from_str::<UseToolInput>(trimmed) {
-            Ok(parsed) => return Ok(parsed),
-            Err(first_err) => {
-                if let Ok(Some(recovered)) = try_recover_concatenated_json(raw) {
-                    match UseToolInput::deserialize(&recovered) {
-                        Ok(parsed) => return Ok(parsed),
-                        Err(_recovery_err) => {}
-                    }
-                }
-                return Err(first_err.to_string());
-            }
-        }
-    }
-    UseToolInput::deserialize(&call.input.0).map_err(|err| err.to_string())
-}
-
-fn prepare_with_recovery(
-    tool: &Arc<dyn DynTool>,
-    call: &mut ToolUse,
-    services: &ServiceMap,
-    allow_coercion: bool,
-) -> (Option<PreparedToolCall>, Option<Arc<str>>, bool) {
-    let raw_args = call.raw_arguments.as_deref();
-    let first_err = match Arc::clone(tool).prepare(raw_args, &call.input, services) {
-        Ok(prep) => {
-            let safe = prep.concurrency_safe;
-            return (Some(prep), None, safe);
-        }
-        Err(err) => err,
-    };
-
-    // 冷路径 1：连写多 JSON 恢复（同步更新 call.input，确保 Hook/权限/审计看到实际执行的载荷）。
-    if let Some(raw) = raw_args
-        && let Ok(Some(recovered)) = try_recover_concatenated_json(raw)
-    {
-        let mut rec_input = ToolInput::new(recovered);
-        match Arc::clone(tool).prepare(None, &rec_input, services) {
-            Ok(prep) => {
-                let safe = prep.concurrency_safe;
-                call.input = rec_input;
-                call.raw_arguments = None;
-                return (Some(prep), None, safe);
-            }
-            Err(_rec_err) => {}
-        }
-        if allow_coercion && coerce_arguments_by_schema(&mut rec_input.0, tool.schema_value()) {
-            match Arc::clone(tool).prepare(None, &rec_input, services) {
-                Ok(prep) => {
-                    let safe = prep.concurrency_safe;
-                    call.input = rec_input;
-                    call.raw_arguments = None;
-                    return (Some(prep), None, safe);
-                }
-                Err(_coerced_rec_err) => {}
-            }
-        }
-    }
-
-    // 冷路径 2：外部/延迟工具 Schema 自动类型纠偏（误字符串化的数字/布尔/数组/对象；语法非法则保留原始 first_err）。
-    if allow_coercion {
-        let candidate_res: Result<Value, serde_json::Error> = match raw_args {
-            Some(raw) => serde_json::from_str::<Value>(raw.trim()),
-            None => Ok(call.input.0.clone()),
-        };
-
-        match candidate_res {
-            Ok(mut val) => {
-                if coerce_arguments_by_schema(&mut val, tool.schema_value()) {
-                    let coerced = ToolInput::new(val);
-                    match Arc::clone(tool).prepare(None, &coerced, services) {
-                        Ok(prep) => {
-                            let safe = prep.concurrency_safe;
-                            call.input = coerced;
-                            call.raw_arguments = None;
-                            return (Some(prep), None, safe);
-                        }
-                        Err(second_err) => {
-                            let msg = format_validation_error_with_hint(
-                                tool.as_ref(),
-                                &second_err.to_string(),
-                                TOOL_SEARCH_NAME,
-                            );
-                            return (None, Some(Arc::from(msg)), false);
-                        }
-                    }
-                }
-            }
-            Err(_parse_err) => {}
-        }
-    }
-
-    let msg =
-        format_validation_error_with_hint(tool.as_ref(), &first_err.to_string(), TOOL_SEARCH_NAME);
-    (None, Some(Arc::from(msg)), false)
 }
 
 impl TurnToolExecutor for DefaultTurnToolExecutor<'_> {
@@ -838,96 +865,53 @@ impl TurnToolExecutor for DefaultTurnToolExecutor<'_> {
         if self.discarding {
             return;
         }
-        let ordinal = u32::try_from(self.slots.len()).unwrap_or(u32::MAX);
-        let slot = self.prepare_slot(ordinal, call);
+        let slot = self.prepare_slot(u32::try_from(self.slots.len()).unwrap_or(u32::MAX), call);
         self.slots.push(slot);
         self.pump_queue();
     }
-
     fn finish_stream(&mut self) {
         self.stream_open = false;
         self.pump_queue();
     }
-
     fn poll_next_outcome(
         self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
     ) -> Poll<Option<ToolBatchOutcome>> {
         let this = self.get_mut();
         this.pump_queue();
-
-        if let Some(outcome) = this.take_next_ready_outcome() {
-            return Poll::Ready(Some(outcome));
+        if let Some(o) = this.take_next_ready_outcome() {
+            return Poll::Ready(Some(o));
         }
-
-        loop {
-            let mut made_progress = false;
-
-            if let Some(inline) = this.inline_task.as_mut()
-                && let Poll::Ready(done) = inline.as_mut().poll(cx)
-            {
-                this.inline_task = None;
-                this.handle_completion(done);
-                made_progress = true;
-            }
-
-            while let Poll::Ready(Some(join_res)) = this.running.poll_join_next(cx) {
-                match join_res {
-                    Ok(done) => this.handle_completion(done),
-                    Err(join_err) => this.handle_task_join_error(join_err),
-                }
-                made_progress = true;
-            }
-
-            if let Some(outcome) = this.take_next_ready_outcome() {
-                return Poll::Ready(Some(outcome));
-            }
-
-            if !made_progress {
-                break;
+        while this.poll_active_tasks(cx) {
+            if let Some(o) = this.take_next_ready_outcome() {
+                return Poll::Ready(Some(o));
             }
         }
-
         if !this.stream_open
             && this.in_flight_count == 0
             && this.inline_task.is_none()
-            && this.all_yielded()
+            && this.yielded_count == this.slots.len()
         {
             Poll::Ready(None)
         } else {
             Poll::Pending
         }
     }
-
     fn poll_discard_stream(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<()> {
         let this = self.get_mut();
         if !this.discarding {
             this.discarding = true;
             this.stream_open = false;
-            // 先触发独立 discard_token，再取消子任务，绝不取消外层 turn_token。
             this.discard_token.cancel();
-            for slot in &mut this.slots {
-                if slot.state != SlotState::Running {
-                    slot.state = SlotState::Yielded;
-                    slot.completed = None;
+            for idx in 0..this.slots.len() {
+                if this.slots[idx].state != SlotState::Running {
+                    this.mark_slot_yielded(idx);
                 }
             }
+            this.first_queued = this.slots.len();
+            this.ready_queue.clear();
         }
-
-        if let Some(inline) = this.inline_task.as_mut()
-            && let Poll::Ready(done) = inline.as_mut().poll(cx)
-        {
-            this.inline_task = None;
-            this.handle_completion(done);
-        }
-
-        while let Poll::Ready(Some(join_res)) = this.running.poll_join_next(cx) {
-            match join_res {
-                Ok(done) => this.handle_completion(done),
-                Err(join_err) => this.handle_task_join_error(join_err),
-            }
-        }
-
+        let _prog = this.poll_active_tasks(cx);
         if this.inline_task.is_none() && this.running.is_empty() {
             this.tail_followups.clear();
             Poll::Ready(())
@@ -935,359 +919,141 @@ impl TurnToolExecutor for DefaultTurnToolExecutor<'_> {
             Poll::Pending
         }
     }
-
     fn take_batch_tail(&mut self) -> TurnBatchTail {
+        let mut followup_items = SmallVec::new();
+        followup_items.extend(self.tail_followups.drain(..));
         TurnBatchTail {
-            followup_items: self.tail_followups.drain(..).collect(),
-            stop_turn: self.batch_stopped,
+            followup_items,
+            stop_turn: false,
         }
     }
 }
 
-struct SlotExecEnv {
-    config: ToolExecutorConfig,
-    session_id: SessionId,
-    turn: TurnIndex,
-    services: Arc<ServiceMap>,
-    observation: Option<Observation>,
-    spill_store: Option<Arc<dyn OutputSpillStore>>,
-    discard_token: CancellationToken,
-    batch_token: CancellationToken,
-}
-
-struct SlotInputs {
-    ordinal: u32,
-    call: ToolUse,
-    tool: Option<Arc<dyn DynTool>>,
-    prepared: Option<PreparedToolCall>,
-    prep_error: Option<Arc<str>>,
-    skip_aggregate_budget: bool,
-}
-
-async fn execute_slot(env: SlotExecEnv, inputs: SlotInputs) -> CompletedSlot {
-    let started_at = Instant::now();
-    let SlotInputs {
-        ordinal,
-        call,
-        tool,
-        prepared,
-        prep_error,
-        skip_aggregate_budget,
-    } = inputs;
-
-    if env.discard_token.is_cancelled() {
-        return CompletedSlot::Discarded { ordinal };
-    }
-
-    // 1. 未知工具或入参/Schema 校验失败
-    if let Some(err_msg) = prep_error {
-        return settle_error_item(&env, ordinal, call, err_msg, skip_aggregate_budget, started_at);
-    }
-
-    let (Some(tool), Some(prepared)) = (tool, prepared) else {
-        return settle_error_item(
-            &env,
-            ordinal,
-            call,
-            Arc::from("Internal error: missing prepared tool"),
-            skip_aggregate_budget,
-            started_at,
-        );
+fn parse_use_tool_input(call: &ToolUse) -> Result<UseToolInput, String> {
+    let Some(raw) = call.raw_arguments.as_deref() else {
+        return UseToolInput::deserialize(&call.input.0).map_err(|e| e.to_string());
     };
-
-    // 2. 启动执行前发出 ToolCallStarted（严守 Started -> Progress -> Completed/Interrupted 顺序）
-    let desc = tool.descriptor();
-    emit_obs(&env.observation, || Event::ToolCallStarted {
-        turn: env.turn,
-        tool_call_id: call.id.clone(),
-        tool_name: call.name.clone(),
-        ordinal,
-        input: call.input.clone(),
-    });
-
-    let call_cancel = env.batch_token.child_token();
-    let bg_signal =
-        (desc.backgrounding != BackgroundingPolicy::Never).then(CancellationToken::new);
-
-    let call_ctx = ToolCallContext {
-        session_id: env.session_id,
-        turn: env.turn,
-        call_id: call.id.clone(),
-        ordinal,
-        cancel: call_cancel.clone(),
-        background_signal: bg_signal.clone(),
-        progress: ToolProgressSink::new(
-            env.observation.clone(),
-            env.turn,
-            call.id.clone(),
-            call.name.clone(),
-            ordinal,
-        ),
-        services: Arc::clone(&env.services),
-    };
-
-    let exec_fut = prepared.inner.execute(call_ctx);
-    let effective_timeout = desc.timeout.or(env.config.default_timeout);
-
-    // 3. 执行期控制（超时 / 真正后台 Detach / SelfManaged 宽限交接 / 取消宽限期 / 流丢弃）
-    let exec_outcome = run_with_controls(
-        exec_fut,
-        effective_timeout,
-        desc.backgrounding,
-        bg_signal.as_ref(),
-        &env.discard_token,
-        &env.batch_token,
-        &call_cancel,
-        env.config.cancel_grace,
-    )
-    .await;
-
-    let Some(mut exec_parts) = unpack_exec_outcome(exec_outcome) else {
-        // 已发出 ToolCallStarted 后遭流丢弃：补齐配对 ToolCallInterrupted 保持事件流闭合。
-        emit_obs(&env.observation, || Event::ToolCallInterrupted {
-            turn: env.turn,
-            tool_call_id: call.id,
-            tool_name: call.name,
-            ordinal,
-            reason: ToolInterruptReason::Cancelled,
-            output: Vec::new(),
-            duration_ms: elapsed_ms(started_at),
-        });
-        return CompletedSlot::Discarded { ordinal };
-    };
-
-    // 4. 单条结果截断与落盘（预算内 O(1) 零拷贝直通）
-    if !exec_parts.skip_truncation {
-        apply_single_result_limit(
-            env.session_id,
-            &call.id,
-            &mut exec_parts.content,
-            desc.max_result_chars,
-            env.config.truncation,
-            env.spill_store.as_deref(),
-        )
-        .await;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty raw arguments".to_owned());
     }
-
-    // 5. 规范化 is_error 与终态观测事件发射
-    finalize_and_emit(
-        &env,
-        ordinal,
-        call,
-        exec_parts,
-        skip_aggregate_budget,
-        started_at,
-    )
-}
-
-struct ExecParts {
-    content: Vec<ToolExecOutput>,
-    status: ToolResultStatus,
-    background_task_id: Option<TaskId>,
-    discovered: SmallVec<[ToolName; 4]>,
-    followups: Vec<UserItem>,
-    skip_truncation: bool,
-}
-
-fn unpack_exec_outcome(exec_outcome: ExecControlResult) -> Option<ExecParts> {
-    match exec_outcome {
-        ExecControlResult::Discarded => None,
-        ExecControlResult::Completed(res) => match *res {
-            Ok(output) => {
-                let status = if output.background_task_id.is_some() {
-                    ToolResultStatus::Backgrounded
-                } else if output.is_error {
-                    ToolResultStatus::Error
-                } else {
-                    ToolResultStatus::Success
-                };
-                let mut followups = Vec::new();
-                followups.extend(output.followup_items);
-                Some(ExecParts {
-                    content: output.content.into_vec(),
-                    status,
-                    background_task_id: output.background_task_id,
-                    discovered: output.discovered_tools,
-                    followups,
-                    skip_truncation: output.skip_truncation,
-                })
+    match serde_json::from_str::<UseToolInput>(trimmed) {
+        Ok(parsed) => Ok(parsed),
+        Err(first_err) => {
+            if let Ok(Some(rec)) = try_recover_concatenated_json(raw)
+                && let Ok(parsed) = UseToolInput::deserialize(&rec)
+            {
+                return Ok(parsed);
             }
-            Err(ToolExecError::Cancelled) => Some(ExecParts {
-                content: vec![ToolExecOutput::text("Tool execution was cancelled.", None)],
-                status: ToolResultStatus::Cancelled,
-                background_task_id: None,
-                discovered: SmallVec::new(),
-                followups: Vec::new(),
-                skip_truncation: false,
-            }),
-            Err(ToolExecError::TimedOut { timeout_ms }) => Some(ExecParts {
-                content: vec![ToolExecOutput::text(
-                    format!("Tool execution timed out after {timeout_ms}ms."),
-                    None,
-                )],
-                status: ToolResultStatus::TimedOut,
-                background_task_id: None,
-                discovered: SmallVec::new(),
-                followups: Vec::new(),
-                skip_truncation: false,
-            }),
-            Err(err) => Some(ExecParts {
-                content: vec![ToolExecOutput::text(err.to_string(), None)],
-                status: ToolResultStatus::Error,
-                background_task_id: None,
-                discovered: SmallVec::new(),
-                followups: Vec::new(),
-                skip_truncation: false,
-            }),
-        },
-        ExecControlResult::TimedOut(ms) => Some(ExecParts {
-            content: vec![ToolExecOutput::text(
-                format!("Tool execution timed out after {ms}ms."),
-                None,
-            )],
-            status: ToolResultStatus::TimedOut,
-            background_task_id: None,
-            discovered: SmallVec::new(),
-            followups: Vec::new(),
-            skip_truncation: false,
-        }),
-        ExecControlResult::Backgrounded(task_id) => Some(ExecParts {
-            content: vec![ToolExecOutput::text(
-                format!("Tool detached to background task '{task_id}'."),
-                None,
-            )],
-            status: ToolResultStatus::Backgrounded,
-            background_task_id: Some(task_id),
-            discovered: SmallVec::new(),
-            followups: Vec::new(),
-            skip_truncation: false,
-        }),
-        ExecControlResult::CompletionUnknown => Some(ExecParts {
-            content: vec![ToolExecOutput::text(
-                "Tool execution exceeded cancellation grace period; completion status unknown.",
-                None,
-            )],
-            status: ToolResultStatus::CompletionUnknown,
-            background_task_id: None,
-            discovered: SmallVec::new(),
-            followups: Vec::new(),
-            skip_truncation: false,
-        }),
-    }
-}
-
-fn finalize_and_emit(
-    env: &SlotExecEnv,
-    ordinal: u32,
-    call: ToolUse,
-    mut parts: ExecParts,
-    skip_aggregate_budget: bool,
-    started_at: Instant,
-) -> CompletedSlot {
-    let is_error = matches!(
-        parts.status,
-        ToolResultStatus::Error
-            | ToolResultStatus::Denied
-            | ToolResultStatus::Cancelled
-            | ToolResultStatus::TimedOut
-            | ToolResultStatus::CompletionUnknown
-    );
-
-    if parts.content.is_empty() {
-        parts.content.push(ToolExecOutput::text(
-            format!("({} completed with no output)", call.name),
-            None,
-        ));
-    }
-
-    let duration_ms = elapsed_ms(started_at);
-    match parts.status {
-        ToolResultStatus::TimedOut => emit_obs(&env.observation, || Event::ToolCallInterrupted {
-            turn: env.turn,
-            tool_call_id: call.id.clone(),
-            tool_name: call.name.clone(),
-            ordinal,
-            reason: ToolInterruptReason::Timeout,
-            output: parts.content.clone(),
-            duration_ms,
-        }),
-        ToolResultStatus::Cancelled | ToolResultStatus::CompletionUnknown => {
-            emit_obs(&env.observation, || Event::ToolCallInterrupted {
-                turn: env.turn,
-                tool_call_id: call.id.clone(),
-                tool_name: call.name.clone(),
-                ordinal,
-                reason: ToolInterruptReason::Cancelled,
-                output: parts.content.clone(),
-                duration_ms,
-            });
+            Err(first_err.to_string())
         }
-        _ => emit_obs(&env.observation, || Event::ToolCallCompleted {
-            turn: env.turn,
-            tool_call_id: call.id.clone(),
-            tool_name: call.name.clone(),
-            ordinal,
-            is_error,
-            output: parts.content.clone(),
-            duration_ms,
-            background_task_id: parts.background_task_id,
-        }),
     }
-
-    let item = ToolResultItem::with_outputs(call.id, parts.content, is_error);
-    CompletedSlot::Settled(Box::new(SettledSlot {
-        ordinal,
-        outcome: ToolBatchOutcome::Result {
-            ordinal,
-            status: parts.status,
-            item,
-        },
-        skip_aggregate_budget,
-        ends_turn: false,
-        discovered: parts.discovered,
-        followups: parts.followups,
-    }))
+}
+fn try_commit_input(
+    tool: &Arc<dyn DynTool>,
+    call: &mut ToolUse,
+    services: &ServiceMap,
+    input: ToolInput,
+) -> Result<(PreparedToolCall, bool), (ToolInput, ToolValidationError)> {
+    match Arc::clone(tool).prepare(None, &input, services) {
+        Ok(prep) => {
+            let safe = prep.concurrency_safe;
+            call.input = input;
+            call.raw_arguments = None;
+            Ok((prep, safe))
+        }
+        Err(err) => Err((input, err)),
+    }
+}
+fn prepare_with_recovery(
+    tool: &Arc<dyn DynTool>,
+    call: &mut ToolUse,
+    services: &ServiceMap,
+    allow_coercion: bool,
+) -> Result<(PreparedToolCall, bool), Arc<str>> {
+    let raw_args = call.raw_arguments.as_deref();
+    let first_err = match Arc::clone(tool).prepare(raw_args, &call.input, services) {
+        Ok(prep) => {
+            let safe = prep.concurrency_safe;
+            return Ok((prep, safe));
+        }
+        Err(err) => err,
+    };
+    let (mut report_err, mut candidate) = (first_err, None);
+    if let Some(raw) = raw_args
+        && let Ok(Some(recovered)) = try_recover_concatenated_json(raw)
+    {
+        match try_commit_input(tool, call, services, ToolInput::new(recovered)) {
+            Ok(ok) => return Ok(ok),
+            Err((input, _)) if allow_coercion => candidate = Some((input.0, false)),
+            Err(_) => {}
+        }
+    } else if allow_coercion {
+        let parsed = match raw_args {
+            Some(raw) => serde_json::from_str::<Value>(raw.trim()),
+            None => Ok(call.input.0.clone()),
+        };
+        if let Ok(val) = parsed {
+            candidate = Some((val, true));
+        }
+    }
+    if let Some((mut val, update_err)) = candidate
+        && coerce_arguments_by_schema(&mut val, tool.schema_value())
+    {
+        match try_commit_input(tool, call, services, ToolInput::new(val)) {
+            Ok(ok) => return Ok(ok),
+            Err((_, second_err)) if update_err => report_err = second_err,
+            Err(_) => {}
+        }
+    }
+    Err(Arc::from(format_validation_error_with_hint(
+        tool.as_ref(),
+        &report_err.to_string(),
+        TOOL_SEARCH_NAME,
+    )))
 }
 
-fn settle_error_item(
-    env: &SlotExecEnv,
-    ordinal: u32,
-    call: ToolUse,
-    err_msg: Arc<str>,
-    skip_aggregate_budget: bool,
-    started_at: Instant,
-) -> CompletedSlot {
-    let item = ToolResultItem::error_text(call.id.clone(), err_msg);
-    emit_obs(&env.observation, || Event::ToolCallCompleted {
-        turn: env.turn,
-        tool_call_id: call.id,
-        tool_name: call.name,
-        ordinal,
-        is_error: true,
-        output: item.content.clone(),
-        duration_ms: elapsed_ms(started_at),
-        background_task_id: None,
-    });
-    CompletedSlot::Settled(Box::new(SettledSlot {
-        ordinal,
-        outcome: ToolBatchOutcome::Result {
-            ordinal,
-            status: ToolResultStatus::Error,
-            item,
-        },
-        skip_aggregate_budget,
-        ends_turn: false,
-        discovered: SmallVec::new(),
-        followups: Vec::new(),
-    }))
+fn timeout_outcome(ms: u64) -> (ToolResultStatus, ToolOutput) {
+    (
+        ToolResultStatus::TimedOut,
+        ToolOutput::error_text(format!("Tool execution timed out after {ms}ms.")),
+    )
 }
-
-enum ExecControlResult {
-    Discarded,
-    Completed(Box<Result<ToolOutput, ToolExecError>>),
-    TimedOut(u64),
-    Backgrounded(TaskId),
-    CompletionUnknown,
+fn map_exec_result(res: Result<ToolOutput, ToolExecError>) -> (ToolResultStatus, ToolOutput) {
+    match res {
+        Ok(out) => (
+            if out.background_task_id.is_some() {
+                ToolResultStatus::Backgrounded
+            } else if out.is_error {
+                ToolResultStatus::Error
+            } else {
+                ToolResultStatus::Success
+            },
+            out,
+        ),
+        Err(ToolExecError::Cancelled) => (
+            ToolResultStatus::Cancelled,
+            ToolOutput::error_text("Tool execution was cancelled."),
+        ),
+        Err(ToolExecError::TimedOut { timeout_ms }) => timeout_outcome(timeout_ms),
+        Err(err) => (
+            ToolResultStatus::Error,
+            ToolOutput::error_text(err.to_string()),
+        ),
+    }
+}
+async fn grace_wait(
+    exec_fut: BoxFuture<'static, Result<ToolOutput, ToolExecError>>,
+    grace: Duration,
+    discard: &CancellationToken,
+    call_cancel: &CancellationToken,
+    expired: (ToolResultStatus, ToolOutput),
+) -> Option<(ToolResultStatus, ToolOutput)> {
+    tokio::select! {
+        biased;
+        () = discard.cancelled() => { call_cancel.cancel(); None }
+        res = timeout(grace, exec_fut) => Some(match res { Ok(r) => map_exec_result(r), Err(_e) => { call_cancel.cancel(); expired } }),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1300,85 +1066,93 @@ async fn run_with_controls(
     batch_token: &CancellationToken,
     call_cancel: &CancellationToken,
     cancel_grace: Duration,
-) -> ExecControlResult {
+) -> Option<(ToolResultStatus, ToolOutput)> {
     let sleep_timeout = async {
         match effective_timeout {
-            Some(dur) => {
-                sleep(dur).await;
-                u64::try_from(dur.as_millis()).unwrap_or(u64::MAX)
+            Some(d) => {
+                sleep(d).await;
+                u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
             }
             None => pending::<u64>().await,
         }
     };
-
     tokio::select! {
         biased;
-        () = discard_token.cancelled() => {
-            call_cancel.cancel();
-            ExecControlResult::Discarded
-        }
-        res = &mut exec_fut => ExecControlResult::Completed(Box::new(res)),
-        timeout_ms = sleep_timeout => match backgrounding {
+        () = discard_token.cancelled() => { call_cancel.cancel(); None }
+        res = &mut exec_fut => Some(map_exec_result(res)),
+        ms = sleep_timeout => match backgrounding {
             BackgroundingPolicy::Detach => {
-                if let Some(sig) = bg_signal {
-                    sig.cancel();
-                }
-                let raw_id = format!("bg_{}", Uuid::now_v7());
-                match TaskId::try_new(Arc::<str>::from(raw_id)) {
-                    Ok(task_id) => {
-                        // 移交未完成 future 至后台真正继续执行，避免丢弃造成虚假后台化（G1）。
-                        drop(tokio::spawn(async move {
-                            drop(exec_fut.await);
-                        }));
-                        ExecControlResult::Backgrounded(task_id)
-                    }
-                    Err(err) => {
-                        call_cancel.cancel();
-                        ExecControlResult::Completed(Box::new(Err(ToolExecError::Failed {
-                            message: format!("failed to allocate background task id: {err}"),
-                        })))
-                    }
+                if let Some(sig) = bg_signal { sig.cancel(); }
+                match TaskId::try_new(Arc::<str>::from(format!("bg_{}", Uuid::now_v7()))) {
+                    Ok(id) => { drop(tokio::spawn(async move { drop(exec_fut.await); })); let msg = format!("Tool detached to background task '{id}'."); Some((ToolResultStatus::Backgrounded, ToolOutput::backgrounded(id, msg))) }
+                    Err(err) => { call_cancel.cancel(); Some((ToolResultStatus::Error, ToolOutput::error_text(format!("failed to allocate background task id: {err}")))) }
                 }
             }
-            BackgroundingPolicy::SelfManaged => {
-                if let Some(sig) = bg_signal {
-                    sig.cancel();
-                }
-                match timeout(cancel_grace, exec_fut).await {
-                    Ok(res) => ExecControlResult::Completed(Box::new(res)),
-                    Err(_elapsed) => {
-                        call_cancel.cancel();
-                        ExecControlResult::TimedOut(timeout_ms)
-                    }
-                }
-            }
-            BackgroundingPolicy::Never => {
-                call_cancel.cancel();
-                ExecControlResult::TimedOut(timeout_ms)
-            }
+            BackgroundingPolicy::SelfManaged => { if let Some(sig) = bg_signal { sig.cancel(); } grace_wait(exec_fut, cancel_grace, discard_token, call_cancel, timeout_outcome(ms)).await }
+            BackgroundingPolicy::Never => { call_cancel.cancel(); Some(timeout_outcome(ms)) }
         },
         () = batch_token.cancelled() => {
             call_cancel.cancel();
-            match timeout(cancel_grace, exec_fut).await {
-                Ok(res) => ExecControlResult::Completed(Box::new(res)),
-                Err(_elapsed) => ExecControlResult::CompletionUnknown,
-            }
+            let unk = (ToolResultStatus::CompletionUnknown, ToolOutput::error_text("Tool execution exceeded cancellation grace period; completion status unknown."));
+            grace_wait(exec_fut, cancel_grace, discard_token, call_cancel, unk).await
         }
     }
 }
 
+const fn is_error_status(s: ToolResultStatus) -> bool {
+    matches!(
+        s,
+        ToolResultStatus::Error
+            | ToolResultStatus::Denied
+            | ToolResultStatus::Cancelled
+            | ToolResultStatus::TimedOut
+            | ToolResultStatus::CompletionUnknown
+    )
+}
+fn emit_terminal_event(
+    obs: &Option<Observation>,
+    tag: CallTag<'_>,
+    status: ToolResultStatus,
+    output: &[ToolExecOutput],
+    duration_ms: DurationMs,
+    background_task_id: Option<TaskId>,
+) {
+    emit_obs(obs, || match status {
+        ToolResultStatus::TimedOut
+        | ToolResultStatus::Cancelled
+        | ToolResultStatus::CompletionUnknown => Event::ToolCallInterrupted {
+            turn: tag.turn,
+            tool_call_id: tag.id.clone(),
+            tool_name: tag.name.clone(),
+            ordinal: tag.ordinal,
+            reason: if status == ToolResultStatus::TimedOut {
+                ToolInterruptReason::Timeout
+            } else {
+                ToolInterruptReason::Cancelled
+            },
+            output: output.to_vec(),
+            duration_ms,
+        },
+        _ => Event::ToolCallCompleted {
+            turn: tag.turn,
+            tool_call_id: tag.id.clone(),
+            tool_name: tag.name.clone(),
+            ordinal: tag.ordinal,
+            is_error: is_error_status(status),
+            output: output.to_vec(),
+            duration_ms,
+            background_task_id,
+        },
+    });
+}
 fn emit_obs(obs: &Option<Observation>, build: impl FnOnce() -> Event) {
     if let Some(tx) = obs.as_ref() {
         drop(tx.try_send(build()));
     }
 }
-
 fn elapsed_ms(started_at: Instant) -> DurationMs {
-    let ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-    DurationMs::from(ms)
+    DurationMs::from(u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX))
 }
-
-/// 尝试从连写的畸形多 JSON 字符串（如 `{"a":1}{"b":2}`）提取首个合法 JSON 对象。
 fn try_recover_concatenated_json(raw: &str) -> Result<Option<Value>, serde_json::Error> {
     let trimmed = raw.trim();
     if !trimmed.starts_with('{') {
@@ -1389,5 +1163,8 @@ fn try_recover_concatenated_json(raw: &str) -> Result<Option<Value>, serde_json:
         return Ok(None);
     };
     let first = first_res?;
-    Ok(first.is_object().then_some(first))
+    let has_trailing = trimmed
+        .get(stream.byte_offset()..)
+        .is_some_and(|rest| !rest.trim().is_empty());
+    Ok((has_trailing && first.is_object()).then_some(first))
 }

@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::macros::deserialize_null_default;
+use crate::macros::{deserialize_null_default, wire_enum, wire_structs};
 use crate::protocol::AssistantPhase;
 
 use super::compaction::{Annotation, LogProb};
@@ -18,185 +18,59 @@ use super::tools::{
     WebSearchToolCall,
 };
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ResponseOutputText {
-    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
-    pub ty: Option<String>,
-    pub text: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub annotations: Vec<Annotation>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub logprobs: Vec<LogProb>,
+wire_structs! {
+    no_eq pub struct ResponseOutputText {
+        #[serde(rename = "type")] pub ty?: String, pub text: String,
+        #[serde(default, deserialize_with = "deserialize_null_default")] pub annotations: Vec<Annotation>,
+        #[serde(default, deserialize_with = "deserialize_null_default")] pub logprobs: Vec<LogProb>,
+    }
+    pub struct CompactionOutputItem { pub id?: String, pub encrypted_content: String, pub created_by?: String }
+    no_eq pub struct OutputMessageItem {
+        pub id: String, pub phase?: AssistantPhase, pub role?: String,
+        #[serde(default, deserialize_with = "deserialize_null_default")] pub content: Vec<OutputContent>,
+        pub status?: String,
+    }
+    pub struct FunctionCallItem {
+        pub id?: String, pub call_id?: String, pub name?: String, pub arguments?: String,
+        pub status?: String, #[serde(rename = "async")] pub is_async?: bool,
+        pub caller?: ItemCaller, pub namespace?: String,
+    }
+    pub struct FunctionCallOutputItem {
+        pub id?: String, pub call_id?: String, pub output?: ToolCallOutputContent, pub status?: String,
+        pub caller?: ItemCaller, pub created_by?: String, pub name?: String, pub namespace?: String,
+    }
+    pub struct AdditionalToolsItem { pub id: String, pub role: String, #[serde(default)] pub tools: Vec<Value> }
+    no_eq pub struct AgentMessageItem {
+        pub id: String, pub author: String, #[serde(default)] pub content: Vec<AgentMessageContent>,
+        pub recipient: String, pub agent?: AgentInfo,
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum OutputContent {
-    OutputText {
-        text: String,
-        #[serde(default, deserialize_with = "deserialize_null_default")]
-        annotations: Vec<Annotation>,
-        #[serde(default, deserialize_with = "deserialize_null_default")]
-        logprobs: Vec<LogProb>,
-    },
-    Refusal {
-        refusal: String,
-    },
-    SummaryText {
-        text: String,
-    },
-    ReasoningText {
-        text: String,
-    },
-    #[serde(other)]
-    Unknown,
+wire_enum! {
+    #[serde(tag = "type", rename_all = "snake_case")]
+    no_eq pub enum OutputContent {
+        OutputText {
+            text: String,
+            #[serde(default, deserialize_with = "deserialize_null_default")] annotations: Vec<Annotation>,
+            #[serde(default, deserialize_with = "deserialize_null_default")] logprobs: Vec<LogProb>,
+        },
+        Refusal { refusal: String }, SummaryText { text: String }, ReasoningText { text: String },
+        #[serde(other)] Unknown,
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum AgentMessageContent {
-    InputText {
-        text: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        prompt_cache_breakpoint: Option<PromptCacheBreakpoint>,
-    },
-    OutputText {
-        text: String,
-        #[serde(default)]
-        annotations: Vec<Annotation>,
-        #[serde(default)]
-        logprobs: Vec<LogProb>,
-    },
-    Text {
-        text: String,
-    },
-    SummaryText {
-        text: String,
-    },
-    ReasoningText {
-        text: String,
-    },
-    Refusal {
-        refusal: String,
-    },
-    InputImage {
-        detail: ImageDetail,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        file_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        image_url: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        prompt_cache_breakpoint: Option<PromptCacheBreakpoint>,
-    },
-    ComputerScreenshot {
-        detail: ImageDetail,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        file_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        image_url: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        prompt_cache_breakpoint: Option<PromptCacheBreakpoint>,
-    },
-    InputFile {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        detail: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        file_data: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        file_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        file_url: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        filename: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        prompt_cache_breakpoint: Option<PromptCacheBreakpoint>,
-    },
-    EncryptedContent {
-        encrypted_content: String,
-    },
-    #[serde(other)]
-    Unknown,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CompactionOutputItem {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    pub encrypted_content: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub created_by: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct OutputMessageItem {
-    pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub phase: Option<AssistantPhase>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub role: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub content: Vec<OutputContent>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FunctionCallItem {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub call_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub arguments: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status: Option<String>,
-    #[serde(default, rename = "async", skip_serializing_if = "Option::is_none")]
-    pub is_async: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub caller: Option<ItemCaller>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub namespace: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FunctionCallOutputItem {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub call_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output: Option<ToolCallOutputContent>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub caller: Option<ItemCaller>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub created_by: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub namespace: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AdditionalToolsItem {
-    pub id: String,
-    pub role: String,
-    #[serde(default)]
-    pub tools: Vec<Value>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AgentMessageItem {
-    pub id: String,
-    pub author: String,
-    #[serde(default)]
-    pub content: Vec<AgentMessageContent>,
-    pub recipient: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent: Option<AgentInfo>,
+wire_enum! {
+    #[serde(tag = "type", rename_all = "snake_case")]
+    no_eq pub enum AgentMessageContent {
+        InputText { text: String, prompt_cache_breakpoint?: PromptCacheBreakpoint },
+        OutputText { text: String, #[serde(default)] annotations: Vec<Annotation>, #[serde(default)] logprobs: Vec<LogProb> },
+        Text { text: String }, SummaryText { text: String }, ReasoningText { text: String }, Refusal { refusal: String },
+        InputImage { detail: ImageDetail, file_id?: String, image_url?: String, prompt_cache_breakpoint?: PromptCacheBreakpoint },
+        ComputerScreenshot { detail: ImageDetail, file_id?: String, image_url?: String, prompt_cache_breakpoint?: PromptCacheBreakpoint },
+        InputFile { detail?: String, file_data?: String, file_id?: String, file_url?: String, filename?: String, prompt_cache_breakpoint?: PromptCacheBreakpoint },
+        EncryptedContent { encrypted_content: String },
+        #[serde(other)] Unknown,
+    }
 }
 
 /// Responses API 有序输出条目集合（序列化与 wire JSON 一致，可直接作为下轮 `input` 回放）。
@@ -240,7 +114,6 @@ pub enum OutputItem {
 }
 
 impl OutputItem {
-    /// 构造用于下轮 Responses 请求 `input` 回放的条目副本（剥离 `Reasoning` 的输出专用 `status`）。
     #[must_use]
     pub fn for_input_replay(&self) -> Self {
         match self {

@@ -3,16 +3,15 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
 use serde::de::IgnoredAny;
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::anthropic::CacheControl;
 use crate::id::{ToolCallId, ToolName};
+use crate::macros::{impl_with_opt, join_non_empty, wire_structs};
 
-use super::file::File;
-use super::image::{Image, ImageMediaType};
-use super::text::Text;
+use super::{File, Image, ImageMediaType, Text};
 
 /// 结构化工具输入参数（JSON 值透明封装）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,12 +24,11 @@ impl ToolInput {
         Self(value)
     }
 
-    /// 尝试从 JSON 字符串解析工具输入；若非法 JSON 则回退为空对象 `{}`。
     #[must_use]
     pub fn from_json_str_or_empty(raw: &str) -> Self {
         serde_json::from_str::<Value>(raw)
             .map(Self)
-            .unwrap_or_else(|_| Self(Value::Object(serde_json::Map::new())))
+            .unwrap_or_else(|_| Self(Value::Object(Map::new())))
     }
 
     #[must_use]
@@ -39,7 +37,7 @@ impl ToolInput {
     }
 }
 
-/// 校验工具参数 JSON 字符串是否合法；非法时返回安全占位 `"{}"` 以避免上游协议 400。
+/// 校验工具参数 JSON 字符串是否合法；非法时返回安全占位 `"{}"`。
 #[must_use]
 pub fn sanitize_tool_arguments(arguments: &str) -> Cow<'_, str> {
     if serde_json::from_str::<IgnoredAny>(arguments).is_ok() {
@@ -49,19 +47,16 @@ pub fn sanitize_tool_arguments(arguments: &str) -> Cow<'_, str> {
     }
 }
 
-/// 模型发起的客户端工具调用。
-///
-/// 同时持有结构化 `input`（供本地工具执行与 Anthropic 回传）与可选 `raw_arguments`
-/// （原样保留 OpenAI 下发的 JSON 参数文本，用于字节级稳定的前缀 KV-Cache 回放）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolUse {
-    pub id: ToolCallId,
-    pub name: ToolName,
-    pub input: ToolInput,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub raw_arguments: Option<Arc<str>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_control: Option<CacheControl>,
+wire_structs! {
+    pub struct ToolUse {
+        pub id: ToolCallId, pub name: ToolName, pub input: ToolInput,
+        pub raw_arguments?: Arc<str>, pub cache_control?: CacheControl,
+    }
+    pub struct ToolSpec { pub name: ToolName, pub description?: Arc<str>, pub parameters: Value }
+    pub struct ToolCallResult {
+        pub tool_use_id: ToolCallId, pub content: Vec<ToolExecOutput>,
+        pub is_error?: bool, pub cache_control?: CacheControl,
+    }
 }
 
 impl ToolUse {
@@ -76,16 +71,9 @@ impl ToolUse {
         }
     }
 
-    #[must_use]
-    pub fn with_raw_arguments(mut self, raw_arguments: impl Into<Arc<str>>) -> Self {
-        self.raw_arguments = Some(raw_arguments.into());
-        self
-    }
-
-    #[must_use]
-    pub fn with_cache_control(mut self, cache_control: CacheControl) -> Self {
-        self.cache_control = Some(cache_control);
-        self
+    impl_with_opt! {
+        with_raw_arguments => raw_arguments: into Arc<str>;
+        with_cache_control => cache_control: CacheControl;
     }
 
     #[must_use]
@@ -93,8 +81,6 @@ impl ToolUse {
         Self::new(id, name, input).with_cache_control(CacheControl::ephemeral())
     }
 
-    /// 返回用于 OpenAI 协议回传的合法 JSON 参数字符串。
-    /// 优先复用合法的 `raw_arguments` 保持字节稳定；若不存在或非法则序列化 `input` 或兜底 `"{}"`。
     #[must_use]
     pub fn wire_arguments(&self) -> Cow<'_, str> {
         if let Some(raw) = self.raw_arguments.as_deref()
@@ -108,16 +94,6 @@ impl ToolUse {
     }
 }
 
-/// 发往模型的工具声明。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolSpec {
-    pub name: ToolName,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<Arc<str>>,
-    pub parameters: Value,
-}
-
-/// 跨协议工具选择策略。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToolChoice {
@@ -127,37 +103,28 @@ pub enum ToolChoice {
     Function { name: ToolName },
 }
 
-/// 工具调用未执行的原因来源。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolDenialSource {
-    /// 用户明确拒绝了权限请求。
     User,
-    /// Agent hook 阻止了工具调用。
     Hook,
-    /// 权限策略拒绝了工具调用。
     PermissionCheck,
-    /// 权限请求在得到答复前被取消或关闭。
     Cancelled,
 }
 
 impl ToolDenialSource {
     #[must_use]
     pub fn format_message(self, why: &str) -> String {
-        match self {
-            Self::User => format!("Tool execution was denied by the user: {why}"),
-            Self::Hook => format!("Tool execution was blocked by an agent hook: {why}"),
-            Self::PermissionCheck => {
-                format!("Tool execution was denied by the permission policy: {why}")
-            }
-            Self::Cancelled => {
-                format!("Tool execution was cancelled before it started: {why}")
-            }
-        }
+        let prefix = match self {
+            Self::User => "Tool execution was denied by the user",
+            Self::Hook => "Tool execution was blocked by an agent hook",
+            Self::PermissionCheck => "Tool execution was denied by the permission policy",
+            Self::Cancelled => "Tool execution was cancelled before it started",
+        };
+        format!("{prefix}: {why}")
     }
 }
 
-/// 工具执行输出单个内容块（支持文本、图片、文件）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ToolExecOutput {
@@ -171,12 +138,10 @@ impl ToolExecOutput {
     pub fn text(result: impl Into<Arc<str>>, cache_control: Option<CacheControl>) -> Self {
         Self::Text(Text::new(result, cache_control))
     }
-
     #[must_use]
     pub fn text_default_cache(result: impl Into<Arc<str>>) -> Self {
         Self::Text(Text::with_ephemeral_cache(result))
     }
-
     #[must_use]
     pub fn base64_image(
         data: impl Into<Arc<str>>,
@@ -185,7 +150,6 @@ impl ToolExecOutput {
     ) -> Self {
         Self::Image(Image::base64(data, media_type, cache_control))
     }
-
     #[must_use]
     pub fn base64_image_default_cache(
         data: impl Into<Arc<str>>,
@@ -197,22 +161,10 @@ impl ToolExecOutput {
             Some(CacheControl::ephemeral()),
         ))
     }
-
     #[must_use]
     pub fn file(file: File) -> Self {
         Self::File(file)
     }
-}
-
-/// 本地工具执行结果载荷。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolCallResult {
-    pub tool_use_id: ToolCallId,
-    pub content: Vec<ToolExecOutput>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub is_error: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_control: Option<CacheControl>,
 }
 
 impl ToolCallResult {
@@ -225,7 +177,6 @@ impl ToolCallResult {
             cache_control: None,
         }
     }
-
     #[must_use]
     pub fn error_text(tool_use_id: ToolCallId, content: impl Into<Arc<str>>) -> Self {
         Self {
@@ -235,37 +186,18 @@ impl ToolCallResult {
             cache_control: None,
         }
     }
-
     #[must_use]
     pub fn deny(tool_use_id: ToolCallId, source: ToolDenialSource, why: &str) -> Self {
-        Self {
-            tool_use_id,
-            content: vec![ToolExecOutput::text(source.format_message(why), None)],
-            is_error: Some(true),
-            cache_control: None,
-        }
+        Self::error_text(tool_use_id, source.format_message(why))
     }
-
-    #[must_use]
-    pub fn with_cache_control(mut self, cache_control: CacheControl) -> Self {
-        self.cache_control = Some(cache_control);
-        self
-    }
-
+    impl_with_opt! { with_cache_control => cache_control: CacheControl; }
     #[must_use]
     pub fn text_content(&self) -> String {
-        let mut out = String::new();
-        for item in &self.content {
-            if let ToolExecOutput::Text(text) = item {
-                if !out.is_empty() {
-                    out.push('\n');
-                }
-                out.push_str(text.as_str());
-            }
-        }
-        out
+        join_non_empty(self.content.iter().filter_map(|item| match item {
+            ToolExecOutput::Text(text) => Some(text.as_str()),
+            _ => None,
+        }))
     }
-
     #[must_use]
     pub fn has_images(&self) -> bool {
         self.content

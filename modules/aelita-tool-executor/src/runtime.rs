@@ -1,9 +1,6 @@
-//! `DefaultToolRuntime`：实现 `aelita_tools::ToolRuntime`（GAT 零装箱门面，串联注册表、ToolSearch 与零锁执行器）。
+//! `DefaultToolRuntime`：实现 `aelita_tools::ToolRuntime`（GAT 零装箱门面）。
 
-use std::any::Any;
-use std::fmt::{self, Debug, Formatter};
-use std::sync::Arc;
-
+use crate::executor::{DefaultTurnToolExecutor, ToolExecutorConfig};
 use aelita_protocol_serialization::{HostedTool, ToolChoice, ToolDefSource};
 use aelita_tool_search::{
     ArenaBm25SearchIndex, ToolProjectionConfig, ToolSearchService, on_compacted_tools,
@@ -16,10 +13,10 @@ use aelita_tools::{
 use aelita_types::context::{Context, ConversationItem, UserItem};
 use ahash::AHashSet;
 use smallvec::SmallVec;
+use std::any::Any;
+use std::fmt::{self, Debug, Formatter};
+use std::sync::Arc;
 
-use crate::executor::{DefaultTurnToolExecutor, ToolExecutorConfig};
-
-/// Aelita 默认高性能零锁工具运行时（零 Hook、零 Permission，对 `AgentLoop` 完全透明）。
 #[derive(Default)]
 pub struct DefaultToolRuntime {
     pub executor_config: ToolExecutorConfig,
@@ -28,7 +25,6 @@ pub struct DefaultToolRuntime {
     pub parallel_tool_calls: Option<bool>,
     pub spill_store: Option<Arc<dyn OutputSpillStore>>,
 }
-
 impl Debug for DefaultToolRuntime {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("DefaultToolRuntime")
@@ -38,32 +34,27 @@ impl Debug for DefaultToolRuntime {
             .finish()
     }
 }
-
 impl DefaultToolRuntime {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
-
     #[must_use]
     pub const fn with_executor_config(mut self, cfg: ToolExecutorConfig) -> Self {
         self.executor_config = cfg;
         self
     }
-
     #[must_use]
     pub const fn with_projection_config(mut self, cfg: ToolProjectionConfig) -> Self {
         self.projection_config = cfg;
         self
     }
-
     #[must_use]
     pub fn with_spill_store(mut self, store: Arc<dyn OutputSpillStore>) -> Self {
         self.spill_store = Some(store);
         self
     }
 
-    /// 零锁复用或按 `registry.revision` 重建 `Arc<ArenaBm25SearchIndex>`。
     fn ensure_search_index(state: &mut ToolSessionState) -> Arc<ArenaBm25SearchIndex> {
         let rev = state.active_registry.revision;
         if let Some((cached_rev, ref cached_any)) = state.search_index_cache
@@ -83,7 +74,6 @@ impl ToolRuntime for DefaultToolRuntime {
         = ProjectedToolDefs<'a>
     where
         Self: 'a;
-
     type Executor<'a>
         = DefaultTurnToolExecutor<'a>
     where
@@ -95,12 +85,9 @@ impl ToolRuntime for DefaultToolRuntime {
         _context: &Context,
         state: &'a mut ToolSessionState,
     ) -> TurnToolPlan<'a, Self::Defs<'a>> {
-        let (defs, pre_turn_injections) =
-            project_turn_tools(model, state, &self.projection_config);
-        let custom_tools = (defs.tool_len() > 0).then_some(defs);
-
+        let (defs, pre_turn_injections) = project_turn_tools(model, state, &self.projection_config);
         TurnToolPlan {
-            custom_tools,
+            custom_tools: (defs.tool_len() > 0).then_some(defs),
             hosted_tools: &[] as &[HostedTool<'a>],
             choice: self.tool_choice.clone(),
             parallel_tool_calls: self.parallel_tool_calls,
@@ -114,16 +101,13 @@ impl ToolRuntime for DefaultToolRuntime {
         state: &'a mut ToolSessionState,
     ) -> Self::Executor<'a> {
         let registry = Arc::clone(&state.active_registry);
-
-        // 若存在延迟工具且调用方未预注入 `ToolSearchService`，保留原服务并浅克隆补齐。
         if registry.has_deferred_tools() && turn_ctx.services.find::<ToolSearchService>().is_none()
         {
-            let index = Self::ensure_search_index(state);
-            let mut search_svc = ToolSearchService::new(Arc::clone(&registry), index);
-            search_svc.max_returned_schema_bytes = self.projection_config.max_returned_schema_bytes;
-            turn_ctx.services = Arc::new(turn_ctx.services.with_added(Arc::new(search_svc)));
+            let mut svc =
+                ToolSearchService::new(Arc::clone(&registry), Self::ensure_search_index(state));
+            svc.max_returned_schema_bytes = self.projection_config.max_returned_schema_bytes;
+            turn_ctx.services = Arc::new(turn_ctx.services.with_added(Arc::new(svc)));
         }
-
         DefaultTurnToolExecutor::new(
             self.executor_config,
             turn_ctx,
@@ -138,19 +122,29 @@ impl ToolRuntime for DefaultToolRuntime {
         context: &Context,
         state: &mut ToolSessionState,
     ) -> SmallVec<[UserItem; 2]> {
-        // 清理已不在压缩后窗口内的 ContentReplacementState 记录。
-        let mut present = AHashSet::new();
-        for item in context.conversations() {
-            if let ConversationItem::ToolResult(tr) = item {
-                let _ins = present.insert(Arc::clone(tr.tool_call_id.as_ref()));
-            }
+        if !state.content_replacements.seen_ids.is_empty()
+            || !state.content_replacements.replacements.is_empty()
+        {
+            let present: AHashSet<Arc<str>> = context
+                .conversations()
+                .iter()
+                .filter_map(|item| match item {
+                    ConversationItem::ToolResult(tr) => Some(Arc::clone(tr.tool_call_id.as_ref())),
+                    _ => None,
+                })
+                .collect();
+            state.content_replacements.retain_present(&present);
         }
-        state.content_replacements.retain_present(&present);
-
         let registry = Arc::clone(&state.active_registry);
-        let include_use = self.projection_config.deferred_mode_override
-            != Some(NativeDeferredCapability::AnthropicDeferLoading)
-            && self.projection_config.enable_use_tool;
-        on_compacted_tools(&registry, state, include_use)
+        let mode = self
+            .projection_config
+            .deferred_mode_override
+            .or_else(|| state.cached_plan_key.map(|k| k.deferred_capability))
+            .unwrap_or(NativeDeferredCapability::None);
+        on_compacted_tools(
+            &registry,
+            state,
+            mode == NativeDeferredCapability::None && self.projection_config.enable_use_tool,
+        )
     }
 }

@@ -1,7 +1,4 @@
 //! 网络采样 Actor 层（`SamplerActor`）。
-//!
-//! - 通过 [`SamplerMailAddr`] 与单线程 [`SamplerActor`] 通信，内部使用固定容量 [`RequestRingBuffer`] 排队。
-//! - 出站接收序列化 `Bytes`（[`HttpRequestSpec`]），入站支持三协议解码输出 `aelita-types` 统一语义结果或 [`ResponseDecode::Raw`] 透传。
 
 #![deny(clippy::indexing_slicing)]
 

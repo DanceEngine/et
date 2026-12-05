@@ -10,18 +10,19 @@ use aelita_events::{
 };
 use aelita_hooks::{
     AgentLoopHook, CoreHookPoint, HookChain, HookEntryConfig, HookError, HookFailurePolicy,
-    HookFuture, HookHealth, HookPointSet, PreToolUseAction, PreToolUseContext,
-    PreToolUseHookOutcome, StopHookAction, StopHookContext, StopHookOutcome, TurnEndClaim,
-    TurnErrorContext, TurnErrorHookAction, TurnInterruptContext, TurnStartContext,
-    TurnStartHookOutcome,
+    HookFuture, HookHealth, HookPointSet, MAX_HOOK_DENIAL_REASON_BYTES, PreToolUseAction,
+    PreToolUseContext, PreToolUseHookOutcome, StopGuard, StopHookAction, StopHookContext,
+    StopHookOutcome, StreamEventContext, TurnEndClaim, TurnErrorContext, TurnErrorHookAction,
+    TurnInterruptContext, TurnStartContext, TurnStartHookOutcome,
 };
 use aelita_tools::{ServiceMap, ToolDescriptor, ToolKind};
 use aelita_types::basic_types::ToolInput;
 use aelita_types::context::Context;
-use aelita_types::id::{ChannelCapacity, DurationMs, SessionId, TurnIndex};
-use aelita_types::protocol::{ApiProtocol, Usage};
+use aelita_types::id::{ChannelCapacity, DurationMs, RequestId, SessionId, TurnIndex};
+use aelita_types::protocol::{ApiProtocol, ModelStreamDelta, Usage};
 use serde_json::json;
 use smallvec::smallvec;
+use tokio::task::yield_now;
 
 use common::{
     TestResult, model_id, sample_injection, sample_pre_tool_ctx, sample_stop_ctx, tool_call_id,
@@ -495,5 +496,152 @@ async fn stop_guard_enforces_turn_end_mutual_exclusion_and_resets_on_new_turn() 
         continued.action,
         StopHookAction::Continue { ref feedback } if feedback.as_ref() == "run=1"
     ));
+    Ok(())
+}
+
+struct FlakyStreamOnceHook {
+    name: &'static str,
+    is_async: bool,
+    attempt: u32,
+    last_health: HookHealth,
+}
+
+impl AgentLoopHook for FlakyStreamOnceHook {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn health(&self) -> HookHealth {
+        self.last_health
+    }
+
+    fn on_stream_event<'a>(&'a mut self, _ctx: StreamEventContext<'a>) -> HookFuture<'a, ()> {
+        self.attempt += 1;
+        let attempt = self.attempt;
+        if self.is_async {
+            HookFuture::pending(async move {
+                yield_now().await;
+                self.last_health = if attempt == 1 {
+                    HookHealth::Broken
+                } else {
+                    HookHealth::Healthy
+                };
+                Ok(())
+            })
+        } else {
+            self.last_health = if attempt == 1 {
+                HookHealth::Broken
+            } else {
+                HookHealth::Healthy
+            };
+            HookFuture::ok(())
+        }
+    }
+}
+
+#[tokio::test]
+async fn stream_event_once_not_consumed_when_broken_sync_or_async() -> TestResult {
+    let delta = ModelStreamDelta::Text {
+        text: Arc::from("tok"),
+    };
+    let ctx = StreamEventContext {
+        session_id: SessionId::now_v7(),
+        turn: TurnIndex::new(1),
+        request_id: RequestId::now_v7(),
+        chunk_index: 0,
+        delta: &delta,
+        subagent: None,
+    };
+
+    for is_async in [false, true] {
+        let mut chain = HookChain::new();
+        chain.try_push_for_point(
+            Box::new(FlakyStreamOnceHook {
+                name: "flaky_stream",
+                is_async,
+                attempt: 0,
+                last_health: HookHealth::Healthy,
+            }),
+            CoreHookPoint::StreamEvent,
+            HookEntryConfig {
+                once: true,
+                ..Default::default()
+            },
+        )?;
+        chain.on_stream_event(ctx).await?;
+        assert_eq!(
+            chain.len(),
+            1,
+            "broken once stream hook (async={is_async}) must not be consumed"
+        );
+        assert!(chain.has_subscribers(CoreHookPoint::StreamEvent));
+
+        chain.on_stream_event(ctx).await?;
+        assert!(
+            chain.is_empty(),
+            "healthy once stream hook (async={is_async}) must be consumed"
+        );
+        assert!(!chain.has_subscribers(CoreHookPoint::StreamEvent));
+    }
+    Ok(())
+}
+
+struct VerboseContinueStopHook;
+
+impl AgentLoopHook for VerboseContinueStopHook {
+    fn name(&self) -> &str {
+        "verbose_continue"
+    }
+
+    fn before_stop<'a>(&'a mut self, _ctx: StopHookContext<'a>) -> HookFuture<'a, StopHookOutcome> {
+        HookFuture::ok(StopHookOutcome {
+            action: StopHookAction::Continue {
+                feedback: Arc::from("x".repeat(MAX_HOOK_DENIAL_REASON_BYTES + 200)),
+            },
+            additional_context: smallvec![sample_injection("should_clear_at_limit")],
+            system_message: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn stop_guard_caps_feedback_clears_context_on_downgrade_and_preserves_claim() -> TestResult {
+    let usage = Usage::default();
+    let context = Context::new();
+    let services = ServiceMap::new();
+    let turn = TurnIndex::new(1);
+
+    let mut chain = HookChain::new().with_max_stop_continuations(1);
+    chain.try_push(Box::new(VerboseContinueStopHook))?;
+
+    let first = chain
+        .before_stop(sample_stop_ctx(turn, &usage, &context, &services))
+        .await?;
+    match first.action {
+        StopHookAction::Continue { feedback } => {
+            assert_eq!(feedback.len(), MAX_HOOK_DENIAL_REASON_BYTES);
+        }
+        other => return Err(format!("expected Continue, got {other:?}").into()),
+    }
+    assert_eq!(first.additional_context.len(), 1);
+
+    let downgraded = chain
+        .before_stop(sample_stop_ctx(turn, &usage, &context, &services))
+        .await?;
+    assert!(matches!(downgraded.action, StopHookAction::Allow));
+    assert!(downgraded.additional_context.is_empty());
+
+    let mut guard = StopGuard::default();
+    assert!(guard.try_claim_turn_end(turn, TurnEndClaim::TurnInterrupt));
+    let resolved = guard.resolve_stop_action_with_limit(
+        turn,
+        StopHookAction::Continue {
+            feedback: Arc::from("late"),
+        },
+        0,
+        8,
+    );
+    assert!(matches!(resolved, StopHookAction::Allow));
+    assert_eq!(guard.claimed_end, Some(TurnEndClaim::TurnInterrupt));
     Ok(())
 }

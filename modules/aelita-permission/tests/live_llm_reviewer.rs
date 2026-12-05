@@ -26,7 +26,9 @@ use aelita_sampler::{
 use aelita_tools::{ServiceMap, ToolDescriptor, ToolKind};
 use aelita_types::basic_types::{ToolInput, ToolUse};
 use aelita_types::context::{Context, ConversationItem, ToolResultItem, UserItem};
-use aelita_types::id::{EndpointUrl, ModelId, PromptId, Timestamp, ToolCallId, ToolName, TurnIndex};
+use aelita_types::id::{
+    EndpointUrl, ModelId, PromptId, Timestamp, ToolCallId, ToolName, TurnIndex,
+};
 use aelita_types::prompt::Prompt;
 use aelita_types::protocol::ApiProtocol;
 use serde_json::json;

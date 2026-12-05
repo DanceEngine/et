@@ -443,7 +443,14 @@ async fn timeout_backgrounding_spill_aggregate_and_pairing() {
             false,
         ),
     ];
-    apply_turn_aggregate_budget(sid, &mut replay_batch, &mut state, cfg, Some(&MemSpillStore)).await;
+    apply_turn_aggregate_budget(
+        sid,
+        &mut replay_batch,
+        &mut state,
+        cfg,
+        Some(&MemSpillStore),
+    )
+    .await;
     assert_eq!(replay_batch[0].0.text_content().len(), 80);
     assert_eq!(replay_batch[1].0.text_content(), big_preview_first);
 
@@ -473,8 +480,14 @@ async fn timeout_backgrounding_spill_aggregate_and_pairing() {
         ),
         false,
     )];
-    apply_turn_aggregate_budget(sid, &mut fail_batch, &mut fail_state, cfg, Some(&FailingSpillStore))
-        .await;
+    apply_turn_aggregate_budget(
+        sid,
+        &mut fail_batch,
+        &mut fail_state,
+        cfg,
+        Some(&FailingSpillStore),
+    )
+    .await;
     let fail_text = fail_batch[0].0.text_content();
     assert!(
         fail_text.contains("output spill failed") && fail_text.contains("disk full"),
@@ -875,7 +888,10 @@ async fn same_file_write_read_and_read_write_parallel_safety_on_real_files() {
         1,
     )
     .await;
-    assert_eq!(res_a, vec![("w1".into(), "wrote:v1".into()), ("r1".into(), "v1".into())]);
+    assert_eq!(
+        res_a,
+        vec![("w1".into(), "wrote:v1".into()), ("r1".into(), "v1".into())]
+    );
 
     // 场景 B：同一文件【先读后写】（Read 慢 60ms、Write 快 10ms，Read 必须读到写前旧值 v1，写后落盘 v2）
     let res_b = run_batch(
@@ -885,7 +901,10 @@ async fn same_file_write_read_and_read_write_parallel_safety_on_real_files() {
         2,
     )
     .await;
-    assert_eq!(res_b, vec![("r2".into(), "v1".into()), ("w2".into(), "wrote:v2".into())]);
+    assert_eq!(
+        res_b,
+        vec![("r2".into(), "v1".into()), ("w2".into(), "wrote:v2".into())]
+    );
     assert_eq!(fs::read_to_string(&file_path).unwrap(), "v2");
 
     // 场景 C：同一文件【并行双读 -> 独占写 -> 并行双读】（前双读真并发且全见 v2；后双读真并发且全见 v3）
@@ -984,7 +1003,10 @@ async fn streaming_push_call_executes_eagerly_before_finish_stream_and_panic_is_
             _ctx: ToolCallContext,
         ) -> BoxFuture<'static, Result<ToolOutput, ToolExecError>> {
             Box::pin(async move {
-                assert!(!input.should_panic, "intentional tool panic for isolation test");
+                assert!(
+                    !input.should_panic,
+                    "intentional tool panic for isolation test"
+                );
                 match input.tag.as_str() {
                     "r1" => {
                         self.r1_started.store(true, Ordering::SeqCst);

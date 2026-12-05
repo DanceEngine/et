@@ -9,16 +9,16 @@ use aelita_types::id::MaxOutputTokens;
 use aelita_types::prompt::{SystemPrompt, SystemPromptSegment};
 use aelita_types::protocol::ReasoningSummary;
 use serde::{Serialize, Serializer, ser::SerializeSeq};
-use serde_json::Value;
 
-use crate::common::{JoinedText, join_text};
+use crate::common::{JoinedText, join_text, non_blank};
 use crate::config::{
-    HostedTool, OutputFormat, ReasoningConfig, RequestMode, SchemaName, SerializationRequest,
-    Temperature, TextVerbosity, ToolDefinition, ToolSchemaRef, ToolsConfig, TopP,
-    WebSocketMetadata,
+    CheckedSchemaRef, HostedTool, OutputFormat, ReasoningConfig, RequestMode, SerializationRequest,
+    Temperature, TextVerbosity, ToolDefinition, ToolsConfig, TopP, WebSocketMetadata,
 };
-use crate::json_schema::validate_openai_strict_schema;
-use crate::openai_common::{openai_service_tier_wire, validate_openai_output_format};
+use crate::json_schema::SchemaDialect;
+use crate::openai_common::{
+    OpenAiJsonSchemaPayload, openai_service_tier_wire, validate_openai_output_format,
+};
 
 use input::{ResponsesInputView, scan_responses_items};
 
@@ -86,24 +86,43 @@ impl Serialize for OpenAIResponsesView<'_> {
             RequestMode::CompactTrigger => {
                 self.serialize_request(serializer, req.context.conversations(), None, true)
             }
-            RequestMode::WebSocket(frame) => self.serialize_request(
+            RequestMode::WebSocket(f) => self.serialize_request(
                 serializer,
-                frame.delta_items,
-                Some((frame.previous_response_id, frame.metadata)),
+                f.delta_items,
+                Some((f.previous_response_id, f.metadata)),
                 false,
             ),
         }
     }
 }
 
+fn system_slice(items: &[ConversationItem], range: Option<(usize, usize)>) -> &[ConversationItem] {
+    range.and_then(|(lo, hi)| items.get(lo..=hi)).unwrap_or(&[])
+}
+
+fn find_system_slice(items: &[ConversationItem]) -> &[ConversationItem] {
+    let mut range: Option<(usize, usize)> = None;
+    for (idx, item) in items.iter().enumerate() {
+        if let ConversationItem::System(sys) = item
+            && non_blank(sys.as_str()).is_some()
+        {
+            range = Some(match range {
+                Some((lo, _)) => (lo, idx),
+                None => (idx, idx),
+            });
+        }
+    }
+    system_slice(items, range)
+}
+
 impl OpenAIResponsesView<'_> {
     fn serialize_compact<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let req = self.req;
-        let items = req.context.conversations();
+        let (req, items) = (self.req, self.req.context.conversations());
         let scan = scan_responses_items::<S::Error>(items, req.config.endpoint_url, false)?;
-
-        let instr_items = if scan.has_system_items { items } else { &[] };
-        let instructions = join_text(InstructionsIter::new(req.config.system, instr_items), "\n\n");
+        let instructions = join_text(
+            InstructionsIter::new(req.config.system, system_slice(items, scan.system_range)),
+            "\n\n",
+        );
         ResponsesCompactPayload {
             model: req.config.model.as_str(),
             input: ResponsesInputView {
@@ -130,22 +149,21 @@ impl OpenAIResponsesView<'_> {
             req.config.endpoint_url,
             req.config.reasoning.is_none(),
         )?;
-
         if let Some(format) = req.config.output_format {
             validate_openai_output_format::<S::Error>(format)?;
         }
-
         let (include_encrypted, reasoning_replay, reasoning) =
             resolve_responses_reasoning(req.config.reasoning, scan.has_reasoning);
         let instr_items = if websocket.is_some() {
-            req.context.conversations()
-        } else if scan.has_system_items {
-            items
+            find_system_slice(req.context.conversations())
         } else {
-            &[]
+            system_slice(items, scan.system_range)
         };
-        let instructions = join_text(InstructionsIter::new(req.config.system, instr_items), "\n\n");
-        let tools_cfg = req.config.tools;
+        let instructions = join_text(
+            InstructionsIter::new(req.config.system, instr_items),
+            "\n\n",
+        );
+        let active_tools = req.config.tools.filter(|t| t.total_len() > 0);
 
         ResponsesRequestPayload {
             event_type: websocket.map(|_| "response.create"),
@@ -165,13 +183,11 @@ impl OpenAIResponsesView<'_> {
                 endpoint_url: req.config.endpoint_url,
             },
             instructions: (!instructions.is_empty()).then_some(instructions),
-            tools: tools_cfg
-                .filter(|t| t.total_len() > 0)
-                .map(ResponsesToolSeqView),
-            tool_choice: tools_cfg
+            tools: active_tools.map(ResponsesToolSeqView),
+            tool_choice: active_tools
                 .and_then(|t| t.choice())
                 .map(ResponsesToolChoiceView),
-            parallel_tool_calls: tools_cfg.and_then(|t| t.parallel()),
+            parallel_tool_calls: active_tools.and_then(|t| t.parallel()),
             temperature: req.config.temperature,
             top_p: req.config.top_p,
             reasoning,
@@ -217,21 +233,16 @@ fn resolve_responses_reasoning(
                 summary: wire_summary(summary),
             }),
         ),
-        Some(ReasoningConfig::Budget { summary, .. }) => {
-            let summary = wire_summary(summary);
-            (
-                true,
-                true,
-                summary.map(|s| ReasoningConfigView {
-                    effort: None,
-                    summary: Some(s),
-                }),
-            )
-        }
+        Some(ReasoningConfig::Budget { summary, .. }) => (
+            true,
+            true,
+            wire_summary(summary).map(|s| ReasoningConfigView {
+                effort: None,
+                summary: Some(s),
+            }),
+        ),
     }
 }
-
-// ── 零拷贝 Instructions 迭代器 ────────────────────────────────────────────
 
 #[derive(Clone)]
 struct InstructionsIter<'a> {
@@ -254,23 +265,24 @@ impl<'a> InstructionsIter<'a> {
 
 impl<'a> Iterator for InstructionsIter<'a> {
     type Item = &'a str;
-
     fn next(&mut self) -> Option<Self::Item> {
-        if let Some(seg) = self.segments.get(self.seg_idx) {
+        while let Some(seg) = self.segments.get(self.seg_idx) {
             self.seg_idx += 1;
-            return Some(seg.content.as_ref());
+            if let Some(t) = non_blank(&seg.content) {
+                return Some(t);
+            }
         }
         while let Some(item) = self.items.get(self.item_idx) {
             self.item_idx += 1;
-            if let ConversationItem::System(sys) = item {
-                return Some(sys.as_str());
+            if let ConversationItem::System(s) = item
+                && let Some(t) = non_blank(s.as_str())
+            {
+                return Some(t);
             }
         }
         None
     }
 }
-
-// ── Text / Reasoning / Tools / ToolChoice ─────────────────────────────────
 
 #[derive(Serialize)]
 struct TextConfigView<'a> {
@@ -285,13 +297,7 @@ struct TextConfigView<'a> {
 enum TextFormatPayloadView<'a> {
     Text,
     JsonObject,
-    JsonSchema {
-        name: SchemaName<'a>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        description: Option<&'a str>,
-        schema: &'a Value,
-        strict: bool,
-    },
+    JsonSchema(OpenAiJsonSchemaPayload<'a>),
 }
 
 impl<'a> TextFormatPayloadView<'a> {
@@ -304,12 +310,12 @@ impl<'a> TextFormatPayloadView<'a> {
                 description,
                 schema,
                 strict,
-            } => Self::JsonSchema {
+            } => Self::JsonSchema(OpenAiJsonSchemaPayload {
                 name: *name,
                 description: *description,
                 schema,
                 strict: *strict,
-            },
+            }),
         }
     }
 }
@@ -328,8 +334,8 @@ impl Serialize for ResponsesToolSeqView<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut seq = serializer.serialize_seq(Some(self.0.total_len()))?;
         if let Some(custom) = self.0.custom() {
-            for index in 0..custom.tool_len() {
-                seq.serialize_element(&ResponsesToolDefView(custom.tool_at(index)))?;
+            for i in 0..custom.tool_len() {
+                seq.serialize_element(&ResponsesToolDefView(custom.tool_at(i)))?;
             }
         }
         for tool in self.0.hosted() {
@@ -346,16 +352,10 @@ struct AutoContainer {
 }
 
 #[derive(Serialize)]
-struct WebSearchHostedTool {
-    #[serde(rename = "type")]
-    kind: &'static str,
-}
-
-#[derive(Serialize)]
-struct CodeInterpreterHostedTool {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    container: AutoContainer,
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ResponsesHostedBuiltin {
+    WebSearchPreview,
+    CodeInterpreter { container: AutoContainer },
 }
 
 struct ResponsesHostedToolView<'a>(HostedTool<'a>);
@@ -363,12 +363,8 @@ struct ResponsesHostedToolView<'a>(HostedTool<'a>);
 impl Serialize for ResponsesHostedToolView<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self.0 {
-            HostedTool::WebSearch => WebSearchHostedTool {
-                kind: "web_search_preview",
-            }
-            .serialize(serializer),
-            HostedTool::CodeExecution => CodeInterpreterHostedTool {
-                kind: "code_interpreter",
+            HostedTool::WebSearch => ResponsesHostedBuiltin::WebSearchPreview.serialize(serializer),
+            HostedTool::CodeExecution => ResponsesHostedBuiltin::CodeInterpreter {
                 container: AutoContainer { kind: "auto" },
             }
             .serialize(serializer),
@@ -386,7 +382,7 @@ struct ResponsesToolDefPayload<'a> {
     name: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<&'a str>,
-    parameters: ToolSchemaRef<'a>,
+    parameters: CheckedSchemaRef<'a>,
     strict: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     defer_loading: Option<bool>,
@@ -398,13 +394,13 @@ impl Serialize for ResponsesToolDefView<'_> {
         if strict {
             self.0
                 .parameters
-                .validate_with(validate_openai_strict_schema::<S::Error>)?;
+                .validate_strict::<S::Error>(SchemaDialect::OpenAiStrict)?;
         }
         ResponsesToolDefPayload {
             kind: "function",
             name: self.0.name.as_str(),
             description: self.0.description,
-            parameters: self.0.parameters,
+            parameters: CheckedSchemaRef(self.0.parameters, strict),
             strict,
             defer_loading: self.0.defer_loading.filter(|v| *v),
         }

@@ -48,7 +48,9 @@ use aelita_types::id::{
     ChannelCapacity, ContextWindow, EndpointUrl, MaxOutputTokens, ModelId, PromptId,
     PromptSegmentSource, SessionId, Timestamp, ToolName,
 };
-use aelita_types::prompt::{Delivery, Prompt, PromptContent, PromptSource, SystemPrompt, SystemPromptSegment, TrustLevel};
+use aelita_types::prompt::{
+    Delivery, Prompt, PromptContent, PromptSource, SystemPrompt, SystemPromptSegment, TrustLevel,
+};
 use aelita_types::protocol::{ApiProtocol, ReasoningEffort};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -117,9 +119,15 @@ async fn write_json(stream: &mut TcpStream, status: &str, json_body: &str) {
 
 enum ScriptedReply {
     Sse(String),
-    Json { status: &'static str, body: String },
+    Json {
+        status: &'static str,
+        body: String,
+    },
     /// 先写入 SSE 首段后等待取消或超时（用于模拟真实流中中断/抢占）。
-    SseThenHold { prefix: String, hold_ms: u64 },
+    SseThenHold {
+        prefix: String,
+        hold_ms: u64,
+    },
 }
 
 async fn spawn_http_script(
@@ -140,7 +148,9 @@ async fn spawn_http_script(
             let _ = cap_tx.send(req);
             match reply {
                 ScriptedReply::Sse(body) => write_sse(&mut stream, &body).await,
-                ScriptedReply::Json { status, body } => write_json(&mut stream, status, &body).await,
+                ScriptedReply::Json { status, body } => {
+                    write_json(&mut stream, status, &body).await
+                }
                 ScriptedReply::SseThenHold { prefix, hold_ms } => {
                     let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
                     let chunk = format!("{:x}\r\n{prefix}\r\n", prefix.len());
@@ -433,9 +443,18 @@ async fn h01_three_protocols_real_http_sse_streaming_tool_loop() {
 
         assert!(matches!(end, LoopEnd::Natural), "protocol={protocol:?}");
         assert_eq!(loop_state.turn_count, 2, "protocol={protocol:?}");
-        assert!(loop_state.final_output_index.is_some(), "protocol={protocol:?}");
-        assert_eq!(loop_state.total_usage.prompt_tokens, 60, "protocol={protocol:?}");
-        assert_eq!(loop_state.total_usage.completion_tokens, 20, "protocol={protocol:?}");
+        assert!(
+            loop_state.final_output_index.is_some(),
+            "protocol={protocol:?}"
+        );
+        assert_eq!(
+            loop_state.total_usage.prompt_tokens, 60,
+            "protocol={protocol:?}"
+        );
+        assert_eq!(
+            loop_state.total_usage.completion_tokens, 20,
+            "protocol={protocol:?}"
+        );
 
         let req1 = cap_rx.recv().await.unwrap();
         let req2 = cap_rx.recv().await.unwrap();
@@ -556,7 +575,11 @@ async fn h02_real_http_retry_exhaustion_falls_back_to_unary_bytes() {
     let r3: Value = serde_json::from_str(&cap_rx.recv().await.unwrap().body).unwrap();
     assert_eq!(r1["stream"], Value::Bool(true));
     assert_eq!(r2["stream"], Value::Bool(true));
-    assert_eq!(r3["stream"], Value::Bool(false), "fallback attempt must send stream=false over HTTP");
+    assert_eq!(
+        r3["stream"],
+        Value::Bool(false),
+        "fallback attempt must send stream=false over HTTP"
+    );
     assert_eq!(ctx.last().unwrap().text_content(), "recovered via unary");
 }
 
@@ -651,7 +674,9 @@ async fn h03_real_http_chat_completions_max_tokens_truncated_tool_recovery() {
         "Turn 2 must inject factual max_tokens tool-cut notice"
     );
     assert!(
-        !ctx.conversations().iter().any(|item| matches!(item, ConversationItem::Assistant(a) if a.tool_uses().next().is_some())),
+        !ctx.conversations().iter().any(
+            |item| matches!(item, ConversationItem::Assistant(a) if a.tool_uses().next().is_some())
+        ),
         "truncated malformed ToolUse must never be written into Context"
     );
 }
@@ -709,11 +734,13 @@ async fn h04_real_http_image_strip_and_overflow_v1_compaction() {
     // 预置多轮足够大的历史以确保 V1CompactionStrategy 能压缩掉 >=5% 体积
     for i in 0..4 {
         let padding = "history_detail_payload_OMEGA-42 ".repeat(80);
-        ctx.push(ConversationItem::User(UserItem::from_prompt(Prompt::user_text(
-            PromptId::now_v7(),
-            Timestamp::new(1_700_000_000_000 + i),
-            format!("turn {i}: {padding}"),
-        ))));
+        ctx.push(ConversationItem::User(UserItem::from_prompt(
+            Prompt::user_text(
+                PromptId::now_v7(),
+                Timestamp::new(1_700_000_000_000 + i),
+                format!("turn {i}: {padding}"),
+            ),
+        )));
     }
     let (ptx, mut prx) = prompt_queue();
     ptx.send(QueueRecord::Push {
@@ -795,16 +822,27 @@ async fn h04_real_http_image_strip_and_overflow_v1_compaction() {
     let req2 = cap_rx.recv().await.unwrap();
     let req_compact = cap_rx.recv().await.unwrap();
     let req3 = cap_rx.recv().await.unwrap();
-    assert!(req1.body.contains("iVBORw0KGgo="), "Attempt 1 must include image");
-    assert!(!req2.body.contains("iVBORw0KGgo="), "Attempt 2 must have stripped image");
+    assert!(
+        req1.body.contains("iVBORw0KGgo="),
+        "Attempt 1 must include image"
+    );
+    assert!(
+        !req2.body.contains("iVBORw0KGgo="),
+        "Attempt 2 must have stripped image"
+    );
     assert!(req_compact.request_line.contains("/v1/chat/completions"));
-    assert!(req3.body.contains("OMEGA-42"), "Post-compaction retry must retain summary fact");
+    assert!(
+        req3.body.contains("OMEGA-42"),
+        "Post-compaction retry must retain summary fact"
+    );
 
     let mut saw_strip = false;
     let mut saw_compact = false;
     while let Some(ev) = obs_rx.recv().await {
         match ev {
-            Event::ImageStripped { stripped_count: 1, .. } => saw_strip = true,
+            Event::ImageStripped {
+                stripped_count: 1, ..
+            } => saw_strip = true,
             Event::CompactionCompleted {
                 before_tokens,
                 after_tokens,
@@ -956,8 +994,14 @@ async fn h05_real_http_mid_stream_preempt_with_human_approval_and_salvage() {
     assert!(matches!(end, LoopEnd::Natural));
     let _req1 = cap_rx.recv().await.unwrap();
     let req2 = cap_rx.recv().await.unwrap();
-    assert!(req2.body.contains("READ_RESULT"), "salvaged read result must be sent in Turn 2");
-    assert!(req2.body.contains("URGENT_PREEMPT_NOW"), "preempted prompt must be claimed in Turn 2");
+    assert!(
+        req2.body.contains("READ_RESULT"),
+        "salvaged read result must be sent in Turn 2"
+    );
+    assert!(
+        req2.body.contains("URGENT_PREEMPT_NOW"),
+        "preempted prompt must be claimed in Turn 2"
+    );
     assert!(!req2.body.contains("SHOULD_NOT_RUN"));
 
     let mut saw_withdrawn = false;

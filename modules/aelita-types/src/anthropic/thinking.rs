@@ -1,13 +1,10 @@
 //! Anthropic Messages 思考与脱敏思考块。
 
-use serde::{Deserialize, Serialize};
+use crate::macros::wire_structs;
 
-/// Anthropic 原生思考块（含验签 `signature`）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ThinkingBlock {
-    pub thinking: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signature: Option<String>,
+wire_structs! {
+    pub struct ThinkingBlock { pub thinking: String, pub signature?: String }
+    pub struct RedactedThinkingBlock { pub data: String }
 }
 
 impl ThinkingBlock {
@@ -18,12 +15,6 @@ impl ThinkingBlock {
             signature,
         }
     }
-}
-
-/// Anthropic 已脱敏思考内容块（不透明 `data` 原样回传）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RedactedThinkingBlock {
-    pub data: String,
 }
 
 impl RedactedThinkingBlock {

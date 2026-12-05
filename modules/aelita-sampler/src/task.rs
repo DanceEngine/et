@@ -1,15 +1,17 @@
-//! 单请求异步执行管道：凭据刷新、大小校验、Zstd 压缩、响应体前重试、SSE/Unary 读取、三协议语义解码、Doom-Loop 与延迟统计。
+//! 单请求异步执行管道（`TaskRunner`）：凭据刷新、单次 Zstd 压缩、重试、有界 Unary / 复用定时器 SSE 与三协议解码。
 
+use std::future::pending;
 use std::pin::{Pin, pin};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aelita_types::id::Timestamp;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures::{Stream, StreamExt};
+use reqwest::Response;
 use reqwest::header::{
     ACCEPT, AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue,
 };
-use reqwest::{Client, Response};
 use tokio::sync::mpsc;
 use tokio::time::{Instant as TokioInstant, sleep, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
@@ -17,16 +19,11 @@ use tokio_util::sync::CancellationToken;
 use crate::compression;
 use crate::doom_loop::{DoomLoopDetector, DoomLoopSignal};
 use crate::endpoint::{AuthScheme, Endpoint, error_detail};
-use crate::error::{
-    ApiErrorCode, CredentialError, RetryReason, SentCredentialState, TransportError,
-};
-use crate::event::{CompletedResponse, SamplerEvent, Usage};
-use crate::metrics::{
-    InferenceLatencyStats, LatencyTracker, StreamSpanTiming, TtftOutcome, duration_ms_between,
-};
+use crate::error::{ApiErrorCode, CredentialError, SentCredentialState, TransportError};
+use crate::event::{SamplerEvent, Usage};
+use crate::metrics::{InferenceLatencyStats, LatencyTracker, TtftOutcome, duration_ms_between};
 use crate::request::{
-    FrameClassifier, FrameMetricClass, ProtocolDecodeContext, RequestCompression, ResponseDecode,
-    ResponseMode, SamplerRequest,
+    FrameClassifier, FrameMetricClass, ResponseDecode, ResponseMode, SamplerRequest,
 };
 use crate::retry::{
     RetryDecision, RetryPolicy, classify_header_timeout_retry, classify_http_status_retry,
@@ -42,13 +39,9 @@ use crate::types::{
     is_http_success,
 };
 
-/// 单请求后台任务结束时回传给 `SamplerActor` 的完成凭证。
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct CompletedRequest {
-    pub(crate) request_id: RequestId,
-}
+const MAX_UNARY_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ERROR_BODY_BYTES: usize = 2 * 1024 * 1024;
 
-/// 驱动单个已出队请求的完整参数集合。
 pub(crate) struct TaskContext {
     pub(crate) queued: QueuedRequest,
     pub(crate) clients: ResolvedClients,
@@ -60,7 +53,6 @@ enum CancellationCause {
     Explicit,
     ReceiverClosed,
 }
-
 enum OpenOutcome {
     Opened {
         response: Response,
@@ -68,253 +60,165 @@ enum OpenOutcome {
         headers: Vec<(String, String)>,
         response_headers_ms: DurationMs,
         attempt: AttemptNumber,
-        timing: StreamSpanTiming,
     },
     Failed(TransportError),
     Cancelled(CancellationCause),
 }
-
-enum RawFrameAction {
-    Delivered,
-    Swallowed,
-    Aborted {
-        error: TransportError,
-        new_signals: Vec<DoomLoopSignal>,
-    },
-    Cancelled(CancellationCause),
-}
-
-enum ProtocolFrameAction {
-    Progress(ProtocolStreamDecoder),
-    Idle(ProtocolStreamDecoder),
-    Terminal(StreamTerminal),
-    DoomAborted {
-        error: TransportError,
-        new_signals: Vec<DoomLoopSignal>,
-        received_usage: Option<Usage>,
-    },
-    Cancelled {
-        cause: CancellationCause,
-        received_usage: Option<Usage>,
-    },
-}
-
-enum AttemptFailure {
-    Retry {
-        backoff: Duration,
-        reason: RetryReason,
-        switch_http1: bool,
-    },
-    Stop(TransportError),
-}
-
-enum UnaryReadOutcome {
+enum BodyOutcome {
     Body(Bytes),
+    Overflow,
     StreamErr(reqwest::Error),
     Timeout,
     Cancelled(CancellationCause),
 }
-
-enum SsePollOutcome {
+enum SsePoll {
     Event(Option<Result<SseEvent, SseError>>),
     IdleTimeout,
     Cancelled(CancellationCause),
 }
+enum SseMode {
+    Raw(Option<FrameClassifier>),
+    Protocol(ProtocolStreamDecoder),
+}
 
-async fn next_sse_event<S>(
-    stream: Pin<&mut Option<SseStream<S>>>,
-) -> Option<Result<SseEvent, SseError>>
-where
-    S: Stream<Item = reqwest::Result<Bytes>>,
-{
-    match stream.as_pin_mut() {
+impl SseMode {
+    fn usage(&self) -> Option<Usage> {
+        match self {
+            Self::Raw(_) => None,
+            Self::Protocol(d) => d.received_usage(),
+        }
+    }
+}
+
+async fn next_sse<S: Stream<Item = reqwest::Result<Bytes>>>(
+    s: Pin<&mut Option<SseStream<S>>>,
+) -> Option<Result<SseEvent, SseError>> {
+    match s.as_pin_mut() {
         Some(mut active) => active.next().await,
         None => None,
     }
 }
 
-fn sse_error_to_transport(err: SseError, frames_delivered: u64) -> TransportError {
+fn sse_err_to_transport(err: SseError, frames_delivered: u64) -> TransportError {
     match err {
-        SseError::Transport(req_err) => TransportError::StreamBroken {
+        SseError::Transport(e) => TransportError::StreamBroken {
             frames_delivered,
-            detail: error_detail(&req_err),
+            detail: error_detail(&e),
         },
         SseError::BufferOverflow { limit } => TransportError::BufferOverflow { limit },
-        SseError::Utf8(utf8_err) => TransportError::ProtocolDecode {
-            detail: format!("invalid UTF-8 in SSE stream: {utf8_err}"),
+        SseError::Utf8(e) => TransportError::ProtocolDecode {
+            detail: format!("invalid UTF-8 in SSE stream: {e}"),
         },
     }
 }
 
-/// 执行单条采样请求并在结束时返回完成凭证。
-pub(crate) async fn run_request_task(ctx: TaskContext) -> CompletedRequest {
-    let request_id = ctx.queued.request.request_id;
-    execute_request(ctx).await;
-    CompletedRequest { request_id }
+struct TaskRunner {
+    request_id: RequestId,
+    endpoint: Arc<Endpoint>,
+    clients: ResolvedClients,
+    response_tx: mpsc::Sender<SamplerEvent>,
+    actor_cancel: CancellationToken,
+    req_cancel: Option<CancellationToken>,
+    idle_timeout: Duration,
+    connect_timeout: Duration,
+    retry_policy: RetryPolicy,
+    latency: LatencyTracker,
+    detector: Option<DoomLoopDetector>,
 }
 
-async fn execute_request(ctx: TaskContext) {
-    let TaskContext {
-        queued,
-        clients,
-        default_retry_policy,
-        actor_cancel,
-    } = ctx;
-
-    let queue_wait_ms = duration_ms_between(queued.enqueued_at, Instant::now());
+pub(crate) async fn run_request_task(ctx: TaskContext) {
+    let queue_wait_ms = duration_ms_between(ctx.queued.enqueued_at, Instant::now());
     let SamplerRequest {
         request_id,
         endpoint,
         payload,
         response_tx,
         options,
-    } = queued.request;
-
-    let req_cancel = options.cancel_token.clone();
-
-    if let Some(cause) = check_cancelled(&actor_cancel, req_cancel.as_ref(), &response_tx) {
-        if matches!(cause, CancellationCause::Explicit) {
-            emit_cancelled_nonblocking(&response_tx, request_id, None, None, Vec::new());
-        }
+    } = ctx.queued.request;
+    let mut runner = TaskRunner {
+        request_id,
+        endpoint,
+        clients: ctx.clients,
+        response_tx,
+        actor_cancel: ctx.actor_cancel,
+        req_cancel: options.cancel_token,
+        idle_timeout: options.timeouts.idle_timeout,
+        connect_timeout: options.timeouts.connect_timeout,
+        retry_policy: options.retry_policy.unwrap_or(ctx.default_retry_policy),
+        latency: LatencyTracker::new(queue_wait_ms),
+        detector: options.doom_loop.map(DoomLoopDetector::new),
+    };
+    if let Some(cause) = runner.check_cancelled() {
+        runner.emit_cancelled(cause, None, None);
         return;
     }
-
     if let Some(limit) = options.max_request_bytes {
         let actual_bytes = payload.body.len() as u64;
         if actual_bytes > limit.into_inner() {
-            emit_failed(
-                &response_tx,
-                request_id,
-                TransportError::RequestTooLarge {
-                    actual_bytes,
-                    max_bytes: limit.into_inner(),
-                },
-                None,
-                None,
-                Vec::new(),
-                &actor_cancel,
-                req_cancel.as_ref(),
-            )
-            .await;
+            runner
+                .emit_failed(
+                    TransportError::RequestTooLarge {
+                        actual_bytes,
+                        max_bytes: limit.into_inner(),
+                    },
+                    None,
+                    None,
+                )
+                .await;
             return;
         }
     }
-
-    let url = match endpoint.resolve_url(&payload.path) {
-        Ok(url) => url,
+    let url = match runner.endpoint.resolve_url(&payload.path) {
+        Ok(u) => u,
         Err(err) => {
-            emit_failed(
-                &response_tx,
-                request_id,
-                err,
-                None,
-                None,
-                Vec::new(),
-                &actor_cancel,
-                req_cancel.as_ref(),
-            )
-            .await;
+            runner.emit_failed(err, None, None).await;
             return;
         }
     };
-
-    let detector = options.doom_loop.map(DoomLoopDetector::new);
-    let base_headers = match build_base_headers(
-        &endpoint,
+    let mut base_headers = match build_base_headers(
+        &runner.endpoint,
         &payload.headers,
         options.response_mode,
-        detector.as_ref(),
+        runner.detector.as_ref(),
     ) {
-        Ok(headers) => headers,
+        Ok(h) => h,
         Err(err) => {
-            emit_failed(
-                &response_tx,
-                request_id,
-                err,
-                None,
-                None,
-                Vec::new(),
-                &actor_cancel,
-                req_cancel.as_ref(),
-            )
-            .await;
+            runner.emit_failed(err, None, None).await;
             return;
         }
     };
+    let (prepared_body, compressed) =
+        compression::maybe_compress_bytes(options.compression, payload.body).await;
+    if compressed {
+        base_headers.insert(CONTENT_ENCODING, HeaderValue::from_static("zstd"));
+    }
 
-    let retry_policy = options.retry_policy.unwrap_or(default_retry_policy);
-    let mut latency = LatencyTracker::new(queue_wait_ms);
-
-    let opened = open_with_retries(
-        OpenParams {
-            request_id,
-            url: &url,
-            path: &payload.path,
-            body: &payload.body,
-            base_headers: &base_headers,
-            endpoint: &endpoint,
-            clients: &clients,
-            retry_policy,
-            compression: options.compression,
-            idle_timeout: options.timeouts.idle_timeout,
-            connect_timeout: options.timeouts.connect_timeout,
-            response_tx: &response_tx,
-            actor_cancel: &actor_cancel,
-            req_cancel: req_cancel.as_ref(),
-        },
-        &mut latency,
-    )
-    .await;
-
-    let (response, status, resp_headers, response_headers_ms, attempt, mut timing) = match opened {
+    let (response, status, resp_headers, response_headers_ms, attempt) = match runner
+        .open_with_retries(&url, &payload.path, &prepared_body, &base_headers)
+        .await
+    {
         OpenOutcome::Opened {
             response,
             status,
             headers,
             response_headers_ms,
             attempt,
-            timing,
-        } => (
-            response,
-            status,
-            headers,
-            response_headers_ms,
-            attempt,
-            timing,
-        ),
+        } => (response, status, headers, response_headers_ms, attempt),
         OpenOutcome::Failed(err) => {
-            let stats = latency.finish(Instant::now());
-            let signals = detector
-                .map(DoomLoopDetector::into_signals)
-                .unwrap_or_default();
-            emit_failed(
-                &response_tx,
-                request_id,
-                err,
-                None,
-                Some(stats),
-                signals,
-                &actor_cancel,
-                req_cancel.as_ref(),
-            )
-            .await;
+            let stats = runner.latency.finish(Instant::now());
+            runner.emit_failed(err, None, Some(stats)).await;
             return;
         }
         OpenOutcome::Cancelled(cause) => {
-            if matches!(cause, CancellationCause::Explicit) {
-                let stats = latency.finish(Instant::now());
-                let signals = detector
-                    .map(DoomLoopDetector::into_signals)
-                    .unwrap_or_default();
-                emit_cancelled_nonblocking(&response_tx, request_id, None, Some(stats), signals);
-            }
+            let stats = runner.latency.finish(Instant::now());
+            runner.emit_cancelled(cause, None, Some(stats));
             return;
         }
     };
 
     let started_at = now_timestamp();
     let model_metadata = extract_model_metadata(&resp_headers);
-    let started_event = SamplerEvent::StreamStarted {
+    let mut init_events = vec![SamplerEvent::StreamStarted {
         request_id,
         status,
         headers: resp_headers,
@@ -322,1403 +226,949 @@ async fn execute_request(ctx: TaskContext) {
         response_headers_ms,
         attempt,
         timestamp_ms: started_at,
-    };
-    if let Some(cause) = send_with_cancel(
-        &response_tx,
-        started_event,
-        &actor_cancel,
-        req_cancel.as_ref(),
-    )
-    .await
-    {
+    }];
+    if let Some(metadata) = model_metadata {
+        init_events.push(SamplerEvent::ModelMetadata {
+            request_id,
+            metadata,
+        });
+    }
+    if !runner.send_events(init_events, None).await {
         drop(response);
-        timing.finish_without_content(TtftOutcome::Dropped);
-        if matches!(cause, CancellationCause::Explicit) {
-            let stats = latency.finish(Instant::now());
-            let signals = detector
-                .map(DoomLoopDetector::into_signals)
-                .unwrap_or_default();
-            emit_cancelled_nonblocking(&response_tx, request_id, None, Some(stats), signals);
-        }
         return;
     }
 
-    if let Some(metadata) = model_metadata
-        && let Some(cause) = send_with_cancel(
-            &response_tx,
-            SamplerEvent::ModelMetadata {
-                request_id,
-                metadata,
-            },
-            &actor_cancel,
-            req_cancel.as_ref(),
-        )
-        .await
-    {
-        drop(response);
-        timing.finish_without_content(TtftOutcome::Dropped);
-        if matches!(cause, CancellationCause::Explicit) {
-            let stats = latency.finish(Instant::now());
-            let signals = detector
-                .map(DoomLoopDetector::into_signals)
-                .unwrap_or_default();
-            emit_cancelled_nonblocking(&response_tx, request_id, None, Some(stats), signals);
+    runner.latency.begin_ttft();
+    match options.response_mode {
+        ResponseMode::UnaryBytes => {
+            runner
+                .drive_unary(response, options.decode, started_at)
+                .await
         }
-        return;
-    }
-
-    timing.begin_ttft();
-
-    match (options.response_mode, options.decode) {
-        (ResponseMode::UnaryBytes, ResponseDecode::Raw) => {
-            drive_unary_raw(
-                request_id,
-                response,
-                options.timeouts.idle_timeout,
-                &response_tx,
-                &actor_cancel,
-                req_cancel.as_ref(),
-                &mut latency,
-                &mut timing,
-                detector,
-            )
-            .await;
-        }
-        (ResponseMode::UnaryBytes, ResponseDecode::Protocol(decode_ctx)) => {
-            drive_unary_protocol(
-                request_id,
-                response,
-                options.timeouts.idle_timeout,
-                decode_ctx,
-                started_at,
-                &response_tx,
-                &actor_cancel,
-                req_cancel.as_ref(),
-                &mut latency,
-                &mut timing,
-                detector,
-            )
-            .await;
-        }
-        (ResponseMode::SseStream, ResponseDecode::Raw) => {
-            drive_sse_raw(
-                request_id,
-                response,
-                options.timeouts.idle_timeout,
-                options.raw_frame_classifier,
-                &response_tx,
-                &actor_cancel,
-                req_cancel.as_ref(),
-                &mut latency,
-                &mut timing,
-                detector,
-            )
-            .await;
-        }
-        (ResponseMode::SseStream, ResponseDecode::Protocol(decode_ctx)) => {
-            drive_sse_protocol(
-                request_id,
-                response,
-                options.timeouts.idle_timeout,
-                decode_ctx,
-                started_at,
-                &response_tx,
-                &actor_cancel,
-                req_cancel.as_ref(),
-                &mut latency,
-                &mut timing,
-                detector,
-            )
-            .await;
+        ResponseMode::SseStream => {
+            runner
+                .drive_sse(
+                    response,
+                    options.decode,
+                    options.raw_frame_classifier,
+                    started_at,
+                )
+                .await
         }
     }
 }
 
-struct OpenParams<'a> {
-    request_id: RequestId,
-    url: &'a str,
-    path: &'a str,
-    body: &'a Bytes,
-    base_headers: &'a HeaderMap,
-    endpoint: &'a Endpoint,
-    clients: &'a ResolvedClients,
-    retry_policy: RetryPolicy,
-    compression: RequestCompression,
-    idle_timeout: Duration,
-    connect_timeout: Duration,
-    response_tx: &'a mpsc::Sender<SamplerEvent>,
-    actor_cancel: &'a CancellationToken,
-    req_cancel: Option<&'a CancellationToken>,
-}
+impl TaskRunner {
+    fn take_signals(&mut self) -> Vec<DoomLoopSignal> {
+        self.detector
+            .take()
+            .map(DoomLoopDetector::into_signals)
+            .unwrap_or_default()
+    }
 
-async fn open_with_retries(params: OpenParams<'_>, latency: &mut LatencyTracker) -> OpenOutcome {
-    let mut attempt = AttemptNumber::first();
-    let mut using_http1 = params.clients.primary_is_http1;
-
-    loop {
-        if let Some(cause) =
-            check_cancelled(params.actor_cancel, params.req_cancel, params.response_tx)
-        {
-            return OpenOutcome::Cancelled(cause);
+    fn check_cancelled(&self) -> Option<CancellationCause> {
+        if self.response_tx.is_closed() {
+            return Some(CancellationCause::ReceiverClosed);
         }
+        (self.actor_cancel.is_cancelled()
+            || self
+                .req_cancel
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled))
+        .then_some(CancellationCause::Explicit)
+    }
 
-        latency.begin_attempt();
-        let mut timing =
-            StreamSpanTiming::start(params.request_id, params.path, attempt.into_inner());
+    async fn wait_req_cancel(&self) {
+        match self.req_cancel.as_ref() {
+            Some(t) => t.cancelled().await,
+            None => pending().await,
+        }
+    }
 
-        let token = match tokio::select! {
+    async fn wait_cancelled(&self) -> CancellationCause {
+        tokio::select! {
             biased;
-            cause = wait_cancelled(params.actor_cancel, params.req_cancel, params.response_tx) => Err(EitherCancel::Cancelled(cause)),
-            res = params.endpoint.credential.resolve() => res.map_err(EitherCancel::Credential),
-        } {
-            Ok(token) => token,
-            Err(EitherCancel::Cancelled(cause)) => return OpenOutcome::Cancelled(cause),
-            Err(EitherCancel::Credential(err)) => {
-                timing.record_failure(&err.to_string());
-                return OpenOutcome::Failed(TransportError::Credential(err));
+            () = self.response_tx.closed() => CancellationCause::ReceiverClosed,
+            () = self.actor_cancel.cancelled() => CancellationCause::Explicit,
+            () = self.wait_req_cancel() => CancellationCause::Explicit,
+        }
+    }
+
+    async fn reserve_with_cancel(
+        &self,
+    ) -> Result<mpsc::Permit<'_, SamplerEvent>, CancellationCause> {
+        tokio::select! {
+            biased;
+            () = self.actor_cancel.cancelled() => Err(CancellationCause::Explicit),
+            () = self.wait_req_cancel() => Err(CancellationCause::Explicit),
+            res = self.response_tx.reserve() => res.map_err(|err| {
+                tracing::trace!(%err, "response channel closed during reserve");
+                CancellationCause::ReceiverClosed
+            }),
+        }
+    }
+
+    async fn send_event(&self, event: SamplerEvent) -> Option<CancellationCause> {
+        match self.reserve_with_cancel().await {
+            Ok(p) => {
+                p.send(event);
+                None
+            }
+            Err(c) => Some(c),
+        }
+    }
+
+    async fn send_events(
+        &mut self,
+        events: impl IntoIterator<Item = SamplerEvent>,
+        usage: Option<Usage>,
+    ) -> bool {
+        for ev in events {
+            if let Some(cause) = self.send_event(ev).await {
+                self.cancel_stream(cause, usage);
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn sleep_with_cancel(&self, duration: Duration) -> Option<CancellationCause> {
+        if duration.is_zero() {
+            return self.check_cancelled();
+        }
+        tokio::select! { biased; cause = self.wait_cancelled() => Some(cause), () = sleep(duration) => None }
+    }
+
+    fn try_send_cancelled(
+        &self,
+        usage: Option<Usage>,
+        metrics: Option<InferenceLatencyStats>,
+        signals: Vec<DoomLoopSignal>,
+    ) {
+        if let Err(err) = self.response_tx.try_send(SamplerEvent::Failed {
+            request_id: self.request_id,
+            error: Box::new(TransportError::Cancelled),
+            received_usage: usage,
+            metrics: metrics.map(Box::new),
+            doom_loop_signals: signals,
+        }) {
+            tracing::debug!(request_id = %self.request_id, %err, "response channel unavailable for Cancelled");
+        }
+    }
+
+    fn emit_cancelled(
+        &mut self,
+        cause: CancellationCause,
+        usage: Option<Usage>,
+        metrics: Option<InferenceLatencyStats>,
+    ) {
+        if matches!(cause, CancellationCause::Explicit) {
+            let signals = self.take_signals();
+            self.try_send_cancelled(usage, metrics, signals);
+        }
+    }
+
+    fn cancel_stream(&mut self, cause: CancellationCause, usage: Option<Usage>) {
+        self.latency
+            .finish_span_without_content(TtftOutcome::Dropped);
+        let stats = self.latency.finish(Instant::now());
+        self.emit_cancelled(cause, usage, Some(stats));
+    }
+
+    async fn emit_terminal(&self, event: SamplerEvent) {
+        match self.reserve_with_cancel().await {
+            Ok(permit) => permit.send(event),
+            Err(CancellationCause::Explicit) => match event {
+                SamplerEvent::Completed { response, .. } => self.try_send_cancelled(
+                    response.usage,
+                    Some(response.metrics),
+                    response.doom_loop_signals,
+                ),
+                SamplerEvent::RawEnded {
+                    metrics,
+                    doom_loop_signals,
+                    ..
+                } => self.try_send_cancelled(None, Some(*metrics), doom_loop_signals),
+                SamplerEvent::Failed {
+                    received_usage,
+                    metrics,
+                    doom_loop_signals,
+                    ..
+                } => {
+                    self.try_send_cancelled(received_usage, metrics.map(|b| *b), doom_loop_signals)
+                }
+                _ => {}
+            },
+            Err(CancellationCause::ReceiverClosed) => {
+                tracing::debug!(request_id = %self.request_id, "channel closed before terminal event")
+            }
+        }
+    }
+
+    async fn emit_failed(
+        &mut self,
+        error: TransportError,
+        usage: Option<Usage>,
+        metrics: Option<InferenceLatencyStats>,
+    ) {
+        let signals = self.take_signals();
+        self.emit_terminal(SamplerEvent::Failed {
+            request_id: self.request_id,
+            error: Box::new(error),
+            received_usage: usage,
+            metrics: metrics.map(Box::new),
+            doom_loop_signals: signals,
+        })
+        .await;
+    }
+
+    async fn fail_stream(&mut self, error: TransportError, usage: Option<Usage>) {
+        self.latency.record_span_failure(&error.to_string());
+        self.latency.finish_span_without_content(TtftOutcome::Error);
+        let metrics = self.latency.finish(Instant::now());
+        self.emit_failed(error, usage, Some(metrics)).await;
+    }
+
+    async fn abort_doom_loop(
+        &mut self,
+        triggers: Vec<DoomLoopSignal>,
+        new_signals: Vec<DoomLoopSignal>,
+        aborted_at_frame: u64,
+        usage: Option<Usage>,
+    ) {
+        let err = TransportError::DoomLoopAborted {
+            triggers,
+            aborted_at_frame,
+        };
+        self.latency.record_span_failure(&err.to_string());
+        self.latency.finish_span_without_content(TtftOutcome::Error);
+        let metrics = self.latency.finish(Instant::now());
+        if !new_signals.is_empty()
+            && let Some(cause) = self
+                .send_event(SamplerEvent::DoomLoopSignals {
+                    request_id: self.request_id,
+                    signals: new_signals,
+                })
+                .await
+        {
+            self.emit_cancelled(cause, usage, Some(metrics));
+            return;
+        }
+        self.emit_failed(err, usage, Some(metrics)).await;
+    }
+
+    async fn emit_protocol_terminal(
+        &mut self,
+        terminal: StreamTerminal,
+        metrics: InferenceLatencyStats,
+    ) {
+        match terminal {
+            StreamTerminal::Completed(parts) => {
+                self.latency
+                    .finish_span_without_content(TtftOutcome::EndOfStream);
+                let signals = self.take_signals();
+                self.emit_terminal(SamplerEvent::Completed {
+                    request_id: self.request_id,
+                    response: Box::new(parts.into_completed(metrics, signals)),
+                })
+                .await;
+            }
+            StreamTerminal::Failed {
+                error,
+                received_usage,
+            } => {
+                self.latency.record_span_failure(&error.to_string());
+                self.latency.finish_span_without_content(TtftOutcome::Error);
+                self.emit_failed(error, received_usage, Some(metrics)).await;
+            }
+        }
+    }
+
+    async fn read_bounded_body(
+        &self,
+        mut resp: Response,
+        max_bytes: usize,
+        truncate: bool,
+    ) -> BodyOutcome {
+        if !truncate
+            && resp
+                .content_length()
+                .is_some_and(|len| len > max_bytes as u64)
+        {
+            return BodyOutcome::Overflow;
+        }
+        let mut deadline = pin!(sleep_until(TokioInstant::now() + self.idle_timeout));
+        let (mut first, mut buf, mut total): (Option<Bytes>, Option<BytesMut>, usize) =
+            (None, None, 0);
+        let push =
+            |first: &mut Option<Bytes>, buf: &mut Option<BytesMut>, chunk: Bytes, cap: usize| {
+                if let Some(m) = buf.as_mut() {
+                    m.extend_from_slice(&chunk);
+                } else if let Some(prev) = first.take() {
+                    let mut combined = BytesMut::with_capacity(cap);
+                    combined.extend_from_slice(&prev);
+                    combined.extend_from_slice(&chunk);
+                    *buf = Some(combined);
+                } else {
+                    *first = Some(chunk);
+                }
+            };
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                cause = self.wait_cancelled() => return BodyOutcome::Cancelled(cause),
+                () = deadline.as_mut() => return BodyOutcome::Timeout,
+                res = resp.chunk() => match res { Ok(Some(c)) => c, Ok(None) => break, Err(e) => return BodyOutcome::StreamErr(e) },
+            };
+            if chunk.is_empty() {
+                continue;
+            }
+            if total.saturating_add(chunk.len()) > max_bytes {
+                if !truncate {
+                    return BodyOutcome::Overflow;
+                }
+                let take = max_bytes.saturating_sub(total);
+                if take > 0 {
+                    push(&mut first, &mut buf, chunk.slice(..take), max_bytes);
+                }
+                break;
+            }
+            total += chunk.len();
+            push(&mut first, &mut buf, chunk, total);
+        }
+        BodyOutcome::Body(match (buf, first) {
+            (Some(m), _) => m.freeze(),
+            (None, Some(s)) => s,
+            (None, None) => Bytes::new(),
+        })
+    }
+
+    async fn build_http_status_error(
+        &self,
+        resp: Response,
+        status: HttpStatusCode,
+        sent_credential: SentCredentialState,
+        should_retry: Option<bool>,
+        retry_after_secs: Option<u64>,
+    ) -> Result<TransportError, CancellationCause> {
+        let headers = collect_response_headers(resp.headers());
+        let model_metadata = extract_model_metadata(&headers).map(Box::new);
+        let body = match self
+            .read_bounded_body(resp, MAX_ERROR_BODY_BYTES, true)
+            .await
+        {
+            BodyOutcome::Body(b) => b,
+            BodyOutcome::Cancelled(cause) => return Err(cause),
+            BodyOutcome::StreamErr(err) => {
+                tracing::debug!(status = status.into_inner(), %err, "failed reading error body");
+                Bytes::new()
+            }
+            BodyOutcome::Timeout | BodyOutcome::Overflow => {
+                tracing::debug!(status = status.into_inner(), "timed out reading error body");
+                Bytes::new()
             }
         };
+        let error_code = parse_error_code(&body).map(Box::new);
+        Ok(TransportError::HttpStatus {
+            status,
+            headers,
+            body,
+            sent_credential,
+            should_retry,
+            retry_after_secs,
+            error_code,
+            model_metadata,
+        })
+    }
 
-        let mut headers = params.base_headers.clone();
-        let sent_credential =
-            match apply_auth_header(&mut headers, params.endpoint.auth_scheme, token.as_ref()) {
-                Ok(state) => state,
-                Err(err) => {
-                    timing.record_failure(&err.to_string());
-                    return OpenOutcome::Failed(err);
+    async fn open_with_retries(
+        &mut self,
+        url: &str,
+        path: &str,
+        body: &Bytes,
+        base_headers: &HeaderMap,
+    ) -> OpenOutcome {
+        let mut attempt = AttemptNumber::first();
+        let mut using_http1 = self.clients.primary_is_http1;
+        loop {
+            if let Some(cause) = self.check_cancelled() {
+                return OpenOutcome::Cancelled(cause);
+            }
+            self.latency
+                .begin_attempt_span(self.request_id, path, attempt.into_inner());
+
+            enum Cred {
+                Done(Result<Option<SecretToken>, CredentialError>),
+                Cancel(CancellationCause),
+            }
+            let token = match tokio::select! {
+                biased;
+                cause = self.wait_cancelled() => Cred::Cancel(cause),
+                res = self.endpoint.credential.resolve() => Cred::Done(res),
+            } {
+                Cred::Done(Ok(t)) => t,
+                Cred::Cancel(cause) => return OpenOutcome::Cancelled(cause),
+                Cred::Done(Err(err)) => {
+                    self.latency.record_span_failure(&err.to_string());
+                    return OpenOutcome::Failed(TransportError::Credential(err));
                 }
             };
 
-        let (payload_bytes, compressed) =
-            compression::maybe_compress_bytes(params.compression, params.body.clone()).await;
-        if compressed {
-            headers.insert(CONTENT_ENCODING, HeaderValue::from_static("zstd"));
-        }
-
-        let client: &Client = if using_http1 {
-            &params.clients.http1_fallback
-        } else {
-            &params.clients.primary
-        };
-        let req_builder = client.post(params.url).headers(headers).body(payload_bytes);
-
-        latency.mark_request_built();
-        timing.record_request_build();
-
-        let send_res = tokio::select! {
-            biased;
-            cause = wait_cancelled(params.actor_cancel, params.req_cancel, params.response_tx) => {
-                return OpenOutcome::Cancelled(cause);
-            }
-            res = timeout(params.idle_timeout, req_builder.send()) => res,
-        };
-
-        let failure = match send_res {
-            Ok(Ok(resp)) => {
-                let response_headers_ms = latency.mark_headers_received();
-                let status = match HttpStatusCode::try_new(resp.status().as_u16()) {
-                    Ok(code) => code,
+            let mut headers = base_headers.clone();
+            let sent_credential =
+                match apply_auth_header(&mut headers, self.endpoint.auth_scheme, token.as_ref()) {
+                    Ok(s) => s,
                     Err(err) => {
-                        let transport_err = TransportError::InvalidRequest {
-                            detail: format!("invalid HTTP response status code: {err}"),
-                        };
-                        timing.record_failure(&transport_err.to_string());
-                        return OpenOutcome::Failed(transport_err);
+                        self.latency.record_span_failure(&err.to_string());
+                        return OpenOutcome::Failed(err);
                     }
                 };
-                let is_success = is_http_success(status);
-                timing.record_response_headers(status, is_success);
-
-                if is_success {
-                    let resp_headers = collect_response_headers(resp.headers());
-                    return OpenOutcome::Opened {
-                        response: resp,
-                        status,
-                        headers: resp_headers,
-                        response_headers_ms,
-                        attempt,
-                        timing,
-                    };
+            let client = match self.clients.client_for(using_http1) {
+                Ok(c) => c,
+                Err(err) => {
+                    self.latency.record_span_failure(&err.to_string());
+                    return OpenOutcome::Failed(err);
                 }
+            };
+            let req = client.post(url).headers(headers).body(body.clone());
+            self.latency.mark_request_built();
 
-                let should_retry = parse_should_retry_header(resp.headers());
-                let retry_after_secs = parse_retry_after_secs(resp.headers());
-                let decision = classify_http_status_retry(
-                    status,
-                    should_retry,
-                    retry_after_secs,
-                    attempt,
-                    params.retry_policy,
-                );
+            let send_res = tokio::select! {
+                biased;
+                cause = self.wait_cancelled() => return OpenOutcome::Cancelled(cause),
+                res = timeout(self.idle_timeout, req.send()) => res,
+            };
 
-                match decision {
-                    RetryDecision::Retry {
-                        backoff,
-                        reason,
-                        switch_http1,
-                    } => {
-                        if is_http_rate_limited(status) {
-                            let resp_headers = collect_response_headers(resp.headers());
-                            let model_metadata =
-                                extract_model_metadata(&resp_headers).map(Box::new);
-                            let error_body = match read_error_body(
-                                resp,
-                                params.idle_timeout,
-                                status,
-                                params.actor_cancel,
-                                params.req_cancel,
-                                params.response_tx,
-                            )
-                            .await
-                            {
-                                ErrorBodyOutcome::Body(bytes) => bytes,
-                                ErrorBodyOutcome::Cancelled(cause) => {
-                                    return OpenOutcome::Cancelled(cause);
-                                }
+            let decision = match send_res {
+                Ok(Ok(resp)) => {
+                    let status = match HttpStatusCode::try_new(resp.status().as_u16()) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            let err = TransportError::InvalidRequest {
+                                detail: format!("invalid HTTP status: {e}"),
                             };
-                            let error_code = parse_error_code(&error_body).map(Box::new);
-                            if is_hard_quota_or_spend_limit(&error_body, error_code.as_deref()) {
-                                let terminal = TransportError::HttpStatus {
+                            self.latency.record_span_failure(&err.to_string());
+                            return OpenOutcome::Failed(err);
+                        }
+                    };
+                    let ok = is_http_success(status);
+                    let response_headers_ms = self.latency.mark_headers_received_span(status, ok);
+                    if ok {
+                        let headers = collect_response_headers(resp.headers());
+                        return OpenOutcome::Opened {
+                            response: resp,
+                            status,
+                            headers,
+                            response_headers_ms,
+                            attempt,
+                        };
+                    }
+                    let should_retry = parse_should_retry_header(resp.headers());
+                    let retry_after = parse_retry_after_secs(resp.headers());
+                    let dec = classify_http_status_retry(
+                        status,
+                        should_retry,
+                        retry_after,
+                        attempt,
+                        self.retry_policy,
+                    );
+                    if matches!(dec, RetryDecision::Retry { .. }) {
+                        if is_http_rate_limited(status) {
+                            let err = match self
+                                .build_http_status_error(
+                                    resp,
                                     status,
-                                    headers: resp_headers,
-                                    body: error_body,
                                     sent_credential,
                                     should_retry,
-                                    retry_after_secs,
-                                    error_code,
-                                    model_metadata,
-                                };
-                                timing.record_failure(&terminal.to_string());
-                                return OpenOutcome::Failed(terminal);
+                                    retry_after,
+                                )
+                                .await
+                            {
+                                Ok(e) => e,
+                                Err(c) => return OpenOutcome::Cancelled(c),
+                            };
+                            if let TransportError::HttpStatus {
+                                ref body,
+                                ref error_code,
+                                ..
+                            } = err
+                                && is_hard_quota_or_spend_limit(body, error_code.as_deref())
+                            {
+                                self.latency.record_span_failure(&err.to_string());
+                                return OpenOutcome::Failed(err);
                             }
                         } else {
                             drop(resp);
                         }
-                        let summary = format!("HTTP {status}; retrying");
-                        timing.record_failure(&summary);
-                        AttemptFailure::Retry {
-                            backoff,
-                            reason,
-                            switch_http1,
-                        }
-                    }
-                    RetryDecision::Stop => {
-                        let resp_headers = collect_response_headers(resp.headers());
-                        let model_metadata = extract_model_metadata(&resp_headers).map(Box::new);
-                        let error_body = match read_error_body(
-                            resp,
-                            params.idle_timeout,
-                            status,
-                            params.actor_cancel,
-                            params.req_cancel,
-                            params.response_tx,
-                        )
-                        .await
+                        self.latency
+                            .record_span_failure(&format!("HTTP {status}; retrying"));
+                        Ok(dec)
+                    } else {
+                        let err = match self
+                            .build_http_status_error(
+                                resp,
+                                status,
+                                sent_credential,
+                                should_retry,
+                                retry_after,
+                            )
+                            .await
                         {
-                            ErrorBodyOutcome::Body(bytes) => bytes,
-                            ErrorBodyOutcome::Cancelled(cause) => {
-                                return OpenOutcome::Cancelled(cause);
-                            }
+                            Ok(e) => e,
+                            Err(c) => return OpenOutcome::Cancelled(c),
                         };
-                        let error_code = parse_error_code(&error_body).map(Box::new);
-
-                        let terminal = TransportError::HttpStatus {
-                            status,
-                            headers: resp_headers,
-                            body: error_body,
-                            sent_credential,
-                            should_retry,
-                            retry_after_secs,
-                            error_code,
-                            model_metadata,
-                        };
-                        timing.record_failure(&terminal.to_string());
-                        AttemptFailure::Stop(terminal)
+                        self.latency.record_span_failure(&err.to_string());
+                        Err(err)
                     }
                 }
-            }
-            Ok(Err(req_err)) => {
-                let detail = error_detail(&req_err);
-                timing.record_failure(&detail);
-                match classify_transport_retry(&req_err, attempt, params.retry_policy, using_http1)
-                {
-                    RetryDecision::Retry {
-                        backoff,
-                        reason,
-                        switch_http1,
-                    } => AttemptFailure::Retry {
-                        backoff,
-                        reason,
-                        switch_http1,
-                    },
-                    RetryDecision::Stop => {
-                        let terminal = if req_err.is_timeout() {
+                Ok(Err(req_err)) => {
+                    let detail = error_detail(&req_err);
+                    self.latency.record_span_failure(&detail);
+                    match classify_transport_retry(
+                        &req_err,
+                        attempt,
+                        self.retry_policy,
+                        using_http1,
+                    ) {
+                        RetryDecision::Stop => Err(if req_err.is_timeout() {
                             TransportError::ConnectTimeout {
-                                timeout_ms: duration_to_ms(params.connect_timeout),
+                                timeout_ms: DurationMs::from(self.connect_timeout),
                             }
                         } else {
                             TransportError::Connect { detail }
-                        };
-                        AttemptFailure::Stop(terminal)
+                        }),
+                        retry => Ok(retry),
                     }
                 }
-            }
-            Err(_elapsed) => {
-                let terminal = TransportError::IdleTimeout {
-                    timeout_ms: duration_to_ms(params.idle_timeout),
-                    frames_delivered: 0,
-                };
-                timing.record_failure(&terminal.to_string());
-                match classify_header_timeout_retry(attempt, params.retry_policy, using_http1) {
-                    RetryDecision::Retry {
-                        backoff,
-                        reason,
-                        switch_http1,
-                    } => AttemptFailure::Retry {
-                        backoff,
-                        reason,
-                        switch_http1,
-                    },
-                    RetryDecision::Stop => AttemptFailure::Stop(terminal),
+                Err(_elapsed) => {
+                    let err = TransportError::IdleTimeout {
+                        timeout_ms: DurationMs::from(self.idle_timeout),
+                        frames_delivered: 0,
+                    };
+                    self.latency.record_span_failure(&err.to_string());
+                    match classify_header_timeout_retry(attempt, self.retry_policy, using_http1) {
+                        RetryDecision::Stop => Err(err),
+                        retry => Ok(retry),
+                    }
                 }
-            }
-        };
+            };
 
-        match failure {
-            AttemptFailure::Retry {
-                backoff,
-                reason,
-                switch_http1,
-            } => {
-                let retrying = SamplerEvent::Retrying {
-                    request_id: params.request_id,
-                    attempt,
-                    max_attempts: params.retry_policy.max_attempts,
-                    delay_ms: duration_to_ms(backoff),
-                    reason,
-                };
-                if let Some(cause) = send_with_cancel(
-                    params.response_tx,
-                    retrying,
-                    params.actor_cancel,
-                    params.req_cancel,
-                )
-                .await
-                {
-                    return OpenOutcome::Cancelled(cause);
-                }
-
-                if let Some(cause) = sleep_with_cancel(
+            match decision {
+                Ok(RetryDecision::Retry {
                     backoff,
-                    params.actor_cancel,
-                    params.req_cancel,
-                    params.response_tx,
-                )
-                .await
-                {
-                    return OpenOutcome::Cancelled(cause);
-                }
-
-                if switch_http1 {
-                    using_http1 = true;
-                    tracing::info!(
-                        request_id = %params.request_id,
-                        attempt = attempt.into_inner(),
-                        "switching request retry to unpooled HTTP/1.1 client"
-                    );
-                }
-
-                match attempt.checked_next() {
-                    Some(next) => attempt = next,
-                    None => {
+                    reason,
+                    switch_http1,
+                }) => {
+                    let ev = SamplerEvent::Retrying {
+                        request_id: self.request_id,
+                        attempt,
+                        max_attempts: self.retry_policy.max_attempts,
+                        delay_ms: DurationMs::from(backoff),
+                        reason,
+                    };
+                    if let Some(c) = self.send_event(ev).await {
+                        return OpenOutcome::Cancelled(c);
+                    }
+                    if let Some(c) = self.sleep_with_cancel(backoff).await {
+                        return OpenOutcome::Cancelled(c);
+                    }
+                    if switch_http1 {
+                        using_http1 = true;
+                        tracing::info!(request_id = %self.request_id, attempt = attempt.into_inner(), "switching retry to HTTP/1.1");
+                    }
+                    let Some(next) = attempt.checked_next() else {
                         return OpenOutcome::Failed(TransportError::Connect {
                             detail: "retry attempt counter overflow".to_owned(),
                         });
-                    }
+                    };
+                    attempt = next;
                 }
+                Ok(RetryDecision::Stop) => {
+                    return OpenOutcome::Failed(TransportError::Connect {
+                        detail: "retry stopped".to_owned(),
+                    });
+                }
+                Err(err) => return OpenOutcome::Failed(err),
             }
-            AttemptFailure::Stop(terminal) => return OpenOutcome::Failed(terminal),
         }
     }
-}
 
-async fn read_unary_bytes(
-    response: Response,
-    idle_timeout: Duration,
-    response_tx: &mpsc::Sender<SamplerEvent>,
-    actor_cancel: &CancellationToken,
-    req_cancel: Option<&CancellationToken>,
-) -> UnaryReadOutcome {
-    tokio::select! {
-        biased;
-        cause = wait_cancelled(actor_cancel, req_cancel, response_tx) => {
-            UnaryReadOutcome::Cancelled(cause)
-        }
-        res = timeout(idle_timeout, response.bytes()) => match res {
-            Ok(Ok(bytes)) => UnaryReadOutcome::Body(bytes),
-            Ok(Err(err)) => UnaryReadOutcome::StreamErr(err),
-            Err(_elapsed) => UnaryReadOutcome::Timeout,
-        },
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn drive_unary_raw(
-    request_id: RequestId,
-    response: Response,
-    idle_timeout: Duration,
-    response_tx: &mpsc::Sender<SamplerEvent>,
-    actor_cancel: &CancellationToken,
-    req_cancel: Option<&CancellationToken>,
-    latency: &mut LatencyTracker,
-    timing: &mut StreamSpanTiming,
-    detector: Option<DoomLoopDetector>,
-) {
-    let signals = detector
-        .map(DoomLoopDetector::into_signals)
-        .unwrap_or_default();
-    let read_outcome = read_unary_bytes(
-        response,
-        idle_timeout,
-        response_tx,
-        actor_cancel,
-        req_cancel,
-    )
-    .await;
-
-    match read_outcome {
-        UnaryReadOutcome::Cancelled(cause) => {
-            timing.finish_without_content(TtftOutcome::Dropped);
-            if matches!(cause, CancellationCause::Explicit) {
-                emit_cancelled_nonblocking(
-                    response_tx,
-                    request_id,
-                    None,
-                    Some(latency.finish(Instant::now())),
-                    signals,
-                );
-            }
-        }
-        UnaryReadOutcome::Body(bytes) => {
-            let received_at = Instant::now();
-            if latency.record_content_frame_at(received_at) {
-                timing.record_ttft_content();
-            }
-            let metrics = latency.finish(received_at);
-            if let Some(cause) = send_with_cancel(
-                response_tx,
-                SamplerEvent::RawBody {
-                    request_id,
-                    data: bytes,
-                },
-                actor_cancel,
-                req_cancel,
-            )
+    async fn drive_unary(
+        &mut self,
+        response: Response,
+        decode: ResponseDecode,
+        started_at: Timestamp,
+    ) {
+        let bytes = match self
+            .read_bounded_body(response, MAX_UNARY_BODY_BYTES, false)
             .await
-            {
-                if matches!(cause, CancellationCause::Explicit) {
-                    emit_cancelled_nonblocking(
-                        response_tx,
-                        request_id,
-                        None,
-                        Some(metrics),
-                        signals,
-                    );
-                }
+        {
+            BodyOutcome::Body(b) => b,
+            BodyOutcome::Cancelled(c) => {
+                self.cancel_stream(c, None);
                 return;
             }
-            emit_raw_ended(
-                response_tx,
-                request_id,
-                metrics,
-                signals,
-                actor_cancel,
-                req_cancel,
-            )
-            .await;
-        }
-        UnaryReadOutcome::StreamErr(err) => {
-            let detail = error_detail(&err);
-            timing.record_failure(&detail);
-            timing.finish_without_content(TtftOutcome::Error);
-            emit_failed(
-                response_tx,
-                request_id,
-                TransportError::StreamBroken {
-                    frames_delivered: 0,
-                    detail,
-                },
-                None,
-                Some(latency.finish(Instant::now())),
-                signals,
-                actor_cancel,
-                req_cancel,
-            )
-            .await;
-        }
-        UnaryReadOutcome::Timeout => {
-            let err = TransportError::IdleTimeout {
-                timeout_ms: duration_to_ms(idle_timeout),
-                frames_delivered: 0,
-            };
-            timing.record_failure(&err.to_string());
-            timing.finish_without_content(TtftOutcome::Error);
-            emit_failed(
-                response_tx,
-                request_id,
-                err,
-                None,
-                Some(latency.finish(Instant::now())),
-                signals,
-                actor_cancel,
-                req_cancel,
-            )
-            .await;
+            BodyOutcome::Overflow => {
+                self.fail_stream(
+                    TransportError::BufferOverflow {
+                        limit: MAX_UNARY_BODY_BYTES,
+                    },
+                    None,
+                )
+                .await;
+                return;
+            }
+            BodyOutcome::StreamErr(e) => {
+                self.fail_stream(
+                    TransportError::StreamBroken {
+                        frames_delivered: 0,
+                        detail: error_detail(&e),
+                    },
+                    None,
+                )
+                .await;
+                return;
+            }
+            BodyOutcome::Timeout => {
+                self.fail_stream(
+                    TransportError::IdleTimeout {
+                        timeout_ms: DurationMs::from(self.idle_timeout),
+                        frames_delivered: 0,
+                    },
+                    None,
+                )
+                .await;
+                return;
+            }
+        };
+        let received_at = Instant::now();
+        self.latency.record_content_frame_at(received_at);
+        let metrics = self.latency.finish(received_at);
+        match decode {
+            ResponseDecode::Raw => {
+                if let Some(c) = self
+                    .send_event(SamplerEvent::RawBody {
+                        request_id: self.request_id,
+                        data: bytes,
+                    })
+                    .await
+                {
+                    self.emit_cancelled(c, None, Some(metrics));
+                    return;
+                }
+                let signals = self.take_signals();
+                self.emit_terminal(SamplerEvent::RawEnded {
+                    request_id: self.request_id,
+                    metrics: Box::new(metrics),
+                    doom_loop_signals: signals,
+                })
+                .await;
+            }
+            ResponseDecode::Protocol(ctx) => {
+                match ProtocolStreamDecoder::decode_unary(&ctx, started_at, &bytes) {
+                    Ok(parts) => {
+                        if let Some(usage) = parts.usage
+                            && let Some(c) = self
+                                .send_event(SamplerEvent::UsageReported {
+                                    request_id: self.request_id,
+                                    usage,
+                                })
+                                .await
+                        {
+                            self.emit_cancelled(c, Some(usage), Some(metrics));
+                            return;
+                        }
+                        let signals = self.take_signals();
+                        self.emit_terminal(SamplerEvent::Completed {
+                            request_id: self.request_id,
+                            response: Box::new(parts.into_completed(metrics, signals)),
+                        })
+                        .await;
+                    }
+                    Err(fail) => {
+                        self.latency.record_span_failure(&fail.error.to_string());
+                        self.emit_failed(fail.error, fail.received_usage, Some(metrics))
+                            .await;
+                    }
+                }
+            }
         }
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-async fn drive_unary_protocol(
-    request_id: RequestId,
-    response: Response,
-    idle_timeout: Duration,
-    decode_ctx: ProtocolDecodeContext,
-    started_at: Timestamp,
-    response_tx: &mpsc::Sender<SamplerEvent>,
-    actor_cancel: &CancellationToken,
-    req_cancel: Option<&CancellationToken>,
-    latency: &mut LatencyTracker,
-    timing: &mut StreamSpanTiming,
-    detector: Option<DoomLoopDetector>,
-) {
-    let signals = detector
-        .map(DoomLoopDetector::into_signals)
-        .unwrap_or_default();
-    let read_outcome = read_unary_bytes(
-        response,
-        idle_timeout,
-        response_tx,
-        actor_cancel,
-        req_cancel,
-    )
-    .await;
+    async fn drive_sse(
+        &mut self,
+        response: Response,
+        decode: ResponseDecode,
+        classifier: Option<FrameClassifier>,
+        started_at: Timestamp,
+    ) {
+        let mut sse = pin!(Some(SseStream::new(response.bytes_stream())));
+        let mut idle = pin!(sleep_until(TokioInstant::now() + self.idle_timeout));
+        let mut frames: u64 = 0;
+        let mut mode = match decode {
+            ResponseDecode::Raw => SseMode::Raw(classifier),
+            ResponseDecode::Protocol(ctx) => {
+                SseMode::Protocol(ProtocolStreamDecoder::new(self.request_id, ctx, started_at))
+            }
+        };
 
-    match read_outcome {
-        UnaryReadOutcome::Cancelled(cause) => {
-            timing.finish_without_content(TtftOutcome::Dropped);
-            if matches!(cause, CancellationCause::Explicit) {
-                emit_cancelled_nonblocking(
-                    response_tx,
-                    request_id,
-                    None,
-                    Some(latency.finish(Instant::now())),
-                    signals,
-                );
-            }
-        }
-        UnaryReadOutcome::Body(bytes) => {
-            let received_at = Instant::now();
-            if latency.record_content_frame_at(received_at) {
-                timing.record_ttft_content();
-            }
-            let metrics = latency.finish(received_at);
-            match ProtocolStreamDecoder::decode_unary(&decode_ctx, started_at, &bytes) {
-                Ok(parts) => {
-                    if let Some(usage) = parts.usage
-                        && let Some(cause) = send_with_cancel(
-                            response_tx,
-                            SamplerEvent::UsageReported { request_id, usage },
-                            actor_cancel,
-                            req_cancel,
-                        )
-                        .await
-                    {
-                        if matches!(cause, CancellationCause::Explicit) {
-                            emit_cancelled_nonblocking(
-                                response_tx,
-                                request_id,
-                                Some(usage),
-                                Some(metrics),
-                                signals,
-                            );
-                        }
-                        return;
-                    }
-                    let completed = parts.into_completed(metrics, signals);
-                    emit_completed(response_tx, request_id, completed, actor_cancel, req_cancel)
-                        .await;
+        loop {
+            let poll = tokio::select! {
+                biased;
+                cause = self.wait_cancelled() => SsePoll::Cancelled(cause),
+                () = idle.as_mut() => SsePoll::IdleTimeout,
+                ev = next_sse(sse.as_mut()) => SsePoll::Event(ev),
+            };
+            match poll {
+                SsePoll::Cancelled(c) => {
+                    sse.set(None);
+                    self.cancel_stream(c, mode.usage());
+                    return;
                 }
-                Err(failure) => {
-                    timing.record_failure(&failure.error.to_string());
-                    emit_failed(
-                        response_tx,
-                        request_id,
-                        failure.error,
-                        failure.received_usage,
-                        Some(metrics),
-                        signals,
-                        actor_cancel,
-                        req_cancel,
+                SsePoll::IdleTimeout => {
+                    sse.set(None);
+                    self.fail_stream(
+                        TransportError::IdleTimeout {
+                            timeout_ms: DurationMs::from(self.idle_timeout),
+                            frames_delivered: frames,
+                        },
+                        mode.usage(),
                     )
                     .await;
+                    return;
                 }
-            }
-        }
-        UnaryReadOutcome::StreamErr(err) => {
-            let detail = error_detail(&err);
-            timing.record_failure(&detail);
-            timing.finish_without_content(TtftOutcome::Error);
-            emit_failed(
-                response_tx,
-                request_id,
-                TransportError::StreamBroken {
-                    frames_delivered: 0,
-                    detail,
-                },
-                None,
-                Some(latency.finish(Instant::now())),
-                signals,
-                actor_cancel,
-                req_cancel,
-            )
-            .await;
-        }
-        UnaryReadOutcome::Timeout => {
-            let err = TransportError::IdleTimeout {
-                timeout_ms: duration_to_ms(idle_timeout),
-                frames_delivered: 0,
-            };
-            timing.record_failure(&err.to_string());
-            timing.finish_without_content(TtftOutcome::Error);
-            emit_failed(
-                response_tx,
-                request_id,
-                err,
-                None,
-                Some(latency.finish(Instant::now())),
-                signals,
-                actor_cancel,
-                req_cancel,
-            )
-            .await;
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn drive_sse_raw(
-    request_id: RequestId,
-    response: Response,
-    idle_timeout: Duration,
-    frame_classifier: Option<FrameClassifier>,
-    response_tx: &mpsc::Sender<SamplerEvent>,
-    actor_cancel: &CancellationToken,
-    req_cancel: Option<&CancellationToken>,
-    latency: &mut LatencyTracker,
-    timing: &mut StreamSpanTiming,
-    mut detector: Option<DoomLoopDetector>,
-) {
-    let mut sse_stream = pin!(Some(SseStream::new(response.bytes_stream())));
-    let mut frames_delivered: u64 = 0;
-    let mut idle_deadline = TokioInstant::now() + idle_timeout;
-
-    loop {
-        let poll_outcome = tokio::select! {
-            biased;
-            cause = wait_cancelled(actor_cancel, req_cancel, response_tx) => {
-                SsePollOutcome::Cancelled(cause)
-            }
-            () = sleep_until(idle_deadline) => SsePollOutcome::IdleTimeout,
-            event = next_sse_event(sse_stream.as_mut()) => SsePollOutcome::Event(event),
-        };
-
-        match poll_outcome {
-            SsePollOutcome::Cancelled(cause) => {
-                sse_stream.set(None);
-                timing.finish_without_content(TtftOutcome::Dropped);
-                if matches!(cause, CancellationCause::Explicit) {
-                    let signals = detector
-                        .map(DoomLoopDetector::into_signals)
-                        .unwrap_or_default();
-                    emit_cancelled_nonblocking(
-                        response_tx,
-                        request_id,
-                        None,
-                        Some(latency.finish(Instant::now())),
-                        signals,
-                    );
-                }
-                return;
-            }
-            SsePollOutcome::IdleTimeout => {
-                sse_stream.set(None);
-                let err = TransportError::IdleTimeout {
-                    timeout_ms: duration_to_ms(idle_timeout),
-                    frames_delivered,
-                };
-                timing.record_failure(&err.to_string());
-                timing.finish_without_content(TtftOutcome::Error);
-                let signals = detector
-                    .map(DoomLoopDetector::into_signals)
-                    .unwrap_or_default();
-                emit_failed(
-                    response_tx,
-                    request_id,
-                    err,
-                    None,
-                    Some(latency.finish(Instant::now())),
-                    signals,
-                    actor_cancel,
-                    req_cancel,
-                )
-                .await;
-                return;
-            }
-            SsePollOutcome::Event(Some(Ok(frame))) => {
-                let received_at = Instant::now();
-                match process_raw_sse_frame(
-                    request_id,
-                    frame,
-                    received_at,
-                    frame_classifier,
-                    &mut frames_delivered,
-                    &mut detector,
-                    latency,
-                    timing,
-                    response_tx,
-                    actor_cancel,
-                    req_cancel,
-                )
-                .await
-                {
-                    RawFrameAction::Delivered => {
-                        idle_deadline = TokioInstant::now() + idle_timeout;
-                    }
-                    RawFrameAction::Swallowed => {}
-                    RawFrameAction::Aborted { error, new_signals } => {
-                        sse_stream.set(None);
-                        let aborted_at = Instant::now();
-                        timing.record_failure(&error.to_string());
-                        timing.finish_without_content(TtftOutcome::Error);
-                        let metrics = latency.finish(aborted_at);
-                        let all_signals = detector
-                            .map(DoomLoopDetector::into_signals)
-                            .unwrap_or_default();
-                        emit_doom_loop_aborted(
-                            response_tx,
-                            request_id,
-                            error,
-                            new_signals,
-                            None,
-                            metrics,
-                            all_signals,
-                            actor_cancel,
-                            req_cancel,
-                        )
+                SsePoll::Event(Some(Err(err))) => {
+                    sse.set(None);
+                    self.fail_stream(sse_err_to_transport(err, frames), mode.usage())
                         .await;
-                        return;
-                    }
-                    RawFrameAction::Cancelled(cause) => {
-                        sse_stream.set(None);
-                        timing.finish_without_content(TtftOutcome::Dropped);
-                        if matches!(cause, CancellationCause::Explicit) {
-                            let signals = detector
-                                .map(DoomLoopDetector::into_signals)
-                                .unwrap_or_default();
-                            emit_cancelled_nonblocking(
-                                response_tx,
-                                request_id,
-                                None,
-                                Some(latency.finish(Instant::now())),
-                                signals,
-                            );
+                    return;
+                }
+                SsePoll::Event(None) => {
+                    sse.set(None);
+                    let eof_at = Instant::now();
+                    match mode {
+                        SseMode::Raw(_) => {
+                            self.latency
+                                .finish_span_without_content(TtftOutcome::EndOfStream);
+                            let metrics = self.latency.finish(eof_at);
+                            let signals = self.take_signals();
+                            self.emit_terminal(SamplerEvent::RawEnded {
+                                request_id: self.request_id,
+                                metrics: Box::new(metrics),
+                                doom_loop_signals: signals,
+                            })
+                            .await;
                         }
-                        return;
-                    }
-                }
-            }
-            SsePollOutcome::Event(Some(Err(sse_err))) => {
-                sse_stream.set(None);
-                let err = sse_error_to_transport(sse_err, frames_delivered);
-                timing.record_failure(&err.to_string());
-                timing.finish_without_content(TtftOutcome::Error);
-                let signals = detector
-                    .map(DoomLoopDetector::into_signals)
-                    .unwrap_or_default();
-                emit_failed(
-                    response_tx,
-                    request_id,
-                    err,
-                    None,
-                    Some(latency.finish(Instant::now())),
-                    signals,
-                    actor_cancel,
-                    req_cancel,
-                )
-                .await;
-                return;
-            }
-            SsePollOutcome::Event(None) => {
-                sse_stream.set(None);
-                let eof_at = Instant::now();
-                timing.finish_without_content(TtftOutcome::EndOfStream);
-                let metrics = latency.finish(eof_at);
-                let signals = detector
-                    .map(DoomLoopDetector::into_signals)
-                    .unwrap_or_default();
-                emit_raw_ended(
-                    response_tx,
-                    request_id,
-                    metrics,
-                    signals,
-                    actor_cancel,
-                    req_cancel,
-                )
-                .await;
-                return;
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn drive_sse_protocol(
-    request_id: RequestId,
-    response: Response,
-    idle_timeout: Duration,
-    decode_ctx: ProtocolDecodeContext,
-    started_at: Timestamp,
-    response_tx: &mpsc::Sender<SamplerEvent>,
-    actor_cancel: &CancellationToken,
-    req_cancel: Option<&CancellationToken>,
-    latency: &mut LatencyTracker,
-    timing: &mut StreamSpanTiming,
-    mut detector: Option<DoomLoopDetector>,
-) {
-    let mut sse_stream = pin!(Some(SseStream::new(response.bytes_stream())));
-    let mut protocol_decoder = ProtocolStreamDecoder::new(request_id, decode_ctx, started_at);
-    let mut frames_delivered: u64 = 0;
-    let mut idle_deadline = TokioInstant::now() + idle_timeout;
-
-    loop {
-        let poll_outcome = tokio::select! {
-            biased;
-            cause = wait_cancelled(actor_cancel, req_cancel, response_tx) => {
-                SsePollOutcome::Cancelled(cause)
-            }
-            () = sleep_until(idle_deadline) => SsePollOutcome::IdleTimeout,
-            event = next_sse_event(sse_stream.as_mut()) => SsePollOutcome::Event(event),
-        };
-
-        match poll_outcome {
-            SsePollOutcome::Cancelled(cause) => {
-                sse_stream.set(None);
-                timing.finish_without_content(TtftOutcome::Dropped);
-                if matches!(cause, CancellationCause::Explicit) {
-                    let signals = detector
-                        .map(DoomLoopDetector::into_signals)
-                        .unwrap_or_default();
-                    emit_cancelled_nonblocking(
-                        response_tx,
-                        request_id,
-                        protocol_decoder.received_usage(),
-                        Some(latency.finish(Instant::now())),
-                        signals,
-                    );
-                }
-                return;
-            }
-            SsePollOutcome::IdleTimeout => {
-                sse_stream.set(None);
-                let err = TransportError::IdleTimeout {
-                    timeout_ms: duration_to_ms(idle_timeout),
-                    frames_delivered,
-                };
-                timing.record_failure(&err.to_string());
-                timing.finish_without_content(TtftOutcome::Error);
-                let signals = detector
-                    .map(DoomLoopDetector::into_signals)
-                    .unwrap_or_default();
-                emit_failed(
-                    response_tx,
-                    request_id,
-                    err,
-                    protocol_decoder.received_usage(),
-                    Some(latency.finish(Instant::now())),
-                    signals,
-                    actor_cancel,
-                    req_cancel,
-                )
-                .await;
-                return;
-            }
-            SsePollOutcome::Event(Some(Ok(frame))) => {
-                let received_at = Instant::now();
-                match process_protocol_sse_frame(
-                    request_id,
-                    frame,
-                    received_at,
-                    &mut frames_delivered,
-                    &mut detector,
-                    protocol_decoder,
-                    latency,
-                    timing,
-                    response_tx,
-                    actor_cancel,
-                    req_cancel,
-                )
-                .await
-                {
-                    ProtocolFrameAction::Progress(next_decoder) => {
-                        protocol_decoder = next_decoder;
-                        idle_deadline = TokioInstant::now() + idle_timeout;
-                    }
-                    ProtocolFrameAction::Idle(next_decoder) => {
-                        protocol_decoder = next_decoder;
-                    }
-                    ProtocolFrameAction::Terminal(terminal) => {
-                        sse_stream.set(None);
-                        let metrics = latency.finish(received_at);
-                        let signals = detector
-                            .map(DoomLoopDetector::into_signals)
-                            .unwrap_or_default();
-                        emit_protocol_terminal(
-                            response_tx,
-                            request_id,
-                            terminal,
-                            metrics,
-                            signals,
-                            timing,
-                            actor_cancel,
-                            req_cancel,
-                        )
-                        .await;
-                        return;
-                    }
-                    ProtocolFrameAction::DoomAborted {
-                        error,
-                        new_signals,
-                        received_usage,
-                    } => {
-                        sse_stream.set(None);
-                        let aborted_at = Instant::now();
-                        timing.record_failure(&error.to_string());
-                        timing.finish_without_content(TtftOutcome::Error);
-                        let metrics = latency.finish(aborted_at);
-                        let all_signals = detector
-                            .map(DoomLoopDetector::into_signals)
-                            .unwrap_or_default();
-                        emit_doom_loop_aborted(
-                            response_tx,
-                            request_id,
-                            error,
-                            new_signals,
-                            received_usage,
-                            metrics,
-                            all_signals,
-                            actor_cancel,
-                            req_cancel,
-                        )
-                        .await;
-                        return;
-                    }
-                    ProtocolFrameAction::Cancelled {
-                        cause,
-                        received_usage,
-                    } => {
-                        sse_stream.set(None);
-                        timing.finish_without_content(TtftOutcome::Dropped);
-                        if matches!(cause, CancellationCause::Explicit) {
-                            let signals = detector
-                                .map(DoomLoopDetector::into_signals)
-                                .unwrap_or_default();
-                            emit_cancelled_nonblocking(
-                                response_tx,
-                                request_id,
-                                received_usage,
-                                Some(latency.finish(Instant::now())),
-                                signals,
-                            );
+                        SseMode::Protocol(dec) => {
+                            let term = dec.finish_eof();
+                            let metrics = self.latency.finish(eof_at);
+                            if !self.send_events(term.events, term.received_usage).await {
+                                return;
+                            }
+                            self.emit_protocol_terminal(term.terminal, metrics).await;
                         }
-                        return;
                     }
+                    return;
                 }
-            }
-            SsePollOutcome::Event(Some(Err(sse_err))) => {
-                sse_stream.set(None);
-                let err = sse_error_to_transport(sse_err, frames_delivered);
-                timing.record_failure(&err.to_string());
-                timing.finish_without_content(TtftOutcome::Error);
-                let signals = detector
-                    .map(DoomLoopDetector::into_signals)
-                    .unwrap_or_default();
-                emit_failed(
-                    response_tx,
-                    request_id,
-                    err,
-                    protocol_decoder.received_usage(),
-                    Some(latency.finish(Instant::now())),
-                    signals,
-                    actor_cancel,
-                    req_cancel,
-                )
-                .await;
-                return;
-            }
-            SsePollOutcome::Event(None) => {
-                sse_stream.set(None);
-                let eof_at = Instant::now();
-                let terminal_step = protocol_decoder.finish_eof();
-                let metrics = latency.finish(eof_at);
-                let signals = detector
-                    .map(DoomLoopDetector::into_signals)
-                    .unwrap_or_default();
-                for event in terminal_step.events {
-                    if let Some(cause) =
-                        send_with_cancel(response_tx, event, actor_cancel, req_cancel).await
-                    {
-                        timing.finish_without_content(TtftOutcome::Dropped);
-                        if matches!(cause, CancellationCause::Explicit) {
-                            emit_cancelled_nonblocking(
-                                response_tx,
-                                request_id,
-                                terminal_step.received_usage,
-                                Some(metrics),
-                                signals,
-                            );
+                SsePoll::Event(Some(Ok(frame))) => {
+                    let received_at = Instant::now();
+                    let mut deferred_abort: Option<(Vec<DoomLoopSignal>, Vec<DoomLoopSignal>)> =
+                        None;
+                    if let Some(det) = self.detector.as_mut() {
+                        let insp = det.inspect_bytes(frame.event_name(), &frame.data);
+                        if let Some(triggers) = insp.abort_triggers {
+                            if matches!(mode, SseMode::Raw(_)) || insp.swallow_frame {
+                                sse.set(None);
+                                self.abort_doom_loop(
+                                    triggers,
+                                    insp.new_signals,
+                                    frames,
+                                    mode.usage(),
+                                )
+                                .await;
+                                return;
+                            }
+                            deferred_abort = Some((triggers, insp.new_signals));
+                        } else {
+                            if !insp.new_signals.is_empty()
+                                && !self
+                                    .send_events(
+                                        [SamplerEvent::DoomLoopSignals {
+                                            request_id: self.request_id,
+                                            signals: insp.new_signals,
+                                        }],
+                                        mode.usage(),
+                                    )
+                                    .await
+                            {
+                                sse.set(None);
+                                return;
+                            }
+                            if insp.swallow_frame {
+                                continue;
+                            }
                         }
-                        return;
+                    }
+                    match mode {
+                        SseMode::Raw(cls) => {
+                            mode = SseMode::Raw(cls);
+                            let class = match cls {
+                                Some(f) => match frame.data_str() {
+                                    Ok(t) => f(frame.event.as_deref(), t),
+                                    Err(_) => f(
+                                        frame.event.as_deref(),
+                                        &String::from_utf8_lossy(&frame.data),
+                                    ),
+                                },
+                                None => default_frame_metric_class(&frame.data),
+                            };
+                            if class == FrameMetricClass::Content {
+                                self.latency.record_content_frame_at(received_at);
+                            }
+                            frames = frames.saturating_add(1);
+                            let ev = SamplerEvent::RawSse {
+                                request_id: self.request_id,
+                                event: frame.event,
+                                data: frame.data,
+                                frame_index: frames,
+                            };
+                            if !self.send_events([ev], None).await {
+                                sse.set(None);
+                                return;
+                            }
+                            idle.as_mut().reset(TokioInstant::now() + self.idle_timeout);
+                        }
+                        SseMode::Protocol(dec) => match dec
+                            .push_sse_frame(frame.event.as_deref(), &frame.data)
+                        {
+                            StreamStep::Continue {
+                                decoder: next,
+                                events,
+                                meaningful_progress,
+                                content_frame,
+                            } => {
+                                if let Some((triggers, new_signals)) = deferred_abort {
+                                    sse.set(None);
+                                    self.abort_doom_loop(
+                                        triggers,
+                                        new_signals,
+                                        frames,
+                                        next.received_usage(),
+                                    )
+                                    .await;
+                                    return;
+                                }
+                                if content_frame {
+                                    self.latency.record_content_frame_at(received_at);
+                                }
+                                if meaningful_progress {
+                                    frames = frames.saturating_add(1);
+                                    idle.as_mut().reset(TokioInstant::now() + self.idle_timeout);
+                                }
+                                let usage = next.received_usage();
+                                mode = SseMode::Protocol(next);
+                                if !self.send_events(events, usage).await {
+                                    sse.set(None);
+                                    return;
+                                }
+                            }
+                            StreamStep::Terminal(term) => {
+                                sse.set(None);
+                                if let Some((_, sigs)) = deferred_abort
+                                    && !sigs.is_empty()
+                                    && !self
+                                        .send_events(
+                                            [SamplerEvent::DoomLoopSignals {
+                                                request_id: self.request_id,
+                                                signals: sigs,
+                                            }],
+                                            term.received_usage,
+                                        )
+                                        .await
+                                {
+                                    return;
+                                }
+                                if !self.send_events(term.events, term.received_usage).await {
+                                    return;
+                                }
+                                let metrics = self.latency.finish(received_at);
+                                self.emit_protocol_terminal(term.terminal, metrics).await;
+                                return;
+                            }
+                        },
                     }
                 }
-                emit_protocol_terminal(
-                    response_tx,
-                    request_id,
-                    terminal_step.terminal,
-                    metrics,
-                    signals,
-                    timing,
-                    actor_cancel,
-                    req_cancel,
-                )
-                .await;
-                return;
             }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn emit_protocol_terminal(
-    response_tx: &mpsc::Sender<SamplerEvent>,
-    request_id: RequestId,
-    terminal: StreamTerminal,
-    metrics: InferenceLatencyStats,
-    signals: Vec<DoomLoopSignal>,
-    timing: &mut StreamSpanTiming,
-    actor_cancel: &CancellationToken,
-    req_cancel: Option<&CancellationToken>,
-) {
-    match terminal {
-        StreamTerminal::Completed(parts) => {
-            timing.finish_without_content(TtftOutcome::EndOfStream);
-            let completed = parts.into_completed(metrics, signals);
-            emit_completed(response_tx, request_id, completed, actor_cancel, req_cancel).await;
-        }
-        StreamTerminal::Failed {
-            error,
-            received_usage,
-        } => {
-            timing.record_failure(&error.to_string());
-            timing.finish_without_content(TtftOutcome::Error);
-            emit_failed(
-                response_tx,
-                request_id,
-                error,
-                received_usage,
-                Some(metrics),
-                signals,
-                actor_cancel,
-                req_cancel,
-            )
-            .await;
         }
     }
 }
 
 fn is_hard_quota_or_spend_limit(body: &[u8], error_code: Option<&ApiErrorCode>) -> bool {
-    if let Some(code) = error_code {
-        let lower_code = code.as_str().to_ascii_lowercase();
-        if lower_code == "insufficient_quota"
-            || lower_code == "enforced_spend_limit_reached"
-            || lower_code == "spend_limit_reached"
-            || lower_code == "billing_hard_limit_reached"
-        {
-            return true;
-        }
+    if let Some(code) = error_code
+        && matches!(
+            code.as_str().to_ascii_lowercase().as_str(),
+            "insufficient_quota"
+                | "enforced_spend_limit_reached"
+                | "spend_limit_reached"
+                | "billing_hard_limit_reached"
+        )
+    {
+        return true;
     }
-    let lower_body = String::from_utf8_lossy(body).to_ascii_lowercase();
-    lower_body.contains("insufficient_quota")
-        || lower_body.contains("enforced_spend_limit_reached")
-        || lower_body.contains("spend limit")
-        || lower_body.contains("spend cap")
-        || lower_body.contains("spending limit")
-        || lower_body.contains("quota exceeded")
-        || lower_body.contains("billing hard limit")
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn process_protocol_sse_frame(
-    request_id: RequestId,
-    frame: SseEvent,
-    received_at: Instant,
-    frames_delivered: &mut u64,
-    detector: &mut Option<DoomLoopDetector>,
-    protocol_decoder: ProtocolStreamDecoder,
-    latency: &mut LatencyTracker,
-    timing: &mut StreamSpanTiming,
-    response_tx: &mpsc::Sender<SamplerEvent>,
-    actor_cancel: &CancellationToken,
-    req_cancel: Option<&CancellationToken>,
-) -> ProtocolFrameAction {
-    let mut deferred_doom_abort: Option<(Vec<DoomLoopSignal>, Vec<DoomLoopSignal>)> = None;
-    if let Some(det) = detector.as_mut() {
-        let inspection = det.inspect_bytes(frame.event_name(), &frame.data);
-        if let Some(triggers) = inspection.abort_triggers {
-            if inspection.swallow_frame {
-                return ProtocolFrameAction::DoomAborted {
-                    error: TransportError::DoomLoopAborted {
-                        triggers,
-                        aborted_at_frame: *frames_delivered,
-                    },
-                    new_signals: inspection.new_signals,
-                    received_usage: protocol_decoder.received_usage(),
-                };
-            }
-            // 非吞噬帧（如携带 `/response/doom_loop_check` 的终态 `response.completed`）先解码，
-            // 若已闭合为 Completed 则保留完整响应与最终用量，绝不误杀丢账。
-            deferred_doom_abort = Some((triggers, inspection.new_signals));
-        } else {
-            if !inspection.new_signals.is_empty()
-                && let Some(cause) = send_with_cancel(
-                    response_tx,
-                    SamplerEvent::DoomLoopSignals {
-                        request_id,
-                        signals: inspection.new_signals,
-                    },
-                    actor_cancel,
-                    req_cancel,
-                )
-                .await
-            {
-                return ProtocolFrameAction::Cancelled {
-                    cause,
-                    received_usage: protocol_decoder.received_usage(),
-                };
-            }
-            if inspection.swallow_frame {
-                return ProtocolFrameAction::Idle(protocol_decoder);
-            }
-        }
-    }
-
-    match protocol_decoder.push_sse_frame(frame.event.as_deref(), &frame.data) {
-        StreamStep::Continue {
-            decoder,
-            events,
-            meaningful_progress,
-            content_frame,
-        } => {
-            if let Some((triggers, new_signals)) = deferred_doom_abort {
-                return ProtocolFrameAction::DoomAborted {
-                    error: TransportError::DoomLoopAborted {
-                        triggers,
-                        aborted_at_frame: *frames_delivered,
-                    },
-                    new_signals,
-                    received_usage: decoder.received_usage(),
-                };
-            }
-            if content_frame && latency.record_content_frame_at(received_at) {
-                timing.record_ttft_content();
-            }
-            if meaningful_progress {
-                *frames_delivered = frames_delivered.saturating_add(1);
-            }
-
-            for event in events {
-                if let Some(cause) =
-                    send_with_cancel(response_tx, event, actor_cancel, req_cancel).await
-                {
-                    return ProtocolFrameAction::Cancelled {
-                        cause,
-                        received_usage: decoder.received_usage(),
-                    };
-                }
-            }
-
-            if meaningful_progress {
-                ProtocolFrameAction::Progress(decoder)
-            } else {
-                ProtocolFrameAction::Idle(decoder)
-            }
-        }
-        StreamStep::Terminal(terminal_step) => {
-            *frames_delivered = frames_delivered.saturating_add(1);
-            if let Some((_triggers, new_signals)) = deferred_doom_abort
-                && !new_signals.is_empty()
-                && let Some(cause) = send_with_cancel(
-                    response_tx,
-                    SamplerEvent::DoomLoopSignals {
-                        request_id,
-                        signals: new_signals,
-                    },
-                    actor_cancel,
-                    req_cancel,
-                )
-                .await
-            {
-                return ProtocolFrameAction::Cancelled {
-                    cause,
-                    received_usage: terminal_step.received_usage,
-                };
-            }
-            for event in terminal_step.events {
-                if let Some(cause) =
-                    send_with_cancel(response_tx, event, actor_cancel, req_cancel).await
-                {
-                    return ProtocolFrameAction::Cancelled {
-                        cause,
-                        received_usage: terminal_step.received_usage,
-                    };
-                }
-            }
-            ProtocolFrameAction::Terminal(terminal_step.terminal)
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn process_raw_sse_frame(
-    request_id: RequestId,
-    frame: SseEvent,
-    received_at: Instant,
-    frame_classifier: Option<FrameClassifier>,
-    frames_delivered: &mut u64,
-    detector: &mut Option<DoomLoopDetector>,
-    latency: &mut LatencyTracker,
-    timing: &mut StreamSpanTiming,
-    response_tx: &mpsc::Sender<SamplerEvent>,
-    actor_cancel: &CancellationToken,
-    req_cancel: Option<&CancellationToken>,
-) -> RawFrameAction {
-    if let Some(det) = detector.as_mut() {
-        let inspection = det.inspect_bytes(frame.event_name(), &frame.data);
-        if let Some(triggers) = inspection.abort_triggers {
-            return RawFrameAction::Aborted {
-                error: TransportError::DoomLoopAborted {
-                    triggers,
-                    aborted_at_frame: *frames_delivered,
-                },
-                new_signals: inspection.new_signals,
-            };
-        }
-        if !inspection.new_signals.is_empty()
-            && let Some(cause) = send_with_cancel(
-                response_tx,
-                SamplerEvent::DoomLoopSignals {
-                    request_id,
-                    signals: inspection.new_signals,
-                },
-                actor_cancel,
-                req_cancel,
-            )
-            .await
-        {
-            return RawFrameAction::Cancelled(cause);
-        }
-        if inspection.swallow_frame {
-            return RawFrameAction::Swallowed;
-        }
-    }
-
-    let metric_class = match frame_classifier {
-        Some(classify) => match frame.data_str() {
-            Ok(text) => classify(frame.event.as_deref(), text),
-            Err(_) => {
-                let lossy = String::from_utf8_lossy(&frame.data);
-                classify(frame.event.as_deref(), &lossy)
-            }
-        },
-        None => default_frame_metric_class(&frame.data),
-    };
-    if metric_class == FrameMetricClass::Content && latency.record_content_frame_at(received_at) {
-        timing.record_ttft_content();
-    }
-
-    *frames_delivered = frames_delivered.saturating_add(1);
-    let event = SamplerEvent::RawSse {
-        request_id,
-        event: frame.event,
-        data: frame.data,
-        frame_index: *frames_delivered,
-    };
-    if let Some(cause) = send_with_cancel(response_tx, event, actor_cancel, req_cancel).await {
-        return RawFrameAction::Cancelled(cause);
-    }
-    RawFrameAction::Delivered
+    let lower = String::from_utf8_lossy(body).to_ascii_lowercase();
+    [
+        "insufficient_quota",
+        "enforced_spend_limit_reached",
+        "spend limit",
+        "spend cap",
+        "spending limit",
+        "quota exceeded",
+        "billing hard limit",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 fn default_frame_metric_class(data: &[u8]) -> FrameMetricClass {
-    let trimmed = data.trim_ascii();
-    if trimmed.is_empty() || trimmed == b"[DONE]" {
+    let t = data.trim_ascii();
+    if t.is_empty() || t == b"[DONE]" {
         FrameMetricClass::Terminal
     } else {
         FrameMetricClass::Content
     }
 }
 
+fn insert_header(headers: &mut HeaderMap, name: &str, value: &str) -> Result<(), TransportError> {
+    let k = HeaderName::try_from(name).map_err(|e| TransportError::InvalidRequest {
+        detail: format!("invalid HTTP header name '{name}': {e}"),
+    })?;
+    let v = HeaderValue::from_str(value).map_err(|e| TransportError::InvalidRequest {
+        detail: format!("invalid HTTP header value for '{name}': {e}"),
+    })?;
+    headers.insert(k, v);
+    Ok(())
+}
+
 fn build_base_headers(
     endpoint: &Endpoint,
-    request_headers: &[(String, String)],
+    req_headers: &[(String, String)],
     mode: ResponseMode,
-    detector: Option<&DoomLoopDetector>,
+    det: Option<&DoomLoopDetector>,
 ) -> Result<HeaderMap, TransportError> {
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     if mode == ResponseMode::SseStream {
         headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
     }
-
-    for (name, value) in &endpoint.default_headers {
-        insert_header_pair(&mut headers, name, value)?;
+    for (k, v) in endpoint.default_headers.iter().chain(req_headers) {
+        insert_header(&mut headers, k, v)?;
     }
-    for (name, value) in request_headers {
-        insert_header_pair(&mut headers, name, value)?;
-    }
-    if let Some(det) = detector {
-        for (name, value) in det.request_headers() {
-            insert_header_pair(&mut headers, name, &value)?;
+    if let Some(d) = det {
+        for (k, v) in d.request_headers() {
+            insert_header(&mut headers, k, &v)?;
         }
     }
-
     Ok(headers)
-}
-
-fn insert_header_pair(
-    headers: &mut HeaderMap,
-    name: &str,
-    value: &str,
-) -> Result<(), TransportError> {
-    let header_name = HeaderName::try_from(name).map_err(|err| TransportError::InvalidRequest {
-        detail: format!("invalid HTTP header name '{name}': {err}"),
-    })?;
-    let header_value =
-        HeaderValue::from_str(value).map_err(|err| TransportError::InvalidRequest {
-            detail: format!("invalid HTTP header value for '{name}': {err}"),
-        })?;
-    headers.insert(header_name, header_value);
-    Ok(())
 }
 
 fn apply_auth_header(
@@ -1728,348 +1178,40 @@ fn apply_auth_header(
 ) -> Result<SentCredentialState, TransportError> {
     headers.remove(AUTHORIZATION);
     headers.remove("x-api-key");
-
     let Some(token) = token else {
         return Ok(SentCredentialState::Missing);
     };
-    let raw = token.expose();
-    match scheme {
-        AuthScheme::Bearer => {
-            let value = HeaderValue::from_str(&format!("Bearer {raw}")).map_err(|err| {
-                TransportError::InvalidRequest {
-                    detail: format!("invalid bearer credential header value: {err}"),
-                }
-            })?;
-            headers.insert(AUTHORIZATION, value);
-        }
-        AuthScheme::XApiKey => {
-            let value =
-                HeaderValue::from_str(raw).map_err(|err| TransportError::InvalidRequest {
-                    detail: format!("invalid x-api-key credential header value: {err}"),
-                })?;
-            headers.insert(HeaderName::from_static("x-api-key"), value);
-        }
-    }
+    let (name, raw, label) = match scheme {
+        AuthScheme::Bearer => (
+            AUTHORIZATION,
+            format!("Bearer {}", token.expose()),
+            "bearer",
+        ),
+        AuthScheme::XApiKey => (
+            HeaderName::from_static("x-api-key"),
+            token.expose().to_owned(),
+            "x-api-key",
+        ),
+    };
+    let val = HeaderValue::from_str(&raw).map_err(|e| TransportError::InvalidRequest {
+        detail: format!("invalid {label} credential header value: {e}"),
+    })?;
+    headers.insert(name, val);
     Ok(SentCredentialState::from_present_suffix(token.suffix()))
 }
 
 fn collect_response_headers(headers: &HeaderMap) -> Vec<(String, String)> {
-    let mut out = Vec::with_capacity(headers.len());
-    for (name, value) in headers {
-        let value_str = match value.to_str() {
-            Ok(text) => text.to_owned(),
-            Err(err) => {
-                tracing::trace!(header = %name, %err, "lossy-decoding non-ASCII response header");
-                String::from_utf8_lossy(value.as_bytes()).into_owned()
-            }
-        };
-        out.push((name.as_str().to_owned(), value_str));
-    }
-    out
-}
-
-enum EitherCancel {
-    Cancelled(CancellationCause),
-    Credential(CredentialError),
-}
-
-enum ErrorBodyOutcome {
-    Body(Bytes),
-    Cancelled(CancellationCause),
-}
-
-async fn read_error_body(
-    resp: Response,
-    idle_timeout: Duration,
-    status: HttpStatusCode,
-    actor_cancel: &CancellationToken,
-    req_cancel: Option<&CancellationToken>,
-    response_tx: &mpsc::Sender<SamplerEvent>,
-) -> ErrorBodyOutcome {
-    let res = tokio::select! {
-        biased;
-        cause = wait_cancelled(actor_cancel, req_cancel, response_tx) => {
-            return ErrorBodyOutcome::Cancelled(cause);
-        }
-        res = timeout(idle_timeout, resp.bytes()) => res,
-    };
-    match res {
-        Ok(Ok(bytes)) => ErrorBodyOutcome::Body(bytes),
-        Ok(Err(err)) => {
-            tracing::debug!(
-                status = status.into_inner(),
-                %err,
-                "failed to read error response body; preserving HTTP status"
-            );
-            ErrorBodyOutcome::Body(Bytes::new())
-        }
-        Err(_elapsed) => {
-            tracing::debug!(
-                status = status.into_inner(),
-                "timed out reading error response body; preserving HTTP status"
-            );
-            ErrorBodyOutcome::Body(Bytes::new())
-        }
-    }
-}
-
-fn check_cancelled(
-    actor_cancel: &CancellationToken,
-    req_cancel: Option<&CancellationToken>,
-    response_tx: &mpsc::Sender<SamplerEvent>,
-) -> Option<CancellationCause> {
-    if response_tx.is_closed() {
-        return Some(CancellationCause::ReceiverClosed);
-    }
-    if actor_cancel.is_cancelled() || req_cancel.is_some_and(CancellationToken::is_cancelled) {
-        return Some(CancellationCause::Explicit);
-    }
-    None
-}
-
-async fn wait_cancelled(
-    actor_cancel: &CancellationToken,
-    req_cancel: Option<&CancellationToken>,
-    response_tx: &mpsc::Sender<SamplerEvent>,
-) -> CancellationCause {
-    match req_cancel {
-        Some(req_token) => {
-            tokio::select! {
-                biased;
-                () = response_tx.closed() => CancellationCause::ReceiverClosed,
-                () = actor_cancel.cancelled() => CancellationCause::Explicit,
-                () = req_token.cancelled() => CancellationCause::Explicit,
-            }
-        }
-        None => {
-            tokio::select! {
-                biased;
-                () = response_tx.closed() => CancellationCause::ReceiverClosed,
-                () = actor_cancel.cancelled() => CancellationCause::Explicit,
-            }
-        }
-    }
-}
-
-async fn reserve_with_cancel<'a>(
-    response_tx: &'a mpsc::Sender<SamplerEvent>,
-    actor_cancel: &CancellationToken,
-    req_cancel: Option<&CancellationToken>,
-) -> Result<mpsc::Permit<'a, SamplerEvent>, CancellationCause> {
-    match req_cancel {
-        Some(req_token) => {
-            tokio::select! {
-                biased;
-                () = actor_cancel.cancelled() => Err(CancellationCause::Explicit),
-                () = req_token.cancelled() => Err(CancellationCause::Explicit),
-                res = response_tx.reserve() => {
-                    res.map_err(|_err| CancellationCause::ReceiverClosed)
+    headers
+        .iter()
+        .map(|(k, v)| {
+            let text = match v.to_str() {
+                Ok(t) => t.to_owned(),
+                Err(err) => {
+                    tracing::trace!(header = %k, %err, "lossy-decoding non-ASCII response header");
+                    String::from_utf8_lossy(v.as_bytes()).into_owned()
                 }
-            }
-        }
-        None => {
-            tokio::select! {
-                biased;
-                () = actor_cancel.cancelled() => Err(CancellationCause::Explicit),
-                res = response_tx.reserve() => {
-                    res.map_err(|_err| CancellationCause::ReceiverClosed)
-                }
-            }
-        }
-    }
-}
-
-async fn send_with_cancel(
-    response_tx: &mpsc::Sender<SamplerEvent>,
-    event: SamplerEvent,
-    actor_cancel: &CancellationToken,
-    req_cancel: Option<&CancellationToken>,
-) -> Option<CancellationCause> {
-    match reserve_with_cancel(response_tx, actor_cancel, req_cancel).await {
-        Ok(permit) => {
-            permit.send(event);
-            None
-        }
-        Err(cause) => Some(cause),
-    }
-}
-
-async fn sleep_with_cancel(
-    duration: Duration,
-    actor_cancel: &CancellationToken,
-    req_cancel: Option<&CancellationToken>,
-    response_tx: &mpsc::Sender<SamplerEvent>,
-) -> Option<CancellationCause> {
-    if duration.is_zero() {
-        return check_cancelled(actor_cancel, req_cancel, response_tx);
-    }
-    tokio::select! {
-        biased;
-        cause = wait_cancelled(actor_cancel, req_cancel, response_tx) => Some(cause),
-        () = sleep(duration) => None,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn emit_doom_loop_aborted(
-    response_tx: &mpsc::Sender<SamplerEvent>,
-    request_id: RequestId,
-    error: TransportError,
-    new_signals: Vec<DoomLoopSignal>,
-    received_usage: Option<Usage>,
-    metrics: InferenceLatencyStats,
-    all_signals: Vec<DoomLoopSignal>,
-    actor_cancel: &CancellationToken,
-    req_cancel: Option<&CancellationToken>,
-) {
-    if !new_signals.is_empty()
-        && let Some(cause) = send_with_cancel(
-            response_tx,
-            SamplerEvent::DoomLoopSignals {
-                request_id,
-                signals: new_signals,
-            },
-            actor_cancel,
-            req_cancel,
-        )
-        .await
-    {
-        if matches!(cause, CancellationCause::Explicit) {
-            emit_cancelled_nonblocking(
-                response_tx,
-                request_id,
-                received_usage,
-                Some(metrics),
-                all_signals,
-            );
-        }
-        return;
-    }
-    emit_failed(
-        response_tx,
-        request_id,
-        error,
-        received_usage,
-        Some(metrics),
-        all_signals,
-        actor_cancel,
-        req_cancel,
-    )
-    .await;
-}
-
-async fn emit_completed(
-    response_tx: &mpsc::Sender<SamplerEvent>,
-    request_id: RequestId,
-    completed: CompletedResponse,
-    actor_cancel: &CancellationToken,
-    req_cancel: Option<&CancellationToken>,
-) {
-    match reserve_with_cancel(response_tx, actor_cancel, req_cancel).await {
-        Ok(permit) => permit.send(SamplerEvent::Completed {
-            request_id,
-            response: Box::new(completed),
-        }),
-        Err(CancellationCause::Explicit) => {
-            emit_cancelled_nonblocking(
-                response_tx,
-                request_id,
-                completed.usage,
-                Some(completed.metrics),
-                completed.doom_loop_signals,
-            );
-        }
-        Err(CancellationCause::ReceiverClosed) => {
-            tracing::debug!(%request_id, "response channel closed before Completed could be delivered");
-        }
-    }
-}
-
-async fn emit_raw_ended(
-    response_tx: &mpsc::Sender<SamplerEvent>,
-    request_id: RequestId,
-    metrics: InferenceLatencyStats,
-    doom_loop_signals: Vec<DoomLoopSignal>,
-    actor_cancel: &CancellationToken,
-    req_cancel: Option<&CancellationToken>,
-) {
-    match reserve_with_cancel(response_tx, actor_cancel, req_cancel).await {
-        Ok(permit) => permit.send(SamplerEvent::RawEnded {
-            request_id,
-            metrics: Box::new(metrics),
-            doom_loop_signals,
-        }),
-        Err(CancellationCause::Explicit) => {
-            emit_cancelled_nonblocking(
-                response_tx,
-                request_id,
-                None,
-                Some(metrics),
-                doom_loop_signals,
-            );
-        }
-        Err(CancellationCause::ReceiverClosed) => {
-            tracing::debug!(%request_id, "response channel closed before RawEnded could be delivered");
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn emit_failed(
-    response_tx: &mpsc::Sender<SamplerEvent>,
-    request_id: RequestId,
-    error: TransportError,
-    received_usage: Option<Usage>,
-    metrics: Option<InferenceLatencyStats>,
-    doom_loop_signals: Vec<DoomLoopSignal>,
-    actor_cancel: &CancellationToken,
-    req_cancel: Option<&CancellationToken>,
-) {
-    match reserve_with_cancel(response_tx, actor_cancel, req_cancel).await {
-        Ok(permit) => permit.send(SamplerEvent::Failed {
-            request_id,
-            error: Box::new(error),
-            received_usage,
-            metrics: metrics.map(Box::new),
-            doom_loop_signals,
-        }),
-        Err(CancellationCause::Explicit) => {
-            emit_cancelled_nonblocking(
-                response_tx,
-                request_id,
-                received_usage,
-                metrics,
-                doom_loop_signals,
-            );
-        }
-        Err(CancellationCause::ReceiverClosed) => {
-            tracing::debug!(%request_id, "response channel closed before Failed could be delivered");
-        }
-    }
-}
-
-fn emit_cancelled_nonblocking(
-    response_tx: &mpsc::Sender<SamplerEvent>,
-    request_id: RequestId,
-    received_usage: Option<Usage>,
-    metrics: Option<InferenceLatencyStats>,
-    doom_loop_signals: Vec<DoomLoopSignal>,
-) {
-    if let Err(err) = response_tx.try_send(SamplerEvent::Failed {
-        request_id,
-        error: Box::new(TransportError::Cancelled),
-        received_usage,
-        metrics: metrics.map(Box::new),
-        doom_loop_signals,
-    }) {
-        tracing::debug!(
-            %request_id,
-            %err,
-            "response channel unavailable for non-blocking Cancelled terminal event"
-        );
-    }
-}
-
-fn duration_to_ms(duration: Duration) -> DurationMs {
-    DurationMs::from(duration)
+            };
+            (k.as_str().to_owned(), text)
+        })
+        .collect()
 }

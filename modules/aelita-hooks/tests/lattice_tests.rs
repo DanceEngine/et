@@ -359,7 +359,9 @@ async fn permission_request_enforces_deny_over_allow_and_strips_forbidden_allow(
             ..Default::default()
         },
     )?;
-    let stripped = deny_only_chain.on_permission_request(make_ctx(false)).await?;
+    let stripped = deny_only_chain
+        .on_permission_request(make_ctx(false))
+        .await?;
     assert!(matches!(
         stripped.decision,
         PermissionRequestDecision::NoDecision
@@ -465,7 +467,10 @@ async fn post_tool_use_enforces_lattice_and_64kib_replacement_cap() -> TestResul
     };
 
     let outcome = chain.on_post_tool_use(ctx).await?;
-    assert!(matches!(outcome.decision, PostToolUseDecision::Block { .. }));
+    assert!(matches!(
+        outcome.decision,
+        PostToolUseDecision::Block { .. }
+    ));
     assert!(outcome.replacement.is_none());
 
     let failures = chain.take_failures();
@@ -546,7 +551,9 @@ async fn before_stop_enforces_force_stop_over_continue_and_caps_at_8() -> TestRe
             StopHookAction::Continue { feedback } => {
                 assert_eq!(feedback.as_ref(), "check tests\n\ncheck lints");
             }
-            other => return Err(format!("iteration {idx}: expected Continue, got {other:?}").into()),
+            other => {
+                return Err(format!("iteration {idx}: expected Continue, got {other:?}").into());
+            }
         }
         assert_eq!(chain.stop_guard.continuation_count, idx);
         assert!(chain.stop_guard.stop_hook_active());
@@ -572,7 +579,12 @@ async fn before_stop_enforces_force_stop_over_continue_and_caps_at_8() -> TestRe
         },
     }))?;
     let forced = force_chain
-        .before_stop(sample_stop_ctx(TurnIndex::new(2), &usage, &context, &services))
+        .before_stop(sample_stop_ctx(
+            TurnIndex::new(2),
+            &usage,
+            &context,
+            &services,
+        ))
         .await?;
     assert!(matches!(forced.action, StopHookAction::ForceStop { .. }));
     assert!(forced.additional_context.is_empty());
@@ -772,5 +784,115 @@ async fn before_compact_and_turn_error_lattices() -> TestResult {
     }))?;
     let compacted = err_chain.on_turn_error(err_ctx).await?;
     assert!(matches!(compacted, TurnErrorHookAction::CompactAndRetry));
+    Ok(())
+}
+
+struct CheckRawClearedHook {
+    saw_none_raw: bool,
+}
+
+impl AgentLoopHook for CheckRawClearedHook {
+    fn name(&self) -> &str {
+        "check_raw_cleared"
+    }
+
+    fn on_pre_tool_use<'a>(
+        &'a mut self,
+        ctx: PreToolUseContext<'a>,
+    ) -> HookFuture<'a, PreToolUseHookOutcome> {
+        assert_eq!(
+            ctx.input.as_value().get("cmd").and_then(|v| v.as_str()),
+            Some("sanitized_cmd")
+        );
+        self.saw_none_raw = ctx.raw_arguments.is_none();
+        assert!(
+            self.saw_none_raw,
+            "stale raw_arguments must be cleared after Rewrite"
+        );
+        HookFuture::ok(PreToolUseHookOutcome::default())
+    }
+}
+
+struct MustNotRunPostHook;
+
+impl AgentLoopHook for MustNotRunPostHook {
+    fn name(&self) -> &str {
+        "must_not_run_post"
+    }
+
+    fn on_post_tool_use<'a>(
+        &'a mut self,
+        _ctx: PostToolUseContext<'a>,
+    ) -> HookFuture<'a, PostToolUseHookOutcome> {
+        HookFuture::err(HookError::RewriteValidationFailed {
+            detail: Arc::from("post hook should have been short-circuited after AbortTurn"),
+        })
+    }
+}
+
+#[tokio::test]
+async fn pre_tool_rewrite_clears_stale_raw_arguments_and_post_abort_short_circuits() -> TestResult {
+    let name = tool_name("bash")?;
+    let call_id = tool_call_id("call_rewrite_raw")?;
+    let descriptor = ToolDescriptor::core(name.clone(), "run", ToolKind::Execute);
+    let input = ToolInput::new(json!({"cmd": "raw_cmd"}));
+    let context = Context::new();
+    let services = ServiceMap::new();
+
+    let mut pre_chain = HookChain::new();
+    pre_chain.try_push(Box::new(RewritePreHook {
+        name: "rewrite_raw",
+        new_cmd: "sanitized_cmd",
+    }))?;
+    pre_chain.try_push(Box::new(CheckRawClearedHook {
+        saw_none_raw: false,
+    }))?;
+    let mut pre_ctx =
+        sample_pre_tool_ctx(&call_id, &name, &descriptor, &input, &context, &services);
+    pre_ctx.raw_arguments = Some(r#"{"cmd":"raw_cmd"}"#);
+    let pre_out = pre_chain.on_pre_tool_use(pre_ctx).await?;
+    assert!(matches!(pre_out.action, PreToolUseAction::Rewrite(_)));
+
+    let mut post_chain = HookChain::new();
+    post_chain.try_push(Box::new(PostToolHook {
+        name: "first_replace",
+        decision: || PostToolUseDecision::Proceed,
+        replacement_bytes: Some(12),
+        health: HookHealth::Healthy,
+    }))?;
+    post_chain.try_push(Box::new(PostToolHook {
+        name: "abort_turn",
+        decision: || PostToolUseDecision::AbortTurn {
+            reason: Arc::from("secret leaked"),
+        },
+        replacement_bytes: Some(8),
+        health: HookHealth::Healthy,
+    }))?;
+    post_chain.try_push(Box::new(MustNotRunPostHook))?;
+
+    let output = vec![ToolExecOutput::text("ok", None)];
+    let post_out = post_chain
+        .on_post_tool_use(PostToolUseContext {
+            session_id: SessionId::now_v7(),
+            turn: TurnIndex::new(1),
+            tool_call_id: &call_id,
+            tool_name: &name,
+            ordinal: 0,
+            descriptor: &descriptor,
+            input: &input,
+            status: ToolResultStatus::Success,
+            output: &output,
+            duration_ms: DurationMs::new(5),
+            subagent: None,
+            services: &services,
+        })
+        .await?;
+    assert!(matches!(
+        post_out.decision,
+        PostToolUseDecision::AbortTurn { .. }
+    ));
+    assert!(post_out.replacement.is_none());
+    assert!(post_out.additional_context.is_empty());
+    assert!(post_out.followup_items.is_empty());
     Ok(())
 }

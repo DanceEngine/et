@@ -1,40 +1,49 @@
 //! 语义层多级恢复调度器：Hook 错误介入、拒图原地剥离、溢出被动压缩、畸形参数自纠、
 //! 独立流/过载/Doom-Loop 预算退避与默认开启的 `UnaryBytes` 非流式回退。
 
-use std::collections::VecDeque;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-
-use aelita_compaction::CompactionStrategy;
-use aelita_compaction::v1::PrefireSlot;
+use crate::{
+    classifier::{
+        RecoveryHint, compute_backoff_ms, extract_rejected_image_urls, model_error_to_retry_reason,
+    },
+    config::MAX_RETRY_AFTER_WAIT_MS,
+    control::{LoopControlCommand, LoopControlReceiver},
+    deps::{LoopDeps, LoopIo},
+    error::LoopError,
+    runner::{
+        LoopScratch, handle_hook_result, handle_inflight_control,
+        observation::ObservationDispatcher,
+        push_factual_injection,
+        run_turn::{CompactionStepParams, CompactionStepResult, run_compaction_step},
+        sampling::{SamplingMode, TurnAttemptFailure},
+        saturating_u32,
+    },
+    state::TurnUsage,
+};
+use aelita_compaction::{CompactionStrategy, v1::PrefireSlot};
 use aelita_events::{
-    CompactionTrigger, Event, ImageStripReason, ModelErrorKind, RetryReason, RetrySource,
-    TurnInterruptReason,
+    CompactionTrigger, Event, ImageStripReason, ModelError, ModelErrorKind, RetryReason,
+    RetrySource, TurnInterruptReason,
 };
 use aelita_hooks::{AgentLoopHook, CoreHookPoint, TurnErrorContext, TurnErrorHookAction};
 use aelita_permission::ToolPermission;
 use aelita_tools::ToolRuntime;
-use aelita_types::basic_types::ToolExecOutput;
-use aelita_types::context::{Context, ConversationItem, SyntheticReason};
-use aelita_types::id::{DurationMs, PromptId, TurnIndex};
-use aelita_types::prompt::PromptContent;
-use aelita_types::protocol::StopReason;
+use aelita_types::{
+    basic_types::ToolExecOutput,
+    context::{Context, ConversationItem, SyntheticReason},
+    id::{DurationMs, PromptId, RequestId, TurnIndex},
+    prompt::PromptContent,
+    protocol::StopReason,
+};
+use std::{
+    collections::VecDeque,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
-use crate::classifier::{
-    RecoveryHint, compute_backoff_ms, extract_rejected_image_urls, model_error_to_retry_reason,
-};
-use crate::control::{LoopControlCommand, LoopControlReceiver};
-use crate::deps::{LoopDeps, LoopIo};
-use crate::error::LoopError;
-use crate::runner::observation::ObservationDispatcher;
-use crate::runner::run_turn::{CompactionStepParams, CompactionStepResult, run_compaction_step};
-use crate::runner::sampling::{SamplingMode, TurnAttemptFailure};
-use crate::runner::{LoopScratch, handle_hook_result, push_factual_injection, saturating_u32};
-use crate::state::TurnUsage;
+const MAX_HOOK_ERROR_RETRIES: u32 = 8;
 
-/// 跨尝试独立重试与续跑预算账本（单所有权栈状态，互不挤压）。
 #[derive(Debug, Default)]
 pub(crate) struct RecoveryBudget {
     pub(crate) stream_retries: u32,
@@ -44,17 +53,18 @@ pub(crate) struct RecoveryBudget {
     pub(crate) max_tokens_continuations: u32,
     pub(crate) pause_turn_continuations: u32,
     pub(crate) overflow_compact_passes: u8,
+    pub(crate) hook_error_retries: u32,
     pub(crate) total_retry_attempts: u32,
 }
 
 impl RecoveryBudget {
-    /// 单轮成功闭合后重置仅单轮有效的重试计数器，保留跨越续写的 `MaxTokens` / `PauseTurn` 计数直至退出对应态。
     pub(crate) fn on_turn_succeeded(&mut self, stop_reason: Option<StopReason>) {
         self.stream_retries = 0;
         self.overloaded_retries = 0;
         self.doom_loop_retries = 0;
         self.malformed_tool_retries = 0;
         self.overflow_compact_passes = 0;
+        self.hook_error_retries = 0;
         self.total_retry_attempts = 0;
         if stop_reason != Some(StopReason::MaxTokens) {
             self.max_tokens_continuations = 0;
@@ -65,22 +75,6 @@ impl RecoveryBudget {
     }
 }
 
-/// 单次失败进入恢复调度器的输入封装。
-pub(crate) struct FailureDispatch {
-    pub(crate) turn: TurnIndex,
-    pub(crate) current_attempt: u32,
-    pub(crate) failure: TurnAttemptFailure,
-    pub(crate) prefire_slot: Option<PrefireSlot>,
-}
-
-/// 回合级恢复可变账本。
-pub(crate) struct RecoveryState<'a> {
-    pub(crate) budget: &'a mut RecoveryBudget,
-    pub(crate) turn_usage: &'a mut TurnUsage,
-    pub(crate) any_context_compacted: &'a mut bool,
-}
-
-/// 语义恢复决策结果。
 pub(crate) enum RecoveryAction {
     Retry {
         sampling_mode: SamplingMode,
@@ -97,77 +91,185 @@ pub(crate) enum RecoveryAction {
     Fatal(LoopError),
 }
 
-/// 递归统计上下文中当前内联/URL/FileId 图片总数（涵盖 Base64 与 FileId，弥补 `strip_all_images` 仅返 URL 列表）。
 #[must_use]
 pub(crate) fn count_context_images(context: &Context) -> usize {
     count_images_in_slice(context.conversations())
 }
 
 fn count_images_in_slice(items: &[ConversationItem]) -> usize {
-    let mut total = 0_usize;
-    for item in items {
-        match item {
-            ConversationItem::User(user) => {
-                total = total.saturating_add(
-                    user.prompt
-                        .content
-                        .iter()
-                        .filter(|part| matches!(part, PromptContent::Image(_)))
-                        .count(),
-                );
-            }
-            ConversationItem::ToolResult(result) => {
-                total = total.saturating_add(
-                    result
-                        .content
-                        .iter()
-                        .filter(|part| matches!(part, ToolExecOutput::Image(_)))
-                        .count(),
-                );
-            }
-            ConversationItem::ResponsesOutput(history) => {
-                total = total.saturating_add(count_images_in_slice(&history.items));
-            }
-            ConversationItem::System(_)
-            | ConversationItem::Assistant(_)
-            | ConversationItem::BackendToolCall(_)
-            | ConversationItem::Reasoning(_)
-            | ConversationItem::MessagesPause(_)
-            | ConversationItem::Compaction(_) => {}
-        }
-    }
-    total
+    items.iter().fold(0_usize, |acc, item| {
+        acc.saturating_add(match item {
+            ConversationItem::User(u) => u
+                .prompt
+                .content
+                .iter()
+                .filter(|p| matches!(p, PromptContent::Image(_)))
+                .count(),
+            ConversationItem::ToolResult(r) => r
+                .content
+                .iter()
+                .filter(|p| matches!(p, ToolExecOutput::Image(_)))
+                .count(),
+            ConversationItem::ResponsesOutput(h) => count_images_in_slice(&h.items),
+            _ => 0,
+        })
+    })
 }
 
-/// 按 §8.2 严格优先级调度语义层错误恢复。
-pub(crate) async fn handle_turn_failure<R, C, H, P>(
-    dispatch: FailureDispatch,
-    state: RecoveryState<'_>,
-    scratch: &mut LoopScratch,
-    deps: &mut LoopDeps<'_, R, C, H, P>,
-    io: &mut LoopIo<'_>,
+fn fatal_for_mode(
+    mode: SamplingMode,
+    total_retry_attempts: u32,
+    error: ModelError,
+    turn_usage: TurnUsage,
+) -> RecoveryAction {
+    match mode {
+        SamplingMode::UnaryFallback { last_stream_error } => {
+            RecoveryAction::Fatal(LoopError::RetryExhausted {
+                attempts: total_retry_attempts.saturating_add(1),
+                last_error: last_stream_error,
+                fallback_error: Some(Box::new(error)),
+                received_usage: turn_usage.total(),
+            })
+        }
+        SamplingMode::Stream => RecoveryAction::Fatal(LoopError::Model {
+            error: Box::new(error),
+            received_usage: turn_usage.total(),
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn emit_retrying(
+    turn: TurnIndex,
+    request_id: RequestId,
+    reason: RetryReason,
+    attempt: u32,
+    max_attempts: u32,
+    delay_ms: DurationMs,
+    message: Arc<str>,
     obs: &mut ObservationDispatcher<'_>,
-) -> Result<RecoveryAction, LoopError>
-where
+) -> Result<(), LoopError> {
+    obs.emit_persistable(Event::ModelRequestRetrying {
+        turn,
+        request_id,
+        source: RetrySource::AgentLoop,
+        reason,
+        attempt,
+        max_attempts,
+        delay_ms,
+        message: Some(message),
+    })
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_inject_and_retry(
+    turn: TurnIndex,
+    request_id: RequestId,
+    next_attempt: u32,
+    used: &mut u32,
+    max_budget: u32,
+    reason: SyntheticReason,
+    notice: impl Into<Arc<str>>,
+    retry_reason: RetryReason,
+    retry_msg: &'static str,
+    disable_doom_loop_abort: bool,
+    prefire_slot: Option<PrefireSlot>,
+    context: &mut Context,
+    obs: &mut ObservationDispatcher<'_>,
+) -> Result<Option<RecoveryAction>, LoopError> {
+    if *used >= max_budget {
+        return Ok(None);
+    }
+    *used = used.saturating_add(1);
+    push_factual_injection(context, Some(turn), reason, notice, obs).await?;
+    emit_retrying(
+        turn,
+        request_id,
+        retry_reason,
+        *used,
+        max_budget,
+        DurationMs::new(0),
+        Arc::from(retry_msg),
+        obs,
+    )
+    .await?;
+    Ok(Some(RecoveryAction::Retry {
+        sampling_mode: SamplingMode::Stream,
+        disable_doom_loop_abort,
+        next_attempt,
+        prefire_slot,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn compact_for_recovery<
     R: ToolRuntime,
     C: CompactionStrategy + ?Sized,
     H: AgentLoopHook + ?Sized,
     P: ToolPermission + Send + ?Sized,
-{
-    let FailureDispatch {
-        turn,
-        current_attempt,
-        failure,
-        prefire_slot,
-    } = dispatch;
-    let RecoveryState {
-        budget,
+>(
+    trigger: CompactionTrigger,
+    turn: TurnIndex,
+    is_blocked: bool,
+    prefire_slot: Option<PrefireSlot>,
+    turn_usage: &mut TurnUsage,
+    scratch: &mut LoopScratch,
+    deps: &mut LoopDeps<'_, R, C, H, P>,
+    io: &mut LoopIo<'_>,
+    obs: &mut ObservationDispatcher<'_>,
+) -> Result<CompactionStepResult, LoopError> {
+    let (model_spec, endpoint) = (
+        io.active_model.window_spec.clone(),
+        Arc::clone(&io.active_model.endpoint),
+    );
+    run_compaction_step(
+        CompactionStepParams {
+            trigger,
+            turn: Some(turn),
+            model_spec: &model_spec,
+            endpoint: &endpoint,
+            deferred_capability: io.active_model.tool_profile.deferred_capability,
+            require_portable_summary: false,
+            custom_instructions: None,
+            is_blocked,
+            cancel: deps.cancel.child_token(),
+            prefire_slot,
+        },
         turn_usage,
-        any_context_compacted,
-    } = state;
-    let next_attempt = current_attempt.saturating_add(1);
+        scratch,
+        deps,
+        io,
+        obs,
+    )
+    .await
+}
 
-    // Step 1: 先征询 hooks.on_turn_error(&Context, &ModelError)
+/// 按 §8.2 严格优先级调度语义层错误恢复（含 RC-1/RC-2a/RC-3/RC-4 修复）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_turn_failure<
+    R: ToolRuntime,
+    C: CompactionStrategy + ?Sized,
+    H: AgentLoopHook + ?Sized,
+    P: ToolPermission + Send + ?Sized,
+>(
+    turn: TurnIndex,
+    current_attempt: u32,
+    failure: TurnAttemptFailure,
+    prefire_slot: Option<PrefireSlot>,
+    budget: &mut RecoveryBudget,
+    turn_usage: &mut TurnUsage,
+    any_context_compacted: &mut bool,
+    scratch: &mut LoopScratch,
+    deps: &mut LoopDeps<'_, R, C, H, P>,
+    io: &mut LoopIo<'_>,
+    obs: &mut ObservationDispatcher<'_>,
+) -> Result<RecoveryAction, LoopError> {
+    let (next_attempt, keep_disable_doom) = (
+        current_attempt.saturating_add(1),
+        failure.disable_doom_loop_abort,
+    );
+
     let hook_res = deps
         .hooks
         .on_turn_error(TurnErrorContext {
@@ -181,7 +283,7 @@ where
             services: &deps.services,
         })
         .await;
-    let hook_action = handle_hook_result(
+    match handle_hook_result(
         hook_res,
         &scratch.hook_name,
         CoreHookPoint::TurnError,
@@ -189,27 +291,32 @@ where
         turn_usage.total(),
         obs,
     )
-    .await?;
-
-    match hook_action {
-        TurnErrorHookAction::Abort { reason } => {
-            return Ok(RecoveryAction::HookAborted { reason });
-        }
+    .await?
+    {
+        TurnErrorHookAction::Abort { reason } => return Ok(RecoveryAction::HookAborted { reason }),
         TurnErrorHookAction::Retry { delay_ms } => {
-            let wait = match delay_ms {
-                Some(d) => Duration::from_millis(d.into_inner()),
-                None => Duration::ZERO,
-            };
-            obs.emit_persistable(Event::ModelRequestRetrying {
+            if budget.hook_error_retries >= MAX_HOOK_ERROR_RETRIES {
+                return Ok(fatal_for_mode(
+                    failure.mode,
+                    budget.total_retry_attempts,
+                    failure.classified.error,
+                    *turn_usage,
+                ));
+            }
+            budget.hook_error_retries = budget.hook_error_retries.saturating_add(1);
+            let wait = delay_ms.map_or(Duration::ZERO, |d| {
+                Duration::from_millis(d.into_inner().min(MAX_RETRY_AFTER_WAIT_MS))
+            });
+            emit_retrying(
                 turn,
-                request_id: failure.request_id,
-                source: RetrySource::AgentLoop,
-                reason: model_error_to_retry_reason(&failure.classified.error),
-                attempt: next_attempt,
-                max_attempts: next_attempt,
-                delay_ms: DurationMs::from(wait),
-                message: Some(Arc::from("hook requested retry")),
-            })
+                failure.request_id,
+                model_error_to_retry_reason(&failure.classified.error),
+                budget.hook_error_retries,
+                MAX_HOOK_ERROR_RETRIES,
+                DurationMs::from(wait),
+                Arc::from("hook requested retry"),
+                obs,
+            )
             .await?;
             if let Some(reason) = sleep_cancellable(
                 wait,
@@ -224,59 +331,234 @@ where
             }
             return Ok(RecoveryAction::Retry {
                 sampling_mode: SamplingMode::Stream,
-                disable_doom_loop_abort: false,
+                disable_doom_loop_abort: keep_disable_doom,
                 next_attempt,
                 prefire_slot,
             });
         }
         TurnErrorHookAction::CompactAndRetry => {
-            let model_spec = io.active_model.window_spec.clone();
-            let endpoint = Arc::clone(&io.active_model.endpoint);
-            let step = run_compaction_step(
-                CompactionStepParams {
-                    trigger: CompactionTrigger::HookRequested,
-                    turn: Some(turn),
-                    model_spec: &model_spec,
-                    endpoint: &endpoint,
-                    deferred_capability: io.active_model.tool_profile.deferred_capability,
-                    require_portable_summary: false,
-                    custom_instructions: None,
-                    is_blocked: false,
-                    cancel: deps.cancel.child_token(),
+            if budget.hook_error_retries >= MAX_HOOK_ERROR_RETRIES {
+                return Ok(fatal_for_mode(
+                    failure.mode,
+                    budget.total_retry_attempts,
+                    failure.classified.error,
+                    *turn_usage,
+                ));
+            }
+            budget.hook_error_retries = budget.hook_error_retries.saturating_add(1);
+            return Ok(
+                match compact_for_recovery(
+                    CompactionTrigger::HookRequested,
+                    turn,
+                    false,
                     prefire_slot,
+                    turn_usage,
+                    scratch,
+                    deps,
+                    io,
+                    obs,
+                )
+                .await?
+                {
+                    CompactionStepResult::Compacted => {
+                        *any_context_compacted = true;
+                        RecoveryAction::Retry {
+                            sampling_mode: SamplingMode::Stream,
+                            disable_doom_loop_abort: keep_disable_doom,
+                            next_attempt,
+                            prefire_slot: None,
+                        }
+                    }
+                    CompactionStepResult::HookAborted(reason) => {
+                        RecoveryAction::HookAborted { reason }
+                    }
+                    CompactionStepResult::Skipped | CompactionStepResult::NonFatalFailed => {
+                        fatal_for_mode(
+                            failure.mode,
+                            budget.total_retry_attempts,
+                            failure.classified.error,
+                            *turn_usage,
+                        )
+                    }
                 },
-                turn_usage,
-                scratch,
-                deps,
-                io,
-                obs,
-            )
-            .await?;
-            return match step {
-                CompactionStepResult::Compacted => {
-                    *any_context_compacted = true;
-                    Ok(RecoveryAction::Retry {
-                        sampling_mode: SamplingMode::Stream,
-                        disable_doom_loop_abort: false,
-                        next_attempt,
-                        prefire_slot: None,
-                    })
-                }
-                CompactionStepResult::HookAborted(reason) => {
-                    Ok(RecoveryAction::HookAborted { reason })
-                }
-                CompactionStepResult::Skipped | CompactionStepResult::NonFatalFailed => {
-                    Ok(RecoveryAction::Fatal(LoopError::Model {
-                        error: Box::new(failure.classified.error),
-                        received_usage: turn_usage.total(),
-                    }))
-                }
-            };
+            );
         }
         TurnErrorHookAction::Pass => {}
     }
 
-    // 若非流式回退尝试同样失败，按值解构双侧错误直接终态返回（零克隆、零 Option::take）
+    let (kind, hint) = (failure.classified.error.kind, failure.classified.hint);
+
+    // 优先级 1：ImageRejected / ByteSizeOverflow 原地剥图（含 UnaryFallback，RC-2a）
+    if kind == ModelErrorKind::ImageRejected || hint == RecoveryHint::ByteSizeOverflow {
+        let before = count_context_images(io.context);
+        if before > 0 {
+            let mut stripped_urls = Vec::new();
+            if kind == ModelErrorKind::ImageRejected {
+                let target_urls = extract_rejected_image_urls(&failure.classified.error.message);
+                if !target_urls.is_empty() && io.context.strip_images_by_url(&target_urls) > 0 {
+                    stripped_urls = target_urls;
+                }
+            }
+            if count_context_images(io.context) == before {
+                stripped_urls = io.context.strip_images();
+            }
+            let stripped = before.saturating_sub(count_context_images(io.context));
+            if stripped > 0 {
+                scratch.token_est_cache.invalidate();
+                let is_img = kind == ModelErrorKind::ImageRejected;
+                obs.emit_persistable(Event::ImageStripped {
+                    turn,
+                    stripped_count: saturating_u32(stripped),
+                    stripped_urls,
+                    reason: if is_img {
+                        ImageStripReason::ServerRejectedImage
+                    } else {
+                        ImageStripReason::PayloadTooLarge
+                    },
+                })
+                .await?;
+                emit_retrying(
+                    turn,
+                    failure.request_id,
+                    if is_img {
+                        RetryReason::ImageRejected
+                    } else {
+                        RetryReason::ContextOverflow
+                    },
+                    next_attempt,
+                    next_attempt,
+                    DurationMs::new(0),
+                    Arc::from("stripped rejected or oversized images"),
+                    obs,
+                )
+                .await?;
+                drop(prefire_slot);
+                return Ok(RecoveryAction::Retry {
+                    sampling_mode: SamplingMode::Stream,
+                    disable_doom_loop_abort: keep_disable_doom,
+                    next_attempt,
+                    prefire_slot: None,
+                });
+            }
+        } else if kind == ModelErrorKind::ImageRejected {
+            let mut escalated = failure.classified.error;
+            escalated.kind = ModelErrorKind::BadRequest;
+            return Ok(fatal_for_mode(
+                failure.mode,
+                budget.total_retry_attempts,
+                escalated,
+                *turn_usage,
+            ));
+        }
+    }
+
+    // 优先级 2：ContextOverflow 反应式溢出压缩（含 UnaryFallback，RC-2a）
+    if kind == ModelErrorKind::ContextOverflow {
+        io.compaction_state.tracker.mark_context_full(
+            u64::from(io.active_model.window_spec.context_window.into_inner()),
+            io.context.len(),
+        );
+        if budget.overflow_compact_passes >= deps.config.max_overflow_compact_passes {
+            return Ok(fatal_for_mode(
+                failure.mode,
+                budget.total_retry_attempts,
+                failure.classified.error,
+                *turn_usage,
+            ));
+        }
+        budget.overflow_compact_passes = budget.overflow_compact_passes.saturating_add(1);
+        return match compact_for_recovery(
+            CompactionTrigger::ContextOverflow,
+            turn,
+            true,
+            prefire_slot,
+            turn_usage,
+            scratch,
+            deps,
+            io,
+            obs,
+        )
+        .await?
+        {
+            CompactionStepResult::Compacted => {
+                *any_context_compacted = true;
+                emit_retrying(
+                    turn,
+                    failure.request_id,
+                    RetryReason::ContextOverflow,
+                    u32::from(budget.overflow_compact_passes),
+                    u32::from(deps.config.max_overflow_compact_passes),
+                    DurationMs::new(0),
+                    Arc::from("retrying after reactive overflow compaction"),
+                    obs,
+                )
+                .await?;
+                Ok(RecoveryAction::Retry {
+                    sampling_mode: SamplingMode::Stream,
+                    disable_doom_loop_abort: keep_disable_doom,
+                    next_attempt,
+                    prefire_slot: None,
+                })
+            }
+            CompactionStepResult::HookAborted(reason) => Ok(RecoveryAction::HookAborted { reason }),
+            CompactionStepResult::Skipped | CompactionStepResult::NonFatalFailed => {
+                Ok(fatal_for_mode(
+                    failure.mode,
+                    budget.total_retry_attempts,
+                    failure.classified.error,
+                    *turn_usage,
+                ))
+            }
+        };
+    }
+
+    // 优先级 3：畸形工具参数自纠（含 UnaryFallback，RC-2a）
+    if hint == RecoveryHint::MalformedToolArguments {
+        let notice = format!(
+            "Previous response contained invalid JSON tool arguments ({}); no tools were executed.",
+            failure.classified.error.message
+        );
+        if let Some(a) = try_inject_and_retry(
+            turn,
+            failure.request_id,
+            next_attempt,
+            &mut budget.malformed_tool_retries,
+            deps.config.malformed_tool_retries,
+            SyntheticReason::AutoRecovery,
+            notice,
+            RetryReason::Other,
+            "malformed tool arguments feedback",
+            keep_disable_doom,
+            prefire_slot,
+            io.context,
+            obs,
+        )
+        .await?
+        {
+            return Ok(a);
+        }
+        return Ok(fatal_for_mode(
+            failure.mode,
+            budget.total_retry_attempts,
+            failure.classified.error,
+            *turn_usage,
+        ));
+    }
+
+    // 优先级 4：MaxTokens 截断工具参数（含 UnaryFallback，RC-2a）
+    if hint == RecoveryHint::MaxTokensToolCut {
+        if let Some(a) = try_inject_and_retry(turn, failure.request_id, next_attempt, &mut budget.max_tokens_continuations, deps.config.max_tokens_continuations, SyntheticReason::LengthContinue, "Previous response stopped at the max output token limit while generating tool arguments; no tools were executed.", RetryReason::StreamIncomplete, "max_tokens truncated tool call", keep_disable_doom, prefire_slot, io.context, obs).await? {
+            return Ok(a);
+        }
+        return Ok(fatal_for_mode(
+            failure.mode,
+            budget.total_retry_attempts,
+            failure.classified.error,
+            *turn_usage,
+        ));
+    }
+
+    // 非流式回退若遇传输/限流/服务端等非自愈错误，双侧归因终态返回
     if let SamplingMode::UnaryFallback { last_stream_error } = failure.mode {
         return Ok(RecoveryAction::Fatal(LoopError::RetryExhausted {
             attempts: budget.total_retry_attempts.saturating_add(1),
@@ -286,251 +568,28 @@ where
         }));
     }
 
-    let kind = failure.classified.error.kind;
-    let hint = failure.classified.hint;
-
-    // 优先级 1：ImageRejected 或字节级 413 存在内联图片 -> 原地剥图并重发（不耗流重试预算）
-    if kind == ModelErrorKind::ImageRejected || hint == RecoveryHint::ByteSizeOverflow {
-        let before_images = count_context_images(io.context);
-        if before_images > 0 {
-            let mut stripped_urls = Vec::new();
-            if kind == ModelErrorKind::ImageRejected {
-                let target_urls = extract_rejected_image_urls(&failure.classified.error.message);
-                if !target_urls.is_empty() {
-                    let removed = io.context.strip_images_by_url(&target_urls);
-                    if removed > 0 {
-                        stripped_urls = target_urls;
-                    }
-                }
-            }
-            if count_context_images(io.context) == before_images {
-                stripped_urls = io.context.strip_images();
-            }
-            let after_images = count_context_images(io.context);
-            let stripped_count = before_images.saturating_sub(after_images);
-            if stripped_count > 0 {
-                let strip_reason = if kind == ModelErrorKind::ImageRejected {
-                    ImageStripReason::ServerRejectedImage
-                } else {
-                    ImageStripReason::PayloadTooLarge
-                };
-                obs.emit_persistable(Event::ImageStripped {
-                    turn,
-                    stripped_count: saturating_u32(stripped_count),
-                    stripped_urls,
-                    reason: strip_reason,
-                })
-                .await?;
-                obs.emit_persistable(Event::ModelRequestRetrying {
-                    turn,
-                    request_id: failure.request_id,
-                    source: RetrySource::AgentLoop,
-                    reason: if kind == ModelErrorKind::ImageRejected {
-                        RetryReason::ImageRejected
-                    } else {
-                        RetryReason::ContextOverflow
-                    },
-                    attempt: next_attempt,
-                    max_attempts: next_attempt,
-                    delay_ms: DurationMs::new(0),
-                    message: Some(Arc::from("stripped rejected or oversized images")),
-                })
-                .await?;
-                // 上下文已有图片被原地剥离，丢弃指向旧前缀的 prefire_slot（自动取消在飞预压缩）
-                drop(prefire_slot);
-                return Ok(RecoveryAction::Retry {
-                    sampling_mode: SamplingMode::Stream,
-                    disable_doom_loop_abort: false,
-                    next_attempt,
-                    prefire_slot: None,
-                });
-            }
-        } else if kind == ModelErrorKind::ImageRejected {
-            // 历史中已无图片可剥，升级为不可恢复 BadRequest 防死循环（§8.1）
-            let mut escalated = failure.classified.error;
-            escalated.kind = ModelErrorKind::BadRequest;
-            return Ok(RecoveryAction::Fatal(LoopError::Model {
-                error: Box::new(escalated),
-                received_usage: turn_usage.total(),
-            }));
-        }
-    }
-
-    // 优先级 2：ContextOverflow -> 反应式溢出压缩（<= max_overflow_compact_passes，绝不直接重试或非流回退）
-    if kind == ModelErrorKind::ContextOverflow {
-        io.compaction_state.tracker.mark_context_full(
-            u64::from(io.active_model.window_spec.context_window.into_inner()),
-            io.context.len(),
-        );
-        if budget.overflow_compact_passes >= deps.config.max_overflow_compact_passes {
-            return Ok(RecoveryAction::Fatal(LoopError::Model {
-                error: Box::new(failure.classified.error),
-                received_usage: turn_usage.total(),
-            }));
-        }
-        budget.overflow_compact_passes = budget.overflow_compact_passes.saturating_add(1);
-        let model_spec = io.active_model.window_spec.clone();
-        let endpoint = Arc::clone(&io.active_model.endpoint);
-        let step = run_compaction_step(
-            CompactionStepParams {
-                trigger: CompactionTrigger::ContextOverflow,
-                turn: Some(turn),
-                model_spec: &model_spec,
-                endpoint: &endpoint,
-                deferred_capability: io.active_model.tool_profile.deferred_capability,
-                require_portable_summary: false,
-                custom_instructions: None,
-                is_blocked: true,
-                cancel: deps.cancel.child_token(),
-                prefire_slot,
-            },
-            turn_usage,
-            scratch,
-            deps,
-            io,
+    // 优先级 5：Doom-Loop 独立预算重采（末次关闭中止门控放行）
+    if hint == RecoveryHint::DoomLoop {
+        let next_disable =
+            budget.doom_loop_retries.saturating_add(1) >= deps.config.doom_loop_max_retries;
+        if let Some(a) = try_inject_and_retry(
+            turn,
+            failure.request_id,
+            next_attempt,
+            &mut budget.doom_loop_retries,
+            deps.config.doom_loop_max_retries,
+            SyntheticReason::SystemReminder,
+            "Previous response stream was aborted after repetitive output patterns were detected.",
+            RetryReason::StreamIncomplete,
+            "doom loop recovery resample",
+            next_disable,
+            prefire_slot,
+            io.context,
             obs,
         )
-        .await?;
-        return match step {
-            CompactionStepResult::Compacted => {
-                *any_context_compacted = true;
-                obs.emit_persistable(Event::ModelRequestRetrying {
-                    turn,
-                    request_id: failure.request_id,
-                    source: RetrySource::AgentLoop,
-                    reason: RetryReason::ContextOverflow,
-                    attempt: u32::from(budget.overflow_compact_passes),
-                    max_attempts: u32::from(deps.config.max_overflow_compact_passes),
-                    delay_ms: DurationMs::new(0),
-                    message: Some(Arc::from("retrying after reactive overflow compaction")),
-                })
-                .await?;
-                Ok(RecoveryAction::Retry {
-                    sampling_mode: SamplingMode::Stream,
-                    disable_doom_loop_abort: false,
-                    next_attempt,
-                    prefire_slot: None,
-                })
-            }
-            CompactionStepResult::HookAborted(reason) => {
-                Ok(RecoveryAction::HookAborted { reason })
-            }
-            CompactionStepResult::Skipped | CompactionStepResult::NonFatalFailed => {
-                Ok(RecoveryAction::Fatal(LoopError::Model {
-                    error: Box::new(failure.classified.error),
-                    received_usage: turn_usage.total(),
-                }))
-            }
-        };
-    }
-
-    // 优先级 3：畸形工具参数自纠（独立预算，不执行畸形调用）
-    if hint == RecoveryHint::MalformedToolArguments {
-        if budget.malformed_tool_retries < deps.config.malformed_tool_retries {
-            budget.malformed_tool_retries = budget.malformed_tool_retries.saturating_add(1);
-            let notice = format!(
-                "Previous response contained invalid JSON tool arguments ({}); no tools were executed.",
-                failure.classified.error.message
-            );
-            push_factual_injection(
-                io.context,
-                Some(turn),
-                SyntheticReason::AutoRecovery,
-                notice,
-                obs,
-            )
-            .await?;
-            obs.emit_persistable(Event::ModelRequestRetrying {
-                turn,
-                request_id: failure.request_id,
-                source: RetrySource::AgentLoop,
-                reason: RetryReason::Other,
-                attempt: budget.malformed_tool_retries,
-                max_attempts: deps.config.malformed_tool_retries,
-                delay_ms: DurationMs::new(0),
-                message: Some(Arc::from("malformed tool arguments feedback")),
-            })
-            .await?;
-            return Ok(RecoveryAction::Retry {
-                sampling_mode: SamplingMode::Stream,
-                disable_doom_loop_abort: false,
-                next_attempt,
-                prefire_slot,
-            });
-        }
-        return Ok(RecoveryAction::Fatal(LoopError::Model {
-            error: Box::new(failure.classified.error),
-            received_usage: turn_usage.total(),
-        }));
-    }
-
-    // 优先级 4：MaxTokens 截断残缺工具调用
-    if hint == RecoveryHint::MaxTokensToolCut {
-        if budget.max_tokens_continuations < deps.config.max_tokens_continuations {
-            budget.max_tokens_continuations = budget.max_tokens_continuations.saturating_add(1);
-            push_factual_injection(
-                io.context,
-                Some(turn),
-                SyntheticReason::LengthContinue,
-                "Previous response stopped at the max output token limit while generating tool arguments; no tools were executed.",
-                obs,
-            )
-            .await?;
-            obs.emit_persistable(Event::ModelRequestRetrying {
-                turn,
-                request_id: failure.request_id,
-                source: RetrySource::AgentLoop,
-                reason: RetryReason::StreamIncomplete,
-                attempt: budget.max_tokens_continuations,
-                max_attempts: deps.config.max_tokens_continuations,
-                delay_ms: DurationMs::new(0),
-                message: Some(Arc::from("max_tokens truncated tool call")),
-            })
-            .await?;
-            return Ok(RecoveryAction::Retry {
-                sampling_mode: SamplingMode::Stream,
-                disable_doom_loop_abort: false,
-                next_attempt,
-                prefire_slot,
-            });
-        }
-        return Ok(RecoveryAction::Fatal(LoopError::Model {
-            error: Box::new(failure.classified.error),
-            received_usage: turn_usage.total(),
-        }));
-    }
-
-    // 优先级 5：服务端高置信 Doom-Loop 独立预算重采（末次关闭中止门控放行）
-    if hint == RecoveryHint::DoomLoop {
-        if budget.doom_loop_retries < deps.config.doom_loop_max_retries {
-            budget.doom_loop_retries = budget.doom_loop_retries.saturating_add(1);
-            let disable_doom_loop_abort =
-                budget.doom_loop_retries >= deps.config.doom_loop_max_retries;
-            push_factual_injection(
-                io.context,
-                Some(turn),
-                SyntheticReason::SystemReminder,
-                "Previous response stream was aborted after repetitive output patterns were detected.",
-                obs,
-            )
-            .await?;
-            obs.emit_persistable(Event::ModelRequestRetrying {
-                turn,
-                request_id: failure.request_id,
-                source: RetrySource::AgentLoop,
-                reason: RetryReason::StreamIncomplete,
-                attempt: budget.doom_loop_retries,
-                max_attempts: deps.config.doom_loop_max_retries,
-                delay_ms: DurationMs::new(0),
-                message: Some(Arc::from("doom loop recovery resample")),
-            })
-            .await?;
-            return Ok(RecoveryAction::Retry {
-                sampling_mode: SamplingMode::Stream,
-                disable_doom_loop_abort,
-                next_attempt,
-                prefire_slot,
-            });
+        .await?
+        {
+            return Ok(a);
         }
         return Ok(RecoveryAction::Fatal(LoopError::Model {
             error: Box::new(failure.classified.error),
@@ -541,16 +600,17 @@ where
     // 优先级 6：瞬态流错误 / 彻底空包 / Overloaded / RateLimited / Timeout / Network / 5xx
     if failure.classified.retryable && kind.is_transient() {
         let (used, max_budget) = if kind == ModelErrorKind::Overloaded {
-            (&mut budget.overloaded_retries, deps.config.overloaded_max_retries)
+            (
+                &mut budget.overloaded_retries,
+                deps.config.overloaded_max_retries,
+            )
         } else {
             (&mut budget.stream_retries, deps.config.stream_max_retries)
         };
-
         if *used < max_budget {
             *used = used.saturating_add(1);
             let attempt_used = *used;
             budget.total_retry_attempts = budget.total_retry_attempts.saturating_add(1);
-
             let wait = compute_wait_duration(
                 failure.classified.retry_after_deadline,
                 deps.config.retry_base_delay_ms,
@@ -559,21 +619,17 @@ where
                     .wrapping_mul(31)
                     .wrapping_add(u64::from(budget.total_retry_attempts)),
             );
-            let retry_reason = model_error_to_retry_reason(&failure.classified.error);
-            let retry_message = Arc::from(failure.classified.error.message.as_str());
-
-            obs.emit_persistable(Event::ModelRequestRetrying {
+            emit_retrying(
                 turn,
-                request_id: failure.request_id,
-                source: RetrySource::AgentLoop,
-                reason: retry_reason,
-                attempt: attempt_used,
-                max_attempts: max_budget,
-                delay_ms: DurationMs::from(wait),
-                message: Some(retry_message),
-            })
+                failure.request_id,
+                model_error_to_retry_reason(&failure.classified.error),
+                attempt_used,
+                max_budget,
+                DurationMs::from(wait),
+                Arc::from(failure.classified.error.message.as_str()),
+                obs,
+            )
             .await?;
-
             if let Some(reason) = sleep_cancellable(
                 wait,
                 deps.cancel,
@@ -585,35 +641,32 @@ where
             {
                 return Ok(RecoveryAction::Interrupted { reason });
             }
-
             return Ok(RecoveryAction::Retry {
                 sampling_mode: SamplingMode::Stream,
-                disable_doom_loop_abort: false,
+                disable_doom_loop_abort: keep_disable_doom,
                 next_attempt,
                 prefire_slot,
             });
         }
-
-        // 流式预算耗尽且默认开启非流式回退 -> 尝试一次 UnaryBytes（§5.2 / §8.2）
         if deps.config.enable_non_streaming_fallback {
-            let wait = match failure.classified.retry_after_deadline {
-                Some(deadline) => deadline.saturating_duration_since(Instant::now()),
-                None => Duration::ZERO,
-            };
-            let retry_reason = model_error_to_retry_reason(&failure.classified.error);
-
-            obs.emit_persistable(Event::ModelRequestRetrying {
+            let wait = failure
+                .classified
+                .retry_after_deadline
+                .map_or(Duration::ZERO, |d| {
+                    d.saturating_duration_since(Instant::now())
+                });
+            let fb_attempt = budget.total_retry_attempts.saturating_add(1);
+            emit_retrying(
                 turn,
-                request_id: failure.request_id,
-                source: RetrySource::AgentLoop,
-                reason: retry_reason,
-                attempt: budget.total_retry_attempts.saturating_add(1),
-                max_attempts: budget.total_retry_attempts.saturating_add(1),
-                delay_ms: DurationMs::from(wait),
-                message: Some(Arc::from("falling back to non-streaming UnaryBytes mode")),
-            })
+                failure.request_id,
+                model_error_to_retry_reason(&failure.classified.error),
+                fb_attempt,
+                fb_attempt,
+                DurationMs::from(wait),
+                Arc::from("falling back to non-streaming UnaryBytes mode"),
+                obs,
+            )
             .await?;
-
             if let Some(reason) = sleep_cancellable(
                 wait,
                 deps.cancel,
@@ -625,17 +678,15 @@ where
             {
                 return Ok(RecoveryAction::Interrupted { reason });
             }
-
             return Ok(RecoveryAction::Retry {
                 sampling_mode: SamplingMode::UnaryFallback {
                     last_stream_error: Box::new(failure.classified.error),
                 },
-                disable_doom_loop_abort: false,
+                disable_doom_loop_abort: keep_disable_doom,
                 next_attempt,
                 prefire_slot,
             });
         }
-
         return Ok(RecoveryAction::Fatal(LoopError::RetryExhausted {
             attempts: budget.total_retry_attempts,
             last_error: Box::new(failure.classified.error),
@@ -644,8 +695,6 @@ where
         }));
     }
 
-    // 不可恢复语义错误（400 / 401 / 402 / 403 / 404 / ContentPolicy / Cloudflare 525/526 / ProtocolDecode）：
-    // 零等待、绝不重试、绝不触发非流回退
     Ok(RecoveryAction::Fatal(LoopError::Model {
         error: Box::new(failure.classified.error),
         received_usage: turn_usage.total(),
@@ -660,12 +709,14 @@ fn compute_wait_duration(
     seed: u64,
 ) -> Duration {
     if let Some(deadline) = retry_after_deadline {
-        return deadline.saturating_duration_since(Instant::now());
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !remaining.is_zero() {
+            return remaining;
+        }
     }
     Duration::from_millis(compute_backoff_ms(base_ms, attempt_zero_based, seed))
 }
 
-/// 退避等待期间同步监听外层取消令牌与控制通道中的立即中断/抢占指令。
 async fn sleep_cancellable(
     duration: Duration,
     cancel: &CancellationToken,
@@ -686,15 +737,11 @@ async fn sleep_cancellable(
         tokio::select! {
             biased;
             () = cancel.cancelled() => return Some(TurnInterruptReason::UserAbort),
-            cmd = control_rx.recv(), if !control_closed => match cmd {
-                Some(LoopControlCommand::Interrupt { reason }) => return Some(reason),
-                Some(LoopControlCommand::Preempt { prompt_id }) => {
-                    *preempt_target = Some(prompt_id);
-                    return Some(TurnInterruptReason::UserAbort);
+            cmd = control_rx.recv(), if !control_closed => {
+                if let Some(reason) = handle_inflight_control(cmd, &mut control_closed, deferred_controls, preempt_target) {
+                    return Some(reason);
                 }
-                Some(deferred) => deferred_controls.push_back(deferred),
-                None => control_closed = true,
-            },
+            }
             () = &mut timer => return None,
         }
     }

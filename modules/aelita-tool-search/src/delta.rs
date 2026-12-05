@@ -1,5 +1,6 @@
 //! 延迟工具目录 FNV-1a Delta 生成器与 4 KiB 公平轮询预算渲染器。
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -11,10 +12,10 @@ use ahash::AHashMap;
 
 use crate::query::{TOOL_SEARCH_NAME, USE_TOOL_NAME};
 
-/// 延迟命名空间目录渲染硬预算（4 KiB，对齐 Codex `tools_budget.rs`）。
 pub const MAX_CATALOG_RENDER_BYTES: usize = 4_096;
-/// 单命名空间描述最大字符数（250 chars）。
 pub const MAX_NAMESPACE_DESC_CHARS: usize = 250;
+const OMIT_LINE_RESERVE: usize = 48;
+const DESC_OVERHEAD_BYTES: usize = 5;
 
 /// 计算延迟工具命名空间 Delta；若无任何变化且非强制重注则返回 `None`（零分配）。
 pub fn build_deferred_catalog_delta(
@@ -26,53 +27,39 @@ pub fn build_deferred_catalog_delta(
     if registry.namespace_fingerprints.is_empty() && announced.is_empty() {
         return None;
     }
-
-    let mut added: Vec<(&Arc<str>, NamespaceFingerprint)> = Vec::new();
-    let mut updated: Vec<(&Arc<str>, NamespaceFingerprint)> = Vec::new();
-    let mut removed: Vec<Arc<str>> = Vec::new();
-
-    if force_full {
-        for (ns, &fp) in &registry.namespace_fingerprints {
-            added.push((ns, fp));
-        }
+    let mut active: Vec<(&Arc<str>, u32)> = registry
+        .namespace_fingerprints
+        .iter()
+        .filter(|&(ns, &fp)| force_full || announced.get(ns).copied() != Some(fp))
+        .map(|(ns, &fp)| (ns, fp.tool_count))
+        .collect();
+    let mut removed: Vec<Arc<str>> = if force_full {
+        Vec::new()
     } else {
-        for (ns, &fp) in &registry.namespace_fingerprints {
-            match announced.get(ns) {
-                None => added.push((ns, fp)),
-                Some(&prev) if prev != fp => updated.push((ns, fp)),
-                Some(_) => {}
-            }
-        }
-        for prev_ns in announced.keys() {
-            if !registry.namespace_fingerprints.contains_key(prev_ns) {
-                removed.push(Arc::clone(prev_ns));
-            }
-        }
-    }
-
-    if added.is_empty() && updated.is_empty() && removed.is_empty() {
+        announced
+            .keys()
+            .filter(|ns| !registry.namespace_fingerprints.contains_key(*ns))
+            .map(Arc::clone)
+            .collect()
+    };
+    if active.is_empty() && removed.is_empty() {
         return None;
     }
 
-    // 同步更新已宣告指纹快照（确定性排序输出确保前缀一致）。
     announced.clear();
     for (ns, &fp) in &registry.namespace_fingerprints {
         let _prev = announced.insert(Arc::clone(ns), fp);
     }
-
-    added.sort_unstable_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
-    updated.sort_unstable_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
+    active.sort_unstable_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
     removed.sort_unstable_by(|a, b| a.as_ref().cmp(b.as_ref()));
 
     let rendered = render_budgeted_delta(
         registry,
-        &added,
-        &updated,
+        &active,
         &removed,
         include_use_tool_hint,
         force_full,
     );
-
     let prompt = Prompt::system_injection_text(
         PromptId::now_v7(),
         Timestamp::new(0),
@@ -88,90 +75,94 @@ pub fn build_deferred_catalog_delta(
 
 fn render_budgeted_delta(
     registry: &ToolRegistry,
-    added: &[(&Arc<str>, NamespaceFingerprint)],
-    updated: &[(&Arc<str>, NamespaceFingerprint)],
+    active: &[(&Arc<str>, u32)],
     removed: &[Arc<str>],
-    include_use_tool_hint: bool,
+    use_hint: bool,
     is_full: bool,
 ) -> String {
-    // 不可信扩展命名空间与描述进入 <system-reminder> 前先中和控制字符与 Harness 标签（G3）。
-    let mut active_entries: Vec<(String, u32, Option<String>)> =
-        Vec::with_capacity(added.len() + updated.len());
-    for &(ns, fp) in added.iter().chain(updated.iter()) {
-        let clean_ns = sanitize_reminder_text(ns.as_ref());
-        let clean_desc = registry
-            .namespace_descriptions
-            .get(ns)
-            .map(|d| sanitize_reminder_text(d.as_ref()))
-            .filter(|d| !d.is_empty());
-        active_entries.push((clean_ns, fp.tool_count, clean_desc));
-    }
-    let clean_removed: Vec<String> = removed
+    let entries: Vec<(Cow<'_, str>, u32, Option<Cow<'_, str>>)> = active
         .iter()
-        .map(|ns| sanitize_reminder_text(ns.as_ref()))
+        .map(|&(ns, count)| {
+            let desc = registry
+                .namespace_descriptions
+                .get(ns)
+                .map(|d| sanitize_reminder_text(d))
+                .filter(|d| !d.is_empty());
+            (sanitize_reminder_text(ns), count, desc)
+        })
+        .collect();
+    let clean_removed: Vec<Cow<'_, str>> = removed
+        .iter()
+        .map(|ns| sanitize_reminder_text(ns))
         .collect();
 
-    let header = if is_full {
-        if include_use_tool_hint {
-            format!(
-                "<system-reminder>\nAvailable deferred tool namespaces (schemas inspectable via `{TOOL_SEARCH_NAME}`, invocable via `{USE_TOOL_NAME}`):\n"
-            )
-        } else {
-            format!(
-                "<system-reminder>\nAvailable deferred tool namespaces (schemas inspectable via `{TOOL_SEARCH_NAME}`):\n"
-            )
-        }
-    } else {
-        format!(
+    let header = match (is_full, use_hint) {
+        (false, _) => format!(
             "<system-reminder>\nDeferred tool namespace changes (schemas inspectable via `{TOOL_SEARCH_NAME}`):\n"
+        ),
+        (true, true) => format!(
+            "<system-reminder>\nAvailable deferred tool namespaces (schemas inspectable via `{TOOL_SEARCH_NAME}`, invocable via `{USE_TOOL_NAME}`):\n"
+        ),
+        (true, false) => format!(
+            "<system-reminder>\nAvailable deferred tool namespaces (schemas inspectable via `{TOOL_SEARCH_NAME}`):\n"
+        ),
+    };
+    let (footer, framing) = (
+        "</system-reminder>",
+        header.len() + "</system-reminder>".len(),
+    );
+    let active_len =
+        |ns: &str, c: u32| ns.len() + if c == 0 { 1 } else { c.ilog10() as usize + 1 } + 12;
+    let total_base = framing
+        + entries
+            .iter()
+            .map(|(ns, c, _)| active_len(ns, *c))
+            .sum::<usize>()
+        + clean_removed.iter().map(|ns| ns.len() + 12).sum::<usize>();
+
+    let (emit_a, emit_r, omitted, budgets) = if total_base <= MAX_CATALOG_RENDER_BYTES {
+        (
+            entries.len(),
+            clean_removed.len(),
+            0,
+            allocate_desc_budgets(&entries, MAX_CATALOG_RENDER_BYTES - total_base),
+        )
+    } else {
+        let (cap, mut used, mut ea, mut er) = (
+            MAX_CATALOG_RENDER_BYTES.saturating_sub(OMIT_LINE_RESERVE),
+            framing,
+            0,
+            0,
+        );
+        for (ns, c, _) in &entries {
+            let l = active_len(ns, *c);
+            if used + l > cap {
+                break;
+            }
+            used += l;
+            ea += 1;
+        }
+        for ns in &clean_removed {
+            let l = ns.len() + 12;
+            if used + l > cap {
+                break;
+            }
+            used += l;
+            er += 1;
+        }
+        (
+            ea,
+            er,
+            (entries.len() - ea) + (clean_removed.len() - er),
+            Vec::new(),
         )
     };
-    let footer = "</system-reminder>";
 
-    // 第一遍：先为全部命名空间名称行与移除行预留字节（保证不丢失任何命名空间名）。
-    let mut base_bytes = header.len() + footer.len();
-    for (ns, count, _) in &active_entries {
-        base_bytes += ns.len() + 24 + digits_len(*count);
-    }
-    for ns in &clean_removed {
-        base_bytes += ns.len() + 14;
-    }
-
-    // 第二遍：将剩余预算按 round-robin 公平分配给各命名空间描述（每条封顶 MAX_NAMESPACE_DESC_CHARS）。
-    let remaining_budget = MAX_CATALOG_RENDER_BYTES.saturating_sub(base_bytes);
-    let mut desc_budgets = vec![0usize; active_entries.len()];
-    if remaining_budget > 0 && !active_entries.is_empty() {
-        let mut left = remaining_budget;
-        let max_caps: Vec<usize> = active_entries
-            .iter()
-            .map(|(_, _, desc)| match desc.as_deref() {
-                Some(text) => truncate_chars_end(text, MAX_NAMESPACE_DESC_CHARS),
-                None => 0,
-            })
-            .collect();
-
-        let mut progressed = true;
-        while left > 0 && progressed {
-            progressed = false;
-            for (slot, &cap) in desc_budgets.iter_mut().zip(max_caps.iter()) {
-                if left == 0 {
-                    break;
-                }
-                if *slot < cap {
-                    let step = (cap - *slot).min(16).min(left);
-                    *slot += step;
-                    left -= step;
-                    progressed = true;
-                }
-            }
-        }
-    }
-
-    let mut out = String::with_capacity(MAX_CATALOG_RENDER_BYTES.min(base_bytes + remaining_budget));
+    let mut out = String::with_capacity(MAX_CATALOG_RENDER_BYTES.min(total_base));
     out.push_str(&header);
-    for (idx, (ns, count, desc_opt)) in active_entries.iter().enumerate() {
+    for (idx, (ns, count, desc_opt)) in entries.iter().take(emit_a).enumerate() {
         let _w = write!(out, "- {ns} ({count} tools)");
-        if let Some(&budget) = desc_budgets.get(idx)
+        if let Some(&budget) = budgets.get(idx)
             && budget > 0
             && let Some(desc) = desc_opt.as_deref()
         {
@@ -188,73 +179,81 @@ fn render_budgeted_delta(
         }
         out.push('\n');
     }
-    for ns in &clean_removed {
+    for ns in clean_removed.iter().take(emit_r) {
         let _w = writeln!(out, "- removed: {ns}");
+    }
+    if omitted > 0 {
+        let _w = writeln!(out, "- ... and {omitted} more omitted");
     }
     out.push_str(footer);
     out
 }
-
-/// 中和不可信文本中的换行、控制字符与 `<system-reminder>` / `</system-reminder>` 标签，防止边界逃逸（G3）。
-fn sanitize_reminder_text(raw: &str) -> String {
-    let mut single_line = String::with_capacity(raw.len());
-    let mut last_ws = false;
-    for ch in raw.chars() {
-        if ch.is_control() || ch == '\n' || ch == '\r' || ch == '\t' {
-            if !last_ws && !single_line.is_empty() {
-                single_line.push(' ');
+type DeltaEntry<'a> = (Cow<'a, str>, u32, Option<Cow<'a, str>>);
+fn allocate_desc_budgets(entries: &[DeltaEntry<'_>], mut left: usize) -> Vec<usize> {
+    let mut budgets = vec![0usize; entries.len()];
+    if left <= DESC_OVERHEAD_BYTES || entries.is_empty() {
+        return budgets;
+    }
+    let caps: Vec<usize> = entries
+        .iter()
+        .map(|(_, _, d)| {
+            d.as_deref().map_or(0, |s| {
+                s.char_indices()
+                    .nth(MAX_NAMESPACE_DESC_CHARS)
+                    .map_or(s.len(), |(i, _)| i)
+            })
+        })
+        .collect();
+    let mut progressed = true;
+    while left > 0 && progressed {
+        progressed = false;
+        for (slot, &cap) in budgets.iter_mut().zip(&caps) {
+            let overhead = if *slot == 0 { DESC_OVERHEAD_BYTES } else { 0 };
+            if *slot >= cap || left <= overhead {
+                continue;
+            }
+            let step = (cap - *slot).min(16).min(left - overhead);
+            *slot += step;
+            left -= overhead + step;
+            progressed = true;
+        }
+    }
+    budgets
+}
+fn starts_with_reminder_tag(bytes: &[u8]) -> bool {
+    let rest = match bytes {
+        [b'<', b'/', tail @ ..] | [b'<', tail @ ..] => tail,
+        _ => return false,
+    };
+    rest.get(..15)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"system-reminder"))
+}
+fn sanitize_reminder_text(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    let dirty = trimmed.chars().any(char::is_control)
+        || bytes
+            .iter()
+            .enumerate()
+            .any(|(i, &b)| b == b'<' && bytes.get(i..).is_some_and(starts_with_reminder_tag));
+    if !dirty {
+        return Cow::Borrowed(trimmed);
+    }
+    let (mut out, mut last_ws) = (String::with_capacity(trimmed.len()), false);
+    for (idx, ch) in trimmed.char_indices() {
+        if ch.is_control() {
+            if !last_ws && !out.is_empty() {
+                out.push(' ');
                 last_ws = true;
             }
+        } else if ch == '<' && bytes.get(idx..).is_some_and(starts_with_reminder_tag) {
+            out.push('[');
+            last_ws = false;
         } else {
-            single_line.push(ch);
+            out.push(ch);
             last_ws = ch == ' ';
         }
     }
-    let trimmed = single_line.trim();
-    neutralize_tag_case_insensitive(trimmed, "system-reminder")
-}
-
-fn neutralize_tag_case_insensitive(input: &str, tag: &str) -> String {
-    let lower = input.to_ascii_lowercase();
-    let open_pat = format!("<{tag}");
-    let close_pat = format!("</{tag}");
-    if !lower.contains(&open_pat) && !lower.contains(&close_pat) {
-        return input.to_owned();
-    }
-    let mut out = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if let Some(rest_lower) = lower.get(i..)
-            && (rest_lower.starts_with(&open_pat) || rest_lower.starts_with(&close_pat))
-        {
-            out.push('[');
-            i += 1;
-        } else if let Some(ch) = input.get(i..).and_then(|s| s.chars().next()) {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    out
-}
-
-fn truncate_chars_end(s: &str, max_chars: usize) -> usize {
-    match s.char_indices().nth(max_chars) {
-        Some((byte_idx, _)) => byte_idx,
-        None => s.len(),
-    }
-}
-
-const fn digits_len(mut n: u32) -> usize {
-    if n == 0 {
-        return 1;
-    }
-    let mut len = 0;
-    while n > 0 {
-        n /= 10;
-        len += 1;
-    }
-    len
+    out.truncate(out.trim_end().len());
+    Cow::Owned(out)
 }

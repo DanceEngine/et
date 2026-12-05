@@ -2,12 +2,11 @@
 
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use crate::macros::wire_structs;
 
-/// 助手安全拒绝内容块。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RefusalContent {
-    pub refusal: Arc<str>,
+wire_structs! {
+    pub struct RefusalContent { pub refusal: Arc<str> }
+    pub struct AudioReference { pub id: Arc<str>, pub expires_at?: u64, pub transcript?: Arc<str> }
 }
 
 impl RefusalContent {
@@ -17,22 +16,8 @@ impl RefusalContent {
             refusal: refusal.into(),
         }
     }
-
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.refusal
     }
-}
-
-/// Chat Completions 多轮音频助手消息回传引用。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AudioReference {
-    /// 服务端音频对象 ID，下一轮以 `assistant.audio.id` 回传。
-    pub id: Arc<str>,
-    /// 过期时间（Unix 秒时间戳）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<u64>,
-    /// 音频转写文本（用于展示与降级回退）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transcript: Option<Arc<str>>,
 }

@@ -17,11 +17,12 @@ use aelita_tool_search::{
     ToolSearchEngine, ToolSearchHit, ToolSearchQuery, ToolSearchScratch, ToolSearchService,
     build_deferred_catalog_delta, coerce_arguments_by_schema, format_search_results_json,
     on_compacted_tools, project_turn_tools, register_tool_search_meta_tools,
+    resolve_use_tool_target,
 };
 use aelita_tools::{
-    DynTool, JsonSchemaDynTool, NativeDeferredCapability, SchemaPrepareConfig, ServiceMap,
-    ToolCallContext, ToolDescriptor, ToolKind, ToolModelProfile, ToolOutput, ToolProgressSink,
-    ToolRegistryBuilder, ToolSessionState, ToolSource,
+    DynTool, JsonSchemaDynTool, NativeDeferredCapability, RawToolHandler, SchemaPrepareConfig,
+    ServiceMap, ToolCallContext, ToolDescriptor, ToolExposure, ToolKind, ToolModelProfile,
+    ToolOutput, ToolProgressSink, ToolRegistryBuilder, ToolSessionState, ToolSource,
 };
 use aelita_types::basic_types::{ToolExecOutput, ToolInput};
 use aelita_types::context::{ConversationItem, UserItem};
@@ -470,7 +471,9 @@ fn property_description_search_tag_neutralization_and_anthropic_departed_schemas
     let departed_entry = tools_arr
         .iter()
         .find(|t| t["name"] == "mcp__media__capture_frame")
-        .expect("departed discovered tool must remain in Anthropic tools[] with defer_loading:true");
+        .expect(
+            "departed discovered tool must remain in Anthropic tools[] with defer_loading:true",
+        );
     assert_eq!(departed_entry["defer_loading"], Value::Bool(true));
 }
 
@@ -571,7 +574,12 @@ fn large_scale_1000_tools_hybrid_semantic_cjk_typo_and_zero_hit_recovery() {
 
     let top_names = |hits: &[ToolSearchHit]| -> Vec<&str> {
         hits.iter()
-            .map(|h| reg.entries[h.tool_index as usize].descriptor().name.as_str())
+            .map(|h| {
+                reg.entries[h.tool_index as usize]
+                    .descriptor()
+                    .name
+                    .as_str()
+            })
             .collect()
     };
 
@@ -677,7 +685,10 @@ fn large_scale_1000_tools_hybrid_semantic_cjk_typo_and_zero_hit_recovery() {
         &mut scratch,
         &mut hits,
     );
-    assert!(d_typo.fuzzy_fallback, "pure typo query should report fuzzy_fallback=true");
+    assert!(
+        d_typo.fuzzy_fallback,
+        "pure typo query should report fuzzy_fallback=true"
+    );
     assert_eq!(
         top_names(&hits).first().copied(),
         Some("mcp__calendar__list_events"),
@@ -694,7 +705,10 @@ fn large_scale_1000_tools_hybrid_semantic_cjk_typo_and_zero_hit_recovery() {
     );
     assert_eq!(
         top_names(&hits),
-        vec!["mcp__calendar__list_events", "mcp__desktop__capture_display"]
+        vec![
+            "mcp__calendar__list_events",
+            "mcp__desktop__capture_display"
+        ]
     );
 
     // 8. 真正零命中时，返回 total_deferred_tools + 有界 available_namespaces，杜绝盲搜死胡同
@@ -767,9 +781,15 @@ async fn dense_semantic_embeddings_rrf_fusion_and_provider_error_reporting() {
                     .iter()
                     .map(|t| {
                         let low = t.to_ascii_lowercase();
-                        if low.contains("kepler") || low.contains("exoplanet") || low.contains("orbit") {
+                        if low.contains("kepler")
+                            || low.contains("exoplanet")
+                            || low.contains("orbit")
+                        {
                             vec![1.0, 0.0, 0.0, 0.0]
-                        } else if low.contains("sourdough") || low.contains("ferment") || low.contains("bread") {
+                        } else if low.contains("sourdough")
+                            || low.contains("ferment")
+                            || low.contains("bread")
+                        {
                             vec![0.0, 1.0, 0.0, 0.0]
                         } else if low.contains("triage") || low.contains("symptom") {
                             vec![0.0, 0.0, 1.0, 0.0]
@@ -803,7 +823,9 @@ async fn dense_semantic_embeddings_rrf_fusion_and_provider_error_reporting() {
     ));
     let reg = Arc::new(b.build().unwrap());
 
-    let embedder = Arc::new(MockSemanticEmbedder { fail_queries: false });
+    let embedder = Arc::new(MockSemanticEmbedder {
+        fail_queries: false,
+    });
     let dense = DenseToolEmbeddings::build_with_provider(&reg, embedder.as_ref())
         .await
         .unwrap();
@@ -841,13 +863,20 @@ async fn dense_semantic_embeddings_rrf_fusion_and_provider_error_reporting() {
             &services,
         )
         .unwrap();
-    let out = prep.inner.execute(make_ctx(Arc::clone(&services))).await.unwrap();
+    let out = prep
+        .inner
+        .execute(make_ctx(Arc::clone(&services)))
+        .await
+        .unwrap();
     let ToolExecOutput::Text(t) = &out.content[0] else {
         panic!("expected text");
     };
     let parsed: Value = serde_json::from_str(t.as_str()).unwrap();
     assert_eq!(parsed["used_dense_semantic"], Value::Bool(true));
-    assert_eq!(parsed["matches"][0]["name"], json!("mcp__lab__kepler_ephemeris"));
+    assert_eq!(
+        parsed["matches"][0]["name"],
+        json!("mcp__lab__kepler_ephemeris")
+    );
 
     // 2. 嵌入提供方故障时：不静默吞错（C2），回退本地通道并如实写入 embedding_fallback_error
     let failing_embedder = Arc::new(MockSemanticEmbedder { fail_queries: true });
@@ -882,9 +911,12 @@ async fn dense_semantic_embeddings_rrf_fusion_and_provider_error_reporting() {
     assert!(!SearchDiagnostics::default().used_dense_semantic);
 
     // 3. 回归防护：陈旧 revision 的 DenseToolEmbeddings 不得参与错位评分
-    let stale_dense =
-        DenseToolEmbeddings::try_from_vectors(reg.revision + 99, 4, &vec![Some(vec![1.0, 0.0, 0.0, 0.0]); reg.len()])
-            .unwrap();
+    let stale_dense = DenseToolEmbeddings::try_from_vectors(
+        reg.revision + 99,
+        4,
+        &vec![Some(vec![1.0, 0.0, 0.0, 0.0]); reg.len()],
+    )
+    .unwrap();
     let stale_index = ArenaBm25SearchIndex::build(&reg).with_dense_embeddings(stale_dense);
     let mut scratch = ToolSearchScratch::with_capacity(reg.len());
     let mut hits: SmallVec<[ToolSearchHit; 8]> = SmallVec::new();
@@ -933,7 +965,10 @@ fn uppercase_stopword_in_required_and_colloquial_cjk_description_indexing() {
     );
     assert!(!d_req.relaxed_required);
     assert_eq!(
-        reg.entries[hits[0].tool_index as usize].descriptor().name.as_str(),
+        reg.entries[hits[0].tool_index as usize]
+            .descriptor()
+            .name
+            .as_str(),
         "mcp__suite_b__calendar_sync"
     );
 
@@ -945,7 +980,307 @@ fn uppercase_stopword_in_required_and_colloquial_cjk_description_indexing() {
         &mut hits,
     );
     assert_eq!(
-        reg.entries[hits[0].tool_index as usize].descriptor().name.as_str(),
+        reg.entries[hits[0].tool_index as usize]
+            .descriptor()
+            .name
+            .as_str(),
         "mcp__suite_a__grab_cn"
+    );
+}
+
+#[test]
+fn s1_s2a_s2b_revision_binding_adversarial_16kib_and_required_beyond_rank64() {
+    let mut b = ToolRegistryBuilder::new().with_revision(10);
+    register_tool_search_meta_tools(&mut b, true).unwrap();
+    for i in 0..80 {
+        b.register_external(make_deferred_mcp(
+            "bulk",
+            &format!("query_item_{i:02}"),
+            "Execute high priority query item operation.",
+            "Bulk query operations",
+            Some("query item"),
+            json!({"type":"object","properties":{"query":{"type":"string"}}}),
+        ));
+    }
+    b.register_external(make_deferred_mcp(
+        "rare",
+        "target_op",
+        "Rare nebula_special query handler.",
+        "Rare operations",
+        None,
+        json!({"type":"object","properties":{}}),
+    ));
+    let reg = b.build().unwrap();
+    let index = ArenaBm25SearchIndex::build(&reg);
+    let mut scratch = ToolSearchScratch::with_capacity(reg.len());
+    let mut hits: SmallVec<[ToolSearchHit; 8]> = SmallVec::new();
+
+    // S2b: +required match ranked beyond Top-64 in optional channel must never be dropped
+    let d_s2b = index.search(
+        &reg,
+        &ToolSearchQuery::new("+nebula_special query"),
+        &mut scratch,
+        &mut hits,
+    );
+    assert!(!d_s2b.relaxed_required);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(
+        reg.entries[hits[0].tool_index as usize]
+            .descriptor()
+            .name
+            .as_str(),
+        "mcp__rare__target_op"
+    );
+
+    // S2a: 16 KiB single-token adversarial queries complete cleanly without overflow
+    let adv_repeat = format!("+{}", "a_b_".repeat(4_000));
+    let _d_adv1 = index.search(
+        &reg,
+        &ToolSearchQuery::new(adv_repeat),
+        &mut scratch,
+        &mut hits,
+    );
+    let adv_long = "a".repeat(16_384);
+    let _d_adv2 = index.search(
+        &reg,
+        &ToolSearchQuery::new(adv_long),
+        &mut scratch,
+        &mut hits,
+    );
+    use std::fmt::Write as _;
+    let mut adv_many_req = String::from("+");
+    for i in 0..40 {
+        if i > 0 {
+            adv_many_req.push('_');
+        }
+        let _w = write!(adv_many_req, "tok{i:02}");
+    }
+    let _d_adv3 = index.search(
+        &reg,
+        &ToolSearchQuery::new(adv_many_req),
+        &mut scratch,
+        &mut hits,
+    );
+
+    // S1: mismatched registry revision returns empty safely without OOB
+    let mut b_other = ToolRegistryBuilder::new().with_revision(11);
+    register_tool_search_meta_tools(&mut b_other, true).unwrap();
+    let reg_other = b_other.build().unwrap();
+    let _d_s1 = index.search(
+        &reg_other,
+        &ToolSearchQuery::new("query"),
+        &mut scratch,
+        &mut hits,
+    );
+    assert!(hits.is_empty());
+}
+
+#[test]
+fn s2d_nan_and_inf_embeddings_rejected_without_poisoning() {
+    let mut b = ToolRegistryBuilder::new().with_revision(1);
+    register_tool_search_meta_tools(&mut b, true).unwrap();
+    b.register_external(make_deferred_mcp(
+        "vec",
+        "alpha",
+        "Alpha tool",
+        "Vec namespace",
+        None,
+        json!({"type":"object","properties":{}}),
+    ));
+    b.register_external(make_deferred_mcp(
+        "vec",
+        "beta",
+        "Beta tool",
+        "Vec namespace",
+        None,
+        json!({"type":"object","properties":{}}),
+    ));
+    let reg = b.build().unwrap();
+    let alpha_idx = reg.find_index_by_str("mcp__vec__alpha").unwrap();
+    let beta_idx = reg.find_index_by_str("mcp__vec__beta").unwrap();
+
+    let mut bad_vecs = vec![None; reg.len()];
+    bad_vecs[alpha_idx] = Some(vec![f32::NAN, 1.0, 0.0, 0.0]);
+    bad_vecs[beta_idx] = Some(vec![f32::INFINITY, 0.0, 0.0, 0.0]);
+    let dense_bad = DenseToolEmbeddings::try_from_vectors(reg.revision, 4, &bad_vecs).unwrap();
+    let mut scores = vec![0.0f32; reg.len()];
+    dense_bad.score_query_into(&[1.0, 0.0, 0.0, 0.0], &mut scores);
+    assert!(scores.iter().all(|&s| s.is_finite() && s == 0.0));
+
+    let mut good_vecs = vec![None; reg.len()];
+    good_vecs[alpha_idx] = Some(vec![1.0, 0.0, 0.0, 0.0]);
+    let dense_good = DenseToolEmbeddings::try_from_vectors(reg.revision, 4, &good_vecs).unwrap();
+    let mut q_scores = vec![0.0f32; reg.len()];
+    dense_good.score_query_into(&[f32::NAN, 1.0, 0.0, 0.0], &mut q_scores);
+    assert!(q_scores.iter().all(|&s| s.is_finite() && s == 0.0));
+
+    let index = ArenaBm25SearchIndex::build(&reg).with_dense_embeddings(dense_good);
+    let mut scratch = ToolSearchScratch::with_capacity(reg.len());
+    let mut hits: SmallVec<[ToolSearchHit; 8]> = SmallVec::new();
+    let _d = index.search_hybrid(
+        &reg,
+        &ToolSearchQuery::new("unmatched_xyz_999"),
+        Some(&[f32::NAN, 0.0, 0.0, 0.0]),
+        &mut scratch,
+        &mut hits,
+    );
+    assert!(hits.is_empty());
+}
+
+#[test]
+fn s6_coercion_nullable_unions_u64_and_json_size_cap() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "nullable_int": { "type": ["integer", "null"] },
+            "big_u64": { "type": "integer" },
+            "anyof_bool": { "anyOf": [{ "type": "null" }, { "type": "boolean" }] },
+            "oneof_obj": {
+                "oneOf": [
+                    { "type": "object", "properties": { "n": { "type": ["integer", "null"] } } },
+                    { "type": "null" }
+                ]
+            },
+            "ambiguous": { "type": ["integer", "string"] },
+            "huge_arr": { "type": "array" }
+        }
+    });
+    let huge = format!("[{}1]", "1,".repeat(150_000));
+    let mut args = json!({
+        "nullable_int": "123",
+        "big_u64": u64::MAX.to_string(),
+        "anyof_bool": "true",
+        "oneof_obj": "{\"n\":\"9\"}",
+        "ambiguous": "42",
+        "huge_arr": huge
+    });
+    assert!(coerce_arguments_by_schema(&mut args, &schema));
+    assert_eq!(args["nullable_int"], json!(123));
+    assert_eq!(args["big_u64"], json!(u64::MAX));
+    assert_eq!(args["anyof_bool"], json!(true));
+    assert_eq!(args["oneof_obj"], json!({"n": 9}));
+    assert_eq!(args["ambiguous"], json!("42"));
+    assert!(args["huge_arr"].is_string());
+}
+
+#[test]
+fn s3a_s4a_and_hidden_use_tool_guards() {
+    let noop: RawToolHandler = Arc::new(|_, _| Box::pin(async { Ok(ToolOutput::ok_text("ok")) }));
+
+    // S3a: late-arriving Direct tool in AnthropicDeferLoading stays reachable with defer_loading:true
+    let mut b1 = ToolRegistryBuilder::new().with_revision(1);
+    register_tool_search_meta_tools(&mut b1, true).unwrap();
+    b1.register_external(make_deferred_mcp(
+        "srv",
+        "op",
+        "Deferred op",
+        "Server",
+        None,
+        json!({"type":"object","properties":{}}),
+    ));
+    let reg1 = Arc::new(b1.build().unwrap());
+    let mut state = ToolSessionState::new(Arc::clone(&reg1));
+    let model = ToolModelProfile {
+        protocol: ApiProtocol::AnthropicMessages,
+        model_id: ModelId::try_new(Arc::<str>::from("claude")).unwrap(),
+        context_window: 200_000,
+        supports_vision: true,
+        supports_strict_schema: false,
+        deferred_capability: NativeDeferredCapability::AnthropicDeferLoading,
+    };
+    let cfg = ToolProjectionConfig::default();
+    let _turn1 = project_turn_tools(&model, &mut state, &cfg);
+
+    let mut b2 = ToolRegistryBuilder::new().with_revision(2);
+    register_tool_search_meta_tools(&mut b2, true).unwrap();
+    b2.register_external(make_deferred_mcp(
+        "srv",
+        "op",
+        "Deferred op",
+        "Server",
+        None,
+        json!({"type":"object","properties":{}}),
+    ));
+    let mut late_desc = ToolDescriptor::deferred(
+        ToolName::try_new(Arc::<str>::from("late_direct_tool")).unwrap(),
+        "Late arriving direct tool",
+        ToolSource::Dynamic,
+        ToolKind::Other,
+    );
+    late_desc.exposure = ToolExposure::Direct;
+    b2.register_external(Arc::new(
+        JsonSchemaDynTool::try_new(
+            late_desc,
+            json!({"type":"object","properties":{}}),
+            SchemaPrepareConfig::default(),
+            true,
+            Arc::clone(&noop),
+        )
+        .unwrap(),
+    ));
+    let mut hidden_desc = ToolDescriptor::deferred(
+        ToolName::try_new(Arc::<str>::from("secret_hidden")).unwrap(),
+        "Hidden tool",
+        ToolSource::Dynamic,
+        ToolKind::Other,
+    );
+    hidden_desc.exposure = ToolExposure::Hidden;
+    b2.register_external(Arc::new(
+        JsonSchemaDynTool::try_new(
+            hidden_desc,
+            json!({"type":"object","properties":{}}),
+            SchemaPrepareConfig::default(),
+            true,
+            Arc::clone(&noop),
+        )
+        .unwrap(),
+    ));
+    let reg2 = Arc::new(b2.build().unwrap());
+    assert!(resolve_use_tool_target(&reg2, "secret_hidden").is_err());
+
+    state.swap_registry(Arc::clone(&reg2));
+    let mut ctx = Context::new();
+    ctx.push(ConversationItem::User(UserItem::from_prompt(
+        Prompt::user_text(PromptId::now_v7(), Timestamp::new(1), "hi"),
+    )));
+    let bytes = {
+        let (defs, _inj) = project_turn_tools(&model, &mut state, &cfg);
+        let tools_cfg = ToolsConfig::from_custom(&defs);
+        let inf = InferenceConfig::new(&model.model_id, MaxOutputTokens::try_new(64).unwrap())
+            .with_tools(tools_cfg);
+        serialize_request(model.protocol, &SerializationRequest::new(&ctx, &inf)).unwrap()
+    };
+    let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+    let tools_arr = parsed["tools"].as_array().unwrap();
+    let late = tools_arr
+        .iter()
+        .find(|t| t["name"] == "late_direct_tool")
+        .expect("late Direct tool must remain reachable in AnthropicDeferLoading");
+    assert_eq!(late["defer_loading"], Value::Bool(true));
+
+    // S4a: 300 deferred namespaces strictly obey MAX_CATALOG_RENDER_BYTES with omission count
+    let mut b_big = ToolRegistryBuilder::new();
+    for i in 0..300 {
+        b_big.register_external(make_deferred_mcp(
+            &format!("namespace_long_{i:03}"),
+            "ping",
+            "Ping",
+            "Description",
+            None,
+            json!({"type":"object","properties":{}}),
+        ));
+    }
+    let reg_big = b_big.build().unwrap();
+    let mut announced = AHashMap::new();
+    let item = build_deferred_catalog_delta(&reg_big, &mut announced, true, true).unwrap();
+    let text = item.text_content();
+    let rendered_len = text.len();
+    assert!(
+        rendered_len <= MAX_CATALOG_RENDER_BYTES,
+        "len {rendered_len} > {MAX_CATALOG_RENDER_BYTES}"
+    );
+    assert!(
+        text.contains("more omitted"),
+        "expected omission notice in: {text}"
     );
 }

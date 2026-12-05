@@ -21,9 +21,9 @@ fn assert_wire_value_preserved(expected: &Value, actual: &Value, path: &str) {
                 if exp_v.is_null() {
                     continue;
                 }
-                let act_v = act_map
-                    .get(k)
-                    .unwrap_or_else(|| panic!("missing key {child} in re-serialized output: {actual}"));
+                let act_v = act_map.get(k).unwrap_or_else(|| {
+                    panic!("missing key {child} in re-serialized output: {actual}")
+                });
                 assert_wire_value_preserved(exp_v, act_v, &child);
             }
         }
@@ -165,8 +165,7 @@ fn lossless_check_real_openai_chat_completions_and_chunks() {
       },
       "system_fingerprint": "fp_143bb8492c"
     }"#;
-    let _: ChatCompletionResponse =
-        verify_lossless_roundtrip(completion, "openai.chat.completion");
+    let _: ChatCompletionResponse = verify_lossless_roundtrip(completion, "openai.chat.completion");
 
     let chunks = [
         r#"{"id":"chatcmpl-9tZXFsqeQOozn5YU8I6SbjkmDnN76","object":"chat.completion.chunk","created":1723031665,"model":"gpt-4o-2024-08-06","system_fingerprint":"fp_845eaabc1f","choices":[{"index":0,"delta":{"content":"{\""},"logprobs":{"content":[{"token":"{\"","logprob":-0.0036115935,"bytes":[123,34],"top_logprobs":[]}],"refusal":null},"finish_reason":null}]}"#,
