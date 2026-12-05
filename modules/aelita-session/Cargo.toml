@@ -1,0 +1,31 @@
+[package]
+name = "aelita-session"
+version = "0.1.0"
+edition.workspace = true
+description = "L2 single-owner lock-free Session Actor mail, control, and runtime contracts for Aelita"
+
+[dependencies]
+aelita-agent-loop = { workspace = true }
+aelita-compaction = { workspace = true }
+aelita-events = { workspace = true }
+aelita-hooks = { workspace = true }
+aelita-permission = { workspace = true }
+aelita-sampler = { workspace = true }
+aelita-tools = { workspace = true }
+aelita-types = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+aelita-protocol-serialization = { workspace = true }
+aelita-tool-executor = { workspace = true }
+futures = { workspace = true }
+smallvec = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
+
+[lints]
+workspace = true
