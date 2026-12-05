@@ -1,0 +1,19 @@
+[package]
+name = "aelita-events"
+version = "0.1.0"
+edition.workspace = true
+description = "Unified events, and single-point sequencer for Aelita"
+
+[dependencies]
+aelita-types = { workspace = true }
+bytes = { workspace = true }
+serde = { workspace = true, features = ["derive", "rc"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
+
+[lints]
+workspace = true
