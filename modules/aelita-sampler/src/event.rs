@@ -255,6 +255,15 @@ pub enum SamplerEvent {
         /// 参数 JSON 增量片段。
         arguments_delta: Option<String>,
     },
+    /// 单个本地工具调用完整闭合（三协议解码器单块闭合时即时发射，供调用方边收边准入与预跑）。
+    ToolCallCompleted {
+        /// 关联请求 ID。
+        request_id: RequestId,
+        /// 本轮工具调用序号（与 `ToolCallDelta.tool_index` 一致）。
+        tool_index: u32,
+        /// 完整组装后的本地工具调用载荷。
+        tool_use: ToolUse,
+    },
     /// 服务端托管/后端工具调用条目进入响应流。
     BackendToolCallStarted {
         /// 关联请求 ID。
@@ -369,6 +378,7 @@ impl SamplerEvent {
             | Self::FirstToken { request_id }
             | Self::ChannelToken { request_id, .. }
             | Self::ToolCallDelta { request_id, .. }
+            | Self::ToolCallCompleted { request_id, .. }
             | Self::BackendToolCallStarted { request_id, .. }
             | Self::BackendToolCallCompleted { request_id, .. }
             | Self::ReasoningCompleted { request_id, .. }

@@ -13,6 +13,8 @@ use aelita_types::context::{AssistantItem, ConversationItem, ReasoningItem};
 use aelita_types::id::{ResponseId, Timestamp};
 use aelita_types::openai::completions::{AudioReference, RefusalContent};
 use serde::Deserialize;
+use serde::de::IgnoredAny;
+use serde_json::Value;
 
 use crate::error::TransportError;
 use crate::event::{SamplerEvent, SamplingChannel, StopReason, Usage};
@@ -43,6 +45,7 @@ struct AccumulatedToolCall {
     id: String,
     name: String,
     arguments: String,
+    emitted: bool,
 }
 
 #[derive(Default)]
@@ -200,6 +203,37 @@ impl ChatCompletionsDecoder {
         }
     }
 
+    fn flush_completed_tool_calls(
+        &mut self,
+        max_exclusive_index: Option<u32>,
+        events: &mut Vec<SamplerEvent>,
+    ) {
+        for (&tool_index, tc) in &mut self.tool_calls {
+            if tc.emitted {
+                continue;
+            }
+            if let Some(limit) = max_exclusive_index
+                && tool_index >= limit
+            {
+                break;
+            }
+            if let (Some(id), Some(name)) =
+                (parse_tool_call_id(&tc.id), parse_tool_name(&tc.name))
+                && let Ok(val) = serde_json::from_str::<Value>(&tc.arguments)
+                && val.is_object()
+            {
+                tc.emitted = true;
+                let tool_use = ToolUse::new(id, name, ToolInput::new(val))
+                    .with_raw_arguments(tc.arguments.as_str());
+                events.push(SamplerEvent::ToolCallCompleted {
+                    request_id: self.request_id,
+                    tool_index,
+                    tool_use,
+                });
+            }
+        }
+    }
+
     pub(crate) fn push_sse_frame(
         mut self: Box<Self>,
         event_name: Option<&str>,
@@ -353,6 +387,7 @@ impl ChatCompletionsDecoder {
                             request_id: self.request_id,
                         });
                     }
+                    self.flush_completed_tool_calls(Some(tc_delta.index), &mut events);
 
                     let entry = self.tool_calls.entry(tc_delta.index).or_default();
                     let mut parsed_id = None;
@@ -442,6 +477,9 @@ impl ChatCompletionsDecoder {
 
             if let Some(reason) = choice.finish_reason {
                 meaningful_progress = true;
+                if reason != FinishReason::Length {
+                    self.flush_completed_tool_calls(None, &mut events);
+                }
                 self.finish_reason = Some(reason);
             }
         }
@@ -489,6 +527,8 @@ impl ChatCompletionsDecoder {
             );
         }
 
+        let mut pre_terminal_events = Vec::new();
+        let emit_remaining_tools = self.finish_reason != Some(FinishReason::Length);
         let mut assembled_calls = Vec::with_capacity(self.tool_calls.len());
         for (idx, tc) in self.tool_calls {
             let Some(id) = parse_tool_call_id(&tc.id) else {
@@ -522,10 +562,23 @@ impl ChatCompletionsDecoder {
             if !tc.arguments.is_empty() {
                 tool_use = tool_use.with_raw_arguments(tc.arguments);
             }
+            if emit_remaining_tools
+                && !tc.emitted
+                && tool_use.input.as_value().is_object()
+                && tool_use
+                    .raw_arguments
+                    .as_deref()
+                    .is_some_and(|raw| serde_json::from_str::<IgnoredAny>(raw).is_ok())
+            {
+                pre_terminal_events.push(SamplerEvent::ToolCallCompleted {
+                    request_id: self.request_id,
+                    tool_index: idx,
+                    tool_use: tool_use.clone(),
+                });
+            }
             assembled_calls.push(tool_use);
         }
 
-        let mut pre_terminal_events = Vec::new();
         let mut blocks = Vec::new();
         match (self.flushed_reasoning, self.reasoning.is_empty()) {
             (Some(arc), true) => {

@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use aelita_events::{CompactionKind, CompactionTrigger};
+use aelita_sampler::Endpoint;
 use aelita_token_estimation::BYTES_PER_TOKEN;
 use aelita_types::basic_types::ToolSpec;
 use aelita_types::context::ConversationItem;
@@ -376,6 +377,8 @@ impl CompactionCarryover {
 pub struct CompactionRequest<'a> {
     pub trigger: CompactionTrigger,
     pub model: &'a ModelWindowSpec,
+    /// 本次压缩请求的目标网络端点（随当前激活模型动态传入，避免切模后打往旧端点）。
+    pub endpoint: &'a Arc<Endpoint>,
     pub system_prompt: Option<&'a SystemPrompt>,
     pub tools: &'a [ToolSpec],
     pub custom_instructions: Option<&'a str>,
@@ -395,6 +398,8 @@ pub struct CompactionOutcome {
     pub kind: CompactionKind,
     pub before_tokens: u64,
     pub after_tokens: u64,
+    /// 本次压缩采样实际消耗的 Token 用量（供上层计入独立压缩账本，不污染主采样锚点）。
+    pub usage: Usage,
     /// 被替换的压缩前条目（由原 `Context` 零拷贝移出，交由外圈持久层按需归档）。
     pub replaced_items: Vec<ConversationItem>,
     pub retained_tail_items: usize,

@@ -1,13 +1,20 @@
 //! 可插拔上下文压缩策略核心 Trait。
 
+use std::sync::Arc;
+
+use aelita_sampler::Endpoint;
+use aelita_types::basic_types::ToolSpec;
 use aelita_types::context::Context;
+use aelita_types::id::Timestamp;
+use aelita_types::prompt::SystemPrompt;
 use futures::future::BoxFuture;
 
 use crate::error::CompactionError;
 use crate::types::{
-    CompactionOutcome, CompactionRequest, CompactionState, ModelWindowSpec, ProjectedContext,
-    WindowStatus,
+    CompactionOutcome, CompactionRequest, CompactionState, ModelSwitchAction, ModelWindowSpec,
+    ProjectedContext, WindowStatus,
 };
+use crate::v1::PrefireSlot;
 use crate::version::StrategyDescriptor;
 
 /// 可替换的上下文压缩策略契约（`dyn`-compatible）。
@@ -42,4 +49,41 @@ pub trait CompactionStrategy: Send + Sync {
         state: &'a mut CompactionState,
         request: CompactionRequest<'a>,
     ) -> BoxFuture<'a, Result<CompactionOutcome, CompactionError>>;
+
+    /// 跨模型/跨厂商切换前预检：判断是否需先以原模型生成便携摘要压缩。
+    fn evaluate_model_switch(
+        &self,
+        _ctx: &Context,
+        _state: &CompactionState,
+        _prev_model: &ModelWindowSpec,
+        _next_model: &ModelWindowSpec,
+    ) -> ModelSwitchAction {
+        ModelSwitchAction::None
+    }
+
+    /// 投机后台预压缩起飞（默认不启用，返回 `Ok(None)`）。
+    #[allow(clippy::too_many_arguments)]
+    fn try_start_prefire(
+        &self,
+        _ctx: &Context,
+        _state: &CompactionState,
+        _model: &ModelWindowSpec,
+        _endpoint: Arc<Endpoint>,
+        _system_prompt: Option<Arc<SystemPrompt>>,
+        _tools: Arc<[ToolSpec]>,
+        _now: Timestamp,
+    ) -> Result<Option<PrefireSlot>, CompactionError> {
+        Ok(None)
+    }
+
+    /// 验收并安装后台预压缩产物；未命中或不支持返回 `None` 交由前台 [`Self::compact`] 回退。
+    fn try_install_prefire<'a>(
+        &'a self,
+        _ctx: &'a mut Context,
+        _state: &'a mut CompactionState,
+        _slot: PrefireSlot,
+        _request: &'a CompactionRequest<'a>,
+    ) -> BoxFuture<'a, Option<CompactionOutcome>> {
+        Box::pin(async { None })
+    }
 }

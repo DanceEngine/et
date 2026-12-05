@@ -286,6 +286,7 @@ fn event_label(ev: &SamplerEvent) -> &'static str {
             ..
         } => "ChannelToken(Narration)",
         SamplerEvent::ToolCallDelta { .. } => "ToolCallDelta",
+        SamplerEvent::ToolCallCompleted { .. } => "ToolCallCompleted",
         SamplerEvent::BackendToolCallStarted { .. } => "BackendToolCallStarted",
         SamplerEvent::BackendToolCallCompleted { .. } => "BackendToolCallCompleted",
         SamplerEvent::ReasoningCompleted { .. } => "ReasoningCompleted",

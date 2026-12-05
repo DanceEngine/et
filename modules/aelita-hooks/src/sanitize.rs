@@ -287,7 +287,6 @@ pub fn sanitize_before_request(
                 },
                 BeforeRequestAction::Proceed => BeforeRequestAction::Proceed,
             },
-            ephemeral_injections: SmallVec::new(),
             system_message: None,
         },
     }

@@ -102,6 +102,12 @@ pub struct SamplerMailAddr {
 }
 
 impl SamplerMailAddr {
+    /// 从已创建的命令发送端构造邮寄地址（便于外部组装自定义调度器或离线测试替身）。
+    #[must_use]
+    pub const fn from_sender(tx: mpsc::Sender<SamplerCommand>) -> Self {
+        Self { tx }
+    }
+
     /// 向 `SamplerActor` 邮箱异步投递一条 [`SamplerCommand`]。
     pub async fn send(&self, command: SamplerCommand) -> Result<(), TransportError> {
         self.tx.send(command).await.map_err(|err| {

@@ -149,36 +149,34 @@ impl CoreHookPoint {
         }
     }
 
-    /// 映射至当前 `aelita-events::HookPoint`；尚未同步新增的 9 个扩展点返回 `None`。
+    /// 映射至 `aelita-events::HookPoint`；循环外扩展点未在事件枚举中定义时返回 `None`。
     #[must_use]
     pub const fn to_event_hook_point(self) -> Option<HookPoint> {
         match self {
             Self::SessionStart => Some(HookPoint::SessionStart),
             Self::SessionEnd => Some(HookPoint::SessionEnd),
+            Self::UserPromptSubmit => Some(HookPoint::UserPromptSubmit),
             Self::LoopStart => Some(HookPoint::LoopStart),
             Self::LoopEnd => Some(HookPoint::LoopEnd),
             Self::TurnStart => Some(HookPoint::TurnStart),
             Self::TurnEnd => Some(HookPoint::TurnEnd),
+            Self::TurnInterrupt => Some(HookPoint::TurnInterrupt),
             Self::TurnError => Some(HookPoint::TurnError),
             Self::BeforeRequest => Some(HookPoint::BeforeRequest),
             Self::AfterRequest => Some(HookPoint::AfterRequest),
             Self::BeforeCompact => Some(HookPoint::BeforeCompact),
             Self::AfterCompact => Some(HookPoint::AfterCompact),
             Self::PreToolUse => Some(HookPoint::PreToolUse),
+            Self::PermissionRequest => Some(HookPoint::PermissionRequest),
             Self::PostToolUse => Some(HookPoint::PostToolUse),
+            Self::PostToolUseFailure => Some(HookPoint::PostToolUseFailure),
             Self::ToolCallDeny => Some(HookPoint::ToolCallDeny),
+            Self::PostToolBatch => Some(HookPoint::PostToolBatch),
             Self::BeforeStop => Some(HookPoint::BeforeStop),
             Self::StreamEvent => Some(HookPoint::StreamEvent),
             Self::ToolsUpdate => Some(HookPoint::ToolsUpdate),
-            Self::UserPromptSubmit
-            | Self::TurnInterrupt
-            | Self::PermissionRequest
-            | Self::PostToolUseFailure
-            | Self::PostToolBatch
-            | Self::SubagentStart
-            | Self::SubagentStop
-            | Self::ConfigChange
-            | Self::Notification => None,
+            Self::ConfigChange => Some(HookPoint::ConfigChange),
+            Self::SubagentStart | Self::SubagentStop | Self::Notification => None,
         }
     }
 }
@@ -286,13 +284,6 @@ pub struct HookContextInjection {
     pub reason: SyntheticReason,
     pub tag: Option<InjectionTag>,
     pub dedup_key: Option<Arc<str>>,
-}
-
-/// 仅附于当次请求尾部的瞬态注入（绝不写入 `Context`）。
-#[derive(Debug, PartialEq, Eq)]
-pub struct RequestEphemeralInjection {
-    pub content: Vec<PromptContent>,
-    pub tag: Option<InjectionTag>,
 }
 
 #[derive(Debug, Clone, Copy)]

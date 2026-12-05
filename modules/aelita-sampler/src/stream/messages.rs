@@ -745,7 +745,10 @@ impl MessagesDecoder {
                 self.closed_blocks
                     .insert(index, ClosedBlock::Proto(ProtoContentBlock::Text(block)));
             }
-            BlockState::ToolUse { mut block, .. } => {
+            BlockState::ToolUse {
+                tool_index,
+                mut block,
+            } => {
                 let had_delta = !block.partial_json.is_empty();
                 if had_delta {
                     match serde_json::from_str::<Value>(&block.partial_json) {
@@ -761,6 +764,19 @@ impl MessagesDecoder {
                             });
                         }
                     }
+                }
+                if let (Some(id), Some(name)) =
+                    (parse_tool_call_id(&block.id), parse_tool_name(&block.name))
+                {
+                    let mut tool_use = ToolUse::new(id, name, ToolInput::new(block.input.clone()));
+                    if had_delta {
+                        tool_use = tool_use.with_raw_arguments(block.partial_json.as_str());
+                    }
+                    events.push(SamplerEvent::ToolCallCompleted {
+                        request_id: self.request_id,
+                        tool_index,
+                        tool_use,
+                    });
                 }
                 self.last_tool_had_json_delta = had_delta;
                 self.closed_blocks

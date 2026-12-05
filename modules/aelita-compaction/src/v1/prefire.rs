@@ -5,7 +5,7 @@ use std::time::Duration;
 use aelita_events::CompactionKind;
 use aelita_types::context::{CompactionItem, Context, ConversationItem};
 use aelita_types::id::{CompactionSummaryText, EndpointUrl, ModelId};
-use aelita_types::protocol::ApiProtocol;
+use aelita_types::protocol::{ApiProtocol, Usage};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -37,6 +37,7 @@ pub(crate) struct PrefireReady {
     pub kind: CompactionKind,
     pub compaction_item: CompactionItem,
     pub summary: Option<CompactionSummaryText>,
+    pub usage: Usage,
 }
 
 /// 独立 RAII 取消守卫：脱离 [`PrefireSlot`] 顶层 `Drop` 约束，使 `meta` 可零拷贝按值解构移交。

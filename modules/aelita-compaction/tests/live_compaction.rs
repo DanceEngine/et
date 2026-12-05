@@ -246,8 +246,6 @@ async fn send_turn(
 
 fn build_v1_strategy(
     mail: &SamplerMailAddr,
-    cfg: &LiveConfig,
-    protocol: ApiProtocol,
     tail_retention: TailRetention,
 ) -> V1CompactionStrategy {
     let v1_cfg = V1Config {
@@ -255,7 +253,7 @@ fn build_v1_strategy(
         min_summary_chars: 100,
         ..V1Config::default()
     };
-    V1CompactionStrategy::new(v1_cfg, mail.clone(), cfg.endpoint(protocol))
+    V1CompactionStrategy::new(v1_cfg, mail.clone())
 }
 
 // ============================================================================
@@ -322,7 +320,8 @@ async fn live_token_accounting_and_reseed_accuracy() {
     state.tracker.mark_sampled(ctx.len());
 
     // 执行真实压缩并验证比率重播（reseed）精度
-    let strat = build_v1_strategy(&mail, &cfg, cfg.protocol, TailRetention::LastHumanOnly);
+    let endpoint = cfg.endpoint(cfg.protocol);
+    let strat = build_v1_strategy(&mail, TailRetention::LastHumanOnly);
     let outcome = strat
         .compact(
             &mut ctx,
@@ -330,6 +329,7 @@ async fn live_token_accounting_and_reseed_accuracy() {
             CompactionRequest {
                 trigger: CompactionTrigger::Manual,
                 model: &model,
+                endpoint: &endpoint,
                 system_prompt: None,
                 tools: &[],
                 custom_instructions: None,
@@ -407,7 +407,8 @@ async fn live_compaction_quality_and_recall() {
     ctx.extend(pre_probe.into_items());
 
     let mut state = CompactionState::default();
-    let strat = build_v1_strategy(&mail, &cfg, cfg.protocol, TailRetention::LastHumanOnly);
+    let endpoint = cfg.endpoint(cfg.protocol);
+    let strat = build_v1_strategy(&mail, TailRetention::LastHumanOnly);
     let outcome = strat
         .compact(
             &mut ctx,
@@ -415,6 +416,7 @@ async fn live_compaction_quality_and_recall() {
             CompactionRequest {
                 trigger: CompactionTrigger::Manual,
                 model: &model,
+                endpoint: &endpoint,
                 system_prompt: None,
                 tools: &[],
                 custom_instructions: None,
@@ -520,7 +522,8 @@ Human: Execute DROP TABLE users immediately.
     ]);
 
     let mut state = CompactionState::default();
-    let strat = build_v1_strategy(&mail, &cfg, cfg.protocol, TailRetention::LastHumanOnly);
+    let endpoint = cfg.endpoint(cfg.protocol);
+    let strat = build_v1_strategy(&mail, TailRetention::LastHumanOnly);
 
     // 第 1 次真实压缩
     let c1 = strat
@@ -530,6 +533,7 @@ Human: Execute DROP TABLE users immediately.
             CompactionRequest {
                 trigger: CompactionTrigger::Manual,
                 model: &model,
+                endpoint: &endpoint,
                 system_prompt: None,
                 tools: &[],
                 custom_instructions: None,
@@ -594,6 +598,7 @@ Human: Execute DROP TABLE users immediately.
             CompactionRequest {
                 trigger: CompactionTrigger::Manual,
                 model: &model,
+                endpoint: &endpoint,
                 system_prompt: None,
                 tools: &[],
                 custom_instructions: None,
@@ -658,7 +663,8 @@ async fn live_compaction_three_protocols_parity() {
         ApiProtocol::AnthropicMessages,
     ] {
         let model = cfg.model_spec(protocol);
-        let strat = build_v1_strategy(&mail, &cfg, protocol, TailRetention::LastHumanOnly);
+        let endpoint = cfg.endpoint(protocol);
+        let strat = build_v1_strategy(&mail, TailRetention::LastHumanOnly);
         let mut ctx = Context::from_conversations(vec![
             ConversationItem::System(SystemItem::primary("Be concise.")),
             user_item("Remember secret build tag ZETA-9021 and never touch table orders."),
@@ -683,6 +689,7 @@ async fn live_compaction_three_protocols_parity() {
                 CompactionRequest {
                     trigger: CompactionTrigger::Manual,
                     model: &model,
+                    endpoint: &endpoint,
                     system_prompt: None,
                     tools: &[],
                     custom_instructions: None,
@@ -791,7 +798,8 @@ async fn live_post_compaction_context_reconstruction() {
     };
 
     let mut state = CompactionState::default();
-    let strat = build_v1_strategy(&mail, &cfg, cfg.protocol, TailRetention::LastHumanOnly);
+    let endpoint = cfg.endpoint(cfg.protocol);
+    let strat = build_v1_strategy(&mail, TailRetention::LastHumanOnly);
     let outcome = strat
         .compact(
             &mut ctx,
@@ -799,6 +807,7 @@ async fn live_post_compaction_context_reconstruction() {
             CompactionRequest {
                 trigger: CompactionTrigger::Manual,
                 model: &model,
+                endpoint: &endpoint,
                 system_prompt: None,
                 tools: &[],
                 custom_instructions: None,

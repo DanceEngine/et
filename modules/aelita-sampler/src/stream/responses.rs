@@ -22,6 +22,7 @@ use aelita_types::openai::responses::{
 use aelita_types::protocol::{AssistantPhase, ReasoningEffort};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
+use serde_json::Value;
 
 use crate::error::{ApiErrorCode, TransportError, is_recoverable_stream_error};
 use crate::event::{SamplerEvent, SamplingChannel, StopReason, Usage};
@@ -572,6 +573,31 @@ impl ResponsesDecoder {
             } => {
                 let mut events = Vec::new();
                 match *item {
+                    ProtoOutputItem::FunctionCall {
+                        call_id,
+                        name,
+                        arguments,
+                        status: call_status,
+                        ..
+                    } => {
+                        if let (Some(call_id), Some(name), Some(raw)) = (
+                            call_id.as_deref().and_then(parse_tool_call_id),
+                            name.as_deref().and_then(parse_tool_name),
+                            arguments.as_deref(),
+                        ) && !call_status.as_deref().is_some_and(|s| s != "completed")
+                            && let Ok(val) = serde_json::from_str::<Value>(raw)
+                            && val.is_object()
+                        {
+                            let tool_index = self.tool_index_for(output_index);
+                            let tool_use = ToolUse::new(call_id, name, ToolInput::new(val))
+                                .with_raw_arguments(raw);
+                            events.push(SamplerEvent::ToolCallCompleted {
+                                request_id: self.request_id,
+                                tool_index,
+                                tool_use,
+                            });
+                        }
+                    }
                     ProtoOutputItem::Reasoning {
                         id,
                         summary,

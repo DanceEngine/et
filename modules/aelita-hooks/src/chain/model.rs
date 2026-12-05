@@ -6,7 +6,6 @@ use std::sync::Arc;
 use aelita_events::Observation;
 use aelita_types::id::HookName;
 use futures::future::BoxFuture;
-use smallvec::SmallVec;
 
 use super::{
     FailureHandling, HookChain, HookEntry, await_guarded_pending, entry_matches,
@@ -93,7 +92,6 @@ impl HookChain {
         ctx: BeforeRequestContext<'_>,
     ) -> Result<BeforeRequestHookOutcome, HookError> {
         let mut action = BeforeRequestAction::Proceed;
-        let mut ephemeral_injections = SmallVec::new();
         let mut system_message = None;
 
         for_each_hook_entry!(self, CoreHookPoint::BeforeRequest, Some(ctx.turn),
@@ -107,24 +105,19 @@ impl HookChain {
                         action = BeforeRequestAction::Abort {
                             reason: cap_denial_reason(reason),
                         };
-                        ephemeral_injections.clear();
                         break;
                     }
-                    BeforeRequestAction::Proceed => {
-                        ephemeral_injections.extend(outcome.ephemeral_injections);
-                    }
+                    BeforeRequestAction::Proceed => {}
                 }
             },
             on_block(reason, _err) => {
                 action = BeforeRequestAction::Abort { reason };
-                ephemeral_injections.clear();
                 break;
             }
         );
 
         Ok(BeforeRequestHookOutcome {
             action,
-            ephemeral_injections,
             system_message,
         })
     }

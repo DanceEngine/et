@@ -8,9 +8,8 @@ use aelita_types::context::Context;
 use aelita_types::id::{DurationMs, ModelId, RequestId, ResponseId, SessionId, TokenCount, TurnIndex};
 use aelita_types::protocol::{ApiProtocol, ModelStreamDelta, StopReason, Usage};
 use serde::{Deserialize, Serialize};
-use smallvec::SmallVec;
 
-use crate::types::{RequestEphemeralInjection, SubagentContext};
+use crate::types::SubagentContext;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -98,7 +97,6 @@ pub enum BeforeRequestAction {
 #[derive(Debug, Default)]
 pub struct BeforeRequestHookOutcome {
     pub action: BeforeRequestAction,
-    pub ephemeral_injections: SmallVec<[RequestEphemeralInjection; 1]>,
     pub system_message: Option<Arc<str>>,
 }
 

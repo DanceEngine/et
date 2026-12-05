@@ -13,10 +13,10 @@ use aelita_tool_search::{
     resolve_use_tool_target,
 };
 use aelita_tools::{
-    BackgroundingPolicy, DeferredToolOutcome, DynTool, OutputSpillStore, PreparedToolCall,
-    ServiceMap, ToolBatchOutcome, ToolCallContext, ToolExecError, ToolOutput, ToolProgressSink,
-    ToolRegistry, ToolResultStatus, ToolSessionState, TurnBatchTail, TurnExecContext,
-    TurnToolExecutor, format_validation_error_with_hint,
+    BackgroundingPolicy, DynTool, OutputSpillStore, PreparedToolCall, ServiceMap, ToolBatchOutcome,
+    ToolCallContext, ToolExecError, ToolOutput, ToolProgressSink, ToolRegistry, ToolResultStatus,
+    ToolSessionState, TurnBatchTail, TurnExecContext, TurnToolExecutor,
+    format_validation_error_with_hint,
 };
 use aelita_types::basic_types::{ToolDenialSource, ToolExecOutput, ToolInput, ToolUse};
 use aelita_types::context::{ToolResultItem, UserItem};
@@ -30,10 +30,6 @@ use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::hooks::{
-    MAX_HOOK_OUTPUT_REPLACEMENT_CHARS, ToolDenyNotice, ToolHookChain, ToolPostHookRequest,
-    ToolPreHookAction, ToolPreHookRequest,
-};
 use crate::truncation::{
     TruncationConfig, apply_single_result_limit, collect_item_text_arc, item_text_bytes,
     replace_text_blocks_in_place, spill_or_truncate, truncate_head_tail_arc,
@@ -84,7 +80,6 @@ impl Default for ToolExecutorConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SlotState {
     Queued,
-    PausedAwaitingStreamClose,
     Running,
     Completed,
     Yielded,
@@ -101,7 +96,6 @@ struct CallSlot {
     concurrency_safe: bool,
     starts_after_response: bool,
     skip_aggregate_budget: bool,
-    hook_phase_done: bool,
     state: SlotState,
     task_id: Option<TokioTaskId>,
     completed: Option<ToolBatchOutcome>,
@@ -123,17 +117,6 @@ enum CompletedSlot {
         replacement: Arc<str>,
         orig_len: usize,
     },
-    PauseUntilStreamClose {
-        ordinal: u32,
-        call: ToolUse,
-        prepared: PreparedToolCall,
-        hook_phase_done: bool,
-    },
-    RequeueAsExclusive {
-        ordinal: u32,
-        call: ToolUse,
-        prepared: PreparedToolCall,
-    },
     Discarded {
         ordinal: u32,
     },
@@ -141,18 +124,17 @@ enum CompletedSlot {
 
 type SlotFuture = Pin<Box<dyn Future<Output = CompletedSlot> + Send + 'static>>;
 
-/// 零锁单所有权流式屏障工具执行器（`Unpin`，无任何 `Mutex` / `RwLock`）。
+/// 零锁单所有权流式屏障工具执行器（`Unpin`，无任何 `Mutex` / `RwLock`，零 Hook / 零 Permission）。
 ///
 /// 流式并发安全调用经 `push_call` 提交后立即通过 `tokio::task::JoinSet` 主动派发执行，
 /// 不必等待流闭合或调用方提前轮询 `next_outcome()` 才启动。
-pub struct DefaultTurnToolExecutor<'a, H: ToolHookChain + 'static> {
+pub struct DefaultTurnToolExecutor<'a> {
     config: ToolExecutorConfig,
     session_id: SessionId,
     turn: TurnIndex,
     registry: Arc<ToolRegistry>,
     services: Arc<ServiceMap>,
     observation: Option<Observation>,
-    hooks: Arc<H>,
     spill_store: Option<Arc<dyn OutputSpillStore>>,
     state: &'a mut ToolSessionState,
 
@@ -178,7 +160,7 @@ pub struct DefaultTurnToolExecutor<'a, H: ToolHookChain + 'static> {
     tail_followups: SmallVec<[UserItem; 2]>,
 }
 
-impl<H: ToolHookChain + 'static> Debug for DefaultTurnToolExecutor<'_, H> {
+impl Debug for DefaultTurnToolExecutor<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("DefaultTurnToolExecutor")
             .field("turn", &self.turn)
@@ -190,13 +172,12 @@ impl<H: ToolHookChain + 'static> Debug for DefaultTurnToolExecutor<'_, H> {
     }
 }
 
-impl<'a, H: ToolHookChain + 'static> DefaultTurnToolExecutor<'a, H> {
+impl<'a> DefaultTurnToolExecutor<'a> {
     #[must_use]
     pub fn new(
         config: ToolExecutorConfig,
         turn_ctx: TurnExecContext,
         registry: Arc<ToolRegistry>,
-        hooks: Arc<H>,
         spill_store: Option<Arc<dyn OutputSpillStore>>,
         state: &'a mut ToolSessionState,
     ) -> Self {
@@ -208,7 +189,6 @@ impl<'a, H: ToolHookChain + 'static> DefaultTurnToolExecutor<'a, H> {
             registry,
             services: turn_ctx.services,
             observation: turn_ctx.observation,
-            hooks,
             spill_store,
             state,
             discard_token: CancellationToken::new(),
@@ -329,8 +309,6 @@ impl<'a, H: ToolHookChain + 'static> DefaultTurnToolExecutor<'a, H> {
         let prepared = slot.prepared.take();
         let prep_error = slot.prep_error.as_ref().map(Arc::clone);
         let skip_aggregate_budget = slot.skip_aggregate_budget;
-        let hook_phase_done = slot.hook_phase_done;
-        let was_parallel = !exclusive;
 
         self.in_flight_count += 1;
         if exclusive {
@@ -343,13 +321,9 @@ impl<'a, H: ToolHookChain + 'static> DefaultTurnToolExecutor<'a, H> {
             turn: self.turn,
             services: Arc::clone(&self.services),
             observation: self.observation.clone(),
-            hooks: Arc::clone(&self.hooks),
             spill_store: self.spill_store.as_ref().map(Arc::clone),
             discard_token: self.discard_token.clone(),
             batch_token: self.batch_token.clone(),
-            stream_open,
-            total_calls,
-            was_parallel,
         };
 
         let inputs = SlotInputs {
@@ -359,7 +333,6 @@ impl<'a, H: ToolHookChain + 'static> DefaultTurnToolExecutor<'a, H> {
             prepared,
             prep_error,
             skip_aggregate_budget,
-            hook_phase_done,
         };
 
         if use_inline {
@@ -430,39 +403,6 @@ impl<'a, H: ToolHookChain + 'static> DefaultTurnToolExecutor<'a, H> {
                 self.clear_slot_task_id(ordinal);
                 if let Some(slot) = self.slots.get_mut(ordinal as usize) {
                     slot.state = SlotState::Yielded;
-                }
-            }
-            CompletedSlot::PauseUntilStreamClose {
-                ordinal,
-                call,
-                prepared,
-                hook_phase_done,
-            } => {
-                self.clear_slot_task_id(ordinal);
-                if let Some(slot) = self.slots.get_mut(ordinal as usize) {
-                    slot.call = Some(call);
-                    slot.concurrency_safe = prepared.concurrency_safe;
-                    slot.prepared = Some(prepared);
-                    slot.hook_phase_done = hook_phase_done;
-                    slot.state = if self.stream_open {
-                        SlotState::PausedAwaitingStreamClose
-                    } else {
-                        SlotState::Queued
-                    };
-                }
-            }
-            CompletedSlot::RequeueAsExclusive {
-                ordinal,
-                call,
-                prepared,
-            } => {
-                self.clear_slot_task_id(ordinal);
-                if let Some(slot) = self.slots.get_mut(ordinal as usize) {
-                    slot.call = Some(call);
-                    slot.prepared = Some(prepared);
-                    slot.concurrency_safe = false;
-                    slot.hook_phase_done = true;
-                    slot.state = SlotState::Queued;
                 }
             }
             CompletedSlot::AggregateSpillSettled {
@@ -658,9 +598,7 @@ impl<'a, H: ToolHookChain + 'static> DefaultTurnToolExecutor<'a, H> {
                         SlotState::Yielded => {
                             self.next_submission_yield += 1;
                         }
-                        SlotState::Queued
-                        | SlotState::PausedAwaitingStreamClose
-                        | SlotState::Running => break,
+                        SlotState::Queued | SlotState::Running => break,
                     }
                 }
                 None
@@ -714,7 +652,6 @@ impl<'a, H: ToolHookChain + 'static> DefaultTurnToolExecutor<'a, H> {
             concurrency_safe,
             starts_after_response: after_resp,
             skip_aggregate_budget: skip_agg,
-            hook_phase_done: false,
             state: SlotState::Queued,
             task_id: None,
             completed: None,
@@ -767,7 +704,6 @@ impl<'a, H: ToolHookChain + 'static> DefaultTurnToolExecutor<'a, H> {
             concurrency_safe,
             starts_after_response: after_resp,
             skip_aggregate_budget: skip_agg,
-            hook_phase_done: false,
             state: SlotState::Queued,
             task_id: None,
             completed: None,
@@ -789,7 +725,6 @@ fn error_slot(ordinal: u32, call: ToolUse, msg: impl Into<Arc<str>>) -> CallSlot
         concurrency_safe: false,
         starts_after_response: false,
         skip_aggregate_budget: false,
-        hook_phase_done: false,
         state: SlotState::Queued,
         task_id: None,
         completed: None,
@@ -898,7 +833,7 @@ fn prepare_with_recovery(
     (None, Some(Arc::from(msg)), false)
 }
 
-impl<H: ToolHookChain + 'static> TurnToolExecutor for DefaultTurnToolExecutor<'_, H> {
+impl TurnToolExecutor for DefaultTurnToolExecutor<'_> {
     fn push_call(&mut self, call: ToolUse) {
         if self.discarding {
             return;
@@ -911,11 +846,6 @@ impl<H: ToolHookChain + 'static> TurnToolExecutor for DefaultTurnToolExecutor<'_
 
     fn finish_stream(&mut self) {
         self.stream_open = false;
-        for slot in &mut self.slots {
-            if slot.state == SlotState::PausedAwaitingStreamClose {
-                slot.state = SlotState::Queued;
-            }
-        }
         self.pump_queue();
     }
 
@@ -1014,19 +944,15 @@ impl<H: ToolHookChain + 'static> TurnToolExecutor for DefaultTurnToolExecutor<'_
     }
 }
 
-struct SlotExecEnv<H: ToolHookChain> {
+struct SlotExecEnv {
     config: ToolExecutorConfig,
     session_id: SessionId,
     turn: TurnIndex,
     services: Arc<ServiceMap>,
     observation: Option<Observation>,
-    hooks: Arc<H>,
     spill_store: Option<Arc<dyn OutputSpillStore>>,
     discard_token: CancellationToken,
     batch_token: CancellationToken,
-    stream_open: bool,
-    total_calls: usize,
-    was_parallel: bool,
 }
 
 struct SlotInputs {
@@ -1036,18 +962,9 @@ struct SlotInputs {
     prepared: Option<PreparedToolCall>,
     prep_error: Option<Arc<str>>,
     skip_aggregate_budget: bool,
-    hook_phase_done: bool,
 }
 
-enum GateOutcome {
-    Continue(ToolUse, PreparedToolCall),
-    Done(CompletedSlot),
-}
-
-async fn execute_slot<H: ToolHookChain>(
-    env: SlotExecEnv<H>,
-    inputs: SlotInputs,
-) -> CompletedSlot {
+async fn execute_slot(env: SlotExecEnv, inputs: SlotInputs) -> CompletedSlot {
     let started_at = Instant::now();
     let SlotInputs {
         ordinal,
@@ -1056,7 +973,6 @@ async fn execute_slot<H: ToolHookChain>(
         prepared,
         prep_error,
         skip_aggregate_budget,
-        hook_phase_done,
     } = inputs;
 
     if env.discard_token.is_cancelled() {
@@ -1079,27 +995,7 @@ async fn execute_slot<H: ToolHookChain>(
         );
     };
 
-    // 2. PreToolUse Hook（改写参数后强制重跑 prepare，并发降级时退回独占屏障重排）
-    let (call, prepared) = if hook_phase_done {
-        (call, prepared)
-    } else {
-        match run_pre_hook_phase(
-            &env,
-            ordinal,
-            call,
-            &tool,
-            prepared,
-            skip_aggregate_budget,
-            started_at,
-        )
-        .await
-        {
-            GateOutcome::Continue(c, p) => (c, p),
-            GateOutcome::Done(done) => return done,
-        }
-    };
-
-    // 3. 启动执行前发出 ToolCallStarted（严守 Started -> Progress -> Completed/Interrupted 顺序）
+    // 2. 启动执行前发出 ToolCallStarted（严守 Started -> Progress -> Completed/Interrupted 顺序）
     let desc = tool.descriptor();
     emit_obs(&env.observation, || Event::ToolCallStarted {
         turn: env.turn,
@@ -1133,7 +1029,7 @@ async fn execute_slot<H: ToolHookChain>(
     let exec_fut = prepared.inner.execute(call_ctx);
     let effective_timeout = desc.timeout.or(env.config.default_timeout);
 
-    // 5. 执行期控制（超时 / 真正后台 Detach / SelfManaged 宽限交接 / 取消宽限期 / 流丢弃）
+    // 3. 执行期控制（超时 / 真正后台 Detach / SelfManaged 宽限交接 / 取消宽限期 / 流丢弃）
     let exec_outcome = run_with_controls(
         exec_fut,
         effective_timeout,
@@ -1160,7 +1056,7 @@ async fn execute_slot<H: ToolHookChain>(
         return CompletedSlot::Discarded { ordinal };
     };
 
-    // 6. 单条结果截断与落盘（预算内 O(1) 零拷贝直通）
+    // 4. 单条结果截断与落盘（预算内 O(1) 零拷贝直通）
     if !exec_parts.skip_truncation {
         apply_single_result_limit(
             env.session_id,
@@ -1173,8 +1069,8 @@ async fn execute_slot<H: ToolHookChain>(
         .await;
     }
 
-    // 7. PostToolUse Hook、规范化 is_error 与终态观测事件发射
-    run_post_hook_and_emit(
+    // 5. 规范化 is_error 与终态观测事件发射
+    finalize_and_emit(
         &env,
         ordinal,
         call,
@@ -1182,111 +1078,6 @@ async fn execute_slot<H: ToolHookChain>(
         skip_aggregate_budget,
         started_at,
     )
-    .await
-}
-
-async fn run_pre_hook_phase<H: ToolHookChain>(
-    env: &SlotExecEnv<H>,
-    ordinal: u32,
-    mut call: ToolUse,
-    tool: &Arc<dyn DynTool>,
-    mut prepared: PreparedToolCall,
-    skip_aggregate_budget: bool,
-    started_at: Instant,
-) -> GateOutcome {
-    let desc = tool.descriptor();
-    let pre_action = env
-        .hooks
-        .on_pre_tool_use(ToolPreHookRequest {
-            turn: env.turn,
-            tool_call_id: &call.id,
-            tool_name: &call.name,
-            ordinal,
-            descriptor: desc,
-            raw_arguments: call.raw_arguments.as_deref(),
-            input: &call.input,
-        })
-        .await;
-
-    if env.discard_token.is_cancelled() {
-        return GateOutcome::Done(CompletedSlot::Discarded { ordinal });
-    }
-
-    match pre_action {
-        ToolPreHookAction::Proceed => GateOutcome::Continue(call, prepared),
-        ToolPreHookAction::Deny { why, ends_turn } => GateOutcome::Done(
-            settle_denied(
-                env,
-                ordinal,
-                call,
-                ToolDenialSource::Hook,
-                why,
-                ends_turn,
-                skip_aggregate_budget,
-            )
-            .await,
-        ),
-        ToolPreHookAction::Defer => {
-            if env.stream_open {
-                return GateOutcome::Done(CompletedSlot::PauseUntilStreamClose {
-                    ordinal,
-                    call,
-                    prepared,
-                    hook_phase_done: false,
-                });
-            }
-            if env.total_calls == 1 {
-                return GateOutcome::Done(settle_deferred(
-                    ordinal,
-                    call,
-                    "[Tool call deferred pending host resumption]",
-                    skip_aggregate_budget,
-                ));
-            }
-            GateOutcome::Done(
-                settle_denied(
-                    env,
-                    ordinal,
-                    call,
-                    ToolDenialSource::Hook,
-                    Arc::from("Deferred hook cannot run inside a multi-tool batch"),
-                    false,
-                    skip_aggregate_budget,
-                )
-                .await,
-            )
-        }
-        ToolPreHookAction::Rewrite(new_input) => {
-            match Arc::clone(tool).prepare(None, &new_input, &env.services) {
-                Ok(re_prep) => {
-                    call.input = new_input;
-                    call.raw_arguments = None;
-                    if !re_prep.concurrency_safe && (env.stream_open || env.was_parallel) {
-                        return GateOutcome::Done(CompletedSlot::RequeueAsExclusive {
-                            ordinal,
-                            call,
-                            prepared: re_prep,
-                        });
-                    }
-                    prepared = re_prep;
-                    GateOutcome::Continue(call, prepared)
-                }
-                Err(err) => {
-                    let msg = Arc::<str>::from(format!(
-                        "PreToolUse hook rewrote invalid arguments: {err}"
-                    ));
-                    GateOutcome::Done(settle_error_item(
-                        env,
-                        ordinal,
-                        call,
-                        msg,
-                        skip_aggregate_budget,
-                        started_at,
-                    ))
-                }
-            }
-        }
-    }
 }
 
 struct ExecParts {
@@ -1385,8 +1176,8 @@ fn unpack_exec_outcome(exec_outcome: ExecControlResult) -> Option<ExecParts> {
     }
 }
 
-async fn run_post_hook_and_emit<H: ToolHookChain>(
-    env: &SlotExecEnv<H>,
+fn finalize_and_emit(
+    env: &SlotExecEnv,
     ordinal: u32,
     call: ToolUse,
     mut parts: ExecParts,
@@ -1401,31 +1192,6 @@ async fn run_post_hook_and_emit<H: ToolHookChain>(
             | ToolResultStatus::TimedOut
             | ToolResultStatus::CompletionUnknown
     );
-
-    let post = env
-        .hooks
-        .on_post_tool_use(ToolPostHookRequest {
-            turn: env.turn,
-            tool_call_id: &call.id,
-            tool_name: &call.name,
-            ordinal,
-            status: parts.status,
-            is_error,
-            output: &parts.content,
-        })
-        .await;
-
-    if let Some(mut replacement) = post.replacement {
-        for block in &mut replacement {
-            if let ToolExecOutput::Text(t) = block
-                && t.text.len() > MAX_HOOK_OUTPUT_REPLACEMENT_CHARS
-            {
-                t.text = truncate_head_tail_arc(&t.text, MAX_HOOK_OUTPUT_REPLACEMENT_CHARS);
-            }
-        }
-        parts.content = replacement.into_vec();
-    }
-    parts.followups.extend(post.followup_items);
 
     if parts.content.is_empty() {
         parts.content.push(ToolExecOutput::text(
@@ -1483,8 +1249,8 @@ async fn run_post_hook_and_emit<H: ToolHookChain>(
     }))
 }
 
-fn settle_error_item<H: ToolHookChain>(
-    env: &SlotExecEnv<H>,
+fn settle_error_item(
+    env: &SlotExecEnv,
     ordinal: u32,
     call: ToolUse,
     err_msg: Arc<str>,
@@ -1601,49 +1367,6 @@ async fn run_with_controls(
     }
 }
 
-async fn settle_denied<H: ToolHookChain>(
-    env: &SlotExecEnv<H>,
-    ordinal: u32,
-    call: ToolUse,
-    source: ToolDenialSource,
-    why: Arc<str>,
-    ends_turn: bool,
-    skip_aggregate_budget: bool,
-) -> CompletedSlot {
-    env.hooks
-        .on_tool_denied(ToolDenyNotice {
-            turn: env.turn,
-            tool_call_id: &call.id,
-            tool_name: &call.name,
-            ordinal,
-            source,
-            reason: why.as_ref(),
-        })
-        .await;
-    emit_obs(&env.observation, || Event::ToolCallDenied {
-        turn: env.turn,
-        tool_call_id: call.id.clone(),
-        tool_name: call.name.clone(),
-        ordinal,
-        input: call.input.clone(),
-        source,
-        reason: Arc::clone(&why),
-    });
-    let item = ToolResultItem::deny(call.id, source, why.as_ref());
-    CompletedSlot::Settled(Box::new(SettledSlot {
-        ordinal,
-        outcome: ToolBatchOutcome::Result {
-            ordinal,
-            status: ToolResultStatus::Denied,
-            item,
-        },
-        skip_aggregate_budget,
-        ends_turn,
-        discovered: SmallVec::new(),
-        followups: Vec::new(),
-    }))
-}
-
 fn emit_obs(obs: &Option<Observation>, build: impl FnOnce() -> Event) {
     if let Some(tx) = obs.as_ref() {
         drop(tx.try_send(build()));
@@ -1653,27 +1376,6 @@ fn emit_obs(obs: &Option<Observation>, build: impl FnOnce() -> Event) {
 fn elapsed_ms(started_at: Instant) -> DurationMs {
     let ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
     DurationMs::from(ms)
-}
-
-fn settle_deferred(
-    ordinal: u32,
-    call: ToolUse,
-    placeholder_text: &'static str,
-    skip_aggregate_budget: bool,
-) -> CompletedSlot {
-    let placeholder = ToolResultItem::ok_text(call.id.clone(), placeholder_text);
-    CompletedSlot::Settled(Box::new(SettledSlot {
-        ordinal,
-        outcome: ToolBatchOutcome::Deferred(Box::new(DeferredToolOutcome {
-            ordinal,
-            tool_call: call,
-            placeholder,
-        })),
-        skip_aggregate_budget,
-        ends_turn: false,
-        discovered: SmallVec::new(),
-        followups: Vec::new(),
-    }))
 }
 
 /// 尝试从连写的畸形多 JSON 字符串（如 `{"a":1}{"b":2}`）提取首个合法 JSON 对象。

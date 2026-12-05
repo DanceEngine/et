@@ -18,49 +18,31 @@ use ahash::AHashSet;
 use smallvec::SmallVec;
 
 use crate::executor::{DefaultTurnToolExecutor, ToolExecutorConfig};
-use crate::hooks::{NoopToolHooks, ToolHookChain};
 
-/// Aelita 默认高性能零锁工具运行时（可整体替换，对 `AgentLoop` 完全透明）。
-pub struct DefaultToolRuntime<H = NoopToolHooks>
-where
-    H: ToolHookChain + 'static,
-{
+/// Aelita 默认高性能零锁工具运行时（零 Hook、零 Permission，对 `AgentLoop` 完全透明）。
+#[derive(Default)]
+pub struct DefaultToolRuntime {
     pub executor_config: ToolExecutorConfig,
     pub projection_config: ToolProjectionConfig,
     pub tool_choice: Option<ToolChoice>,
     pub parallel_tool_calls: Option<bool>,
-    pub hooks: Arc<H>,
     pub spill_store: Option<Arc<dyn OutputSpillStore>>,
 }
 
-impl Default for DefaultToolRuntime<NoopToolHooks> {
-    fn default() -> Self {
-        Self::new(NoopToolHooks)
-    }
-}
-
-impl<H: ToolHookChain + 'static> Debug for DefaultToolRuntime<H> {
+impl Debug for DefaultToolRuntime {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("DefaultToolRuntime")
             .field("executor_config", &self.executor_config)
             .field("projection_config", &self.projection_config)
-            .field("hooks", &self.hooks)
             .field("has_spill_store", &self.spill_store.is_some())
             .finish()
     }
 }
 
-impl<H: ToolHookChain + 'static> DefaultToolRuntime<H> {
+impl DefaultToolRuntime {
     #[must_use]
-    pub fn new(hooks: H) -> Self {
-        Self {
-            executor_config: ToolExecutorConfig::default(),
-            projection_config: ToolProjectionConfig::default(),
-            tool_choice: None,
-            parallel_tool_calls: None,
-            hooks: Arc::new(hooks),
-            spill_store: None,
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
     #[must_use]
@@ -96,14 +78,14 @@ impl<H: ToolHookChain + 'static> DefaultToolRuntime<H> {
     }
 }
 
-impl<H: ToolHookChain + 'static> ToolRuntime for DefaultToolRuntime<H> {
+impl ToolRuntime for DefaultToolRuntime {
     type Defs<'a>
         = ProjectedToolDefs<'a>
     where
         Self: 'a;
 
     type Executor<'a>
-        = DefaultTurnToolExecutor<'a, H>
+        = DefaultTurnToolExecutor<'a>
     where
         Self: 'a;
 
@@ -146,7 +128,6 @@ impl<H: ToolHookChain + 'static> ToolRuntime for DefaultToolRuntime<H> {
             self.executor_config,
             turn_ctx,
             registry,
-            Arc::clone(&self.hooks),
             self.spill_store.as_ref().map(Arc::clone),
             state,
         )

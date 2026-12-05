@@ -10,15 +10,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use aelita_events::{Event, observation_channel};
 use aelita_protocol_serialization::{
     ApiProtocol, Context, InferenceConfig, MaxOutputTokens, ModelId, SerializationRequest,
     serialize_request_into,
 };
 use aelita_tool_executor::{
-    DefaultToolRuntime, NoopToolHooks, OutputOrder, ToolExecutorConfig, ToolHookChain,
-    ToolPreHookAction, ToolPreHookRequest, TruncationConfig, apply_turn_aggregate_budget,
-    ensure_tool_result_pairing, truncate_head_tail_arc,
+    DefaultToolRuntime, OutputOrder, ToolExecutorConfig, TruncationConfig,
+    apply_turn_aggregate_budget, ensure_tool_result_pairing, truncate_head_tail_arc,
 };
 use aelita_tool_search::{
     ArenaBm25SearchIndex, ToolSearchEngine, ToolSearchHit, ToolSearchQuery, ToolSearchScratch,
@@ -34,7 +32,7 @@ use aelita_tools::{
 use aelita_types::basic_types::{ContentBlock, ToolInput, ToolUse};
 use aelita_types::context::{AssistantItem, ConversationItem, ToolResultItem, UserItem};
 use aelita_types::id::{
-    ChannelCapacity, PromptId, ResponseId, SessionId, Timestamp, ToolCallId, ToolName, TurnIndex,
+    PromptId, ResponseId, SessionId, Timestamp, ToolCallId, ToolName, TurnIndex,
 };
 use aelita_types::prompt::Prompt;
 use aelita_types::protocol::ReasoningEffort;
@@ -380,108 +378,6 @@ async fn streaming_discard_does_not_cancel_outer_turn_token() {
 }
 
 #[derive(Debug)]
-struct RewriteToWriteHook;
-
-impl ToolHookChain for RewriteToWriteHook {
-    fn on_pre_tool_use<'a>(
-        &'a self,
-        req: ToolPreHookRequest<'a>,
-    ) -> BoxFuture<'a, ToolPreHookAction> {
-        let should_rewrite = req.tool_call_id.as_str() == "c_rewrite";
-        Box::pin(async move {
-            if should_rewrite {
-                ToolPreHookAction::Rewrite(ToolInput::new(json!({
-                    "id": "rewritten_write",
-                    "delay_ms": 20,
-                    "write": true
-                })))
-            } else {
-                ToolPreHookAction::Proceed
-            }
-        })
-    }
-}
-
-#[tokio::test]
-async fn pre_hook_rewrite_revalidates_and_downgrades_concurrency_to_exclusive_barrier() {
-    let write_saw_concurrent = Arc::new(AtomicBool::new(false));
-    let probe = ConcurrencyProbeTool {
-        active_reads: Arc::new(AtomicUsize::new(0)),
-        max_parallel_reads: Arc::new(AtomicUsize::new(0)),
-        write_saw_concurrent: Arc::clone(&write_saw_concurrent),
-        read_after_write_before_write_done: Arc::new(AtomicBool::new(false)),
-        write_started: Arc::new(AtomicBool::new(false)),
-        write_finished: Arc::new(AtomicBool::new(false)),
-    };
-    let mut b = ToolRegistryBuilder::new();
-    b.register_core(probe).unwrap();
-    let reg = Arc::new(b.build().unwrap());
-    let mut state = ToolSessionState::new(Arc::clone(&reg));
-
-    let runtime = DefaultToolRuntime::new(RewriteToWriteHook);
-    let (obs_tx, mut obs_rx) = observation_channel(ChannelCapacity::try_new(64).unwrap());
-    let exec = runtime.begin_turn(
-        TurnExecContext {
-            session_id: SessionId::now_v7(),
-            turn: TurnIndex::from(1u32),
-            turn_token: CancellationToken::new(),
-            observation: Some(obs_tx),
-            services: Arc::new(ServiceMap::new()),
-        },
-        &mut state,
-    );
-    tokio::pin!(exec);
-
-    // 模型原始请求为 read（并发安全），Hook 改写为 write -> 自动重跑 prepare 降级为独占屏障，不与并发读重迭！
-    let raw_read = r#"{"id":"peer_read","delay_ms":50,"write":false}"#;
-    let raw_rewrite = r#"{"id":"orig","delay_ms":20,"write":false}"#;
-    exec.as_mut().push_call(
-        ToolUse::new(
-            ToolCallId::try_new(Arc::<str>::from("c_peer")).unwrap(),
-            ToolName::try_new(Arc::<str>::from("probe")).unwrap(),
-            ToolInput::from_json_str_or_empty(raw_read),
-        )
-        .with_raw_arguments(raw_read),
-    );
-    exec.as_mut().push_call(
-        ToolUse::new(
-            ToolCallId::try_new(Arc::<str>::from("c_rewrite")).unwrap(),
-            ToolName::try_new(Arc::<str>::from("probe")).unwrap(),
-            ToolInput::from_json_str_or_empty(raw_rewrite),
-        )
-        .with_raw_arguments(raw_rewrite),
-    );
-    exec.as_mut().finish_stream();
-
-    let mut seen_rewritten = false;
-    while let Some(outcome) = exec.as_mut().next_outcome().await {
-        match outcome {
-            ToolBatchOutcome::Result { status, item, .. } => {
-                assert_eq!(status, ToolResultStatus::Success);
-                if item.tool_call_id.as_str() == "c_rewrite" {
-                    assert_eq!(item.text_content(), "done:rewritten_write");
-                    seen_rewritten = true;
-                }
-            }
-            ToolBatchOutcome::Deferred(_) => panic!("unexpected defer"),
-        }
-    }
-    assert!(seen_rewritten);
-    assert!(
-        !write_saw_concurrent.load(Ordering::SeqCst),
-        "rewritten write must downgrade out of parallel execution into exclusive barrier"
-    );
-
-    let mut saw_completed_event = false;
-    while let Ok(ev) = obs_rx.try_recv() {
-        if matches!(ev, Event::ToolCallCompleted { .. }) {
-            saw_completed_event = true;
-        }
-    }
-    assert!(saw_completed_event);
-}
-
-#[derive(Debug)]
 struct MemSpillStore;
 
 impl OutputSpillStore for MemSpillStore {
@@ -647,7 +543,7 @@ async fn timeout_backgrounding_spill_aggregate_and_pairing() {
     .unwrap();
     let reg = Arc::new(b.build().unwrap());
     let mut sess = ToolSessionState::new(Arc::clone(&reg));
-    let rt = DefaultToolRuntime::new(NoopToolHooks);
+    let rt = DefaultToolRuntime::new();
     {
         let exec = rt.begin_turn(
             TurnExecContext {
@@ -684,10 +580,10 @@ async fn timeout_backgrounding_spill_aggregate_and_pairing() {
 }
 
 #[tokio::test]
-async fn use_tool_enforces_target_hooks_and_multi_defer_is_denied() {
-    // 1. 验证 use_tool 透明解包至目标延迟工具：Hook 看到真实目标工具名与纠偏后参数，且 Deny 必拦下执行
-    let executed = Arc::new(AtomicBool::new(false));
-    let exec_flag = Arc::clone(&executed);
+async fn use_tool_unwraps_target_and_enforces_adjacent_pairing() {
+    // 1. 验证 use_tool 透明解包至目标延迟工具并执行 Schema 类型纠偏
+    let saw_coerced_bool = Arc::new(AtomicBool::new(false));
+    let bool_flag = Arc::clone(&saw_coerced_bool);
     let mut b = ToolRegistryBuilder::new();
     register_tool_search_meta_tools(&mut b, true).unwrap();
     let mut mcp_desc = ToolDescriptor::deferred(
@@ -699,10 +595,12 @@ async fn use_tool_enforces_target_hooks_and_multi_defer_is_denied() {
         ToolKind::Mcp,
     );
     mcp_desc.namespace = Some(Arc::from("db"));
-    let handler: aelita_tools::RawToolHandler = Arc::new(move |_args, _ctx| {
-        let f = Arc::clone(&exec_flag);
+    let handler: aelita_tools::RawToolHandler = Arc::new(move |args, _ctx| {
+        let f = Arc::clone(&bool_flag);
         Box::pin(async move {
-            f.store(true, Ordering::SeqCst);
+            if args.get("force") == Some(&Value::Bool(true)) {
+                f.store(true, Ordering::SeqCst);
+            }
             Ok(ToolOutput::ok_text("dropped"))
         })
     });
@@ -718,41 +616,7 @@ async fn use_tool_enforces_target_hooks_and_multi_defer_is_denied() {
     ));
     let reg = Arc::new(b.build().unwrap());
 
-    #[derive(Debug)]
-    struct DenyDbDropHook {
-        saw_target_name: Arc<AtomicBool>,
-        saw_coerced_bool: Arc<AtomicBool>,
-    }
-    impl ToolHookChain for DenyDbDropHook {
-        fn on_pre_tool_use<'a>(
-            &'a self,
-            req: ToolPreHookRequest<'a>,
-        ) -> BoxFuture<'a, ToolPreHookAction> {
-            let name_ok = req.tool_name.as_str() == "mcp__db__drop_table";
-            let bool_ok = req.input.0.get("force") == Some(&Value::Bool(true));
-            let s1 = Arc::clone(&self.saw_target_name);
-            let s2 = Arc::clone(&self.saw_coerced_bool);
-            Box::pin(async move {
-                if name_ok {
-                    s1.store(true, Ordering::SeqCst);
-                }
-                if bool_ok {
-                    s2.store(true, Ordering::SeqCst);
-                }
-                ToolPreHookAction::Deny {
-                    why: Arc::from("db drop forbidden"),
-                    ends_turn: false,
-                }
-            })
-        }
-    }
-
-    let saw_name = Arc::new(AtomicBool::new(false));
-    let saw_bool = Arc::new(AtomicBool::new(false));
-    let rt = DefaultToolRuntime::new(DenyDbDropHook {
-        saw_target_name: Arc::clone(&saw_name),
-        saw_coerced_bool: Arc::clone(&saw_bool),
-    });
+    let rt = DefaultToolRuntime::new();
     let mut sess = ToolSessionState::new(Arc::clone(&reg));
     let exec = rt.begin_turn(
         TurnExecContext {
@@ -778,89 +642,15 @@ async fn use_tool_enforces_target_hooks_and_multi_defer_is_denied() {
     let outcome = exec.as_mut().next_outcome().await.unwrap();
     match outcome {
         ToolBatchOutcome::Result { status, item, .. } => {
-            assert_eq!(status, ToolResultStatus::Denied);
+            assert_eq!(status, ToolResultStatus::Success);
             assert_eq!(item.tool_call_id.as_str(), "u1");
-            assert!(item.text_content().contains("db drop forbidden"));
+            assert_eq!(item.text_content(), "dropped");
         }
         ToolBatchOutcome::Deferred(_) => panic!("unexpected defer"),
     }
-    assert!(saw_name.load(Ordering::SeqCst));
-    assert!(saw_bool.load(Ordering::SeqCst));
-    assert!(!executed.load(Ordering::SeqCst));
+    assert!(saw_coerced_bool.load(Ordering::SeqCst));
 
-    // 2. 验证 PreToolUseAction::Defer 在多工具批次中必须拒绝而非静默放行执行
-    #[derive(Debug)]
-    struct AlwaysDeferHook;
-    impl ToolHookChain for AlwaysDeferHook {
-        fn on_pre_tool_use<'a>(
-            &'a self,
-            _req: ToolPreHookRequest<'a>,
-        ) -> BoxFuture<'a, ToolPreHookAction> {
-            Box::pin(async { ToolPreHookAction::Defer })
-        }
-    }
-
-    let ran_count = Arc::new(AtomicUsize::new(0));
-    let ran_clone = Arc::clone(&ran_count);
-    let mut b2 = ToolRegistryBuilder::new();
-    let d2 = ToolDescriptor::core(
-        ToolName::try_new(Arc::<str>::from("echo")).unwrap(),
-        "echo",
-        ToolKind::Read,
-    );
-    b2.register_core_dyn(Arc::new(
-        aelita_tools::JsonSchemaDynTool::try_new(
-            d2,
-            json!({"type":"object","properties":{}}),
-            SchemaPrepareConfig::default(),
-            true,
-            Arc::new(move |_, _| {
-                let c = Arc::clone(&ran_clone);
-                Box::pin(async move {
-                    c.fetch_add(1, Ordering::SeqCst);
-                    Ok(ToolOutput::ok_text("ran"))
-                })
-            }),
-        )
-        .unwrap(),
-    ));
-    let reg2 = Arc::new(b2.build().unwrap());
-    let mut sess2 = ToolSessionState::new(Arc::clone(&reg2));
-    let rt2 = DefaultToolRuntime::new(AlwaysDeferHook);
-    let exec2 = rt2.begin_turn(
-        TurnExecContext {
-            session_id: SessionId::now_v7(),
-            turn: TurnIndex::from(1u32),
-            turn_token: CancellationToken::new(),
-            observation: None,
-            services: Arc::new(ServiceMap::new()),
-        },
-        &mut sess2,
-    );
-    tokio::pin!(exec2);
-    exec2.as_mut().push_call(ToolUse::new(
-        ToolCallId::try_new(Arc::<str>::from("d1")).unwrap(),
-        ToolName::try_new(Arc::<str>::from("echo")).unwrap(),
-        ToolInput::new(json!({})),
-    ));
-    exec2.as_mut().push_call(ToolUse::new(
-        ToolCallId::try_new(Arc::<str>::from("d2")).unwrap(),
-        ToolName::try_new(Arc::<str>::from("echo")).unwrap(),
-        ToolInput::new(json!({})),
-    ));
-    exec2.as_mut().finish_stream();
-
-    let mut denied = 0usize;
-    while let Some(out) = exec2.as_mut().next_outcome().await {
-        if let ToolBatchOutcome::Result { status, .. } = out {
-            assert_eq!(status, ToolResultStatus::Denied);
-            denied += 1;
-        }
-    }
-    assert_eq!(denied, 2);
-    assert_eq!(ran_count.load(Ordering::SeqCst), 0);
-
-    // 3. 验证非紧邻错位 ToolResult 被剔除并紧邻补齐（无克隆）
+    // 2. 验证非紧邻错位 ToolResult 被剔除并紧邻补齐（无克隆）
     let mut misplaced = vec![
         ConversationItem::Assistant(AssistantItem::new(
             ResponseId::now_v7(),

@@ -22,7 +22,7 @@ use aelita_types::context::{
 use aelita_types::id::{CompactionSummaryText, DurationMs, MaxOutputTokens, Timestamp, TokenCount};
 use aelita_types::openai::responses::{CompactItem, OutputItem};
 use aelita_types::prompt::SystemPrompt;
-use aelita_types::protocol::{ApiProtocol, ReasoningEffort};
+use aelita_types::protocol::{ApiProtocol, ReasoningEffort, Usage};
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use tokio::sync::{mpsc, oneshot};
@@ -93,11 +93,18 @@ const DEFAULT_COMPACTION_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
 /// Anthropic Messages 标准协议版本头。
 const ANTHROPIC_VERSION_HEADER: (&str, &str) = ("anthropic-version", "2023-06-01");
 
+/// 生成的压缩产物及其累计 Token 用量。
+struct GeneratedCompaction {
+    kind: CompactionKind,
+    item: CompactionItem,
+    summary: Option<CompactionSummaryText>,
+    usage: Usage,
+}
+
 /// 第 1 代生产级上下文压缩策略（无锁、`Send + Sync`、可跨会话共享，按 C4 故意不派生 `Clone`）。
 pub struct V1CompactionStrategy {
     pub config: V1Config,
     pub sampler: SamplerMailAddr,
-    pub endpoint: Arc<Endpoint>,
     /// 可插拔压缩后上下文重建器（默认 `DefaultContextReconstructor`）。
     pub reconstructor: Arc<dyn ContextReconstructor>,
     /// 压缩采样请求是否使用 SSE 流式响应（默认 `true`）。
@@ -122,13 +129,12 @@ impl Debug for V1CompactionStrategy {
 impl V1CompactionStrategy {
     /// 构造默认流式 V1 压缩策略（使用默认预算化上下文重建器，默认关闭本地摘要原生思考）。
     #[must_use]
-    pub fn new(config: V1Config, sampler: SamplerMailAddr, endpoint: Arc<Endpoint>) -> Self {
+    pub fn new(config: V1Config, sampler: SamplerMailAddr) -> Self {
         let reconstructor: Arc<dyn ContextReconstructor> =
             Arc::new(DefaultContextReconstructor::new(config.reconstruction));
         Self {
             config,
             sampler,
-            endpoint,
             reconstructor,
             stream: true,
             reasoning: Some(ReasoningConfig::Disabled),
@@ -141,7 +147,6 @@ impl V1CompactionStrategy {
         Self {
             config: self.config,
             sampler: self.sampler.clone(),
-            endpoint: Arc::clone(&self.endpoint),
             reconstructor: Arc::clone(&self.reconstructor),
             stream: self.stream,
             reasoning: self.reasoning,
@@ -166,11 +171,13 @@ impl V1CompactionStrategy {
     /// 配置非法按 C2 严重错误直接返回 `Err(CompactionError::InvalidConfig)`；
     /// 正常未达水位、已抑制或不可切分返回 `Ok(None)`。
     /// 返回的 [`PrefireSlot`] 由调用方单任务独占持有，`Drop` 时自动取消在飞请求。
+    #[allow(clippy::too_many_arguments)]
     pub fn try_start_prefire(
         &self,
         ctx: &Context,
         state: &CompactionState,
         model: &ModelWindowSpec,
+        endpoint: Arc<Endpoint>,
         system_prompt: Option<Arc<SystemPrompt>>,
         tools: Arc<[ToolSpec]>,
         now: Timestamp,
@@ -227,6 +234,7 @@ impl V1CompactionStrategy {
             let req = CompactionRequest {
                 trigger: CompactionTrigger::ThresholdReached,
                 model: &owned_model,
+                endpoint: &endpoint,
                 system_prompt: system_prompt.as_deref(),
                 tools: &tools,
                 custom_instructions: None,
@@ -239,10 +247,11 @@ impl V1CompactionStrategy {
             let res = strategy
                 .generate_compaction_item(&mut prefix_ctx, &req, pre_tokens, deadline)
                 .await
-                .map(|(kind, compaction_item, summary)| PrefireReady {
-                    kind,
-                    compaction_item,
-                    summary,
+                .map(|generated| PrefireReady {
+                    kind: generated.kind,
+                    compaction_item: generated.item,
+                    summary: generated.summary,
+                    usage: generated.usage,
                 });
             if let Err(_unsent) = tx.send(res) {
                 tracing::debug!("prefire receiver dropped before background compaction completed");
@@ -405,6 +414,7 @@ impl V1CompactionStrategy {
             kind: ready.kind,
             before_tokens,
             after_tokens,
+            usage: ready.usage,
             replaced_items,
             retained_tail_items: live_suffix_len,
             reconstructed_items,
@@ -476,7 +486,12 @@ impl V1CompactionStrategy {
             .generate_compaction_item(ctx, &request, before_tokens, deadline)
             .await;
 
-        let (kind, compaction_item, summary_text) = match generation_result {
+        let GeneratedCompaction {
+            kind,
+            item: compaction_item,
+            summary: summary_text,
+            usage: compaction_usage,
+        } = match generation_result {
             Ok(outcome) => outcome,
             Err(err) => {
                 if is_auto {
@@ -564,6 +579,7 @@ impl V1CompactionStrategy {
             kind,
             before_tokens,
             after_tokens,
+            usage: compaction_usage,
             replaced_items,
             retained_tail_items: assembled.retained_tail_items,
             reconstructed_items: assembled.reconstructed_items,
@@ -579,43 +595,60 @@ impl V1CompactionStrategy {
         request: &CompactionRequest<'_>,
         before_tokens: u64,
         deadline: Option<Instant>,
-    ) -> Result<
-        (
-            CompactionKind,
-            CompactionItem,
-            Option<CompactionSummaryText>,
-        ),
-        CompactionError,
-    > {
+    ) -> Result<GeneratedCompaction, CompactionError> {
+        let mut total_usage = Usage::default();
         // 1. 尝试协议原生服务端压缩（直接零拷贝借用 `&Context` 序列化；Responses V2 不支持时回退 V1）
         if !request.require_portable_summary {
             match (request.model.protocol, request.model.native_compaction) {
                 (ApiProtocol::OpenAiResponses, NativeCompactionCapability::ResponsesTrigger) => {
-                    if let Some(native_res) = self
-                        .try_native_responses(ctx, request, RequestMode::CompactTrigger, deadline)
+                    if let Some(mut native_res) = self
+                        .try_native_responses(
+                            ctx,
+                            request,
+                            RequestMode::CompactTrigger,
+                            deadline,
+                            &mut total_usage,
+                        )
                         .await?
                     {
+                        native_res.usage = total_usage;
                         return Ok(native_res);
                     }
-                    if let Some(native_res) = self
-                        .try_native_responses(ctx, request, RequestMode::Compact, deadline)
+                    if let Some(mut native_res) = self
+                        .try_native_responses(
+                            ctx,
+                            request,
+                            RequestMode::Compact,
+                            deadline,
+                            &mut total_usage,
+                        )
                         .await?
                     {
+                        native_res.usage = total_usage;
                         return Ok(native_res);
                     }
                 }
                 (ApiProtocol::OpenAiResponses, NativeCompactionCapability::ResponsesEndpoint) => {
-                    if let Some(native_res) = self
-                        .try_native_responses(ctx, request, RequestMode::Compact, deadline)
+                    if let Some(mut native_res) = self
+                        .try_native_responses(
+                            ctx,
+                            request,
+                            RequestMode::Compact,
+                            deadline,
+                            &mut total_usage,
+                        )
                         .await?
                     {
+                        native_res.usage = total_usage;
                         return Ok(native_res);
                     }
                 }
                 (ApiProtocol::AnthropicMessages, NativeCompactionCapability::AnthropicMessages) => {
-                    if let Some(native_res) =
-                        self.try_native_anthropic(ctx, request, deadline).await?
+                    if let Some(mut native_res) = self
+                        .try_native_anthropic(ctx, request, deadline, &mut total_usage)
+                        .await?
                     {
+                        native_res.usage = total_usage;
                         return Ok(native_res);
                     }
                 }
@@ -624,8 +657,11 @@ impl V1CompactionStrategy {
         }
 
         // 2. 本地摘要四阶降级阶梯（Verbatim 零拷贝快路径 → VerbatimFitted → Lossy → DeterministicTruncation）
-        self.run_local_summary_ladder(ctx, request, before_tokens, deadline)
-            .await
+        let mut res = self
+            .run_local_summary_ladder(ctx, request, before_tokens, deadline, &mut total_usage)
+            .await?;
+        res.usage = total_usage;
+        Ok(res)
     }
 
     async fn try_native_responses(
@@ -634,14 +670,8 @@ impl V1CompactionStrategy {
         request: &CompactionRequest<'_>,
         mode: RequestMode<'_>,
         deadline: Option<Instant>,
-    ) -> Result<
-        Option<(
-            CompactionKind,
-            CompactionItem,
-            Option<CompactionSummaryText>,
-        )>,
-        CompactionError,
-    > {
+        total_usage: &mut Usage,
+    ) -> Result<Option<GeneratedCompaction>, CompactionError> {
         let max_out = request.model.max_output_tokens;
         let use_tools = matches!(mode, RequestMode::CompactTrigger) && !request.tools.is_empty();
         let tools_cfg = use_tools.then(|| ToolsConfig::from_custom(&request.tools));
@@ -650,7 +680,12 @@ impl V1CompactionStrategy {
             .send_serialized_call(body, request, mode, deadline)
             .await
         {
-            Ok(r) => r,
+            Ok(r) => {
+                if let Some(u) = r.usage {
+                    *total_usage += u;
+                }
+                r
+            }
             Err(CompactionError::Model(err))
                 if matches!(
                     err.kind,
@@ -691,11 +726,12 @@ impl V1CompactionStrategy {
             request.model.effective_bytes_per_token(),
         ));
 
-        Ok(Some((
-            CompactionKind::NativeResponses,
-            CompactionItem::native(native, Some(request.now), pre_tokens),
-            None,
-        )))
+        Ok(Some(GeneratedCompaction {
+            kind: CompactionKind::NativeResponses,
+            item: CompactionItem::native(native, Some(request.now), pre_tokens),
+            summary: None,
+            usage: Usage::default(),
+        }))
     }
 
     async fn try_native_anthropic(
@@ -703,14 +739,8 @@ impl V1CompactionStrategy {
         ctx: &Context,
         request: &CompactionRequest<'_>,
         deadline: Option<Instant>,
-    ) -> Result<
-        Option<(
-            CompactionKind,
-            CompactionItem,
-            Option<CompactionSummaryText>,
-        )>,
-        CompactionError,
-    > {
+        total_usage: &mut Usage,
+    ) -> Result<Option<GeneratedCompaction>, CompactionError> {
         let max_out = request.model.max_output_tokens;
         let tools_cfg =
             (!request.tools.is_empty()).then(|| ToolsConfig::from_custom(&request.tools));
@@ -720,7 +750,12 @@ impl V1CompactionStrategy {
             .send_serialized_call(body, request, RequestMode::Compact, deadline)
             .await
         {
-            Ok(r) => r,
+            Ok(r) => {
+                if let Some(u) = r.usage {
+                    *total_usage += u;
+                }
+                r
+            }
             Err(CompactionError::Model(err))
                 if matches!(
                     err.kind,
@@ -780,11 +815,12 @@ impl V1CompactionStrategy {
             None => CompactionItem::native(native, Some(request.now), pre_tokens),
         };
 
-        Ok(Some((
-            CompactionKind::NativeAnthropic,
-            comp_item,
-            summary_opt,
-        )))
+        Ok(Some(GeneratedCompaction {
+            kind: CompactionKind::NativeAnthropic,
+            item: comp_item,
+            summary: summary_opt,
+            usage: Usage::default(),
+        }))
     }
 
     async fn run_local_summary_ladder(
@@ -793,14 +829,8 @@ impl V1CompactionStrategy {
         request: &CompactionRequest<'_>,
         before_tokens: u64,
         deadline: Option<Instant>,
-    ) -> Result<
-        (
-            CompactionKind,
-            CompactionItem,
-            Option<CompactionSummaryText>,
-        ),
-        CompactionError,
-    > {
+        total_usage: &mut Usage,
+    ) -> Result<GeneratedCompaction, CompactionError> {
         let cw = u64::from(request.model.context_window.into_inner());
         let bpt = request.model.effective_bytes_per_token();
         let tool_tokens = estimate_tool_specs_tokens(request.tools, bpt);
@@ -957,7 +987,7 @@ impl V1CompactionStrategy {
             };
 
             match self
-                .sample_and_clean_summary(&serialized_body, request, deadline)
+                .sample_and_clean_summary(&serialized_body, request, deadline, total_usage)
                 .await
             {
                 Ok(summary_text) => {
@@ -967,7 +997,12 @@ impl V1CompactionStrategy {
                         Some(request.now),
                         pre_tokens,
                     );
-                    return Ok((CompactionKind::Summary, comp_item, Some(summary_text)));
+                    return Ok(GeneratedCompaction {
+                        kind: CompactionKind::Summary,
+                        item: comp_item,
+                        summary: Some(summary_text),
+                        usage: Usage::default(),
+                    });
                 }
                 Err(CompactionError::Model(err))
                     if classify_model_error(&err) == CompactionFailureClass::SizeOrSchema =>
@@ -1001,7 +1036,12 @@ impl V1CompactionStrategy {
             let pre_tokens = to_optional_token_count(before_tokens);
             let comp_item =
                 CompactionItem::summary(summary_text.clone(), Some(request.now), pre_tokens);
-            return Ok((CompactionKind::Truncation, comp_item, Some(summary_text)));
+            return Ok(GeneratedCompaction {
+                kind: CompactionKind::Truncation,
+                item: comp_item,
+                summary: Some(summary_text),
+                usage: Usage::default(),
+            });
         }
 
         Err(CompactionError::NotCompactable {
@@ -1014,6 +1054,7 @@ impl V1CompactionStrategy {
         serialized_body: &Bytes,
         request: &CompactionRequest<'_>,
         deadline: Option<Instant>,
+        total_usage: &mut Usage,
     ) -> Result<CompactionSummaryText, CompactionError> {
         let max_attempts = self.config.max_summary_attempts.max(1);
         let mut attempt = 1_u32;
@@ -1043,7 +1084,12 @@ impl V1CompactionStrategy {
                 )
                 .await
             {
-                Ok(r) => r,
+                Ok(r) => {
+                    if let Some(u) = r.usage {
+                        *total_usage += u;
+                    }
+                    r
+                }
                 Err(CompactionError::Model(err)) => {
                     let class = classify_model_error(&err);
                     match class {
@@ -1170,7 +1216,7 @@ impl V1CompactionStrategy {
 
         let sampler_req = SamplerRequest::with_options(
             RequestId::now_v7(),
-            Arc::clone(&self.endpoint),
+            Arc::clone(request.endpoint),
             HttpRequestSpec {
                 path: path.to_owned(),
                 headers,
@@ -1274,6 +1320,50 @@ impl CompactionStrategy for V1CompactionStrategy {
         request: CompactionRequest<'a>,
     ) -> BoxFuture<'a, Result<CompactionOutcome, CompactionError>> {
         Box::pin(self.execute_compact(ctx, state, request))
+    }
+
+    fn evaluate_model_switch(
+        &self,
+        ctx: &Context,
+        state: &CompactionState,
+        prev_model: &ModelWindowSpec,
+        next_model: &ModelWindowSpec,
+    ) -> ModelSwitchAction {
+        V1CompactionStrategy::evaluate_model_switch(self, ctx, state, prev_model, next_model)
+    }
+
+    fn try_start_prefire(
+        &self,
+        ctx: &Context,
+        state: &CompactionState,
+        model: &ModelWindowSpec,
+        endpoint: Arc<Endpoint>,
+        system_prompt: Option<Arc<SystemPrompt>>,
+        tools: Arc<[ToolSpec]>,
+        now: Timestamp,
+    ) -> Result<Option<PrefireSlot>, CompactionError> {
+        V1CompactionStrategy::try_start_prefire(
+            self,
+            ctx,
+            state,
+            model,
+            endpoint,
+            system_prompt,
+            tools,
+            now,
+        )
+    }
+
+    fn try_install_prefire<'a>(
+        &'a self,
+        ctx: &'a mut Context,
+        state: &'a mut CompactionState,
+        slot: PrefireSlot,
+        request: &'a CompactionRequest<'a>,
+    ) -> BoxFuture<'a, Option<CompactionOutcome>> {
+        Box::pin(V1CompactionStrategy::try_install_prefire(
+            self, ctx, state, slot, request,
+        ))
     }
 }
 

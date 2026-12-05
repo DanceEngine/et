@@ -231,3 +231,201 @@ impl ProtocolStreamDecoder {
         }
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+mod tool_call_completed_tests {
+    use std::sync::Arc;
+
+    use aelita_types::id::{ModelId, Timestamp};
+    use aelita_types::protocol::{ApiProtocol, ReasoningEffort};
+
+    use super::{ProtocolStreamDecoder, StreamStep, StreamTerminal};
+    use crate::event::{SamplerEvent, StopReason};
+    use crate::request::ProtocolDecodeContext;
+    use crate::types::RequestId;
+
+    fn drive_frames(
+        protocol: ApiProtocol,
+        frames: &[(Option<&str>, &str)],
+    ) -> (Vec<SamplerEvent>, Option<StreamTerminal>) {
+        let mut decoder = ProtocolStreamDecoder::new(
+            RequestId::now_v7(),
+            ProtocolDecodeContext {
+                protocol,
+                model_id: ModelId::try_new(Arc::<str>::from("test-model")).unwrap(),
+                reasoning_effort: ReasoningEffort::None,
+            },
+            Timestamp::new(1),
+        );
+        let mut events = Vec::new();
+        for &(ev, data) in frames {
+            match decoder.push_sse_frame(ev, data.as_bytes()) {
+                StreamStep::Continue {
+                    decoder: next,
+                    events: batch,
+                    ..
+                } => {
+                    events.extend(batch);
+                    decoder = next;
+                }
+                StreamStep::Terminal(term) => {
+                    events.extend(term.events);
+                    return (events, Some(term.terminal));
+                }
+            }
+        }
+        let term = decoder.finish_eof();
+        events.extend(term.events);
+        (events, Some(term.terminal))
+    }
+
+    #[test]
+    fn messages_emits_tool_call_completed_on_block_stop() {
+        let frames = [
+            (
+                Some("message_start"),
+                r#"{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":1}}}"#,
+            ),
+            (
+                Some("content_block_start"),
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_1","name":"read_file","input":{}}}"#,
+            ),
+            (
+                Some("content_block_delta"),
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a.rs\"}"}}"#,
+            ),
+            (
+                Some("content_block_stop"),
+                r#"{"type":"content_block_stop","index":0}"#,
+            ),
+            (
+                Some("message_delta"),
+                r#"{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":5}}"#,
+            ),
+            (Some("message_stop"), r#"{"type":"message_stop"}"#),
+        ];
+        let (events, term) = drive_frames(ApiProtocol::AnthropicMessages, &frames);
+        assert!(matches!(term, Some(StreamTerminal::Completed(_))));
+        let completed: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                SamplerEvent::ToolCallCompleted {
+                    tool_index,
+                    tool_use,
+                    ..
+                } => Some((*tool_index, tool_use)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].0, 0);
+        assert_eq!(completed[0].1.id.as_ref().as_ref(), "call_1");
+        assert_eq!(completed[0].1.name.as_ref().as_ref(), "read_file");
+        assert_eq!(completed[0].1.input.as_value()["path"], "a.rs");
+    }
+
+    #[test]
+    fn responses_emits_tool_call_completed_on_output_item_done() {
+        let frames = [
+            (
+                Some("response.created"),
+                r#"{"type":"response.created","response":{"id":"resp_1","object":"response","created_at":1,"status":"in_progress","model":"gpt","output":[]}}"#,
+            ),
+            (
+                Some("response.output_item.added"),
+                r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_r1","name":"grep","arguments":""}}"#,
+            ),
+            (
+                Some("response.function_call_arguments.delta"),
+                r#"{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"{\"q\":\"hi\"}"}"#,
+            ),
+            (
+                Some("response.output_item.done"),
+                r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_r1","name":"grep","arguments":"{\"q\":\"hi\"}"}}"#,
+            ),
+            (
+                Some("response.completed"),
+                r#"{"type":"response.completed","response":{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"gpt","output":[{"type":"function_call","id":"fc_1","call_id":"call_r1","name":"grep","arguments":"{\"q\":\"hi\"}"}],"usage":{"input_tokens":5,"output_tokens":3,"total_tokens":8}}}"#,
+            ),
+        ];
+        let (events, term) = drive_frames(ApiProtocol::OpenAiResponses, &frames);
+        assert!(matches!(term, Some(StreamTerminal::Completed(_))));
+        let completed: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                SamplerEvent::ToolCallCompleted {
+                    tool_index,
+                    tool_use,
+                    ..
+                } => Some((*tool_index, tool_use)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].0, 0);
+        assert_eq!(completed[0].1.id.as_ref().as_ref(), "call_r1");
+        assert_eq!(completed[0].1.name.as_ref().as_ref(), "grep");
+        assert_eq!(completed[0].1.input.as_value()["q"], "hi");
+    }
+
+    #[test]
+    fn chat_completions_emits_on_index_switch_and_finish_reason() {
+        let frames = [
+            (
+                None,
+                r#"{"id":"cmpl_1","object":"chat.completion.chunk","created":1,"model":"gpt","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"c0","type":"function","function":{"name":"read","arguments":"{\"p\":\"a\"}"}}]},"finish_reason":null}]}"#,
+            ),
+            (
+                None,
+                r#"{"id":"cmpl_1","object":"chat.completion.chunk","created":1,"model":"gpt","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"c1","type":"function","function":{"name":"read","arguments":"{\"p\":\"b\"}"}}]},"finish_reason":null}]}"#,
+            ),
+            (
+                None,
+                r#"{"id":"cmpl_1","object":"chat.completion.chunk","created":1,"model":"gpt","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+            ),
+            (None, "[DONE]"),
+        ];
+        let (events, term) = drive_frames(ApiProtocol::OpenAiChatCompletions, &frames);
+        assert!(matches!(term, Some(StreamTerminal::Completed(_))));
+        let completed: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                SamplerEvent::ToolCallCompleted {
+                    tool_index,
+                    tool_use,
+                    ..
+                } => Some((*tool_index, tool_use)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(completed.len(), 2);
+        assert_eq!(completed[0].0, 0);
+        assert_eq!(completed[0].1.id.as_ref().as_ref(), "c0");
+        assert_eq!(completed[1].0, 1);
+        assert_eq!(completed[1].1.id.as_ref().as_ref(), "c1");
+    }
+
+    #[test]
+    fn chat_completions_does_not_emit_truncated_tool_call_on_length_finish() {
+        let frames = [
+            (
+                None,
+                r#"{"id":"cmpl_2","object":"chat.completion.chunk","created":1,"model":"gpt","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"c0","type":"function","function":{"name":"write","arguments":"{\"p\":\"a"}}]},"finish_reason":"length"}]}"#,
+            ),
+            (None, "[DONE]"),
+        ];
+        let (events, term) = drive_frames(ApiProtocol::OpenAiChatCompletions, &frames);
+        match term {
+            Some(StreamTerminal::Completed(parts)) => {
+                assert_eq!(parts.stop_reason, Some(StopReason::MaxTokens));
+            }
+            _ => panic!("expected Completed with StopReason::MaxTokens"),
+        }
+        let completed_count = events
+            .iter()
+            .filter(|e| matches!(e, SamplerEvent::ToolCallCompleted { .. }))
+            .count();
+        assert_eq!(completed_count, 0);
+    }
+}

@@ -16,7 +16,7 @@ use aelita_hooks::{
     MAX_HOOK_DENIAL_REASON_BYTES, ModelRequestKind, ModelRequestStatus, NotificationContext,
     NotificationKind, ObserveHookOutcome, PostCompactContext, PostToolBatchAction,
     PostToolBatchContext, PostToolBatchHookOutcome, PostToolUseFailureContext, PreToolUseAction,
-    PreToolUseContext, PreToolUseHookOutcome, RequestEphemeralInjection, SessionEndContext,
+    PreToolUseContext, PreToolUseHookOutcome, SessionEndContext,
     SessionStartAction, SessionStartContext, SessionStartHookOutcome, SessionStartSource,
     StopHookAction, StopHookOutcome, StreamEventContext, SubagentStartAction,
     SubagentStartContext, SubagentStartHookOutcome, SubagentStopContext, ToolCallDenyContext,
@@ -32,7 +32,7 @@ use aelita_types::id::{
     ChannelCapacity, DurationMs, ModeName, PromptId, RequestId, SessionId, Timestamp, TokenCount,
     TurnIndex,
 };
-use aelita_types::prompt::{Prompt, PromptContent};
+use aelita_types::prompt::Prompt;
 use aelita_types::protocol::{ApiProtocol, ModelStreamDelta, Usage};
 use serde_json::json;
 use smallvec::smallvec;
@@ -425,11 +425,7 @@ impl AgentLoopHook for FullCoverageHook {
     ) -> HookFuture<'a, BeforeRequestHookOutcome> {
         HookFuture::ok(BeforeRequestHookOutcome {
             action: BeforeRequestAction::Proceed,
-            ephemeral_injections: smallvec![RequestEphemeralInjection {
-                content: vec![PromptContent::text("ephemeral")],
-                tag: None,
-            }],
-            system_message: None,
+            system_message: Some(Arc::from("before_request_ok")),
         })
     }
 
@@ -679,7 +675,8 @@ async fn remaining_lifecycle_model_tool_and_system_hook_points() -> TestResult {
             services: &services,
         })
         .await?;
-    assert_eq!(br.ephemeral_injections.len(), 2);
+    assert!(matches!(br.action, BeforeRequestAction::Proceed));
+    assert!(br.system_message.is_some());
 
     let ar = chain
         .on_after_request(AfterRequestContext {

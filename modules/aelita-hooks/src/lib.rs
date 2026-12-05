@@ -56,5 +56,5 @@ pub use tool::{
 pub use types::{
     ContextHookOutcome, CoreHookPoint, HookContextInjection, HookEntryConfig, HookFailurePolicy,
     HookFailureRecord, HookHealth, HookPointSet, HookScope, LoopStateSnapshot, ObserveHookOutcome,
-    RequestEphemeralInjection, SubagentContext, TurnStateSnapshot,
+    SubagentContext, TurnStateSnapshot,
 };

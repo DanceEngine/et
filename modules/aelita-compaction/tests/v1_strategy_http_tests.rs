@@ -180,8 +180,8 @@ async fn v1_strategy_real_http_summary_cleans_tags_and_preserves_unsampled_mail(
         ..V1Config::default()
     };
 
-    let mut strat =
-        V1CompactionStrategy::new(cfg, mail.clone(), make_endpoint(&addr, AuthScheme::Bearer));
+    let endpoint = make_endpoint(&addr, AuthScheme::Bearer);
+    let mut strat = V1CompactionStrategy::new(cfg, mail.clone());
     strat.stream = false;
     let boxed: Box<dyn CompactionStrategy> = Box::new(strat);
     assert_eq!(boxed.descriptor().version, CompactionVersion::V1);
@@ -224,6 +224,7 @@ async fn v1_strategy_real_http_summary_cleans_tags_and_preserves_unsampled_mail(
             CompactionRequest {
                 trigger: CompactionTrigger::Manual,
                 model: &model,
+                endpoint: &endpoint,
                 system_prompt: None,
                 tools: &[],
                 custom_instructions: Some("Preserve port numbers verbatim"),
@@ -242,6 +243,7 @@ async fn v1_strategy_real_http_summary_cleans_tags_and_preserves_unsampled_mail(
     actor_handle.await.unwrap();
 
     assert_eq!(outcome.kind, CompactionKind::Summary);
+    assert!(outcome.usage.total_tokens > 0);
     assert_eq!(outcome.replaced_items.len(), 5);
     let post_tool_result_buf_ptr = match &outcome.replaced_items[3] {
         ConversationItem::ToolResult(tr) => tr.content.as_ptr() as usize,
@@ -304,11 +306,8 @@ async fn v1_strategy_steps_down_four_stage_ladder_on_http_413_to_deterministic_f
     });
 
     let (mail, actor_handle) = SamplerActor::spawn(SamplerActorConfig::default());
-    let mut strat = V1CompactionStrategy::new(
-        V1Config::default(),
-        mail.clone(),
-        make_endpoint(&addr, AuthScheme::Bearer),
-    );
+    let endpoint = make_endpoint(&addr, AuthScheme::Bearer);
+    let mut strat = V1CompactionStrategy::new(V1Config::default(), mail.clone());
     strat.stream = false;
 
     let mut ctx = Context::from_conversations(vec![
@@ -330,6 +329,7 @@ async fn v1_strategy_steps_down_four_stage_ladder_on_http_413_to_deterministic_f
             CompactionRequest {
                 trigger: CompactionTrigger::ContextOverflow,
                 model: &model,
+                endpoint: &endpoint,
                 system_prompt: None,
                 tools: &[],
                 custom_instructions: None,
@@ -391,11 +391,8 @@ async fn v1_strategy_responses_v2_native_compaction_sends_compaction_trigger() {
     });
 
     let (mail, actor_handle) = SamplerActor::spawn(SamplerActorConfig::default());
-    let mut strat = V1CompactionStrategy::new(
-        V1Config::default(),
-        mail.clone(),
-        make_endpoint(&addr, AuthScheme::Bearer),
-    );
+    let endpoint = make_endpoint(&addr, AuthScheme::Bearer);
+    let mut strat = V1CompactionStrategy::new(V1Config::default(), mail.clone());
     strat.stream = false;
 
     let mut ctx = Context::from_conversations(vec![user_item("Design caching layer")]);
@@ -413,6 +410,7 @@ async fn v1_strategy_responses_v2_native_compaction_sends_compaction_trigger() {
             CompactionRequest {
                 trigger: CompactionTrigger::ThresholdReached,
                 model: &model,
+                endpoint: &endpoint,
                 system_prompt: None,
                 tools: &[],
                 custom_instructions: None,
@@ -491,8 +489,8 @@ async fn v1_strategy_reconstructs_context_and_falls_back_on_reconstructor_error(
         ..V1Config::default()
     };
 
-    let mut strat =
-        V1CompactionStrategy::new(cfg, mail.clone(), make_endpoint(&addr, AuthScheme::Bearer));
+    let endpoint = make_endpoint(&addr, AuthScheme::Bearer);
+    let mut strat = V1CompactionStrategy::new(cfg, mail.clone());
     strat.stream = false;
 
     let snapshot = ReconstructionSnapshot {
@@ -539,6 +537,7 @@ async fn v1_strategy_reconstructs_context_and_falls_back_on_reconstructor_error(
             CompactionRequest {
                 trigger: CompactionTrigger::Manual,
                 model: &model,
+                endpoint: &endpoint,
                 system_prompt: None,
                 tools: &[],
                 custom_instructions: None,
@@ -580,6 +579,7 @@ async fn v1_strategy_reconstructs_context_and_falls_back_on_reconstructor_error(
             CompactionRequest {
                 trigger: CompactionTrigger::Manual,
                 model: &model,
+                endpoint: &endpoint,
                 system_prompt: None,
                 tools: &[],
                 custom_instructions: None,
@@ -643,8 +643,8 @@ async fn v1_strategy_zero_lock_prefire_splices_live_suffix_and_rejects_stale_slo
         min_summary_chars: 30,
         ..V1Config::default()
     };
-    let mut strat =
-        V1CompactionStrategy::new(cfg, mail.clone(), make_endpoint(&addr, AuthScheme::Bearer));
+    let endpoint = make_endpoint(&addr, AuthScheme::Bearer);
+    let mut strat = V1CompactionStrategy::new(cfg, mail.clone());
     strat.stream = false;
 
     // 构造 100K 窗口（eff=91,808, prefire=64,265, compact=78,808）下落在 Prefire 水位的上下文
@@ -668,13 +668,13 @@ async fn v1_strategy_zero_lock_prefire_splices_live_suffix_and_rejects_stale_slo
             ..V1Config::default()
         },
         mail.clone(),
-        make_endpoint(&addr, AuthScheme::Bearer),
     );
     assert!(matches!(
         invalid_cfg_strat.try_start_prefire(
             &ctx,
             &state,
             &model,
+            Arc::clone(&endpoint),
             None,
             Arc::from([]),
             Timestamp::new(1_700_000_000_599),
@@ -687,6 +687,7 @@ async fn v1_strategy_zero_lock_prefire_splices_live_suffix_and_rejects_stale_slo
             &ctx,
             &state,
             &model,
+            Arc::clone(&endpoint),
             None,
             Arc::from([]),
             Timestamp::new(1_700_000_000_600),
@@ -701,6 +702,7 @@ async fn v1_strategy_zero_lock_prefire_splices_live_suffix_and_rejects_stale_slo
     let install_req = CompactionRequest {
         trigger: CompactionTrigger::ThresholdReached,
         model: &model,
+        endpoint: &endpoint,
         system_prompt: None,
         tools: &[],
         custom_instructions: None,
@@ -718,6 +720,7 @@ async fn v1_strategy_zero_lock_prefire_splices_live_suffix_and_rejects_stale_slo
     server.await.unwrap();
 
     assert_eq!(outcome.kind, CompactionKind::Summary);
+    assert_eq!(outcome.usage.total_tokens, 230);
     assert_eq!(outcome.retained_tail_items, 2); // tail turn + live suffix
     let joined: String = ctx
         .conversations()
@@ -742,6 +745,7 @@ async fn v1_strategy_zero_lock_prefire_splices_live_suffix_and_rejects_stale_slo
             &stale_ctx,
             &stale_state,
             &model,
+            Arc::clone(&endpoint),
             None,
             Arc::from([]),
             Timestamp::new(1_700_000_000_700),
@@ -752,6 +756,7 @@ async fn v1_strategy_zero_lock_prefire_splices_live_suffix_and_rejects_stale_slo
     let stale_req = CompactionRequest {
         trigger: CompactionTrigger::ThresholdReached,
         model: &model,
+        endpoint: &endpoint,
         system_prompt: None,
         tools: &[],
         custom_instructions: None,
@@ -842,8 +847,8 @@ async fn v1_strategy_overflow_convergence_incompatible_native_and_responses_v1_f
         min_overflow_reduction_percent: 5,
         ..V1Config::default()
     };
-    let mut strat =
-        V1CompactionStrategy::new(cfg, mail.clone(), make_endpoint(&addr, AuthScheme::Bearer));
+    let endpoint = make_endpoint(&addr, AuthScheme::Bearer);
+    let mut strat = V1CompactionStrategy::new(cfg, mail.clone());
     strat.stream = false;
 
     // 1. 不兼容异构 NativeCompaction（无便携摘要）-> 立即报 IncompatibleNativeState 且零网络请求
@@ -877,6 +882,7 @@ async fn v1_strategy_overflow_convergence_incompatible_native_and_responses_v1_f
             CompactionRequest {
                 trigger: CompactionTrigger::Manual,
                 model: &chat_model,
+                endpoint: &endpoint,
                 system_prompt: None,
                 tools: &[],
                 custom_instructions: None,
@@ -912,6 +918,7 @@ async fn v1_strategy_overflow_convergence_incompatible_native_and_responses_v1_f
             CompactionRequest {
                 trigger: CompactionTrigger::ContextOverflow,
                 model: &chat_model,
+                endpoint: &endpoint,
                 system_prompt: None,
                 tools: &[],
                 custom_instructions: None,
@@ -946,6 +953,7 @@ async fn v1_strategy_overflow_convergence_incompatible_native_and_responses_v1_f
             CompactionRequest {
                 trigger: CompactionTrigger::ThresholdReached,
                 model: &resp_model,
+                endpoint: &endpoint,
                 system_prompt: None,
                 tools: &[],
                 custom_instructions: None,
