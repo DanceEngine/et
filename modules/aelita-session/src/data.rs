@@ -13,7 +13,7 @@ use aelita_hooks::HookError;
 use aelita_tools::DeferredToolOutcome;
 use aelita_types::basic_types::ToolUse;
 use aelita_types::context::{Context, ConversationItem, ToolResultItem};
-use aelita_types::id::{SessionId, Timestamp, ToolName, TurnIndex};
+use aelita_types::id::{SessionId, Timestamp, ToolCallId, ToolName, TurnIndex};
 use aelita_types::protocol::Usage;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -134,7 +134,16 @@ impl SessionMeta {
     }
 
     pub fn validate(&self, max_agent_depth: u32) -> Result<(), SessionError> {
-        self.identity.validate(max_agent_depth)
+        self.identity.validate(max_agent_depth)?;
+        if let Some(d) = &self.deferred_call
+            && d.tool_call.id != d.placeholder.tool_call_id
+        {
+            return Err(SessionError::InvalidDeferredRecord {
+                tool_call_id: d.tool_call.id.clone(),
+                placeholder_id: d.placeholder.tool_call_id.clone(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -308,6 +317,11 @@ pub enum SessionError {
     InvalidLineage { detail: Arc<str> },
     #[error("session depth {depth} exceeds max_agent_depth {max_agent_depth}")]
     DepthExceeded { depth: u32, max_agent_depth: u32 },
+    #[error("deferred_call tool_call `{tool_call_id}` does not match placeholder `{placeholder_id}`")]
+    InvalidDeferredRecord {
+        tool_call_id: ToolCallId,
+        placeholder_id: ToolCallId,
+    },
     #[error("Session::create requires origin == Created, got Forked")]
     CreateRequiresCreatedOrigin,
     #[error("invalid fork context length {requested} (available: {available})")]

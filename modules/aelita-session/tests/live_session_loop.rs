@@ -44,10 +44,10 @@ use aelita_sampler::{
     SamplerActor, SamplerActorConfig, SamplerMailAddr, SecretToken, TimeoutConfig,
 };
 use aelita_session::{
-    ControlDisposition, ControlHandle, ForkRange, ForkRequest, Session, SessionChannelCapacities,
-    SessionConfig, SessionControlError, SessionEvent, SessionEvictError, SessionExitReason,
-    SessionHandle, SessionIdentity, SessionMeta, SessionPaths, SessionRuntime, load_meta,
-    load_session,
+    ControlDisposition, ControlHandle, ForkRange, ForkRequest, LoopConfigPatch, Session,
+    SessionChannelCapacities, SessionConfig, SessionControlError, SessionEvent, SessionEvictError,
+    SessionExitReason, SessionHandle, SessionIdentity, SessionMeta, SessionPaths, SessionRuntime,
+    load_meta, load_session,
 };
 use aelita_tool_executor::DefaultToolRuntime;
 use aelita_tools::{
@@ -975,9 +975,9 @@ async fn live_l2_busy_control_plane_evict_reject_and_deferred_hot_swap() {
             .control
             .update_loop_config(
                 ConfigSource::RuntimeOverride,
-                AgentLoopConfig {
-                    max_turns: Some(8),
-                    ..AgentLoopConfig::default()
+                LoopConfigPatch {
+                    max_turns: Some(Some(8)),
+                    ..LoopConfigPatch::default()
                 },
             )
             .await
@@ -1685,9 +1685,9 @@ async fn live_l6_dynamic_runtime_config_switch_behavioral_effects() {
             .control
             .update_loop_config(
                 ConfigSource::RuntimeOverride,
-                AgentLoopConfig {
-                    max_turns: Some(1),
-                    ..AgentLoopConfig::default()
+                LoopConfigPatch {
+                    max_turns: Some(Some(1)),
+                    ..LoopConfigPatch::default()
                 },
             )
             .await
@@ -1727,9 +1727,9 @@ async fn live_l6_dynamic_runtime_config_switch_behavioral_effects() {
             .control
             .update_loop_config(
                 ConfigSource::RuntimeOverride,
-                AgentLoopConfig {
-                    max_turns: Some(8),
-                    ..AgentLoopConfig::default()
+                LoopConfigPatch {
+                    max_turns: Some(Some(8)),
+                    ..LoopConfigPatch::default()
                 },
             )
             .await

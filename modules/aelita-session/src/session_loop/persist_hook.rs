@@ -22,42 +22,30 @@ use aelita_types::protocol::Usage;
 
 use crate::data::SessionMeta;
 use crate::paths::SessionPaths;
-use crate::storage::{
-    SessionStorageError, save_context_atomic_with_buf, save_session_atomic_with_buf,
-};
+use crate::storage::{SessionStorageError, save_context_atomic, save_session_atomic};
 
-use super::types::PersistedSnapshot;
 use super::usage::UsageTracker;
 
 pub(super) struct SessionPersistHook {
     pub(super) inner: HookChain,
     pub(super) paths: Arc<SessionPaths>,
     pub(super) meta: SessionMeta,
-    pub(super) io_buf: Vec<u8>,
     base_usage: Usage,
     pub(super) persist_error: Option<SessionStorageError>,
     pub(super) usage_overflow: bool,
-    pub(super) last_persisted: Option<PersistedSnapshot>,
 }
 
 impl SessionPersistHook {
     #[must_use]
-    pub(super) const fn new(
-        inner: HookChain,
-        paths: Arc<SessionPaths>,
-        meta: SessionMeta,
-        io_buf: Vec<u8>,
-    ) -> Self {
+    pub(super) const fn new(inner: HookChain, paths: Arc<SessionPaths>, meta: SessionMeta) -> Self {
         let base_usage = meta.usage;
         Self {
             inner,
             paths,
             meta,
-            io_buf,
             base_usage,
             persist_error: None,
             usage_overflow: false,
-            last_persisted: None,
         }
     }
 }
@@ -117,10 +105,7 @@ impl AgentLoopHook for SessionPersistHook {
             {
                 return inner_res;
             }
-            self.last_persisted = None;
-            if let Err(err) =
-                save_context_atomic_with_buf(&self.paths, ctx.context, &mut self.io_buf).await
-            {
+            if let Err(err) = save_context_atomic(&self.paths, ctx.context).await {
                 let detail = Arc::from(format!(
                     "fail-closed post-compaction persistence error: {err}"
                 ));
@@ -145,7 +130,6 @@ impl AgentLoopHook for SessionPersistHook {
             let mut tracker = UsageTracker::from_initial(self.base_usage);
             if tracker.merge(ctx.loop_state.total_usage).is_err() {
                 self.usage_overflow = true;
-                self.last_persisted = None;
                 return Ok(TurnEndHookOutcome {
                     action: TurnEndAction::AbortLoop {
                         reason: Arc::from("session lifetime usage exceeded u64 counter range"),
@@ -156,23 +140,14 @@ impl AgentLoopHook for SessionPersistHook {
             let next_turn = TurnIndex::new(ctx.turn_state.turn.into_inner().saturating_add(1));
             self.meta.usage = tracker.total;
             self.meta.next_turn = next_turn;
-            if let Err(err) =
-                save_session_atomic_with_buf(&self.paths, &self.meta, ctx.context, &mut self.io_buf)
-                    .await
-            {
+            if let Err(err) = save_session_atomic(&self.paths, &self.meta, ctx.context).await {
                 let reason = Arc::from(format!("fail-closed turn-end persistence error: {err}"));
                 self.persist_error = Some(err);
-                self.last_persisted = None;
                 return Ok(TurnEndHookOutcome {
                     action: TurnEndAction::AbortLoop { reason },
                     ..TurnEndHookOutcome::default()
                 });
             }
-            self.last_persisted = Some(PersistedSnapshot {
-                usage: self.meta.usage,
-                next_turn,
-                context_len: ctx.context.len(),
-            });
             inner_res
         })
     }

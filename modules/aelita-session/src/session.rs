@@ -31,7 +31,9 @@ use crate::session_loop::{
     SessionLoopConfig, SessionRunData, apply_hook_injections, has_effective_content, now_timestamp,
     run_session_loop,
 };
-use crate::storage::{ensure_session_not_exists, load_session, save_session_atomic_with_buf};
+use crate::storage::{
+    ensure_session_not_exists, load_session, save_new_session_atomic, save_session_atomic,
+};
 
 #[derive(Debug)]
 pub struct SessionConfig {
@@ -88,6 +90,7 @@ impl Session {
             meta,
             Context::new(),
             true,
+            true,
             ev,
             config,
             runtime,
@@ -118,6 +121,7 @@ impl Session {
             hook_name,
             meta,
             context,
+            false,
             repair.any_changed(),
             ev,
             config,
@@ -151,6 +155,7 @@ async fn boot_session(
     hook_name: HookName,
     meta: SessionMeta,
     mut context: Context,
+    create_new: bool,
     must_save: bool,
     init_event: Event,
     config: SessionConfig,
@@ -209,9 +214,10 @@ async fn boot_session(
         startup_events.push(ev)
     });
 
-    let mut io_buf = Vec::with_capacity(4096);
-    if must_save || injected > 0 {
-        save_session_atomic_with_buf(&paths, &meta, &context, &mut io_buf).await?;
+    if create_new {
+        save_new_session_atomic(&paths, &meta, &context).await?;
+    } else if must_save || injected > 0 {
+        save_session_atomic(&paths, &meta, &context).await?;
     }
 
     let cap = config.capacities;
@@ -282,7 +288,6 @@ async fn boot_session(
         permission_tx,
         services,
         reconstruction_provider,
-        io_buf,
     });
     let task = tokio::spawn(run_session_loop(loop_config, startup_events, run_data));
     Ok(SessionHandle::new(

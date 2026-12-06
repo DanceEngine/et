@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use aelita_agent_loop::prompt_queue::{PromptPendingQueue, PromptQueueReceiver, PromptQueueSender};
 use aelita_agent_loop::{
-    ActiveModelConfig, AgentLoopConfig, InferencePatch, LoopControlCommand, LoopControlSender,
-    LoopEnd, LoopError, LoopState,
+    ActiveModelConfig, InferencePatch, LoopControlCommand, LoopControlSender, LoopEnd, LoopError,
+    LoopState,
 };
 use aelita_compaction::v1::V1CompactionStrategy;
 use aelita_compaction::{
@@ -21,14 +21,14 @@ use aelita_sampler::SamplerMailAddr;
 use aelita_tool_executor::DefaultToolRuntime;
 use aelita_tools::{ServiceMap, ToolRegistry, ToolSessionState};
 use aelita_types::context::Context;
-use aelita_types::id::{ChannelCapacity, HookName, ModeName, SessionId, ToolName, TurnIndex};
+use aelita_types::id::{ChannelCapacity, HookName, ModeName, SessionId, ToolName};
 use aelita_types::protocol::Usage;
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinError, JoinHandle};
 use tokio_util::sync::CancellationToken;
 
-use crate::control::ControlBox;
+use crate::control::{ControlBox, LoopConfigPatch};
 use crate::data::SessionMeta;
 use crate::mail::{MailAddr, MailBox, SessionMailBox};
 use crate::paths::SessionPaths;
@@ -69,13 +69,6 @@ pub(crate) enum OwnerCommand {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct PersistedSnapshot {
-    pub usage: Usage,
-    pub next_turn: TurnIndex,
-    pub context_len: usize,
-}
-
 pub(crate) struct SessionRunData {
     pub paths: Arc<SessionPaths>,
     pub meta: SessionMeta,
@@ -95,7 +88,6 @@ pub(crate) struct SessionRunData {
     pub permission_tx: Option<PermissionRequestSender>,
     pub services: Arc<ServiceMap>,
     pub reconstruction_provider: Option<ReconstructionProvider>,
-    pub io_buf: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -114,7 +106,6 @@ pub(crate) struct RunCompletion {
     pub unconsumed_controls: VecDeque<LoopControlCommand>,
     pub persist_error: Option<SessionStorageError>,
     pub usage_overflow: bool,
-    pub last_persisted: Option<PersistedSnapshot>,
 }
 
 impl RunCompletion {
@@ -130,7 +121,6 @@ impl RunCompletion {
             unconsumed_controls: VecDeque::new(),
             persist_error: None,
             usage_overflow: false,
-            last_persisted: None,
         })
     }
 }
@@ -164,7 +154,7 @@ pub(crate) enum DeferredOp {
     },
     UpdateLoopConfig {
         source: ConfigSource,
-        config: Box<AgentLoopConfig>,
+        patch: Box<LoopConfigPatch>,
     },
     SetPermissionMode(PermissionMode),
     SwitchMode {
@@ -221,6 +211,8 @@ pub enum SessionLoopError {
     Permission(#[from] ToolPermissionError),
     #[error("invalid session loop configuration: {0}")]
     InvalidConfig(#[source] Box<LoopError>),
+    #[error("fatal agent loop error: {0}")]
+    AgentLoop(#[source] Box<LoopError>),
     #[error("session loop failed: {source}; cleanup also failed: {cleanup}")]
     Cleanup {
         #[source]

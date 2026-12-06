@@ -40,10 +40,10 @@ use aelita_sampler::{
     RequestOptions, SamplerCommand, SamplerEvent, SamplerMailAddr, StopReason,
 };
 use aelita_session::{
-    ControlDisposition, ForkRange, ForkRequest, Session, SessionChannelCapacities, SessionConfig,
-    SessionControlError, SessionError, SessionEvent, SessionEvictError, SessionExitReason,
-    SessionIdentity, SessionLoopError, SessionMailError, SessionMeta, SessionPaths, SessionRuntime,
-    SessionStorageError, load_meta, load_session,
+    ControlDisposition, ForkRange, ForkRequest, LoopConfigPatch, Session, SessionChannelCapacities,
+    SessionConfig, SessionControlError, SessionError, SessionEvent, SessionEvictError,
+    SessionExitReason, SessionIdentity, SessionLoopError, SessionMailError, SessionMeta,
+    SessionPaths, SessionRuntime, SessionStorageError, load_meta, load_session,
 };
 use aelita_tool_executor::DefaultToolRuntime;
 use aelita_tools::{
@@ -1614,9 +1614,9 @@ async fn l7_control_commands_idle_and_busy_deferred_hot_swap_and_policy_lock() {
             .control
             .update_loop_config(
                 ConfigSource::RuntimeOverride,
-                AgentLoopConfig {
-                    max_turns: Some(12),
-                    ..AgentLoopConfig::default()
+                LoopConfigPatch {
+                    max_turns: Some(Some(12)),
+                    ..LoopConfigPatch::default()
                 },
             )
             .await

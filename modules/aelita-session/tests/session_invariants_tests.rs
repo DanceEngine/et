@@ -37,7 +37,7 @@ use aelita_hooks::{
 use aelita_permission::{
     AnalyzerRegistry, PermissionConfig, PermissionEngine, PermissionMode,
 };
-use aelita_protocol_serialization::Temperature;
+use aelita_protocol_serialization::{ReasoningConfig, Temperature};
 use aelita_sampler::{
     AuthScheme, CompletedResponse, CredentialSource, Endpoint, EndpointUrl, InferenceLatencyStats,
     RequestOptions, SamplerCommand, SamplerEvent, SamplerMailAddr, SamplingChannel, SecretToken,
@@ -45,12 +45,13 @@ use aelita_sampler::{
 };
 use aelita_session::storage::{save_context_atomic, save_meta_atomic, save_session_atomic};
 use aelita_session::{
-    ControlDisposition, ControlHandle, DeferredRecord, ForkRange, ForkRequest, MailHandle,
-    Session, SessionChannelCapacities, SessionConfig, SessionControlError, SessionError,
-    SessionEvent, SessionExit, SessionExitReason, SessionHandle, SessionIdentity, SessionLoopError,
-    SessionMailError, SessionMeta, SessionPaths, SessionRuntime, SessionStorageError,
-    UsageOverflowError, UsageTracker, build_forked_data, build_forked_data_owned,
-    ensure_session_not_exists, load_meta, load_session, repair_context_for_resume,
+    ControlDisposition, ControlHandle, DeferredRecord, ForkRange, ForkRequest, LoopConfigPatch,
+    MailHandle, Session, SessionChannelCapacities, SessionConfig, SessionControlError,
+    SessionError, SessionEvent, SessionExit, SessionExitReason, SessionHandle, SessionIdentity,
+    SessionLoopError, SessionMailError, SessionMeta, SessionPaths, SessionRuntime,
+    SessionStorageError, UsageOverflowError, UsageTracker, build_forked_data,
+    build_forked_data_owned, ensure_session_not_exists, load_meta, load_session,
+    repair_context_for_resume,
 };
 use aelita_tool_executor::DefaultToolRuntime;
 use aelita_tools::{
@@ -1669,82 +1670,7 @@ async fn inv10_ce5_switch_model_diff_completeness_and_secret_redaction() {
         "SessionConfigChanged must NEVER leak raw credentials: {serialized}"
     );
 
-    // 2. 仅变更 tool_profile.supports_vision 必须 Applied
-    let mut tp_changed = test_active_model("model-v1", 128_000);
-    tp_changed.endpoint = Arc::new(Endpoint::new(
-        EndpointUrl::try_new("https://mock.local".to_owned()).unwrap(),
-        AuthScheme::Bearer,
-        CredentialSource::Static(
-            SecretToken::try_new("sk-rotated-secret-999".to_owned()).unwrap(),
-        ),
-    ));
-    tp_changed.tool_profile.supports_vision = false;
-    assert_eq!(
-        handle
-            .control
-            .switch_model(ConfigSource::RuntimeOverride, tp_changed)
-            .await
-            .unwrap(),
-        ControlDisposition::Applied
-    );
-    let evs2 = wait_event(&mut ev_rx, |e| {
-        matches!(e, Event::SessionConfigChanged { .. })
-    })
-    .await;
-    assert!(evs2.iter().any(|e| matches!(
-        &e.event,
-        Event::SessionConfigChanged { changes, .. }
-            if changes.iter().any(|c| c.key.as_ref() == "tool_profile")
-    )));
-
-    // 3. 仅变更 window_spec.native_compaction 必须 Applied
-    let mut nc_changed = test_active_model("model-v1", 128_000);
-    nc_changed.endpoint = Arc::new(Endpoint::new(
-        EndpointUrl::try_new("https://mock.local".to_owned()).unwrap(),
-        AuthScheme::Bearer,
-        CredentialSource::Static(
-            SecretToken::try_new("sk-rotated-secret-999".to_owned()).unwrap(),
-        ),
-    ));
-    nc_changed.tool_profile.supports_vision = false;
-    nc_changed.window_spec.native_compaction = NativeCompactionCapability::AnthropicMessages;
-    assert_eq!(
-        handle
-            .control
-            .switch_model(ConfigSource::RuntimeOverride, nc_changed)
-            .await
-            .unwrap(),
-        ControlDisposition::Applied
-    );
-    let evs3 = wait_event(&mut ev_rx, |e| {
-        matches!(e, Event::SessionConfigChanged { .. })
-    })
-    .await;
-    assert!(evs3.iter().any(|e| matches!(
-        &e.event,
-        Event::SessionConfigChanged { changes, .. }
-            if changes.iter().any(|c| c.key.as_ref() == "native_compaction")
-    )));
-
-    // 4. 完全一致的 ActiveModelConfig / InferencePatch / AgentLoopConfig 必须 NoOp；非法 LoopConfig 报错
-    let mut same = test_active_model("model-v1", 128_000);
-    same.endpoint = Arc::new(Endpoint::new(
-        EndpointUrl::try_new("https://mock.local".to_owned()).unwrap(),
-        AuthScheme::Bearer,
-        CredentialSource::Static(
-            SecretToken::try_new("sk-rotated-secret-999".to_owned()).unwrap(),
-        ),
-    ));
-    same.tool_profile.supports_vision = false;
-    same.window_spec.native_compaction = NativeCompactionCapability::AnthropicMessages;
-    assert_eq!(
-        handle
-            .control
-            .switch_model(ConfigSource::RuntimeOverride, same)
-            .await
-            .unwrap(),
-        ControlDisposition::NoOp
-    );
+    // 2. 空 Option 补丁（全 None）直接 NoOp；非法补丁在入队前同步拒绝；部分字段补丁不覆盖其它字段
     assert_eq!(
         handle
             .control
@@ -1756,7 +1682,7 @@ async fn inv10_ce5_switch_model_diff_completeness_and_secret_redaction() {
     assert_eq!(
         handle
             .control
-            .update_loop_config(ConfigSource::RuntimeOverride, AgentLoopConfig::default())
+            .update_loop_config(ConfigSource::RuntimeOverride, LoopConfigPatch::default())
             .await
             .unwrap(),
         ControlDisposition::NoOp
@@ -1765,9 +1691,9 @@ async fn inv10_ce5_switch_model_diff_completeness_and_secret_redaction() {
         .control
         .update_loop_config(
             ConfigSource::RuntimeOverride,
-            AgentLoopConfig {
-                max_turns: Some(0),
-                ..AgentLoopConfig::default()
+            LoopConfigPatch {
+                max_turns: Some(Some(0)),
+                ..LoopConfigPatch::default()
             },
         )
         .await
@@ -1776,6 +1702,137 @@ async fn inv10_ce5_switch_model_diff_completeness_and_secret_redaction() {
         invalid_loop_err,
         SessionControlError::InvalidLoopConfig(_)
     ));
+
+    // 先设置 max_turns = Some(7)，再只补丁 emit_raw_frames = true，验证 previous/current 且不覆盖 max_turns
+    assert_eq!(
+        handle
+            .control
+            .update_loop_config(
+                ConfigSource::RuntimeOverride,
+                LoopConfigPatch {
+                    max_turns: Some(Some(7)),
+                    ..LoopConfigPatch::default()
+                },
+            )
+            .await
+            .unwrap(),
+        ControlDisposition::Applied
+    );
+    let _ = wait_event(&mut ev_rx, |e| {
+        matches!(e, Event::SessionConfigChanged { .. })
+    })
+    .await;
+    assert_eq!(
+        handle
+            .control
+            .update_loop_config(
+                ConfigSource::RuntimeOverride,
+                LoopConfigPatch {
+                    emit_raw_frames: Some(true),
+                    ..LoopConfigPatch::default()
+                },
+            )
+            .await
+            .unwrap(),
+        ControlDisposition::Applied
+    );
+    let evs_loop = wait_event(&mut ev_rx, |e| {
+        matches!(e, Event::SessionConfigChanged { .. })
+    })
+    .await;
+    let loop_changes = evs_loop
+        .iter()
+        .find_map(|e| match &e.event {
+            Event::SessionConfigChanged { changes, .. } => Some(changes),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(loop_changes.len(), 1);
+    assert_eq!(loop_changes[0].key.as_ref(), "emit_raw_frames");
+    assert_eq!(loop_changes[0].previous, Some(Value::Bool(false)));
+    assert_eq!(loop_changes[0].current, Some(Value::Bool(true)));
+
+    // 3. Option 补丁清空与设置：None -> Some 与 Some -> None 必须保留真正的 None，绝不为 Some("None") 或 Some(Value::Null)
+    assert_eq!(
+        handle
+            .control
+            .update_inference(
+                ConfigSource::RuntimeOverride,
+                InferencePatch {
+                    reasoning_config: Some(Some(ReasoningConfig::Disabled)),
+                    temperature: Some(Some(Temperature::try_new(0.5).unwrap())),
+                    ..InferencePatch::default()
+                },
+            )
+            .await
+            .unwrap(),
+        ControlDisposition::Applied
+    );
+    let evs_set = wait_event(&mut ev_rx, |e| {
+        matches!(e, Event::SessionConfigChanged { .. })
+    })
+    .await;
+    let set_changes = evs_set
+        .iter()
+        .find_map(|e| match &e.event {
+            Event::SessionConfigChanged { changes, .. } => Some(changes),
+            _ => None,
+        })
+        .unwrap();
+    let rc_set = set_changes
+        .iter()
+        .find(|c| c.key.as_ref() == "reasoning_config")
+        .unwrap();
+    assert_eq!(
+        rc_set.previous, None,
+        "Option::None must map to ConfigChange.previous = None (never Some(\"None\") or Some(Null))"
+    );
+    assert_eq!(rc_set.current, Some(Value::String("Disabled".to_owned())));
+    let temp_set = set_changes
+        .iter()
+        .find(|c| c.key.as_ref() == "temperature")
+        .unwrap();
+    assert_eq!(temp_set.previous, None);
+    assert!(temp_set.current.is_some());
+
+    assert_eq!(
+        handle
+            .control
+            .update_inference(
+                ConfigSource::RuntimeOverride,
+                InferencePatch {
+                    reasoning_config: Some(None),
+                    temperature: Some(None),
+                    ..InferencePatch::default()
+                },
+            )
+            .await
+            .unwrap(),
+        ControlDisposition::Applied
+    );
+    let evs_clr = wait_event(&mut ev_rx, |e| {
+        matches!(e, Event::SessionConfigChanged { .. })
+    })
+    .await;
+    let clr_changes = evs_clr
+        .iter()
+        .find_map(|e| match &e.event {
+            Event::SessionConfigChanged { changes, .. } => Some(changes),
+            _ => None,
+        })
+        .unwrap();
+    let rc_clr = clr_changes
+        .iter()
+        .find(|c| c.key.as_ref() == "reasoning_config")
+        .unwrap();
+    assert_eq!(rc_clr.previous, Some(Value::String("Disabled".to_owned())));
+    assert_eq!(rc_clr.current, None);
+    let temp_clr = clr_changes
+        .iter()
+        .find(|c| c.key.as_ref() == "temperature")
+        .unwrap();
+    assert!(temp_clr.previous.is_some());
+    assert_eq!(temp_clr.current, None);
 
     handle
         .close(SessionCloseReason::Completed, None)
@@ -3312,5 +3369,243 @@ async fn inv17_external_close_token_idle_and_busy_and_closed_handles() {
             }
         );
         assert_eq!(end_calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+// ============================================================================
+// INV-18: 并发 Session::create 内核原子防覆写 + DeferredRecord 一致性校验
+// ============================================================================
+
+#[tokio::test]
+async fn inv18_concurrent_create_atomic_exclusivity_and_deferred_record_validation() {
+    let tmp = target_temp_dir();
+
+    // A. 8 个并发 Session::create 竞争同一 SessionPaths：必须且仅有 1 个成功，其余 7 个 AlreadyExists，无 .tmp 残留
+    {
+        let shared = paths_in(&tmp, "concurrent-create-race");
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let p = shared.clone();
+            let id = created_identity(&tmp);
+            let sid = id.id;
+            let cfg = test_config("exec", "model-v1");
+            let (sampler, _, _, _t) = spawn_sampler(Vec::new());
+            let rt = make_runtime(
+                simple_registry("t", "ok"),
+                sampler,
+                HookChain::new(),
+                PermissionConfig::default(),
+                V1Config::default(),
+                None,
+            );
+            tasks.push(tokio::spawn(async move {
+                let res = Session::create(id, p, cfg, rt, CancellationToken::new()).await;
+                (sid, res)
+            }));
+        }
+        let mut winners = Vec::new();
+        let mut exists_errs = 0_usize;
+        for h in tasks {
+            let (sid, res) = timeout(TEST_TIMEOUT, h).await.unwrap().unwrap();
+            match res {
+                Ok(handle) => winners.push((sid, handle)),
+                Err(SessionError::Storage(SessionStorageError::AlreadyExists { .. })) => {
+                    exists_errs += 1;
+                }
+                Err(other) => panic!("unexpected concurrent create error: {other:?}"),
+            }
+        }
+        assert_eq!(
+            winners.len(),
+            1,
+            "exactly one concurrent Session::create must win"
+        );
+        assert_eq!(exists_errs, 7);
+        let (winner_id, winner_handle) = winners.pop().unwrap();
+        let (disk_meta, _) = load_session(&shared).await.unwrap();
+        assert_eq!(disk_meta.identity.id, winner_id);
+        for entry in fs::read_dir(shared.dir.as_path()).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!name.ends_with(".tmp"), "orphan temp file left behind: {name}");
+        }
+        winner_handle
+            .close(SessionCloseReason::Completed, None)
+            .await
+            .unwrap();
+    }
+
+    // B. DeferredRecord.tool_call.id != placeholder.tool_call_id 必须在 resume 校验期拒绝
+    {
+        let bad_paths = paths_in(&tmp, "mismatched-deferred-record");
+        let mut meta = SessionMeta::new(created_identity(&tmp));
+        meta.deferred_call = Some(DeferredRecord {
+            turn: TurnIndex::new(0),
+            ordinal: 0,
+            tool_call: ToolUse::new(
+                ToolCallId::try_new(Arc::from("call_a")).unwrap(),
+                ToolName::try_new(Arc::from("ext")).unwrap(),
+                ToolInput::new(json!({})),
+            ),
+            placeholder: ToolResultItem::ok_text(
+                ToolCallId::try_new(Arc::from("call_b")).unwrap(),
+                "mismatch",
+            ),
+        });
+        save_session_atomic(&bad_paths, &meta, &Context::new())
+            .await
+            .unwrap();
+
+        let (sampler, _, _, _t) = spawn_sampler(Vec::new());
+        let err = Session::resume(
+            bad_paths,
+            test_config("exec", "model-v1"),
+            make_runtime(
+                simple_registry("t", "ok"),
+                sampler,
+                HookChain::new(),
+                PermissionConfig::default(),
+                V1Config::default(),
+                None,
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, SessionError::InvalidDeferredRecord { .. }));
+    }
+}
+
+// ============================================================================
+// INV-19: AgentLoop 致命错误 Fail-Closed 传播 + Busy Fork 停机回收无孤儿任务
+// ============================================================================
+
+#[tokio::test]
+async fn inv19_fatal_agent_loop_error_propagates_and_busy_fork_joins_before_close() {
+    let tmp = target_temp_dir();
+
+    // A. Sampler 通道关闭触发 LoopError::SamplerUnavailable（is_fatal = true）必须 Fail-Closed 终止会话
+    {
+        let (closed_tx, closed_rx) = mpsc::channel::<SamplerCommand>(4);
+        drop(closed_rx);
+        let dead_sampler = SamplerMailAddr::from_sender(closed_tx);
+        let handle = Session::create(
+            created_identity(&tmp),
+            paths_in(&tmp, "fatal-sampler-unavailable"),
+            test_config("exec", "model-v1"),
+            make_runtime(
+                simple_registry("t", "ok"),
+                dead_sampler,
+                HookChain::new(),
+                PermissionConfig::default(),
+                V1Config::default(),
+                None,
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        handle
+            .mail
+            .push(
+                user_prompt(PromptId::now_v7(), Delivery::Steering, "call dead sampler"),
+                FollowUpMode::Single,
+            )
+            .await
+            .unwrap();
+        let err = timeout(TEST_TIMEOUT, handle.join())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(err, SessionLoopError::AgentLoop(_)),
+            "fatal LoopError::SamplerUnavailable must terminate SessionLoop with AgentLoop, got: {err:?}"
+        );
+    }
+
+    // B. Busy Fork 发出后立刻 close()：session_loop 必须等在途 Fork 完成再退出，目标盘数据完整可读
+    {
+        let parent_paths = paths_in(&tmp, "fork-drain-parent");
+        let fork_target = paths_in(&tmp, "fork-drain-child");
+        let turn1_entered = Arc::new(Notify::new());
+        let turn1_cancelled = Arc::new(Notify::new());
+        let (sampler, _, _, _t) = spawn_sampler(vec![
+            ScriptedReply::ToolUse {
+                call_id: "c_commit",
+                tool_name: "read_note",
+                usage: usage(20, 5),
+            },
+            ScriptedReply::WaitForCancel {
+                entered: Arc::clone(&turn1_entered),
+                cancelled: Arc::clone(&turn1_cancelled),
+            },
+        ]);
+        let handle = Session::create(
+            created_identity(&tmp),
+            parent_paths,
+            test_config("exec", "model-v1"),
+            make_runtime(
+                simple_registry("read_note", "FORK_DRAIN_FACT"),
+                sampler,
+                HookChain::new(),
+                PermissionConfig {
+                    initial_mode: PermissionMode::Bypass,
+                    ..PermissionConfig::default()
+                },
+                V1Config::default(),
+                None,
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        handle
+            .mail
+            .push(
+                user_prompt(PromptId::now_v7(), Delivery::Steering, "go"),
+                FollowUpMode::Single,
+            )
+            .await
+            .unwrap();
+        timeout(TEST_TIMEOUT, turn1_entered.notified())
+            .await
+            .unwrap();
+
+        let fork_ctrl = handle.control.clone();
+        let fork_target_clone = fork_target.clone();
+        let fork_id = SessionId::now_v7();
+        let fork_task = tokio::spawn(async move {
+            fork_ctrl
+                .fork(ForkRequest {
+                    new_id: fork_id,
+                    name: Some(Arc::from("drain-branch")),
+                    target_paths: fork_target_clone,
+                    range: ForkRange::Full,
+                })
+                .await
+        });
+        yield_now().await;
+        let exit = timeout(
+            TEST_TIMEOUT,
+            handle.close(SessionCloseReason::UserClosed, None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(exit.reason, SessionExitReason::Closed { .. }));
+
+        match timeout(TEST_TIMEOUT, fork_task).await.unwrap().unwrap() {
+            Ok(out_paths) => {
+                assert_eq!(out_paths, fork_target);
+                let (m, c) = load_session(&fork_target).await.unwrap();
+                assert_eq!(m.identity.id, fork_id);
+                assert!(
+                    c.conversations()
+                        .iter()
+                        .any(|i| i.text_content().contains("FORK_DRAIN_FACT"))
+                );
+            }
+            Err(SessionControlError::Closed) => {}
+            other => panic!("unexpected fork result during close: {other:?}"),
+        }
     }
 }

@@ -9,7 +9,8 @@ use aelita_agent_loop::{
 };
 use aelita_compaction::{
     CompactionCarryover, CompactionError, CompactionRequest, CompactionStrategy,
-    CompactionSystemPrompt, CompactionTransport, ModelWindowSpec, NativeCompactionCapability,
+    CompactionSystemPrompt, CompactionTools, CompactionTransport, ModelWindowSpec,
+    NativeCompactionCapability,
 };
 use aelita_events::{
     CompactionKind, CompactionTrigger, Event, HookPoint, Observation, ObservationReceiver,
@@ -190,13 +191,12 @@ async fn agent_loop_task(
         permission_tx,
         services,
         reconstruction_provider,
-        io_buf,
     } = *data;
     loop_state.total_usage = Usage::default();
     loop_state.trigger_prompt_id = None;
 
     let session_id = meta.identity.id;
-    let mut persist_hook = SessionPersistHook::new(hooks, paths, meta, io_buf);
+    let mut persist_hook = SessionPersistHook::new(hooks, paths, meta);
     let result = run_agent_loop(
         LoopDeps {
             session_id,
@@ -231,10 +231,8 @@ async fn agent_loop_task(
         inner: hooks,
         paths,
         meta,
-        io_buf,
         persist_error,
         usage_overflow,
-        last_persisted,
         ..
     } = persist_hook;
     let usage_delta = loop_state.total_usage;
@@ -264,7 +262,6 @@ async fn agent_loop_task(
         permission_tx,
         services,
         reconstruction_provider,
-        io_buf,
     });
     Box::new(RunCompletion {
         data,
@@ -273,7 +270,6 @@ async fn agent_loop_task(
         unconsumed_controls,
         persist_error,
         usage_overflow,
-        last_persisted,
     })
 }
 
@@ -468,36 +464,48 @@ async fn manual_compaction_task(
         extra_headers: &data.config.active_model.extra_headers,
         sampler_options: Some(&data.config.active_model.sampler_options),
     };
-    let req = CompactionRequest {
-        trigger: CompactionTrigger::Manual,
-        model: &data.config.active_model.window_spec,
-        endpoint: &data.config.active_model.endpoint,
-        system_prompt: data
-            .config
-            .system_prompt
-            .as_deref()
-            .map(CompactionSystemPrompt::from_frozen),
-        tools: None,
-        custom_instructions: effective_instructions.as_deref(),
-        carryover: (!carryover.is_empty()).then_some(&carryover),
-        reconstruction: reconstruction.as_ref(),
-        now: now_timestamp(),
-        cancel: run_cancel.child_token(),
-        require_portable_summary: false,
-    };
-
+    let precomputed_wire_bytes = data
+        .tool_state
+        .active_tools_wire_bytes(data.config.active_model.tool_profile.deferred_capability);
     let started = Instant::now();
     let mut step_usage = Usage::default();
-    let compact_res = data
-        .compaction
-        .compact_with_options(
-            &mut data.context,
-            &mut data.compaction_state,
-            req,
-            &transport,
-            &mut step_usage,
-        )
-        .await;
+    let compact_res = {
+        let tool_plan = data.tool_runtime.plan_turn(
+            &data.config.active_model.tool_profile,
+            &data.context,
+            &mut data.tool_state,
+        );
+        let compaction_tools = tool_plan
+            .custom_tools
+            .as_ref()
+            .map(|defs| CompactionTools::with_precomputed_bytes(defs, precomputed_wire_bytes));
+        let req = CompactionRequest {
+            trigger: CompactionTrigger::Manual,
+            model: &data.config.active_model.window_spec,
+            endpoint: &data.config.active_model.endpoint,
+            system_prompt: data
+                .config
+                .system_prompt
+                .as_deref()
+                .map(CompactionSystemPrompt::from_frozen),
+            tools: compaction_tools,
+            custom_instructions: effective_instructions.as_deref(),
+            carryover: (!carryover.is_empty()).then_some(&carryover),
+            reconstruction: reconstruction.as_ref(),
+            now: now_timestamp(),
+            cancel: run_cancel.child_token(),
+            require_portable_summary: false,
+        };
+        data.compaction
+            .compact_with_options(
+                &mut data.context,
+                &mut data.compaction_state,
+                req,
+                &transport,
+                &mut step_usage,
+            )
+            .await
+    };
     let elapsed = DurationMs::from(started.elapsed());
 
     match compact_res {

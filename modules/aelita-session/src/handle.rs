@@ -4,7 +4,7 @@ use std::fmt::{self, Debug, Formatter};
 use std::sync::Arc;
 
 use aelita_agent_loop::prompt_queue::FollowUpMode;
-use aelita_agent_loop::{ActiveModelConfig, AgentLoopConfig, InferencePatch};
+use aelita_agent_loop::{ActiveModelConfig, InferencePatch};
 use aelita_events::{SessionCloseReason, SessionEvictReason, TurnInterruptReason};
 use aelita_hooks::ConfigSource;
 use aelita_permission::PermissionMode;
@@ -17,7 +17,9 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::control::{ControlAddr, ControlDisposition, SessionCommand, SessionControlError};
+use crate::control::{
+    ControlAddr, ControlDisposition, LoopConfigPatch, SessionCommand, SessionControlError,
+};
 use crate::data::{ForkRequest, SessionIdentity};
 use crate::mail::{MailReceipt, SessionMail, SessionMailAddr, SessionMailError};
 use crate::paths::SessionPaths;
@@ -73,7 +75,7 @@ impl ControlHandle {
         switch_model(source: ConfigSource, next_model: ActiveModelConfig) -> ControlDisposition => |reply| SessionCommand::SwitchModel { source, next_model: Box::new(next_model), reply };
         swap_tool_registry(next_registry: Arc<ToolRegistry>, activated: Vec<ToolName>, deactivated: Vec<ToolName>) -> ControlDisposition => |reply| SessionCommand::SwapToolRegistry { next_registry, activated, deactivated, reply };
         force_compact(custom_instructions: Option<Arc<str>>) -> ControlDisposition => |reply| SessionCommand::ForceCompact { custom_instructions, reply };
-        update_loop_config(source: ConfigSource, config: AgentLoopConfig) -> ControlDisposition => |reply| SessionCommand::UpdateLoopConfig { source, config: Box::new(config), reply };
+        update_loop_config(source: ConfigSource, patch: LoopConfigPatch) -> ControlDisposition => |reply| SessionCommand::UpdateLoopConfig { source, patch: Box::new(patch), reply };
         set_permission_mode(mode: PermissionMode) -> ControlDisposition => |reply| SessionCommand::SetPermissionMode { mode, reply };
         switch_mode(mode: ModeName, reason: Option<Arc<str>>) -> ControlDisposition => |reply| SessionCommand::SwitchMode { mode, reason, reply };
         resolve_deferred(result: ToolResultItem) -> ControlDisposition => |reply| SessionCommand::ResolveDeferred { result: Box::new(result), reply };

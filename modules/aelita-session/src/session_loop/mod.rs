@@ -1,6 +1,5 @@
 //! L2 核心无锁单所有权 `SessionLoop` 控制循环（全具体零泛型、零无谓装箱、批量观测排空）。
 
-mod diff;
 mod persist_hook;
 mod run;
 mod state;
@@ -132,12 +131,12 @@ pub(crate) async fn run_session_loop(
                 },
                 Some(Occupancy::Busy(active)) => tokio::select! {
                     biased;
+                    _ = state.config.close_token.cancelled() => Wake::CloseToken,
                     cmd = state.config.owner_rx.recv(), if !state.owner_closed => Wake::Owner(cmd),
                     cmd = state.config.command_rx.recv(), if !state.commands_closed => Wake::Command(cmd),
                     mail = state.config.mail_rx.recv(), if !state.mail_closed => Wake::Mail(mail),
                     ev = recv_opt_obs(active.obs_rx.as_mut()), if active.obs_rx.is_some() => Wake::Observation(ev),
                     comp = &mut active.handle => Wake::Completed(comp),
-                    _ = state.config.close_token.cancelled() => Wake::CloseToken,
                 },
             };
 

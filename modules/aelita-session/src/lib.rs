@@ -12,8 +12,8 @@ pub mod session_loop;
 pub mod storage;
 
 pub use control::{
-    ControlAddr, ControlBox, ControlDisposition, ControlReply, ForkReply, SessionCommand,
-    SessionControlError,
+    ControlAddr, ControlBox, ControlDisposition, ControlReply, ForkReply, LoopConfigPatch,
+    SessionCommand, SessionControlError,
 };
 pub use data::{
     DeferredRecord, ForkRange, ForkRequest, RepairSummary, SessionError, SessionIdentity,
