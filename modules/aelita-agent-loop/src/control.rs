@@ -1,4 +1,4 @@
-//! 双语义零锁控制通道（在途 `Interrupt`/`Preempt` + Turn 边界配置/模型/工具热更新）。
+//! 双语义零锁控制通道（在途 `Interrupt`/`Preempt` + Turn 边界热更新）。
 
 use crate::config::{ActiveModelConfig, OwnedHostedTool, OwnedOutputFormat, OwnedStopSequences};
 use aelita_events::{ConfigChange, TurnInterruptReason};
@@ -34,28 +34,30 @@ pub struct InferencePatch {
     pub sampler_options: Option<RequestOptions>,
 }
 
+fn assign_if_some<T>(target: &mut T, next: Option<T>) {
+    if let Some(value) = next {
+        *target = value;
+    }
+}
+
 impl InferencePatch {
     pub fn apply_to(self, model: &mut ActiveModelConfig) {
-        macro_rules! apply_opt { ($($f:ident),+ $(,)?) => { $(if let Some(v) = self.$f { model.$f = v; })+ }; }
-        if let Some(v) = self.max_output_tokens {
-            model.window_spec.max_output_tokens = v;
-        }
-        apply_opt!(
-            reasoning_effort,
-            reasoning_config,
-            temperature,
-            top_p,
-            text_verbosity,
-            service_tier,
-            prompt_cache_key,
-            store,
-            user_id,
-            container_id,
-            hosted_tools,
-            output_format,
-            stop_sequences,
-            sampler_options,
-        );
+        let spec = &mut model.window_spec;
+        assign_if_some(&mut spec.max_output_tokens, self.max_output_tokens);
+        assign_if_some(&mut model.reasoning_effort, self.reasoning_effort);
+        assign_if_some(&mut model.reasoning_config, self.reasoning_config);
+        assign_if_some(&mut model.temperature, self.temperature);
+        assign_if_some(&mut model.top_p, self.top_p);
+        assign_if_some(&mut model.text_verbosity, self.text_verbosity);
+        assign_if_some(&mut model.service_tier, self.service_tier);
+        assign_if_some(&mut model.prompt_cache_key, self.prompt_cache_key);
+        assign_if_some(&mut model.store, self.store);
+        assign_if_some(&mut model.user_id, self.user_id);
+        assign_if_some(&mut model.container_id, self.container_id);
+        assign_if_some(&mut model.hosted_tools, self.hosted_tools);
+        assign_if_some(&mut model.output_format, self.output_format);
+        assign_if_some(&mut model.stop_sequences, self.stop_sequences);
+        assign_if_some(&mut model.sampler_options, self.sampler_options);
     }
 }
 

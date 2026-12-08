@@ -1,3 +1,5 @@
+//! 无界多写单读 Prompt 通道与确定性读端归约队列。
+
 use aelita_types::{
     id::{PromptId, Timestamp},
     prompt::{Delivery, Prompt},
@@ -5,6 +7,24 @@ use aelita_types::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use tokio::sync::mpsc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueRecordKind {
+    Push,
+    Replace,
+    Remove,
+    Hold,
+    Unhold,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowUpMode {
+    #[default]
+    Single,
+    Merge,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -31,24 +51,6 @@ pub enum QueueRecord {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum QueueRecordKind {
-    Push,
-    Replace,
-    Remove,
-    Hold,
-    Unhold,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FollowUpMode {
-    #[default]
-    Single,
-    Merge,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingPrompt {
     pub prompt: Prompt,
@@ -57,21 +59,10 @@ pub struct PendingPrompt {
     pub latest: Timestamp,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DropReason {
-    AlreadyConsumed,
-    DuplicatePush,
-    Stale,
-    UnknownId,
-    IdentityChanged,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct QueueRecordDropped {
-    pub id: PromptId,
-    pub record: QueueRecordKind,
-    pub reason: DropReason,
+#[derive(Debug, Default)]
+pub struct PromptPendingQueue {
+    pub pending: Vec<PendingPrompt>,
+    pub consumed: HashSet<PromptId>,
 }
 
 pub type PromptQueueSender = mpsc::UnboundedSender<QueueRecord>;
@@ -82,213 +73,97 @@ pub fn prompt_queue() -> (PromptQueueSender, PromptQueueReceiver) {
     mpsc::unbounded_channel()
 }
 
-#[derive(Debug, Default)]
-pub struct PromptPendingQueue {
-    pub pending: Vec<PendingPrompt>,
-    pub consumed: HashSet<PromptId>,
-}
-
-#[inline]
-fn find_index(pending: &[PendingPrompt], id: PromptId) -> Option<usize> {
-    pending.iter().rposition(|e| e.prompt.id == id)
-}
-
-#[inline]
-fn push_entry(pending: &mut Vec<PendingPrompt>, entry: PendingPrompt) -> bool {
-    if pending.iter().any(|e| e.prompt.id == entry.prompt.id) {
-        return false;
-    }
-    pending.push(entry);
-    true
-}
-
-#[inline]
-fn remove_entry(pending: &mut Vec<PendingPrompt>, idx: usize) -> Option<PendingPrompt> {
-    if idx + 1 == pending.len() {
-        pending.pop()
-    } else if idx < pending.len() {
-        Some(pending.remove(idx))
-    } else {
-        None
-    }
-}
-
-pub fn drain_and_reduce(
-    rx: &mut PromptQueueReceiver,
-    queue: &mut PromptPendingQueue,
-) -> Vec<QueueRecordDropped> {
-    let mut drops = Vec::new();
-    while let Ok(record) = rx.try_recv() {
-        if let Some(d) = apply_record(queue, record) {
-            drops.push(d);
-        }
-    }
-    drops
-}
-
-pub async fn recv_and_reduce(
-    rx: &mut PromptQueueReceiver,
-    queue: &mut PromptPendingQueue,
-) -> Option<Vec<QueueRecordDropped>> {
-    let first = rx.recv().await?;
-    let mut drops = Vec::new();
-    if let Some(d) = apply_record(queue, first) {
-        drops.push(d);
-    }
-    drops.extend(drain_and_reduce(rx, queue));
-    Some(drops)
-}
-
-#[must_use]
-pub fn apply_record(
-    queue: &mut PromptPendingQueue,
-    record: QueueRecord,
-) -> Option<QueueRecordDropped> {
-    match record {
-        QueueRecord::Push { prompt, follow_up } => {
-            let id = prompt.id;
-            if queue.consumed.contains(&id) {
-                return dropped(id, QueueRecordKind::Push, DropReason::AlreadyConsumed);
+/// 排空通道并按确定性规则归约到 `queue`（零诊断分配），返回处理的记录条数。
+pub fn drain_and_reduce(rx: &mut PromptQueueReceiver, queue: &mut PromptPendingQueue) -> usize {
+    let mut count = 0_usize;
+    while let Ok(rec) = rx.try_recv() {
+        count += 1;
+        let (id, at) = match &rec {
+            QueueRecord::Push { prompt, .. } | QueueRecord::Replace { prompt, .. } => {
+                (prompt.id, prompt.created_at)
             }
-            let latest = prompt.created_at;
-            if !push_entry(
-                &mut queue.pending,
-                PendingPrompt {
+            QueueRecord::Remove { id, at }
+            | QueueRecord::Hold { id, at }
+            | QueueRecord::Unhold { id, at } => (*id, *at),
+        };
+        if queue.consumed.contains(&id) {
+            continue;
+        }
+        if let QueueRecord::Push { prompt, follow_up } = rec {
+            if !queue.pending.iter().any(|e| e.prompt.id == id) {
+                queue.pending.push(PendingPrompt {
                     prompt,
                     follow_up,
                     held: false,
-                    latest,
-                },
-            ) {
-                return dropped(id, QueueRecordKind::Push, DropReason::DuplicatePush);
+                    latest: at,
+                });
             }
-            None
+            continue;
         }
-        QueueRecord::Replace { prompt, follow_up } => {
-            let id = prompt.id;
-            if queue.consumed.contains(&id) {
-                return dropped(id, QueueRecordKind::Replace, DropReason::AlreadyConsumed);
+        if let Some(idx) = queue.pending.iter().rposition(|e| e.prompt.id == id)
+            && let Some(entry) = queue.pending.get_mut(idx)
+            && at > entry.latest
+        {
+            match rec {
+                QueueRecord::Replace { prompt, follow_up }
+                    if prompt.source == entry.prompt.source
+                        && prompt.trust == entry.prompt.trust =>
+                {
+                    *entry = PendingPrompt {
+                        prompt,
+                        follow_up,
+                        held: false,
+                        latest: at,
+                    };
+                }
+                QueueRecord::Hold { .. } | QueueRecord::Unhold { .. } => {
+                    (entry.held, entry.latest) = (matches!(rec, QueueRecord::Hold { .. }), at);
+                }
+                QueueRecord::Remove { .. } => {
+                    let _removed = queue.pending.remove(idx);
+                }
+                _ => {}
             }
-            let Some(entry) = find_index(&queue.pending, id).and_then(|i| queue.pending.get_mut(i))
-            else {
-                return dropped(id, QueueRecordKind::Replace, DropReason::UnknownId);
-            };
-            if prompt.source != entry.prompt.source || prompt.trust != entry.prompt.trust {
-                return dropped(id, QueueRecordKind::Replace, DropReason::IdentityChanged);
-            }
-            let candidate = prompt.created_at;
-            if candidate <= entry.latest {
-                return dropped(id, QueueRecordKind::Replace, DropReason::Stale);
-            }
-            entry.prompt = prompt;
-            entry.follow_up = follow_up;
-            entry.held = false;
-            entry.latest = candidate;
-            None
         }
-        QueueRecord::Remove { id, at } => {
-            if queue.consumed.contains(&id) {
-                return dropped(id, QueueRecordKind::Remove, DropReason::AlreadyConsumed);
-            }
-            let Some(idx) = find_index(&queue.pending, id) else {
-                return dropped(id, QueueRecordKind::Remove, DropReason::UnknownId);
-            };
-            if queue.pending.get(idx).is_some_and(|e| at <= e.latest) {
-                return dropped(id, QueueRecordKind::Remove, DropReason::Stale);
-            }
-            let _removed = remove_entry(&mut queue.pending, idx);
-            None
-        }
-        QueueRecord::Hold { id, at } => apply_hold(queue, id, at, true, QueueRecordKind::Hold),
-        QueueRecord::Unhold { id, at } => apply_hold(queue, id, at, false, QueueRecordKind::Unhold),
     }
+    count
 }
 
-#[must_use]
-pub fn claim_steering(queue: &mut PromptPendingQueue) -> Vec<Prompt> {
-    let mut claimed = Vec::new();
-    for e in queue
-        .pending
-        .extract_if(.., |e| e.prompt.delivery == Delivery::Steering && !e.held)
+fn take_prompt(consumed: &mut HashSet<PromptId>, entry: PendingPrompt) -> Prompt {
+    consumed.insert(entry.prompt.id);
+    entry.prompt
+}
+
+/// 按优先级领取待处理 Prompt：抢占目标 `id` → 全部未冻结 `Steering` → 可选 `FollowUp`（单条或相邻 `Merge`）。
+pub(crate) fn claim_prompts(
+    q: &mut PromptPendingQueue,
+    preempt: Option<PromptId>,
+    follow_up: bool,
+) -> Vec<Prompt> {
+    if let Some(id) = preempt
+        && let Some(idx) = q.pending.iter().rposition(|e| !e.held && e.prompt.id == id)
     {
-        queue.consumed.insert(e.prompt.id);
-        claimed.push(e.prompt);
+        let entry = q.pending.remove(idx);
+        return vec![take_prompt(&mut q.consumed, entry)];
     }
-    claimed
-}
-
-#[must_use]
-pub fn claim_follow_up(queue: &mut PromptPendingQueue) -> Vec<Prompt> {
-    let Some(start) = queue
-        .pending
+    let (pending, consumed) = (&mut q.pending, &mut q.consumed);
+    let steering: Vec<_> = pending
+        .extract_if(.., |e| !e.held && e.prompt.delivery == Delivery::Steering)
+        .map(|e| take_prompt(consumed, e))
+        .collect();
+    if !steering.is_empty() || !follow_up {
+        return steering;
+    }
+    let Some(start) = pending.iter().position(|e| !e.held) else {
+        return Vec::new();
+    };
+    let run = pending
         .iter()
-        .position(|e| e.prompt.delivery == Delivery::FollowUp && !e.held)
-    else {
-        return Vec::new();
-    };
-    let Some(first) = queue.pending.get(start) else {
-        return Vec::new();
-    };
-    let end = match first.follow_up {
-        FollowUpMode::Single => start + 1,
-        FollowUpMode::Merge => {
-            start
-                + 1
-                + queue.pending.get(start + 1..).map_or(0, |tail| {
-                    tail.iter()
-                        .take_while(|e| {
-                            e.prompt.delivery == Delivery::FollowUp
-                                && !e.held
-                                && e.follow_up == FollowUpMode::Merge
-                        })
-                        .count()
-                })
-        }
-    };
-    let mut claimed = Vec::with_capacity(end - start);
-    for e in queue.pending.drain(start..end) {
-        queue.consumed.insert(e.prompt.id);
-        claimed.push(e.prompt);
-    }
-    claimed
-}
-
-#[must_use]
-pub fn claim_by_id(queue: &mut PromptPendingQueue, id: PromptId) -> Option<Prompt> {
-    let idx = find_index(&queue.pending, id)?;
-    if queue.pending.get(idx)?.held {
-        return None;
-    }
-    let entry = remove_entry(&mut queue.pending, idx)?;
-    queue.consumed.insert(entry.prompt.id);
-    Some(entry.prompt)
-}
-
-fn apply_hold(
-    queue: &mut PromptPendingQueue,
-    id: PromptId,
-    at: Timestamp,
-    held: bool,
-    kind: QueueRecordKind,
-) -> Option<QueueRecordDropped> {
-    if queue.consumed.contains(&id) {
-        return dropped(id, kind, DropReason::AlreadyConsumed);
-    }
-    let Some(entry) = find_index(&queue.pending, id).and_then(|i| queue.pending.get_mut(i)) else {
-        return dropped(id, kind, DropReason::UnknownId);
-    };
-    if at <= entry.latest {
-        return dropped(id, kind, DropReason::Stale);
-    }
-    entry.held = held;
-    entry.latest = at;
-    None
-}
-
-const fn dropped(
-    id: PromptId,
-    record: QueueRecordKind,
-    reason: DropReason,
-) -> Option<QueueRecordDropped> {
-    Some(QueueRecordDropped { id, record, reason })
+        .skip(start)
+        .take_while(|e| !e.held && e.follow_up == FollowUpMode::Merge)
+        .count();
+    pending
+        .drain(start..start + run.max(1))
+        .map(|e| take_prompt(consumed, e))
+        .collect()
 }
