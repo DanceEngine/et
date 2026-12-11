@@ -290,7 +290,8 @@ fn real_openai_chat_completion_full_fields_tool_calls_audio_annotations_moderati
     let msg = &resp.choices[0].message;
     assert_eq!(msg.reasoning(), Some("step 1"));
     match &msg.annotations.as_ref().unwrap()[0] {
-        ChatCompletionAnnotation::UrlCitation { url_citation } => {
+        ChatCompletionAnnotation::UrlCitation(ann) => {
+            let url_citation = &ann.url_citation;
             assert_eq!(url_citation.start_index, 4);
             assert_eq!(url_citation.end_index, 13);
             assert_eq!(url_citation.title, "Docs");
@@ -308,18 +309,18 @@ fn real_openai_chat_completion_full_fields_tool_calls_audio_annotations_moderati
     let calls = msg.tool_calls.as_ref().unwrap();
     assert_eq!(calls.len(), 2);
     match &calls[0] {
-        ChatCompletionMessageToolCall::Function { id, function } => {
-            assert_eq!(id, "call_fn_1");
-            assert_eq!(function.name, "get_weather");
-            assert_eq!(function.arguments, r#"{"city":"Tokyo"}"#);
+        ChatCompletionMessageToolCall::Function(call) => {
+            assert_eq!(call.id, "call_fn_1");
+            assert_eq!(call.function.name, "get_weather");
+            assert_eq!(call.function.arguments, r#"{"city":"Tokyo"}"#);
         }
         other => panic!("expected Function tool call, got {other:?}"),
     }
     match &calls[1] {
-        ChatCompletionMessageToolCall::Custom { id, custom } => {
-            assert_eq!(id, "call_custom_1");
-            assert_eq!(custom.name, "sql_exec");
-            assert_eq!(custom.input, "SELECT 42");
+        ChatCompletionMessageToolCall::Custom(call) => {
+            assert_eq!(call.id, "call_custom_1");
+            assert_eq!(call.custom.name, "sql_exec");
+            assert_eq!(call.custom.input, "SELECT 42");
         }
         other => panic!("expected Custom tool call, got {other:?}"),
     }
@@ -827,7 +828,8 @@ fn oss_recorded_openai_chat_cassettes_roundtrip_with_exact_types_and_values() {
                 assert_json_types_and_values(resp, &roundtripped, &format!("{name}.response"), true);
                 match name {
                     "annotations_unary" => match &parsed.choices[0].message.annotations.as_ref().unwrap()[0] {
-                        ChatCompletionAnnotation::UrlCitation { url_citation } => {
+                        ChatCompletionAnnotation::UrlCitation(ann) => {
+                            let url_citation = &ann.url_citation;
                             assert_eq!(url_citation.start_index, 119);
                             assert_eq!(url_citation.end_index, 205);
                             assert!(url_citation.url.contains("pydantic/pydantic-ai"));
@@ -930,8 +932,9 @@ fn oss_recorded_openai_chat_cassettes_roundtrip_with_exact_types_and_values() {
                     }
                     if let Some(choice) = parsed.choices.first() {
                         if let Some(anns) = choice.delta.annotations.as_ref()
-                            && let Some(ChatCompletionAnnotation::UrlCitation { url_citation }) = anns.first()
+                            && let Some(ChatCompletionAnnotation::UrlCitation(ann)) = anns.first()
                         {
+                            let url_citation = &ann.url_citation;
                             assert_eq!(url_citation.start_index, 249);
                             assert_eq!(url_citation.end_index, 335);
                             saw_stream_annotation = true;

@@ -38,35 +38,29 @@ pub enum LegacyFunctionCallMode {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CustomToolFormat {
     Text,
-    Grammar { grammar: CustomToolGrammar },
+    Grammar(CustomToolGrammarFormat),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum ChatCompletionTool {
-    Function { function: FunctionDefinition },
-    Custom { custom: CustomToolDefinition },
+    Function(ChatCompletionFunctionTool),
+    Custom(ChatCompletionCustomTool),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum AllowedToolRef {
-    Function { function: ToolNameRef },
-    Custom { custom: ToolNameRef },
+    Function(NamedFunctionToolRef),
+    Custom(NamedCustomToolRef),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum ChatCompletionToolChoiceObject {
-    AllowedTools {
-        allowed_tools: ChatCompletionAllowedTools,
-    },
-    Function {
-        function: ToolNameRef,
-    },
-    Custom {
-        custom: ToolNameRef,
-    },
+    AllowedTools(AllowedToolsChoice),
+    Function(NamedFunctionToolRef),
+    Custom(NamedCustomToolRef),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,12 +82,45 @@ pub enum LegacyFunctionCallOption {
 pub enum ChatResponseFormat {
     Text,
     JsonObject,
-    JsonSchema {
-        json_schema: ResponseFormatJsonSchemaConfig,
-    },
+    JsonSchema(JsonSchemaResponseFormat),
 }
 
 wire_structs! {
+    #[serde(deny_unknown_fields)]
+    pub struct CustomToolGrammarFormat {
+        grammar: CustomToolGrammar,
+    }
+
+    #[serde(deny_unknown_fields)]
+    pub struct ChatCompletionFunctionTool {
+        function: FunctionDefinition,
+    }
+
+    #[serde(deny_unknown_fields)]
+    pub struct ChatCompletionCustomTool {
+        custom: CustomToolDefinition,
+    }
+
+    #[serde(deny_unknown_fields)]
+    pub struct NamedFunctionToolRef {
+        function: ToolNameRef,
+    }
+
+    #[serde(deny_unknown_fields)]
+    pub struct NamedCustomToolRef {
+        custom: ToolNameRef,
+    }
+
+    #[serde(deny_unknown_fields)]
+    pub struct AllowedToolsChoice {
+        allowed_tools: ChatCompletionAllowedTools,
+    }
+
+    #[serde(deny_unknown_fields)]
+    pub struct JsonSchemaResponseFormat {
+        json_schema: ResponseFormatJsonSchemaConfig,
+    }
+
     #[serde(deny_unknown_fields)]
     pub struct ToolNameRef {
         name: String,

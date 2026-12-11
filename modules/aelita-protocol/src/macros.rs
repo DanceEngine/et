@@ -47,6 +47,12 @@ macro_rules! define_open_string_enum {
                 }
             }
 
+            impl std::fmt::Display for $name {
+                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str(self.as_str())
+                }
+            }
+
             impl<'de> serde::Deserialize<'de> for $name {
                 fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
                     use std::fmt::{self, Formatter};
@@ -200,6 +206,29 @@ where
     T: Default + Deserialize<'de>,
 {
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+pub(crate) fn write_non_empty<'a>(out: &mut String, parts: impl Iterator<Item = &'a str> + Clone) {
+    let (mut count, mut bytes) = (0_usize, 0_usize);
+    for segment in parts.clone() {
+        if !segment.is_empty() {
+            count += 1;
+            bytes += segment.len();
+        }
+    }
+    out.clear();
+    if count == 0 {
+        return;
+    }
+    out.reserve(bytes + count - 1);
+    for segment in parts {
+        if !segment.is_empty() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(segment);
+        }
+    }
 }
 
 pub(crate) use {ci_headers, define_open_string_enum, wire_structs, wire_tagged_enum};

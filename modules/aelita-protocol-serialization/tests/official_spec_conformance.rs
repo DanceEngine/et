@@ -35,15 +35,18 @@ use aelita_protocol_serialization::anthropic_types::types::tools::{
     BuiltInTool as AnthropicBuiltInTool, Tool as AnthropicTool,
 };
 use aelita_protocol_serialization::openai_chat_completions_types::input::{
-    AssistantContentPart, AssistantMessageContent, ChatCompletionMessageParam,
+    AssistantContentPart, AssistantMessageContent, AssistantMessageParam,
+    ChatCompletionMessageParam, RefusalContentPart, TextContentPart,
 };
+use aelita_protocol::openai::utils::WireNumber;
 use aelita_protocol_serialization::openai_chat_completions_types::request::{
-    ChatCompletionStreamOptions, ChatModality, WireNumber,
+    ChatCompletionStreamOptions, ChatModality,
 };
 use aelita_protocol_serialization::openai_chat_completions_types::tools::{
-    AllowedToolRef, AllowedToolsMode, ChatCompletionAllowedTools, ChatCompletionTool,
-    ChatCompletionToolChoice, ChatCompletionToolChoiceObject, CustomToolDefinition,
-    CustomToolFormat, CustomToolGrammar, GrammarSyntax, ToolNameRef,
+    AllowedToolRef, AllowedToolsChoice, AllowedToolsMode, ChatCompletionAllowedTools,
+    ChatCompletionCustomTool, ChatCompletionTool, ChatCompletionToolChoice,
+    ChatCompletionToolChoiceObject, CustomToolDefinition, CustomToolFormat, CustomToolGrammar,
+    CustomToolGrammarFormat, GrammarSyntax, NamedCustomToolRef, ToolNameRef,
 };
 use aelita_protocol_serialization::{
     AnthropicMessageRequestView, AnthropicRequestOptions, ApiProtocol, CacheControl,
@@ -2041,49 +2044,47 @@ fn official_openai_completion_md_requests_serialize_and_match_schema_and_live() 
     assert!(serialize_openai_chat_completions_request(&missing_audio).is_err());
 
     let mut mixed_assistant = base.clone();
-    mixed_assistant.messages.push(ChatCompletionMessageParam::Assistant {
-        audio: None,
-        content: Some(AssistantMessageContent::Parts(vec![
-            AssistantContentPart::Text {
-                text: "hi".to_owned(),
-                prompt_cache_breakpoint: None,
-            },
-            AssistantContentPart::Refusal {
-                refusal: "no".to_owned(),
-            },
-        ])),
-        function_call: None,
-        name: None,
-        refusal: None,
-        tool_calls: None,
-    });
+    mixed_assistant
+        .messages
+        .push(ChatCompletionMessageParam::Assistant(AssistantMessageParam {
+            content: Some(AssistantMessageContent::Parts(vec![
+                AssistantContentPart::Text(TextContentPart {
+                    text: "hi".to_owned(),
+                    prompt_cache_breakpoint: None,
+                }),
+                AssistantContentPart::Refusal(RefusalContentPart {
+                    refusal: "no".to_owned(),
+                }),
+            ])),
+            ..AssistantMessageParam::default()
+        }));
     assert!(serialize_openai_chat_completions_request(&mixed_assistant).is_err());
 
     // Custom grammar tool + strongly typed allowed_tools validate against official schema.
     let mut custom_tool_req = base;
-    custom_tool_req.tools = Some(vec![ChatCompletionTool::Custom {
+    custom_tool_req.tools = Some(vec![ChatCompletionTool::Custom(ChatCompletionCustomTool {
         custom: CustomToolDefinition {
             name: "sql_exec".to_owned(),
             description: Some("Execute read-only SQL".to_owned()),
-            format: Some(CustomToolFormat::Grammar {
+            format: Some(CustomToolFormat::Grammar(CustomToolGrammarFormat {
                 grammar: CustomToolGrammar {
                     definition: "start: \"SELECT 1\"".to_owned(),
                     syntax: GrammarSyntax::Lark,
                 },
-            }),
+            })),
         },
-    }]);
+    })]);
     custom_tool_req.tool_choice = Some(ChatCompletionToolChoice::Named(
-        ChatCompletionToolChoiceObject::AllowedTools {
+        ChatCompletionToolChoiceObject::AllowedTools(AllowedToolsChoice {
             allowed_tools: ChatCompletionAllowedTools {
                 mode: AllowedToolsMode::Required,
-                tools: vec![AllowedToolRef::Custom {
+                tools: vec![AllowedToolRef::Custom(NamedCustomToolRef {
                     custom: ToolNameRef {
                         name: "sql_exec".to_owned(),
                     },
-                }],
+                })],
             },
-        },
+        }),
     ));
     let custom_bytes = serialize_openai_chat_completions_request(&custom_tool_req).unwrap();
     validate_bytes(&v_chat, &custom_bytes, "completion_custom_tool_allowed");

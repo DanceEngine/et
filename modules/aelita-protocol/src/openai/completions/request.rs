@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::macros::{define_open_string_enum, wire_structs};
-pub use crate::openai::responses::tools::WireNumber;
+use crate::openai::utils::WireNumber;
 
 use super::input::{ChatCompletionMessageParam, TextOrParts};
 use super::tools::{

@@ -1,3 +1,4 @@
+pub mod compaction;
 pub mod events;
 pub mod input;
 pub mod items;

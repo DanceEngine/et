@@ -986,3 +986,48 @@ fn live_anthropic_capture_deserializes_with_exact_field_types_and_values() {
     assert!(verified_events > 0, "expected at least one HTTP 200 SSE event capture");
     let _ = verified_errors;
 }
+
+#[test]
+fn anthropic_content_block_image_cache_control_and_constructors() {
+    use aelita_protocol::anthropic::types::content::{
+        CompactionBlock, ContentBlock, ImageBlock, ImageSource, RedactedThinkingBlock, TextBlock,
+        ThinkingBlock,
+    };
+    use aelita_protocol::anthropic::types::tools::{CacheControlEphemeral, CacheTtl};
+
+    let cc_default = CacheControlEphemeral::ephemeral();
+    let cc_1h = CacheControlEphemeral::ephemeral_with_ttl(CacheTtl::OneHour);
+    assert_eq!(serde_json::to_value(cc_default).unwrap(), json!({"type": "ephemeral"}));
+    assert_eq!(serde_json::to_value(cc_1h).unwrap(), json!({"type": "ephemeral", "ttl": "1h"}));
+
+    let mut text = ContentBlock::Text(TextBlock {
+        text: "hello".to_owned(),
+        citations: None,
+        cache_control: None,
+    });
+    assert_eq!(text.plain_text(), Some("hello"));
+    *text.cache_control_mut().unwrap() = Some(cc_1h);
+    assert_eq!(
+        serde_json::to_value(&text).unwrap(),
+        json!({"type": "text", "text": "hello", "cache_control": {"type": "ephemeral", "ttl": "1h"}})
+    );
+
+    let mut image = ContentBlock::Image(ImageBlock {
+        source: ImageSource::File {
+            file_id: "file_123".to_owned(),
+        },
+        cache_control: None,
+    });
+    assert_eq!(image.plain_text(), None);
+    *image.cache_control_mut().unwrap() = Some(cc_default);
+    let image_rt: ContentBlock =
+        serde_json::from_value(serde_json::to_value(&image).unwrap()).unwrap();
+    assert_eq!(image_rt, image);
+
+    let mut thinking = ContentBlock::Thinking(ThinkingBlock::new("step", Some("sig".to_owned())));
+    assert!(thinking.cache_control_mut().is_none());
+    let mut redacted = ContentBlock::RedactedThinking(RedactedThinkingBlock::new("opaque"));
+    assert!(redacted.cache_control_mut().is_none());
+    let mut compaction = ContentBlock::Compaction(CompactionBlock::signed("sum", "csig"));
+    assert!(compaction.cache_control_mut().is_none());
+}

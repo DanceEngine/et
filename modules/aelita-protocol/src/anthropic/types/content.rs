@@ -6,8 +6,20 @@ use serde_json::Value;
 use crate::macros::{define_open_string_enum, wire_structs, wire_tagged_enum};
 
 use super::event::StopReason;
-pub use super::tools::{McpToolDefinition, ToolChangeBlock};
+use super::tools::{CacheControlEphemeral, McpToolDefinition, ToolChangeBlock};
 use super::usage::Usage;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ImageMediaType {
+    #[serde(rename = "image/jpeg")]
+    ImageJpeg,
+    #[serde(rename = "image/png")]
+    ImagePng,
+    #[serde(rename = "image/gif")]
+    ImageGif,
+    #[serde(rename = "image/webp")]
+    ImageWebp,
+}
 
 pub type Message = RawMessage;
 
@@ -171,16 +183,17 @@ wire_structs! {
         cited_text: String, end_block_index: u32, search_result_index: u32,
         source: String, start_block_index: u32, ? title: String,
     }
-    pub struct TextBlock { text: String, ? citations: Vec<Citation>, }
+    pub struct TextBlock { text: String, ? citations: Vec<Citation>, ? cache_control: CacheControlEphemeral, }
+    pub struct ImageBlock { source: ImageSource, ? cache_control: CacheControlEphemeral, }
     pub struct ThinkingBlock { thinking: String, ? signature: String, }
     pub struct RedactedThinkingBlock { data: String, }
     pub struct ToolUseBlock {
         id: String, input: BTreeMap<String, Value>, name: String, #[serde(skip)] partial_json: String,
-        ? caller: ToolCaller, ? toolset_name: String,
+        ? caller: ToolCaller, ? toolset_name: String, ? cache_control: CacheControlEphemeral,
     }
     pub struct ServerToolUseBlock {
         id: String, input: BTreeMap<String, Value>, name: ServerToolName, #[serde(skip)] partial_json: String,
-        ? caller: ToolCaller,
+        ? caller: ToolCaller, ? cache_control: CacheControlEphemeral,
     }
     pub struct WebSearchToolResultError {
         #[serde(rename = "type")] ty: WebSearchToolResultErrorType,
@@ -191,7 +204,7 @@ wire_structs! {
         encrypted_content: String, title: String, url: String,
         ? page_age: String,
     }
-    pub struct WebSearchToolResultBlock { tool_use_id: String, content: WebSearchToolResultContent, ? caller: ToolCaller, }
+    pub struct WebSearchToolResultBlock { tool_use_id: String, content: WebSearchToolResultContent, ? caller: ToolCaller, ? cache_control: CacheControlEphemeral, }
     pub struct WebFetchToolResultErrorBlock { error_code: WebFetchToolResultErrorCode, }
     pub struct CitationsConfig { enabled: bool, }
     pub struct DocumentBlock {
@@ -199,16 +212,16 @@ wire_structs! {
         source: DocumentSource, ? citations: CitationsConfig, ? title: String,
     }
     pub struct WebFetchBlock { content: DocumentBlock, url: String, ? retrieved_at: String, }
-    pub struct WebFetchToolResultBlock { tool_use_id: String, content: WebFetchToolResultContent, ? caller: ToolCaller, }
+    pub struct WebFetchToolResultBlock { tool_use_id: String, content: WebFetchToolResultContent, ? caller: ToolCaller, ? cache_control: CacheControlEphemeral, }
     pub struct CodeExecutionOutputBlock { #[serde(rename = "type")] ty: CodeExecutionOutputType, file_id: String, }
     pub struct CodeExecutionResultBlock { content: Vec<CodeExecutionOutputBlock>, return_code: i32, stderr: String, stdout: String, }
     pub struct EncryptedCodeExecutionResultBlock { content: Vec<CodeExecutionOutputBlock>, encrypted_stdout: String, return_code: i32, stderr: String, }
     pub struct CodeExecutionToolResultError { error_code: CodeExecutionToolResultErrorCode, }
-    pub struct CodeExecutionToolResultBlock { tool_use_id: String, content: CodeExecutionToolResultContent, }
+    pub struct CodeExecutionToolResultBlock { tool_use_id: String, content: CodeExecutionToolResultContent, ? cache_control: CacheControlEphemeral, }
     pub struct BashCodeExecutionOutputBlock { #[serde(rename = "type")] ty: BashCodeExecutionOutputType, file_id: String, }
     pub struct BashCodeExecutionResultBlock { content: Vec<BashCodeExecutionOutputBlock>, return_code: i32, stderr: String, stdout: String, }
     pub struct BashCodeExecutionToolResultError { error_code: BashCodeExecutionToolResultErrorCode, }
-    pub struct BashCodeExecutionToolResultBlock { tool_use_id: String, content: BashCodeExecutionToolResultContent, }
+    pub struct BashCodeExecutionToolResultBlock { tool_use_id: String, content: BashCodeExecutionToolResultContent, ? cache_control: CacheControlEphemeral, }
     pub struct TextEditorCodeExecutionToolResultError { error_code: TextEditorCodeExecutionToolResultErrorCode, ? error_message: String, }
     pub struct TextEditorCodeExecutionViewResultBlock {
         content: String, file_type: TextEditorFileType,
@@ -218,21 +231,22 @@ wire_structs! {
     pub struct TextEditorCodeExecutionStrReplaceResultBlock {
         ? lines: Vec<String>, ? new_lines: u32, ? new_start: u32, ? old_lines: u32, ? old_start: u32,
     }
-    pub struct TextEditorCodeExecutionToolResultBlock { tool_use_id: String, content: TextEditorCodeExecutionToolResultContent, }
+    pub struct TextEditorCodeExecutionToolResultBlock { tool_use_id: String, content: TextEditorCodeExecutionToolResultContent, ? cache_control: CacheControlEphemeral, }
     pub struct ToolReferenceBlock { #[serde(rename = "type")] ty: ToolReferenceType, tool_name: String, }
     pub struct ToolSearchToolResultError { error_code: ToolSearchToolResultErrorCode, ? error_message: String, }
     pub struct ToolSearchToolSearchResultBlock { tool_references: Vec<ToolReferenceBlock>, }
-    pub struct ToolSearchToolResultBlock { tool_use_id: String, content: ToolSearchToolResultContent, }
-    pub struct ContainerUploadBlock { file_id: String, }
+    pub struct ToolSearchToolResultBlock { tool_use_id: String, content: ToolSearchToolResultContent, ? cache_control: CacheControlEphemeral, }
+    pub struct ContainerUploadBlock { file_id: String, ? cache_control: CacheControlEphemeral, }
     pub struct AdvisorToolResultError { error_code: AdvisorToolResultErrorCode, }
     pub struct AdvisorResultBlock { text: String, ? stop_reason: StopReason, }
     pub struct AdvisorRedactedResultBlock { encrypted_content: String, ? stop_reason: StopReason, }
-    pub struct AdvisorToolResultBlock { tool_use_id: String, content: AdvisorToolResultContent, }
+    pub struct AdvisorToolResultBlock { tool_use_id: String, content: AdvisorToolResultContent, ? cache_control: CacheControlEphemeral, }
     pub struct McpToolUseBlock {
         id: String, input: BTreeMap<String, Value>, name: String, server_name: String, #[serde(skip)] partial_json: String,
+        ? cache_control: CacheControlEphemeral,
     }
     pub struct McpToolResultTextBlock { #[serde(rename = "type")] ty: TextBlockType, text: String, ? citations: Vec<Citation>, }
-    pub struct McpToolResultBlock { content: McpToolResultContent, is_error: bool, tool_use_id: String, }
+    pub struct McpToolResultBlock { content: McpToolResultContent, is_error: bool, tool_use_id: String, ? cache_control: CacheControlEphemeral, }
     pub struct McpToolListingBlock { mcp_server_name: String, tools: Vec<McpToolDefinition>, }
     pub struct CompactionBlock {
         ? content: String, ? encrypted_content: String, ? signature: String, ? tool_changes: Vec<ToolChangeBlock>,
@@ -283,6 +297,13 @@ wire_tagged_enum! {
     }
 
     #[serde(tag = "type", rename_all = "snake_case")]
+    pub enum ImageSource {
+        Base64 { data: String, media_type: ImageMediaType, },
+        Url { url: String, },
+        File { file_id: String, },
+    }
+
+    #[serde(tag = "type", rename_all = "snake_case")]
     pub enum DocumentSource {
         Base64 { data: String, media_type: PdfMediaType, },
         Text { data: String, media_type: PlainTextMediaType, },
@@ -330,7 +351,7 @@ wire_tagged_enum! {
 
     #[serde(tag = "type", rename_all = "snake_case")]
     pub enum ContentBlock {
-        Text(TextBlock), Thinking(ThinkingBlock), RedactedThinking(RedactedThinkingBlock),
+        Text(TextBlock), Image(ImageBlock), Thinking(ThinkingBlock), RedactedThinking(RedactedThinkingBlock),
         ToolUse(ToolUseBlock), ServerToolUse(ServerToolUseBlock),
         WebSearchToolResult(WebSearchToolResultBlock), WebFetchToolResult(WebFetchToolResultBlock),
         CodeExecutionToolResult(CodeExecutionToolResultBlock),
@@ -340,5 +361,70 @@ wire_tagged_enum! {
         AdvisorToolResult(AdvisorToolResultBlock), McpToolUse(McpToolUseBlock),
         McpToolResult(McpToolResultBlock), McpToolListing(McpToolListingBlock),
         Compaction(CompactionBlock), Fallback(FallbackBlock),
+    }
+}
+
+impl CompactionBlock {
+    #[must_use]
+    pub fn signed(content: impl Into<String>, signature: impl Into<String>) -> Self {
+        Self {
+            content: Some(content.into()),
+            encrypted_content: None,
+            signature: Some(signature.into()),
+            tool_changes: None,
+        }
+    }
+}
+
+impl ThinkingBlock {
+    #[must_use]
+    pub fn new(thinking: impl Into<String>, signature: Option<String>) -> Self {
+        Self {
+            thinking: thinking.into(),
+            signature,
+        }
+    }
+}
+
+impl RedactedThinkingBlock {
+    #[must_use]
+    pub fn new(data: impl Into<String>) -> Self {
+        Self { data: data.into() }
+    }
+}
+
+impl ContentBlock {
+    #[must_use]
+    pub fn plain_text(&self) -> Option<&str> {
+        match self {
+            Self::Text(block) => Some(block.text.as_str()),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn cache_control_mut(&mut self) -> Option<&mut Option<CacheControlEphemeral>> {
+        match self {
+            Self::Text(block) => Some(&mut block.cache_control),
+            Self::Image(block) => Some(&mut block.cache_control),
+            Self::ToolUse(block) => Some(&mut block.cache_control),
+            Self::ServerToolUse(block) => Some(&mut block.cache_control),
+            Self::WebSearchToolResult(block) => Some(&mut block.cache_control),
+            Self::WebFetchToolResult(block) => Some(&mut block.cache_control),
+            Self::CodeExecutionToolResult(block) => Some(&mut block.cache_control),
+            Self::BashCodeExecutionToolResult(block) => Some(&mut block.cache_control),
+            Self::TextEditorCodeExecutionToolResult(block) => Some(&mut block.cache_control),
+            Self::ToolSearchToolResult(block) => Some(&mut block.cache_control),
+            Self::ContainerUpload(block) => Some(&mut block.cache_control),
+            Self::AdvisorToolResult(block) => Some(&mut block.cache_control),
+            Self::McpToolUse(block) => Some(&mut block.cache_control),
+            Self::McpToolResult(block) => Some(&mut block.cache_control),
+            Self::Thinking(_)
+            | Self::RedactedThinking(_)
+            | Self::McpToolListing(_)
+            | Self::Compaction(_)
+            | Self::Fallback(_)
+            | Self::Unknown => None,
+        }
     }
 }

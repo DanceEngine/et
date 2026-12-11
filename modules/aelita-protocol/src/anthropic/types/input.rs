@@ -7,27 +7,16 @@ use crate::macros::wire_structs;
 
 use super::content::{
     AdvisorToolResultContent, BashCodeExecutionToolResultContent, CodeExecutionToolResultContent,
-    DocumentBlockType, FallbackInfo, FallbackRefusalTrigger, PdfMediaType, PlainTextMediaType,
-    ServerToolName, TextBlockType, TextEditorCodeExecutionToolResultContent, ToolReferenceType,
-    ToolSearchToolResultError, WebFetchToolResultErrorBlock, WebSearchToolResultContent,
+    DocumentBlockType, FallbackInfo, FallbackRefusalTrigger, ImageMediaType, PdfMediaType,
+    PlainTextMediaType, ServerToolName, TextBlockType, TextEditorCodeExecutionToolResultContent,
+    ToolReferenceType, ToolSearchToolResultError, WebFetchToolResultErrorBlock,
+    WebSearchToolResultContent,
 };
 use super::request::EffortLevel;
 use super::tools::{
     CacheControlEphemeral, CitationsConfigParam, McpToolDefinition, ToolAdditionBlock,
     ToolChangeBlock, ToolRemovalBlock,
 };
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum ImageMediaType {
-    #[serde(rename = "image/jpeg")]
-    ImageJpeg,
-    #[serde(rename = "image/png")]
-    ImagePng,
-    #[serde(rename = "image/gif")]
-    ImageGif,
-    #[serde(rename = "image/webp")]
-    ImageWebp,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

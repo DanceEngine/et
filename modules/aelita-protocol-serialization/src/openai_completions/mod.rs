@@ -11,8 +11,9 @@ use aelita_protocol::openai::completions::request::{
     ChatCompletionAudioParam, ChatCompletionPredictionContent, ChatCompletionStreamOptions,
     ChatModality, ChatModerationConfig, ChatPromptCacheOptions, ChatPromptCacheRetention,
     ChatReasoningEffort, ChatServiceTier, ChatVerbosity, CreateChatCompletionRequest,
-    MAX_STOP_SEQUENCES, StopParam, WebSearchOptions, WireNumber,
+    MAX_STOP_SEQUENCES, StopParam, WebSearchOptions,
 };
+use aelita_protocol::openai::utils::WireNumber;
 use aelita_protocol::openai::completions::tools::{
     ChatCompletionTool, ChatCompletionToolChoice, ChatResponseFormat, LegacyFunctionCallOption,
     LegacyFunctionDefinition,

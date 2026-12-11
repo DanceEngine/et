@@ -5,16 +5,16 @@ use serde_json::Value;
 
 use crate::macros::{define_open_string_enum, wire_structs, wire_tagged_enum};
 
-use super::items::ToolSearchExecution;
+use super::items::{
+    ApplyPatchToolCall, ApplyPatchToolCallOutput, CodeInterpreterToolCall, ComputerToolCall,
+    ComputerToolCallOutput, CustomToolCall, CustomToolCallOutput, FileSearchToolCall,
+    ImageGenerationToolCall, LocalShellToolCall, LocalShellToolCallOutput, McpApprovalRequest,
+    McpApprovalResponse, McpListTools, McpToolCall, MultiAgentCall, MultiAgentCallOutput,
+    ProgramCall, ProgramOutput, ShellToolCall, ShellToolCallOutput, ToolSearchCall,
+    ToolSearchExecution, ToolSearchOutput, WebSearchToolCall,
+};
 use super::types::ReasoningEffort;
-
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum WireNumber {
-    Int(i64),
-    Uint(u64),
-    Float(f64),
-}
+use crate::openai::utils::WireNumber;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -534,5 +534,72 @@ wire_tagged_enum! {
         #[serde(rename = "web_search_preview_2025_03_11")]
         WebSearchPreview20250311(WebSearchPreviewTool),
         ApplyPatch(ApplyPatchTool),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ResponsesToolCall {
+    WebSearchCall(WebSearchToolCall),
+    FileSearchCall(FileSearchToolCall),
+    ComputerCall(ComputerToolCall),
+    ComputerCallOutput(ComputerToolCallOutput),
+    CodeInterpreterCall(CodeInterpreterToolCall),
+    ImageGenerationCall(ImageGenerationToolCall),
+    LocalShellCall(LocalShellToolCall),
+    LocalShellCallOutput(LocalShellToolCallOutput),
+    ShellCall(ShellToolCall),
+    ShellCallOutput(ShellToolCallOutput),
+    ApplyPatchCall(ApplyPatchToolCall),
+    ApplyPatchCallOutput(ApplyPatchToolCallOutput),
+    McpCall(McpToolCall),
+    McpListTools(McpListTools),
+    McpApprovalRequest(McpApprovalRequest),
+    McpApprovalResponse(McpApprovalResponse),
+    CustomToolCall(CustomToolCall),
+    CustomToolCallOutput(CustomToolCallOutput),
+    Program(ProgramCall),
+    ProgramOutput(ProgramOutput),
+    ToolSearchCall(ToolSearchCall),
+    ToolSearchOutput(ToolSearchOutput),
+    MultiAgentCall(MultiAgentCall),
+    MultiAgentCallOutput(MultiAgentCallOutput),
+}
+
+impl ResponsesToolCall {
+    #[must_use]
+    pub fn identity(&self) -> (Option<&str>, &'static str) {
+        match self {
+            Self::WebSearchCall(item) => (Some(item.id.as_str()), "web_search_call"),
+            Self::FileSearchCall(item) => (Some(item.id.as_str()), "file_search_call"),
+            Self::ComputerCall(item) => (Some(item.id.as_str()), "computer_call"),
+            Self::ComputerCallOutput(item) => (Some(item.id.as_str()), "computer_call_output"),
+            Self::CodeInterpreterCall(item) => (Some(item.id.as_str()), "code_interpreter_call"),
+            Self::ImageGenerationCall(item) => (Some(item.id.as_str()), "image_generation_call"),
+            Self::LocalShellCall(item) => (Some(item.id.as_str()), "local_shell_call"),
+            Self::LocalShellCallOutput(item) => (Some(item.id.as_str()), "local_shell_call_output"),
+            Self::ShellCall(item) => (Some(item.id.as_str()), "shell_call"),
+            Self::ShellCallOutput(item) => (Some(item.id.as_str()), "shell_call_output"),
+            Self::ApplyPatchCall(item) => (Some(item.id.as_str()), "apply_patch_call"),
+            Self::ApplyPatchCallOutput(item) => (Some(item.id.as_str()), "apply_patch_call_output"),
+            Self::McpCall(item) => (Some(item.id.as_str()), "mcp_call"),
+            Self::McpListTools(item) => (Some(item.id.as_str()), "mcp_list_tools"),
+            Self::McpApprovalRequest(item) => (Some(item.id.as_str()), "mcp_approval_request"),
+            Self::McpApprovalResponse(item) => (Some(item.id.as_str()), "mcp_approval_response"),
+            Self::CustomToolCall(item) => (
+                item.id.as_deref().or(Some(item.call_id.as_str())),
+                "custom_tool_call",
+            ),
+            Self::CustomToolCallOutput(item) => (
+                item.id.as_deref().or(Some(item.call_id.as_str())),
+                "custom_tool_call_output",
+            ),
+            Self::Program(item) => (Some(item.id.as_str()), "program"),
+            Self::ProgramOutput(item) => (Some(item.id.as_str()), "program_output"),
+            Self::ToolSearchCall(item) => (Some(item.id.as_str()), "tool_search_call"),
+            Self::ToolSearchOutput(item) => (Some(item.id.as_str()), "tool_search_output"),
+            Self::MultiAgentCall(item) => (Some(item.id.as_str()), "multi_agent_call"),
+            Self::MultiAgentCallOutput(item) => (Some(item.id.as_str()), "multi_agent_call_output"),
+        }
     }
 }

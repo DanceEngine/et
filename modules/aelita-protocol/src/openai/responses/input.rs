@@ -7,7 +7,7 @@ use serde::{
 };
 use serde_json::{Map, Value, from_value};
 
-use crate::macros::{define_open_string_enum, wire_structs, wire_tagged_enum};
+use crate::macros::{define_open_string_enum, wire_structs, wire_tagged_enum, write_non_empty};
 
 use super::items::{
     Annotation, ApplyPatchCallOutputStatus, ApplyPatchCallStatus, ApplyPatchOperation,
@@ -206,6 +206,7 @@ wire_structs! {
         ? text: ConfigurationUpdateText,
     }
 
+    #[derive(Default)]
     pub struct InputReasoningItem {
         id: String,
         summary: Vec<SummaryTextContent>,
@@ -579,5 +580,50 @@ impl<'de> Deserialize<'de> for InputItem {
             "program_output" => decode_map(map).map(Self::ProgramOutput),
             _ => Ok(Self::Unknown),
         }
+    }
+}
+
+impl InputReasoningItem {
+    #[must_use]
+    pub fn synthesized(text: impl Into<String>) -> Self {
+        Self {
+            summary: vec![SummaryTextContent::new(text)],
+            ..Self::default()
+        }
+    }
+
+    pub fn write_plain_text(&self, output: &mut String) {
+        write_non_empty(
+            output,
+            self.summary
+                .iter()
+                .map(|part| part.text.as_str())
+                .chain(self.content.iter().flatten().map(|part| part.text.as_str())),
+        );
+    }
+
+    #[must_use]
+    pub fn plain_text(&self) -> String {
+        let mut output = String::new();
+        self.write_plain_text(&mut output);
+        output
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.summary.iter().all(|part| part.text.is_empty())
+            && self
+                .content
+                .iter()
+                .flatten()
+                .all(|part| part.text.is_empty())
+            && self.encrypted_content.is_none()
+    }
+
+    #[must_use]
+    pub fn for_input_replay(&self) -> Self {
+        let mut cloned = self.clone();
+        cloned.status = None;
+        cloned
     }
 }

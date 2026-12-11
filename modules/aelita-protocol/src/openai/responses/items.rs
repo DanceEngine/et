@@ -5,13 +5,15 @@ use serde_json::Value;
 
 use crate::macros::{
     define_open_string_enum, deserialize_null_default, wire_structs, wire_tagged_enum,
+    write_non_empty,
 };
 
 use super::tools::{
     ImageGenerationAction, ImageGenerationBackground, ImageOutputFormat, ImageQuality, ImageSize,
-    Tool, WireNumber,
+    Tool,
 };
 use super::types::PromptCacheTtl;
+use crate::openai::utils::WireNumber;
 
 define_open_string_enum! {
     pub enum AssistantPhase { Commentary => "commentary", FinalAnswer => "final_answer", }
@@ -341,126 +343,410 @@ wire_tagged_enum! {
         },
         EncryptedContent { encrypted_content: String, },
     }
+}
 
+wire_structs! {
+    pub struct CompactionOutputItem {
+        encrypted_content: String,
+        ? id: String,
+        ? created_by: String,
+    }
+    pub struct FunctionCallItem {
+        ? id: String,
+        ? call_id: String,
+        ? name: String,
+        ? arguments: String,
+        ? status: ItemStatus,
+        ? #[serde(rename = "async")] is_async: bool,
+        ? caller: ItemCaller,
+        ? namespace: String,
+    }
+    pub struct FunctionCallOutputItem {
+        ? id: String,
+        ? call_id: String,
+        ? output: ToolCallOutputContent,
+        ? status: ItemStatus,
+        ? caller: ItemCaller,
+        ? created_by: String,
+        ? name: String,
+        ? namespace: String,
+    }
+    #[derive(Default)]
+    pub struct ReasoningItem {
+        id: String,
+        #[serde(default, deserialize_with = "deserialize_null_default")] summary: Vec<SummaryTextContent>,
+        #[serde(default, deserialize_with = "deserialize_null_default")] content: Vec<ReasoningTextContent>,
+        ? encrypted_content: String,
+        ? status: ItemStatus,
+    }
+    pub struct WebSearchToolCall {
+        id: String,
+        ? status: WebSearchCallStatus,
+        ? action: WebSearchAction,
+        ? results: Vec<WebSearchResult>,
+    }
+    pub struct ComputerToolCall {
+        id: String,
+        call_id: String,
+        #[serde(default)] pending_safety_checks: Vec<ComputerSafetyCheck>,
+        ? status: ItemStatus,
+        ? action: ComputerAction,
+        ? actions: Vec<ComputerAction>,
+    }
+    pub struct ComputerToolCallOutput {
+        id: String,
+        call_id: String,
+        output: ComputerScreenshot,
+        ? status: ComputerCallOutputStatus,
+        ? acknowledged_safety_checks: Vec<ComputerSafetyCheck>,
+        ? created_by: String,
+    }
+    pub struct CodeInterpreterToolCall {
+        id: String,
+        ? code: String,
+        ? container_id: String,
+        ? outputs: Vec<CodeInterpreterOutput>,
+        ? status: CodeInterpreterCallStatus,
+    }
+    pub struct ImageGenerationToolCall {
+        id: String,
+        #[serde(default)] result: Option<String>,
+        ? status: ImageGenerationCallStatus,
+        ? action: ImageGenerationAction,
+        ? background: ImageGenerationBackground,
+        ? error: Box<ImageGenerationError>,
+        ? output_format: ImageOutputFormat,
+        ? quality: ImageQuality,
+        ? revised_prompt: String,
+        ? size: ImageSize,
+        ? svg_usage: Box<ImageGenerationSvgUsage>,
+    }
+    pub struct LocalShellToolCall {
+        id: String,
+        action: LocalShellAction,
+        call_id: String,
+        ? status: ItemStatus,
+    }
+    pub struct LocalShellToolCallOutput {
+        id: String,
+        output: String,
+        ? status: ItemStatus,
+    }
+    pub struct ShellToolCall {
+        id: String,
+        action: ShellAction,
+        call_id: String,
+        ? environment: ShellEnvironment,
+        ? status: ItemStatus,
+        ? caller: ItemCaller,
+        ? created_by: String,
+    }
+    pub struct ShellToolCallOutput {
+        id: String,
+        call_id: String,
+        #[serde(default)] output: Vec<ShellOutputChunk>,
+        ? max_output_length: u64,
+        ? status: ItemStatus,
+        ? caller: ItemCaller,
+        ? created_by: String,
+    }
+    pub struct ApplyPatchToolCall {
+        id: String,
+        call_id: String,
+        operation: ApplyPatchOperation,
+        ? status: ApplyPatchCallStatus,
+        ? caller: ItemCaller,
+        ? created_by: String,
+    }
+    pub struct ApplyPatchToolCallOutput {
+        id: String,
+        call_id: String,
+        ? status: ApplyPatchCallOutputStatus,
+        ? output: String,
+        ? caller: ItemCaller,
+        ? created_by: String,
+    }
+    pub struct McpToolCall {
+        id: String,
+        #[serde(default)] arguments: String,
+        name: String,
+        server_label: String,
+        ? approval_request_id: String,
+        ? error: McpCallError,
+        ? output: String,
+        ? status: McpCallStatus,
+    }
+    pub struct McpListTools {
+        id: String,
+        server_label: String,
+        #[serde(default)] tools: Vec<McpToolInfo>,
+        ? error: String,
+    }
+    pub struct McpApprovalRequest {
+        id: String,
+        arguments: String,
+        name: String,
+        server_label: String,
+    }
+    pub struct McpApprovalResponse {
+        id: String,
+        approval_request_id: String,
+        approve: bool,
+        ? reason: String,
+    }
+    pub struct CustomToolCall {
+        call_id: String,
+        input: String,
+        name: String,
+        ? id: String,
+        ? #[serde(rename = "async")] is_async: bool,
+        ? caller: ItemCaller,
+        ? namespace: String,
+    }
+    pub struct CustomToolCallOutput {
+        call_id: String,
+        output: ToolCallOutputContent,
+        ? id: String,
+        ? status: ItemStatus,
+        ? caller: ItemCaller,
+        ? created_by: String,
+    }
+    pub struct ProgramCall {
+        id: String,
+        call_id: String,
+        code: String,
+        fingerprint: String,
+    }
+    pub struct ProgramOutput {
+        id: String,
+        call_id: String,
+        result: String,
+        ? status: ProgramOutputStatus,
+    }
+    pub struct ToolSearchCall {
+        id: String,
+        arguments: Value,
+        execution: ToolSearchExecution,
+        ? call_id: String,
+        ? status: ItemStatus,
+        ? created_by: String,
+    }
+    pub struct MultiAgentCall {
+        id: String,
+        action: MultiAgentAction,
+        arguments: String,
+        call_id: String,
+        ? agent: AgentInfo,
+    }
+}
+
+wire_structs! {
+    @no_eq
+    pub struct OutputMessageItem {
+        id: String,
+        #[serde(default, deserialize_with = "deserialize_null_default")] content: Vec<OutputContent>,
+        ? phase: AssistantPhase,
+        ? role: AssistantRole,
+        ? status: ItemStatus,
+    }
+    pub struct FileSearchToolCall {
+        id: String,
+        #[serde(default)] queries: Vec<String>,
+        ? status: FileSearchCallStatus,
+        ? results: Vec<FileSearchResult>,
+    }
+    pub struct ToolSearchOutput {
+        id: String,
+        execution: ToolSearchExecution,
+        #[serde(default)] tools: Vec<Tool>,
+        ? call_id: String,
+        ? status: ItemStatus,
+        ? created_by: String,
+    }
+    pub struct AdditionalToolsItem {
+        id: String,
+        role: AdditionalToolsOutputRole,
+        #[serde(default)] tools: Vec<Tool>,
+    }
+    pub struct AgentMessageItem {
+        id: String,
+        author: String,
+        #[serde(default)] content: Vec<AgentMessageContent>,
+        recipient: String,
+        ? agent: AgentInfo,
+    }
+    pub struct MultiAgentCallOutput {
+        id: String,
+        action: MultiAgentAction,
+        call_id: String,
+        #[serde(default)] output: Vec<ResponseOutputText>,
+        ? agent: AgentInfo,
+    }
+}
+
+wire_tagged_enum! {
+    @no_eq
     #[serde(tag = "type", rename_all = "snake_case")]
     pub enum OutputItem {
         #[serde(alias = "compaction_summary")]
-        Compaction { encrypted_content: String, ? id: String, ? created_by: String, },
-        Message {
-            id: String,
-            #[serde(default, deserialize_with = "deserialize_null_default")] content: Vec<OutputContent>,
-            ? phase: AssistantPhase, ? role: AssistantRole, ? status: ItemStatus,
-        },
-        FunctionCall {
-            ? id: String, ? call_id: String, ? name: String, ? arguments: String,
-            ? status: ItemStatus, ? #[serde(rename = "async")] is_async: bool,
-            ? caller: ItemCaller, ? namespace: String,
-        },
-        FunctionCallOutput {
-            ? id: String, ? call_id: String, ? output: ToolCallOutputContent,
-            ? status: ItemStatus, ? caller: ItemCaller, ? created_by: String,
-            ? name: String, ? namespace: String,
-        },
-        Reasoning {
-            id: String,
-            #[serde(default, deserialize_with = "deserialize_null_default")] summary: Vec<SummaryTextContent>,
-            #[serde(default, deserialize_with = "deserialize_null_default")] content: Vec<ReasoningTextContent>,
-            ? encrypted_content: String, ? status: ItemStatus,
-        },
-        WebSearchCall {
-            id: String,
-            ? status: WebSearchCallStatus,
-            ? action: WebSearchAction,
-            ? results: Vec<WebSearchResult>,
-        },
-        FileSearchCall {
-            id: String, #[serde(default)] queries: Vec<String>,
-            ? status: FileSearchCallStatus, ? results: Vec<FileSearchResult>,
-        },
-        ComputerCall {
-            id: String, call_id: String, #[serde(default)] pending_safety_checks: Vec<ComputerSafetyCheck>,
-            ? status: ItemStatus, ? action: ComputerAction, ? actions: Vec<ComputerAction>,
-        },
-        ComputerCallOutput {
-            id: String, call_id: String, output: ComputerScreenshot,
-            ? status: ComputerCallOutputStatus, ? acknowledged_safety_checks: Vec<ComputerSafetyCheck>, ? created_by: String,
-        },
-        CodeInterpreterCall {
-            id: String, ? code: String, ? container_id: String,
-            ? outputs: Vec<CodeInterpreterOutput>, ? status: CodeInterpreterCallStatus,
-        },
-        ImageGenerationCall {
-            id: String,
-            #[serde(default)] result: Option<String>,
-            ? status: ImageGenerationCallStatus,
-            ? action: ImageGenerationAction,
-            ? background: ImageGenerationBackground,
-            ? error: Box<ImageGenerationError>,
-            ? output_format: ImageOutputFormat,
-            ? quality: ImageQuality,
-            ? revised_prompt: String,
-            ? size: ImageSize,
-            ? svg_usage: Box<ImageGenerationSvgUsage>,
-        },
-        LocalShellCall { id: String, action: LocalShellAction, call_id: String, ? status: ItemStatus, },
-        LocalShellCallOutput { id: String, output: String, ? status: ItemStatus, },
-        ShellCall {
-            id: String, action: ShellAction, call_id: String,
-            ? environment: ShellEnvironment, ? status: ItemStatus, ? caller: ItemCaller, ? created_by: String,
-        },
-        ShellCallOutput {
-            id: String, call_id: String, #[serde(default)] output: Vec<ShellOutputChunk>,
-            ? max_output_length: u64, ? status: ItemStatus, ? caller: ItemCaller, ? created_by: String,
-        },
-        ApplyPatchCall {
-            id: String, call_id: String, operation: ApplyPatchOperation,
-            ? status: ApplyPatchCallStatus, ? caller: ItemCaller, ? created_by: String,
-        },
-        ApplyPatchCallOutput {
-            id: String, call_id: String, ? status: ApplyPatchCallOutputStatus, ? output: String,
-            ? caller: ItemCaller, ? created_by: String,
-        },
-        McpCall {
-            id: String, #[serde(default)] arguments: String, name: String, server_label: String,
-            ? approval_request_id: String, ? error: McpCallError, ? output: String, ? status: McpCallStatus,
-        },
-        McpListTools {
-            id: String, server_label: String, #[serde(default)] tools: Vec<McpToolInfo>, ? error: String,
-        },
-        McpApprovalRequest { id: String, arguments: String, name: String, server_label: String, },
-        McpApprovalResponse { id: String, approval_request_id: String, approve: bool, ? reason: String, },
-        CustomToolCall {
-            call_id: String, input: String, name: String,
-            ? id: String, ? #[serde(rename = "async")] is_async: bool,
-            ? caller: ItemCaller, ? namespace: String,
-        },
-        CustomToolCallOutput {
-            call_id: String, output: ToolCallOutputContent,
-            ? id: String, ? status: ItemStatus, ? caller: ItemCaller, ? created_by: String,
-        },
-        Program { id: String, call_id: String, code: String, fingerprint: String, },
-        ProgramOutput { id: String, call_id: String, result: String, ? status: ProgramOutputStatus, },
-        ToolSearchCall {
-            id: String, arguments: Value, execution: ToolSearchExecution,
-            ? call_id: String, ? status: ItemStatus, ? created_by: String,
-        },
-        ToolSearchOutput {
-            id: String, execution: ToolSearchExecution, #[serde(default)] tools: Vec<Tool>,
-            ? call_id: String, ? status: ItemStatus, ? created_by: String,
-        },
-        AdditionalTools {
-            id: String, role: AdditionalToolsOutputRole, #[serde(default)] tools: Vec<Tool>,
-        },
-        AgentMessage {
-            id: String, author: String, #[serde(default)] content: Vec<AgentMessageContent>,
-            recipient: String, ? agent: AgentInfo,
-        },
-        MultiAgentCall {
-            id: String, action: MultiAgentAction, arguments: String, call_id: String, ? agent: AgentInfo,
-        },
-        MultiAgentCallOutput {
-            id: String, action: MultiAgentAction, call_id: String,
-            #[serde(default)] output: Vec<ResponseOutputText>, ? agent: AgentInfo,
-        },
+        Compaction(CompactionOutputItem),
+        Message(OutputMessageItem),
+        FunctionCall(FunctionCallItem),
+        FunctionCallOutput(FunctionCallOutputItem),
+        Reasoning(ReasoningItem),
+        WebSearchCall(WebSearchToolCall),
+        FileSearchCall(FileSearchToolCall),
+        ComputerCall(ComputerToolCall),
+        ComputerCallOutput(ComputerToolCallOutput),
+        CodeInterpreterCall(CodeInterpreterToolCall),
+        ImageGenerationCall(ImageGenerationToolCall),
+        LocalShellCall(LocalShellToolCall),
+        LocalShellCallOutput(LocalShellToolCallOutput),
+        ShellCall(ShellToolCall),
+        ShellCallOutput(ShellToolCallOutput),
+        ApplyPatchCall(ApplyPatchToolCall),
+        ApplyPatchCallOutput(ApplyPatchToolCallOutput),
+        McpCall(McpToolCall),
+        McpListTools(McpListTools),
+        McpApprovalRequest(McpApprovalRequest),
+        McpApprovalResponse(McpApprovalResponse),
+        CustomToolCall(CustomToolCall),
+        CustomToolCallOutput(CustomToolCallOutput),
+        Program(ProgramCall),
+        ProgramOutput(ProgramOutput),
+        ToolSearchCall(ToolSearchCall),
+        ToolSearchOutput(ToolSearchOutput),
+        AdditionalTools(AdditionalToolsItem),
+        AgentMessage(AgentMessageItem),
+        MultiAgentCall(MultiAgentCall),
+        MultiAgentCallOutput(MultiAgentCallOutput),
+    }
+}
+
+impl OutputItem {
+    #[must_use]
+    pub fn for_input_replay(&self) -> Self {
+        match self {
+            Self::Reasoning(reasoning) => Self::Reasoning(reasoning.for_input_replay()),
+            other => other.clone(),
+        }
+    }
+
+    #[must_use]
+    pub fn identity(&self) -> (Option<&str>, &'static str) {
+        match self {
+            Self::Compaction(item) => (item.id.as_deref(), "compaction"),
+            Self::Message(item) => (Some(item.id.as_str()), "message"),
+            Self::FunctionCall(item) => (
+                item.id.as_deref().or(item.call_id.as_deref()),
+                "function_call",
+            ),
+            Self::FunctionCallOutput(item) => (
+                item.id.as_deref().or(item.call_id.as_deref()),
+                "function_call_output",
+            ),
+            Self::Reasoning(item) => (Some(item.id.as_str()), "reasoning"),
+            Self::WebSearchCall(item) => (Some(item.id.as_str()), "web_search_call"),
+            Self::FileSearchCall(item) => (Some(item.id.as_str()), "file_search_call"),
+            Self::ComputerCall(item) => (Some(item.id.as_str()), "computer_call"),
+            Self::ComputerCallOutput(item) => (Some(item.id.as_str()), "computer_call_output"),
+            Self::CodeInterpreterCall(item) => (Some(item.id.as_str()), "code_interpreter_call"),
+            Self::ImageGenerationCall(item) => (Some(item.id.as_str()), "image_generation_call"),
+            Self::LocalShellCall(item) => (Some(item.id.as_str()), "local_shell_call"),
+            Self::LocalShellCallOutput(item) => (Some(item.id.as_str()), "local_shell_call_output"),
+            Self::ShellCall(item) => (Some(item.id.as_str()), "shell_call"),
+            Self::ShellCallOutput(item) => (Some(item.id.as_str()), "shell_call_output"),
+            Self::ApplyPatchCall(item) => (Some(item.id.as_str()), "apply_patch_call"),
+            Self::ApplyPatchCallOutput(item) => (Some(item.id.as_str()), "apply_patch_call_output"),
+            Self::McpCall(item) => (Some(item.id.as_str()), "mcp_call"),
+            Self::McpListTools(item) => (Some(item.id.as_str()), "mcp_list_tools"),
+            Self::McpApprovalRequest(item) => (Some(item.id.as_str()), "mcp_approval_request"),
+            Self::McpApprovalResponse(item) => (Some(item.id.as_str()), "mcp_approval_response"),
+            Self::CustomToolCall(item) => (
+                item.id.as_deref().or(Some(item.call_id.as_str())),
+                "custom_tool_call",
+            ),
+            Self::CustomToolCallOutput(item) => (
+                item.id.as_deref().or(Some(item.call_id.as_str())),
+                "custom_tool_call_output",
+            ),
+            Self::Program(item) => (Some(item.id.as_str()), "program"),
+            Self::ProgramOutput(item) => (Some(item.id.as_str()), "program_output"),
+            Self::ToolSearchCall(item) => (Some(item.id.as_str()), "tool_search_call"),
+            Self::ToolSearchOutput(item) => (Some(item.id.as_str()), "tool_search_output"),
+            Self::AdditionalTools(item) => (Some(item.id.as_str()), "additional_tools"),
+            Self::AgentMessage(item) => (Some(item.id.as_str()), "agent_message"),
+            Self::MultiAgentCall(item) => (Some(item.id.as_str()), "multi_agent_call"),
+            Self::MultiAgentCallOutput(item) => (Some(item.id.as_str()), "multi_agent_call_output"),
+            Self::Unknown => (None, "unknown"),
+        }
+    }
+}
+
+impl AssistantPhase {
+    #[must_use]
+    pub const fn is_nonterminal(&self) -> bool {
+        matches!(self, Self::Commentary)
+    }
+}
+
+impl SummaryTextContent {
+    #[must_use]
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            ty: Some(SummaryTextType::SummaryText),
+        }
+    }
+}
+
+impl ReasoningTextContent {
+    #[must_use]
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            ty: Some(ReasoningTextType::ReasoningText),
+        }
+    }
+}
+
+impl ReasoningItem {
+    #[must_use]
+    pub fn synthesized(text: impl Into<String>) -> Self {
+        Self {
+            summary: vec![SummaryTextContent::new(text)],
+            ..Self::default()
+        }
+    }
+
+    pub fn write_plain_text(&self, output: &mut String) {
+        write_non_empty(
+            output,
+            self.summary
+                .iter()
+                .map(|part| part.text.as_str())
+                .chain(self.content.iter().map(|part| part.text.as_str())),
+        );
+    }
+
+    #[must_use]
+    pub fn plain_text(&self) -> String {
+        let mut output = String::new();
+        self.write_plain_text(&mut output);
+        output
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.summary.iter().all(|part| part.text.is_empty())
+            && self.content.iter().all(|part| part.text.is_empty())
+            && self.encrypted_content.is_none()
+    }
+
+    #[must_use]
+    pub fn for_input_replay(&self) -> Self {
+        let mut cloned = self.clone();
+        cloned.status = None;
+        cloned
     }
 }

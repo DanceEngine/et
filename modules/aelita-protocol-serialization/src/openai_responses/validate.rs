@@ -2,17 +2,26 @@
 
 use std::collections::BTreeMap;
 
-use aelita_protocol::openai::responses::types::{
-    AdditionalToolsInputRole, ApplyPatchOperation, BackgroundCompletionWindow, BackgroundOptions,
-    CodeInterpreterContainer, ConfigurationUpdateTextFormat, ContainerNetworkPolicy,
-    ContainerSkill, ContextManagementEntry, CreateResponseRequest, CustomToolInputFormat,
-    FileSearchAttributeValue, FileSearchResult, InputItem, InputShellEnvironment,
+use aelita_protocol::openai::responses::input::{
+    AdditionalToolsInputRole, ConfigurationUpdateTextFormat, InputItem, InputShellEnvironment,
+};
+use aelita_protocol::openai::responses::items::{
+    ApplyPatchOperation, FileSearchAttributeValue, FileSearchResult,
+};
+use aelita_protocol::openai::responses::request::{
+    BackgroundCompletionWindow, BackgroundOptions, ContextManagementEntry, CreateResponseRequest,
     MAX_CONTAINER_FILE_IDS, MAX_METADATA_ENTRIES, MAX_METADATA_KEY_LEN, MAX_METADATA_VALUE_LEN,
     MAX_SAFETY_IDENTIFIER_LEN, MAX_SHELL_SKILLS, MAX_STORAGE_ROUTING_KEY_LEN, MAX_TEMPERATURE,
     MAX_TOP_LOGPROBS, MAX_TOP_P, MIN_COMPACT_THRESHOLD, MIN_MAX_OUTPUT_TOKENS,
-    MIN_STORAGE_ROUTING_KEY_LEN, MIN_TEMPERATURE, MIN_TOP_P, NamespaceTool, ResponseInput,
-    ResponseTextFormat, ResponsesRequestOptions, ShellToolEnvironment, SpecificToolChoice,
-    StorageRouting, StreamOptions, Tool, ToolCallerKind, ToolChoice,
+    MIN_STORAGE_ROUTING_KEY_LEN, MIN_TEMPERATURE, MIN_TOP_P, ResponseInput,
+    ResponsesRequestOptions, StorageRouting, StreamOptions,
+};
+use aelita_protocol::openai::responses::tools::{
+    CodeInterpreterContainer, ContainerNetworkPolicy, ContainerSkill, CustomToolInputFormat,
+    NamespaceTool, ShellToolEnvironment, Tool, ToolCallerKind,
+};
+use aelita_protocol::openai::responses::types::{
+    ResponseTextFormat, SpecificToolChoice, ToolChoice,
 };
 use serde::ser::Error as SerializeError;
 

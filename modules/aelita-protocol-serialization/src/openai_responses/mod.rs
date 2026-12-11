@@ -6,13 +6,16 @@ mod validate;
 
 use std::collections::BTreeMap;
 
-use aelita_protocol::openai::responses::types::{
+use aelita_protocol::openai::responses::request::{
     BackgroundOptions, ContextManagementEntry, ConversationParam, CreateResponseRequest,
-    MAX_SAFETY_IDENTIFIER_LEN, PromptCacheRetention, ReasoningContext, ReasoningMode,
-    ReasoningSummaryMode, RequestAccessPrograms, RequestImageConfig, RequestModerationConfig,
-    RequestPromptCacheOptions, ResponseIncludable, ResponseInput, ResponsePrompt,
-    ResponsesReasoningOptions, StorageRouting, StreamOptions, Tool as OpenAiResponsesTool,
-    ToolCallerKind, ToolChoice as OpenAiResponsesToolChoice, Truncation,
+    MAX_SAFETY_IDENTIFIER_LEN, RequestAccessPrograms, RequestImageConfig, RequestModerationConfig,
+    RequestPromptCacheOptions, ResponseIncludable, ResponseInput, ResponsesReasoningOptions,
+    StorageRouting, StreamOptions,
+};
+use aelita_protocol::openai::responses::tools::{Tool as OpenAiResponsesTool, ToolCallerKind};
+use aelita_protocol::openai::responses::types::{
+    PromptCacheRetention, ReasoningContext, ReasoningMode, ReasoningSummaryMode, ResponsePrompt,
+    ToolChoice as OpenAiResponsesToolChoice, Truncation,
 };
 use aelita_types::basic_types::ToolChoice;
 use aelita_types::context::ConversationItem;

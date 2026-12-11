@@ -71,6 +71,27 @@ wire_structs! {
         #[serde(rename = "type")] ty: CacheControlType,
         ? ttl: CacheTtl,
     }
+}
+
+impl CacheControlEphemeral {
+    #[must_use]
+    pub const fn ephemeral() -> Self {
+        Self {
+            ty: CacheControlType::Ephemeral,
+            ttl: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn ephemeral_with_ttl(ttl: CacheTtl) -> Self {
+        Self {
+            ty: CacheControlType::Ephemeral,
+            ttl: Some(ttl),
+        }
+    }
+}
+
+wire_structs! {
 
     #[derive(Default, Copy)]
     #[serde(deny_unknown_fields)]

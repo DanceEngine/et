@@ -25,9 +25,10 @@ pub use aelita_protocol::openai::completions::request::{
     ChatCompletionRequestOptions, CreateChatCompletionRequest,
 };
 pub use aelita_protocol::openai::responses as openai_responses_types;
-pub use aelita_protocol::openai::responses::types::{
-    CreateResponseRequest, ResponsesRequestOptions, ToolCallerKind,
+pub use aelita_protocol::openai::responses::request::{
+    CreateResponseRequest, ResponsesRequestOptions,
 };
+pub use aelita_protocol::openai::responses::tools::ToolCallerKind;
 pub use aelita_types::anthropic::CacheControl;
 pub use aelita_types::basic_types::{ToolChoice, ToolSpec};
 pub use aelita_types::context::Context;

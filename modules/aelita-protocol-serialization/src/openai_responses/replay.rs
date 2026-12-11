@@ -2,7 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use aelita_protocol::openai::responses::types::{FileSearchAttributeValue, Tool as ProtocolTool};
+use aelita_protocol::openai::responses::items::FileSearchAttributeValue;
+use aelita_protocol::openai::responses::tools::Tool as ProtocolTool;
 use aelita_types::context::{BackendToolCallItem, BackendToolKind};
 use aelita_types::openai::responses::{
     AdditionalToolsItem, ApplyPatchOperation, ApplyPatchToolCall, ApplyPatchToolCallOutput,

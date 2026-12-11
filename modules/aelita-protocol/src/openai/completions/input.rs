@@ -46,41 +46,19 @@ pub enum InputAudioFormat {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum UserContentPart {
-    Text {
-        text: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        prompt_cache_breakpoint: Option<PromptCacheBreakpoint>,
-    },
-    ImageUrl {
-        image_url: ImageUrl,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        prompt_cache_breakpoint: Option<PromptCacheBreakpoint>,
-    },
-    InputAudio {
-        input_audio: InputAudio,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        prompt_cache_breakpoint: Option<PromptCacheBreakpoint>,
-    },
-    File {
-        file: FileInput,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        prompt_cache_breakpoint: Option<PromptCacheBreakpoint>,
-    },
+    Text(TextContentPart),
+    ImageUrl(ImageUrlContentPart),
+    InputAudio(InputAudioContentPart),
+    File(FileContentPart),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum AssistantContentPart {
-    Text {
-        text: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        prompt_cache_breakpoint: Option<PromptCacheBreakpoint>,
-    },
-    Refusal {
-        refusal: String,
-    },
+    Text(TextContentPart),
+    Refusal(RefusalContentPart),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,61 +83,106 @@ pub enum AssistantMessageContent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum RequestToolCall {
-    Function {
-        id: String,
-        function: ChatCompletionMessageToolCallFunction,
-    },
-    Custom {
-        id: String,
-        custom: ChatCompletionMessageToolCallCustom,
-    },
+    Function(RequestFunctionToolCall),
+    Custom(RequestCustomToolCall),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "role", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "role", rename_all = "snake_case")]
 pub enum ChatCompletionMessageParam {
-    Developer {
-        content: TextOrParts,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        name: Option<String>,
-    },
-    System {
-        content: TextOrParts,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        name: Option<String>,
-    },
-    User {
-        content: UserMessageContent,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        name: Option<String>,
-    },
-    Assistant {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        audio: Option<AssistantAudioRef>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        content: Option<AssistantMessageContent>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        function_call: Option<ChatCompletionFunctionCall>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        name: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        refusal: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        tool_calls: Option<Vec<RequestToolCall>>,
-    },
-    Tool {
-        content: TextOrParts,
-        tool_call_id: String,
-    },
-    Function {
-        content: Option<String>,
-        name: String,
-    },
+    Developer(DeveloperMessageParam),
+    System(SystemMessageParam),
+    User(UserMessageParam),
+    Assistant(AssistantMessageParam),
+    Tool(ToolMessageParam),
+    Function(FunctionMessageParam),
 }
 
 wire_structs! {
+    #[serde(deny_unknown_fields)]
+    pub struct TextContentPart {
+        text: String,
+        ? prompt_cache_breakpoint: PromptCacheBreakpoint,
+    }
+
+    #[serde(deny_unknown_fields)]
+    pub struct ImageUrlContentPart {
+        image_url: ImageUrl,
+        ? prompt_cache_breakpoint: PromptCacheBreakpoint,
+    }
+
+    #[serde(deny_unknown_fields)]
+    pub struct InputAudioContentPart {
+        input_audio: InputAudio,
+        ? prompt_cache_breakpoint: PromptCacheBreakpoint,
+    }
+
+    #[serde(deny_unknown_fields)]
+    pub struct FileContentPart {
+        file: FileInput,
+        ? prompt_cache_breakpoint: PromptCacheBreakpoint,
+    }
+
+    #[serde(deny_unknown_fields)]
+    pub struct RefusalContentPart {
+        refusal: String,
+    }
+
+    #[serde(deny_unknown_fields)]
+    pub struct RequestFunctionToolCall {
+        id: String,
+        function: ChatCompletionMessageToolCallFunction,
+    }
+
+    #[serde(deny_unknown_fields)]
+    pub struct RequestCustomToolCall {
+        id: String,
+        custom: ChatCompletionMessageToolCallCustom,
+    }
+
+    #[serde(deny_unknown_fields)]
+    pub struct DeveloperMessageParam {
+        content: TextOrParts,
+        ? name: String,
+    }
+
+    #[serde(deny_unknown_fields)]
+    pub struct SystemMessageParam {
+        content: TextOrParts,
+        ? name: String,
+    }
+
+    #[serde(deny_unknown_fields)]
+    pub struct UserMessageParam {
+        content: UserMessageContent,
+        ? name: String,
+    }
+
+    #[derive(Default)]
+    #[serde(deny_unknown_fields)]
+    pub struct AssistantMessageParam {
+        ? audio: AssistantAudioRef,
+        ? content: AssistantMessageContent,
+        ? function_call: ChatCompletionFunctionCall,
+        ? name: String,
+        ? refusal: String,
+        ? tool_calls: Vec<RequestToolCall>,
+    }
+
+    #[serde(deny_unknown_fields)]
+    pub struct ToolMessageParam {
+        content: TextOrParts,
+        tool_call_id: String,
+    }
+
+    #[serde(deny_unknown_fields)]
+    pub struct FunctionMessageParam {
+        content: Option<String>,
+        name: String,
+    }
+
     #[derive(Default, Copy, Hash)]
     #[serde(deny_unknown_fields)]
     pub struct PromptCacheBreakpoint {

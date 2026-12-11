@@ -118,9 +118,9 @@ fn real_openai_responses_recorded_reasoning_stream_snapshot_field_by_field() {
             assert_eq!(response.output_text.as_deref(), Some("The answer is 42"));
             assert_eq!(response.output.len(), 2);
             match &response.output[0] {
-                OutputItem::Reasoning { id, content, .. } => {
-                    assert_eq!(id, "r1");
-                    assert_eq!(content[0].text, "Chain: Step 1. Step 2.");
+                OutputItem::Reasoning(reasoning) => {
+                    assert_eq!(reasoning.id, "r1");
+                    assert_eq!(reasoning.content[0].text, "Chain: Step 1. Step 2.");
                 }
                 other => panic!("expected Reasoning, got {other:?}"),
             }
@@ -324,9 +324,9 @@ fn real_openai_responses_full_response_and_compacted_response() {
     assert_eq!(cwd.ttl_30m_tokens, 100);
 
     match &resp.output[0] {
-        OutputItem::Message { phase, content, .. } => {
-            assert_eq!(*phase, Some(AssistantPhase::FinalAnswer));
-            match &content[0] {
+        OutputItem::Message(msg) => {
+            assert_eq!(msg.phase, Some(AssistantPhase::FinalAnswer));
+            match &msg.content[0] {
                 OutputContent::OutputText {
                     text,
                     annotations,
@@ -407,32 +407,27 @@ fn openai_responses_all_output_item_variants_deserialized_and_checked() {
     assert_eq!(items.len(), 30);
 
     match &items[0] {
-        OutputItem::FunctionCall {
-            is_async,
-            caller,
-            namespace,
-            ..
-        } => {
-            assert_eq!(*is_async, Some(true));
+        OutputItem::FunctionCall(call) => {
+            assert_eq!(call.is_async, Some(true));
             assert_eq!(
-                *caller,
+                call.caller,
                 Some(ItemCaller::Program {
                     caller_id: "p1".to_owned()
                 })
             );
-            assert_eq!(namespace.as_deref(), Some("ns1"));
+            assert_eq!(call.namespace.as_deref(), Some("ns1"));
         }
         other => panic!("expected FunctionCall, got {other:?}"),
     }
     match &items[1] {
-        OutputItem::FunctionCallOutput { output, caller, .. } => {
-            assert_eq!(*output, Some(ToolCallOutputContent::Text("ok".to_owned())));
-            assert_eq!(*caller, Some(ItemCaller::Direct));
+        OutputItem::FunctionCallOutput(item) => {
+            assert_eq!(item.output, Some(ToolCallOutputContent::Text("ok".to_owned())));
+            assert_eq!(item.caller, Some(ItemCaller::Direct));
         }
         other => panic!("expected FunctionCallOutput, got {other:?}"),
     }
     match &items[2] {
-        OutputItem::WebSearchCall { action, .. } => match action.as_ref().unwrap() {
+        OutputItem::WebSearchCall(call) => match call.action.as_ref().unwrap() {
             WebSearchAction::Search { sources, .. } => {
                 assert_eq!(sources[0].url, "https://rust-lang.org");
             }
@@ -441,9 +436,9 @@ fn openai_responses_all_output_item_variants_deserialized_and_checked() {
         other => panic!("expected WebSearchCall, got {other:?}"),
     }
     match &items[4] {
-        OutputItem::ComputerCall { action, .. } => {
+        OutputItem::ComputerCall(call) => {
             assert_eq!(
-                *action,
+                call.action,
                 Some(ComputerAction::Click {
                     button: MouseButton::Left,
                     x: 10,
@@ -455,8 +450,8 @@ fn openai_responses_all_output_item_variants_deserialized_and_checked() {
         other => panic!("expected ComputerCall, got {other:?}"),
     }
     match &items[6] {
-        OutputItem::CodeInterpreterCall { outputs, .. } => {
-            let outs = outputs.as_ref().unwrap();
+        OutputItem::CodeInterpreterCall(call) => {
+            let outs = call.outputs.as_ref().unwrap();
             assert_eq!(
                 outs[0],
                 CodeInterpreterOutput::Logs {
@@ -473,9 +468,9 @@ fn openai_responses_all_output_item_variants_deserialized_and_checked() {
         other => panic!("expected CodeInterpreterCall, got {other:?}"),
     }
     match &items[10] {
-        OutputItem::ShellCall { environment, .. } => {
+        OutputItem::ShellCall(call) => {
             assert_eq!(
-                *environment,
+                call.environment,
                 Some(ShellEnvironment::ContainerReference {
                     container_id: "cntr_2".to_owned()
                 })
@@ -484,16 +479,16 @@ fn openai_responses_all_output_item_variants_deserialized_and_checked() {
         other => panic!("expected ShellCall, got {other:?}"),
     }
     match &items[11] {
-        OutputItem::ShellCallOutput { output, .. } => {
-            assert_eq!(output[0].outcome, ShellOutcome::Exit { exit_code: 0 });
-            assert_eq!(output[0].stdout, "hi\n");
+        OutputItem::ShellCallOutput(item) => {
+            assert_eq!(item.output[0].outcome, ShellOutcome::Exit { exit_code: 0 });
+            assert_eq!(item.output[0].stdout, "hi\n");
         }
         other => panic!("expected ShellCallOutput, got {other:?}"),
     }
     match &items[12] {
-        OutputItem::ApplyPatchCall { operation, .. } => {
+        OutputItem::ApplyPatchCall(call) => {
             assert_eq!(
-                *operation,
+                call.operation,
                 ApplyPatchOperation::UpdateFile {
                     diff: "@@ -1 +1 @@".to_owned(),
                     path: "src/lib.rs".to_owned(),
@@ -503,9 +498,9 @@ fn openai_responses_all_output_item_variants_deserialized_and_checked() {
         other => panic!("expected ApplyPatchCall, got {other:?}"),
     }
     match &items[14] {
-        OutputItem::McpCall { error, .. } => {
+        OutputItem::McpCall(call) => {
             assert_eq!(
-                *error,
+                call.error,
                 Some(McpCallError::Structured(McpToolCallError::HttpError {
                     code: 502,
                     message: "bad gateway".to_owned(),
@@ -515,23 +510,23 @@ fn openai_responses_all_output_item_variants_deserialized_and_checked() {
         other => panic!("expected McpCall structured error, got {other:?}"),
     }
     match &items[15] {
-        OutputItem::McpCall { error, .. } => {
+        OutputItem::McpCall(call) => {
             assert_eq!(
-                *error,
+                call.error,
                 Some(McpCallError::Message("legacy string error".to_owned()))
             );
         }
         other => panic!("expected McpCall legacy string error, got {other:?}"),
     }
     match &items[23] {
-        OutputItem::ToolSearchCall { execution, .. } => {
-            assert_eq!(*execution, ToolSearchExecution::Server);
+        OutputItem::ToolSearchCall(call) => {
+            assert_eq!(call.execution, ToolSearchExecution::Server);
         }
         other => panic!("expected ToolSearchCall, got {other:?}"),
     }
     match &items[27] {
-        OutputItem::MultiAgentCall { action, .. } => {
-            assert_eq!(*action, MultiAgentAction::SpawnAgent);
+        OutputItem::MultiAgentCall(call) => {
+            assert_eq!(call.action, MultiAgentAction::SpawnAgent);
         }
         other => panic!("expected MultiAgentCall, got {other:?}"),
     }

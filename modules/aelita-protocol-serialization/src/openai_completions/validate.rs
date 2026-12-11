@@ -13,8 +13,9 @@ use aelita_protocol::openai::completions::request::{
     MAX_METADATA_VALUE_LEN, MAX_PENALTY, MAX_PROMPT_CACHE_BREAKPOINTS_MATCHED,
     MAX_SAFETY_IDENTIFIER_LEN, MAX_STOP_SEQUENCES, MAX_TEMPERATURE, MAX_TOOL_NAME_LEN,
     MAX_TOP_LOGPROBS, MAX_TOP_P, MIN_CHOICES_N, MIN_LOGIT_BIAS, MIN_MESSAGES, MIN_PENALTY,
-    MIN_TEMPERATURE, MIN_TOP_P, StopParam, WireNumber,
+    MIN_TEMPERATURE, MIN_TOP_P, StopParam,
 };
+use aelita_protocol::openai::utils::WireNumber;
 use aelita_protocol::openai::completions::tools::{
     AllowedToolRef, AllowedToolsMode, ChatCompletionTool, ChatCompletionToolChoice,
     ChatCompletionToolChoiceObject, ChatResponseFormat, CustomToolFormat, LegacyFunctionCallOption,
@@ -130,30 +131,18 @@ fn validate_user_content<E: SerializeError>(
         }
         for part in parts {
             let has_bp = match part {
-                UserContentPart::Text {
-                    prompt_cache_breakpoint,
-                    ..
-                } => prompt_cache_breakpoint.is_some(),
-                UserContentPart::ImageUrl {
-                    image_url,
-                    prompt_cache_breakpoint,
-                } => {
-                    require_non_empty(&image_url.url, "image_url.url")?;
-                    prompt_cache_breakpoint.is_some()
+                UserContentPart::Text(p) => p.prompt_cache_breakpoint.is_some(),
+                UserContentPart::ImageUrl(p) => {
+                    require_non_empty(&p.image_url.url, "image_url.url")?;
+                    p.prompt_cache_breakpoint.is_some()
                 }
-                UserContentPart::InputAudio {
-                    input_audio,
-                    prompt_cache_breakpoint,
-                } => {
-                    require_non_empty(&input_audio.data, "input_audio.data")?;
-                    prompt_cache_breakpoint.is_some()
+                UserContentPart::InputAudio(p) => {
+                    require_non_empty(&p.input_audio.data, "input_audio.data")?;
+                    p.prompt_cache_breakpoint.is_some()
                 }
-                UserContentPart::File {
-                    file,
-                    prompt_cache_breakpoint,
-                } => {
-                    validate_file_input(file)?;
-                    prompt_cache_breakpoint.is_some()
+                UserContentPart::File(p) => {
+                    validate_file_input(&p.file)?;
+                    p.prompt_cache_breakpoint.is_some()
                 }
             };
             if has_bp {
@@ -178,16 +167,13 @@ fn validate_assistant_content<E: SerializeError>(
         let mut text_count = 0usize;
         for part in parts {
             match part {
-                AssistantContentPart::Text {
-                    prompt_cache_breakpoint,
-                    ..
-                } => {
+                AssistantContentPart::Text(p) => {
                     text_count += 1;
-                    if prompt_cache_breakpoint.is_some() {
+                    if p.prompt_cache_breakpoint.is_some() {
                         *breakpoints += 1;
                     }
                 }
-                AssistantContentPart::Refusal { .. } => {
+                AssistantContentPart::Refusal(_) => {
                     refusal_count += 1;
                 }
             }
@@ -212,56 +198,49 @@ fn validate_messages<E: SerializeError>(
     }
     for message in messages {
         match message {
-            ChatCompletionMessageParam::Developer { content, .. } => {
-                validate_text_or_parts(content, "developer message content", breakpoints)?;
+            ChatCompletionMessageParam::Developer(msg) => {
+                validate_text_or_parts(&msg.content, "developer message content", breakpoints)?;
             }
-            ChatCompletionMessageParam::System { content, .. } => {
-                validate_text_or_parts(content, "system message content", breakpoints)?;
+            ChatCompletionMessageParam::System(msg) => {
+                validate_text_or_parts(&msg.content, "system message content", breakpoints)?;
             }
-            ChatCompletionMessageParam::User { content, .. } => {
-                validate_user_content(content, breakpoints)?;
+            ChatCompletionMessageParam::User(msg) => {
+                validate_user_content(&msg.content, breakpoints)?;
             }
-            ChatCompletionMessageParam::Assistant {
-                audio,
-                content,
-                function_call,
-                refusal,
-                tool_calls,
-                ..
-            } => {
-                if audio.is_none()
-                    && content.is_none()
-                    && function_call.is_none()
-                    && refusal.is_none()
-                    && tool_calls.is_none()
+            ChatCompletionMessageParam::Assistant(msg) => {
+                if msg.audio.is_none()
+                    && msg.content.is_none()
+                    && msg.function_call.is_none()
+                    && msg.refusal.is_none()
+                    && msg.tool_calls.is_none()
                 {
                     return Err(E::custom(
                         "OpenAI Chat Completions assistant message requires content, tool_calls, function_call, refusal, or audio",
                     ));
                 }
-                if let Some(a) = audio.as_ref() {
+                if let Some(a) = msg.audio.as_ref() {
                     require_non_empty(&a.id, "assistant.audio.id")?;
                 }
-                if let Some(c) = content.as_ref() {
+                if let Some(c) = msg.content.as_ref() {
                     validate_assistant_content(c, breakpoints)?;
                 }
-                if let Some(fc) = function_call.as_ref() {
+                if let Some(fc) = msg.function_call.as_ref() {
                     require_non_empty(&fc.name, "assistant.function_call.name")?;
                 }
-                if let Some(calls) = tool_calls.as_ref() {
+                if let Some(calls) = msg.tool_calls.as_ref() {
                     for call in calls {
                         match call {
-                            RequestToolCall::Function { id, function } => {
-                                require_non_empty(id, "assistant.tool_calls[].id")?;
+                            RequestToolCall::Function(fc) => {
+                                require_non_empty(&fc.id, "assistant.tool_calls[].id")?;
                                 require_non_empty(
-                                    &function.name,
+                                    &fc.function.name,
                                     "assistant.tool_calls[].function.name",
                                 )?;
                             }
-                            RequestToolCall::Custom { id, custom } => {
-                                require_non_empty(id, "assistant.tool_calls[].id")?;
+                            RequestToolCall::Custom(cc) => {
+                                require_non_empty(&cc.id, "assistant.tool_calls[].id")?;
                                 require_non_empty(
-                                    &custom.name,
+                                    &cc.custom.name,
                                     "assistant.tool_calls[].custom.name",
                                 )?;
                             }
@@ -269,15 +248,12 @@ fn validate_messages<E: SerializeError>(
                     }
                 }
             }
-            ChatCompletionMessageParam::Tool {
-                content,
-                tool_call_id,
-            } => {
-                require_non_empty(tool_call_id, "tool.tool_call_id")?;
-                validate_text_or_parts(content, "tool message content", breakpoints)?;
+            ChatCompletionMessageParam::Tool(msg) => {
+                require_non_empty(&msg.tool_call_id, "tool.tool_call_id")?;
+                validate_text_or_parts(&msg.content, "tool message content", breakpoints)?;
             }
-            ChatCompletionMessageParam::Function { name, .. } => {
-                require_non_empty(name, "function.name")?;
+            ChatCompletionMessageParam::Function(msg) => {
+                require_non_empty(&msg.name, "function.name")?;
             }
         }
     }
@@ -318,7 +294,8 @@ fn validate_schema_map<E: SerializeError>(
 fn validate_tools<E: SerializeError>(tools: &[ChatCompletionTool]) -> Result<(), E> {
     for tool in tools {
         match tool {
-            ChatCompletionTool::Function { function } => {
+            ChatCompletionTool::Function(entry) => {
+                let function = &entry.function;
                 require_valid_tool_name(&function.name, "tools[].function.name")?;
                 if function.strict == Some(true) {
                     let Some(params) = function.parameters.as_ref() else {
@@ -329,11 +306,12 @@ fn validate_tools<E: SerializeError>(tools: &[ChatCompletionTool]) -> Result<(),
                     validate_schema_map(params, true)?;
                 }
             }
-            ChatCompletionTool::Custom { custom } => {
+            ChatCompletionTool::Custom(entry) => {
+                let custom = &entry.custom;
                 require_non_empty(&custom.name, "tools[].custom.name")?;
-                if let Some(CustomToolFormat::Grammar { grammar }) = custom.format.as_ref() {
+                if let Some(CustomToolFormat::Grammar(fmt)) = custom.format.as_ref() {
                     require_non_empty(
-                        &grammar.definition,
+                        &fmt.grammar.definition,
                         "tools[].custom.format.grammar.definition",
                     )?;
                 }
@@ -350,29 +328,34 @@ fn validate_tool_choice<E: SerializeError>(
     let forced = match choice {
         ChatCompletionToolChoice::Mode(ToolChoiceMode::None | ToolChoiceMode::Auto) => false,
         ChatCompletionToolChoice::Mode(ToolChoiceMode::Required) => true,
-        ChatCompletionToolChoice::Named(ChatCompletionToolChoiceObject::Function { function }) => {
-            require_non_empty(&function.name, "tool_choice.function.name")?;
+        ChatCompletionToolChoice::Named(ChatCompletionToolChoiceObject::Function(entry)) => {
+            require_non_empty(&entry.function.name, "tool_choice.function.name")?;
             true
         }
-        ChatCompletionToolChoice::Named(ChatCompletionToolChoiceObject::Custom { custom }) => {
-            require_non_empty(&custom.name, "tool_choice.custom.name")?;
+        ChatCompletionToolChoice::Named(ChatCompletionToolChoiceObject::Custom(entry)) => {
+            require_non_empty(&entry.custom.name, "tool_choice.custom.name")?;
             true
         }
-        ChatCompletionToolChoice::Named(ChatCompletionToolChoiceObject::AllowedTools {
-            allowed_tools,
-        }) => {
+        ChatCompletionToolChoice::Named(ChatCompletionToolChoiceObject::AllowedTools(entry)) => {
+            let allowed_tools = &entry.allowed_tools;
             if allowed_tools.tools.is_empty() {
                 return Err(E::custom(
                     "OpenAI Chat Completions tool_choice.allowed_tools.tools must not be empty",
                 ));
             }
-            for entry in &allowed_tools.tools {
-                match entry {
-                    AllowedToolRef::Function { function } => {
-                        require_non_empty(&function.name, "allowed_tools.tools[].function.name")?;
+            for item in &allowed_tools.tools {
+                match item {
+                    AllowedToolRef::Function(func_ref) => {
+                        require_non_empty(
+                            &func_ref.function.name,
+                            "allowed_tools.tools[].function.name",
+                        )?;
                     }
-                    AllowedToolRef::Custom { custom } => {
-                        require_non_empty(&custom.name, "allowed_tools.tools[].custom.name")?;
+                    AllowedToolRef::Custom(custom_ref) => {
+                        require_non_empty(
+                            &custom_ref.custom.name,
+                            "allowed_tools.tools[].custom.name",
+                        )?;
                     }
                 }
             }
@@ -451,7 +434,8 @@ fn validate_stop<E: SerializeError>(stop: &StopParam) -> Result<(), E> {
 }
 
 fn validate_response_format<E: SerializeError>(format: &ChatResponseFormat) -> Result<(), E> {
-    if let ChatResponseFormat::JsonSchema { json_schema } = format {
+    if let ChatResponseFormat::JsonSchema(wrapper) = format {
+        let json_schema = &wrapper.json_schema;
         let _ = SchemaName::try_new(&json_schema.name).map_err(|err| {
             E::custom(format!(
                 "OpenAI Chat Completions response_format.json_schema.name invalid: {err}"

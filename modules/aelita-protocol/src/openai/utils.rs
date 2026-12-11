@@ -1,6 +1,16 @@
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 use crate::macros::{define_open_string_enum, wire_structs, wire_tagged_enum};
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum WireNumber {
+    Int(i64),
+    Uint(u64),
+    Float(f64),
+}
 
 define_open_string_enum! {
     pub enum ServiceTier {

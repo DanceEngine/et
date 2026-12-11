@@ -10,28 +10,38 @@ use std::collections::BTreeMap;
 use std::{env, fs};
 
 use aelita_protocol::openai::errors::ErrorResponse;
-use aelita_protocol::openai::responses::tools::McpRequireApproval;
-
-use aelita_protocol::openai::responses::types::{
-    AccessPrograms, AdditionalToolsOutputRole, AllowedToolDefinition, AllowedToolSelector,
-    AllowedToolsMode, Annotation, ApplyPatchCallOutputStatus, ApplyPatchCallStatus,
-    CodeInterpreterCallStatus, ComparisonFilterType, ComparisonFilterValue, CompoundFilterType,
-    ComputerAction, CreateResponseRequest, CyberAccessProgram, FileInputDetail,
-    FileSearchAttributeValue, FileSearchCallStatus, FileSearchFilter, FileSearchRanker,
-    ImageDetail, ImageGenerationAction, ImageGenerationBackground, ImageGenerationCallStatus,
-    ImageGenerationComplexity, ImageGenerationModel, ImageInputFidelity, ImageModeration,
-    ImageModerationStage, ImageOutputFormat, ImageQuality, ImageSize, InputItem,
-    InputTransformationAction, InputTransformationReason, InputTransformationType, ItemStatus,
-    McpCallStatus, McpConnectorId, McpToolApprovalSetting, ModerationInputType, OutputContent,
-    OutputItem, ProgramOutputStatus, PromptCacheDiagnostics, PromptCacheMissReason,
-    PromptCacheMode, PromptCacheTtl, ReasoningEffort, Response, ResponseErrorCode,
-    ResponseImageContextCompression, ResponseInput, ResponseInputContent, ResponseInstructions,
-    ResponseObject, ResponsePromptVariable, ResponseStatus, ResponsesStreamEvent,
-    SearchContentType, SearchContextSize, ServiceTier, SpecificToolChoice, Tool, ToolCallerKind,
-    ToolChoice, ToolChoiceMode, Truncation, UnixTimestamp, WebSearchAction,
-    WebSearchCallStatus, WebSearchResult, WireNumber,
+use aelita_protocol::openai::responses::compaction::{
+    CompactContentBlock, CompactItem, CompactMessageContent, CompactMessageRole,
 };
-use aelita_protocol::openai::utils::ModerationOutcome;
+use aelita_protocol::openai::responses::events::ResponsesStreamEvent;
+use aelita_protocol::openai::responses::input::{
+    InputItem, InputReasoningItem, ResponseInputContent,
+};
+use aelita_protocol::openai::responses::items::{
+    AdditionalToolsOutputRole, Annotation, ApplyPatchCallOutputStatus, ApplyPatchCallStatus,
+    AssistantPhase, CodeInterpreterCallStatus, ComputerAction, CustomToolCall, FileInputDetail,
+    FileSearchAttributeValue, FileSearchCallStatus, ImageDetail, ImageGenerationCallStatus,
+    ImageModerationStage, ItemStatus, McpCallStatus, OutputContent, OutputItem,
+    ProgramOutputStatus, ReasoningItem, ReasoningTextContent, SummaryTextContent, WebSearchAction,
+    WebSearchCallStatus, WebSearchResult,
+};
+use aelita_protocol::openai::responses::request::{CreateResponseRequest, ResponseInput};
+use aelita_protocol::openai::responses::tools::{
+    ComparisonFilterType, ComparisonFilterValue, CompoundFilterType, FileSearchFilter,
+    FileSearchRanker, ImageGenerationAction, ImageGenerationBackground, ImageGenerationComplexity,
+    ImageGenerationModel, ImageInputFidelity, ImageModeration, ImageOutputFormat, ImageQuality,
+    ImageSize, McpConnectorId, McpRequireApproval, McpToolApprovalSetting, ResponsesToolCall,
+    SearchContentType, SearchContextSize, Tool, ToolCallerKind,
+};
+use aelita_protocol::openai::responses::types::{
+    AccessPrograms, AllowedToolDefinition, AllowedToolSelector, AllowedToolsMode,
+    CyberAccessProgram, InputTransformationAction, InputTransformationReason,
+    InputTransformationType, PromptCacheDiagnostics, PromptCacheMissReason, PromptCacheMode,
+    PromptCacheTtl, ReasoningEffort, Response, ResponseErrorCode, ResponseImageContextCompression,
+    ResponseInstructions, ResponseObject, ResponsePromptVariable, ResponseStatus,
+    SpecificToolChoice, ToolChoice, ToolChoiceMode, Truncation, UnixTimestamp,
+};
+use aelita_protocol::openai::utils::{ModerationInputType, ModerationOutcome, ServiceTier, WireNumber};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
@@ -264,15 +274,10 @@ fn official_doc_all_requests_responses_and_sse_roundtrip_with_exact_types() {
             }
             "File search" => {
                 match &resp.output[0] {
-                    OutputItem::FileSearchCall {
-                        status,
-                        queries,
-                        results,
-                        ..
-                    } => {
-                        assert_eq!(*status, Some(FileSearchCallStatus::Completed));
-                        assert_eq!(queries, &["attributes of an ancient brown dragon"]);
-                        assert_eq!(*results, None);
+                    OutputItem::FileSearchCall(fs_call) => {
+                        assert_eq!(fs_call.status, Some(FileSearchCallStatus::Completed));
+                        assert_eq!(fs_call.queries, &["attributes of an ancient brown dragon"]);
+                        assert_eq!(fs_call.results, None);
                     }
                     other => panic!("expected FileSearchCall, got {other:?}"),
                 }
@@ -297,9 +302,9 @@ fn official_doc_all_requests_responses_and_sse_roundtrip_with_exact_types() {
                     other => panic!("expected Tool::Function, got {other:?}"),
                 }
                 match &resp.output[0] {
-                    OutputItem::FunctionCall { name, status, .. } => {
-                        assert_eq!(name.as_deref(), Some("get_current_weather"));
-                        assert_eq!(*status, Some(ItemStatus::Completed));
+                    OutputItem::FunctionCall(call) => {
+                        assert_eq!(call.name.as_deref(), Some("get_current_weather"));
+                        assert_eq!(call.status, Some(ItemStatus::Completed));
                     }
                     other => panic!("expected FunctionCall, got {other:?}"),
                 }
@@ -333,7 +338,7 @@ fn official_doc_all_requests_responses_and_sse_roundtrip_with_exact_types() {
                     other => panic!("expected Tool::WebSearchPreview, got {other:?}"),
                 }
                 match &resp.output[1] {
-                    OutputItem::Message { content, .. } => match &content[0] {
+                    OutputItem::Message(msg) => match &msg.content[0] {
                         OutputContent::OutputText { annotations, .. } => {
                             assert_eq!(annotations.len(), 3);
                             assert!(matches!(annotations[0], Annotation::UrlCitation { start_index: 442, end_index: 557, .. }));
@@ -698,11 +703,8 @@ fn all_31_input_items_and_response_instructions_roundtrip_strongly_typed() {
         other => panic!("expected AllowedTools, got {other:?}"),
     }
     assert!(matches!(
-        resp_with_item_instructions.output[0],
-        OutputItem::AdditionalTools {
-            role: AdditionalToolsOutputRole::Critic,
-            ..
-        }
+        &resp_with_item_instructions.output[0],
+        OutputItem::AdditionalTools(item) if item.role == AdditionalToolsOutputRole::Critic
     ));
 }
 
@@ -755,6 +757,63 @@ fn error_codes_cancelled_event_obfuscation_and_negative_typing_cases() {
     assert!(serde_json::from_str::<OutputItem>(r#"{"id":"fs_1","type":"file_search_call","queries":[],"results":[{"attributes":{"nested":{"a":1}}}]}"#).is_err());
     assert!(serde_json::from_str::<InputItem>(r#"{"type":123}"#).is_err());
     assert!(serde_json::from_str::<InputItem>(r#"{}"#).is_err());
+
+    // Compact items, ResponsesToolCall subset, Reasoning helpers, OutputItem identity/replay, and Display.
+    let compact = CompactItem::Message {
+        id: Some("msg_c1".to_owned()),
+        role: CompactMessageRole::User,
+        content: CompactMessageContent::Blocks(vec![
+            CompactContentBlock::InputText { text: "hi".to_owned() },
+            CompactContentBlock::Refusal { refusal: "no".to_owned() },
+        ]),
+        status: Some(ItemStatus::Completed),
+        phase: None,
+    };
+    let compact_rt: CompactItem =
+        serde_json::from_str(&serde_json::to_string(&compact).unwrap()).unwrap();
+    assert_eq!(compact_rt, compact);
+
+    let custom = CustomToolCall {
+        call_id: "call_c1".to_owned(),
+        input: "SELECT 1".to_owned(),
+        name: "sql".to_owned(),
+        id: None,
+        is_async: None,
+        caller: None,
+        namespace: None,
+    };
+    assert_eq!(
+        ResponsesToolCall::CustomToolCall(custom.clone()).identity(),
+        (Some("call_c1"), "custom_tool_call")
+    );
+    assert_eq!(
+        OutputItem::CustomToolCall(custom).identity(),
+        (Some("call_c1"), "custom_tool_call")
+    );
+    assert_eq!(OutputItem::Unknown.identity(), (None, "unknown"));
+
+    let mut input_reasoning = InputReasoningItem::synthesized("sum");
+    input_reasoning.content = Some(vec![ReasoningTextContent::new("body")]);
+    input_reasoning.status = Some(ItemStatus::Completed);
+    assert!(!input_reasoning.is_empty());
+    assert!(InputReasoningItem::default().is_empty());
+    assert_eq!(input_reasoning.plain_text(), "sum\nbody");
+    assert_eq!(input_reasoning.for_input_replay().status, None);
+
+    let out_reasoning = OutputItem::Reasoning(ReasoningItem {
+        id: "rs_1".to_owned(),
+        summary: vec![SummaryTextContent::new("s")],
+        content: Vec::new(),
+        encrypted_content: None,
+        status: Some(ItemStatus::Completed),
+    });
+    assert!(matches!(
+        out_reasoning.for_input_replay(),
+        OutputItem::Reasoning(ref r) if r.status.is_none()
+    ));
+    assert!(AssistantPhase::Commentary.is_nonterminal());
+    assert!(!AssistantPhase::FinalAnswer.is_nonterminal());
+    assert_eq!(format!("{}", AssistantPhase::Commentary), "commentary");
 }
 
 fn strip_local_gateway_telemetry(val: &mut Value) {

@@ -6,9 +6,8 @@ use std::sync::Arc;
 use aelita_protocol::anthropic::types::request::AnthropicRequestOptions;
 use aelita_protocol::anthropic::types::tools::Tool as AnthropicTool;
 use aelita_protocol::openai::completions::request::ChatCompletionRequestOptions;
-use aelita_protocol::openai::responses::types::{
-    ResponsesRequestOptions, Tool as OpenAiResponsesTool, ToolCallerKind,
-};
+use aelita_protocol::openai::responses::request::ResponsesRequestOptions;
+use aelita_protocol::openai::responses::tools::{Tool as OpenAiResponsesTool, ToolCallerKind};
 use aelita_types::anthropic::CacheControl;
 use aelita_types::basic_types::{ToolChoice, ToolSpec};
 use aelita_types::context::{Context, ConversationItem};

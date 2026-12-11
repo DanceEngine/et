@@ -131,6 +131,7 @@ wire_structs! {
     pub struct AudioDelta { ? data: String, ? transcript: String, ? id: String, ? expires_at: u64, }
     pub struct FunctionCallStream { ? name: String, ? arguments: String, }
     pub struct ChatCompletionUrlCitation { end_index: u32, start_index: u32, title: String, url: String, }
+    pub struct ChatCompletionUrlCitationAnnotation { url_citation: ChatCompletionUrlCitation, }
     pub struct ChatCompletionAudio { id: String, data: String, expires_at: u64, transcript: String, }
     #[serde(deny_unknown_fields)]
     pub struct ChatCompletionFunctionCall { name: String, arguments: String, }
@@ -138,6 +139,8 @@ wire_structs! {
     pub struct ChatCompletionMessageToolCallFunction { name: String, arguments: String, }
     #[serde(deny_unknown_fields)]
     pub struct ChatCompletionMessageToolCallCustom { name: String, input: String, }
+    pub struct ChatCompletionFunctionToolCall { id: String, function: ChatCompletionMessageToolCallFunction, }
+    pub struct ChatCompletionCustomToolCall { id: String, custom: ChatCompletionMessageToolCallCustom, }
     pub struct ChatCompletionDeleted { id: String, deleted: bool, object: ChatCompletionDeletedObject, }
 
     pub struct ChatCompletionMessage {
@@ -152,13 +155,13 @@ wire_structs! {
 wire_tagged_enum! {
     #[serde(tag = "type", rename_all = "snake_case")]
     pub enum ChatCompletionAnnotation {
-        UrlCitation { url_citation: ChatCompletionUrlCitation, },
+        UrlCitation(ChatCompletionUrlCitationAnnotation),
     }
 
     #[serde(tag = "type", rename_all = "snake_case")]
     pub enum ChatCompletionMessageToolCall {
-        Function { id: String, function: ChatCompletionMessageToolCallFunction, },
-        Custom { id: String, custom: ChatCompletionMessageToolCallCustom, },
+        Function(ChatCompletionFunctionToolCall),
+        Custom(ChatCompletionCustomToolCall),
     }
 }
 
@@ -208,7 +211,8 @@ impl ChatCompletionMessageToolCall {
     #[must_use]
     pub fn id(&self) -> Option<&str> {
         match self {
-            Self::Function { id, .. } | Self::Custom { id, .. } => Some(id.as_str()),
+            Self::Function(call) => Some(call.id.as_str()),
+            Self::Custom(call) => Some(call.id.as_str()),
             Self::Unknown => None,
         }
     }

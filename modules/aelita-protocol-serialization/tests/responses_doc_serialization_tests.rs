@@ -13,26 +13,28 @@ use aelita_protocol_serialization::anthropic_types::types::request::AnthropicReq
 use aelita_protocol_serialization::anthropic_types::types::tools::{
     BuiltInTool as AnthropicBuiltInTool, Tool as AnthropicTool,
 };
+use aelita_protocol_serialization::openai_responses_types::items::ToolSearchExecution;
+use aelita_protocol_serialization::openai_responses_types::request::{
+    BackgroundCompletionWindow, BackgroundOptions, ContextManagementEntry, ContextManagementType,
+    ConversationParam, CreateResponseRequest, ModerationPolicyMode, ModerationPolicyRule,
+    RequestAccessPrograms, RequestImageConfig, RequestImageContextCompression,
+    RequestModerationConfig, RequestModerationPolicy, RequestPromptCacheOptions, ResponseIncludable, ResponseInput, ResponsesReasoningOptions,
+    ResponsesRequestOptions, StorageRouting, StreamOptions,
+};
+use aelita_protocol_serialization::openai_responses_types::tools::{
+    ApplyPatchTool, CodeInterpreterContainer, CodeInterpreterContainerAuto, CodeInterpreterTool,
+    ComputerEnvironment, ComputerUsePreviewTool, ContainerAutoType, ContainerMemoryLimit,
+    ContainerNetworkPolicy, CustomTool, CustomToolGrammarSyntax, CustomToolInputFormat,
+    FileSearchTool, FunctionTool, ImageGenerationTool, ImageOutputFormat, ImageQuality, ImageSize,
+    McpTool, NamespaceFunctionTool, NamespaceTool, NamespaceToolDef, SearchContentType,
+    SearchContextSize, ShellTool, ShellToolEnvironment, Tool, ToolCallerKind, ToolSearchTool,
+    WebSearchImageSettings, WebSearchPreviewTool, WebSearchTool, WebSearchToolFilters,
+};
 use aelita_protocol_serialization::openai_responses_types::types::{
-    AllowedToolDefinition, AllowedToolSelector, AllowedToolsMode, ApplyPatchTool,
-    BackgroundCompletionWindow, BackgroundOptions, CodeInterpreterContainer,
-    CodeInterpreterContainerAuto, CodeInterpreterTool, ComputerEnvironment,
-    ComputerUsePreviewTool, ContainerAutoType, ContainerMemoryLimit, ContainerNetworkPolicy,
-    ContextManagementEntry, ContextManagementType, ConversationParam, CreateResponseRequest,
-    CustomTool, CustomToolGrammarSyntax, CustomToolInputFormat, CyberAccessProgram,
-    FileSearchTool, FunctionTool, ImageGenerationTool, ImageOutputFormat, ImageQuality,
-    ImageSize, McpTool, ModerationPolicyMode, ModerationPolicyRule, NamespaceFunctionTool,
-    NamespaceTool, NamespaceToolDef, PromptCacheMode, PromptCacheRetention, PromptCacheTtl,
-    ReasoningConfig as WireReasoningConfig, ReasoningContext, ReasoningEffort, ReasoningMode,
-    ReasoningSummaryMode, RequestAccessPrograms,
-    RequestImageConfig, RequestImageContextCompression, RequestModerationConfig,
-    RequestModerationPolicy, RequestPromptCacheOptions, ResponseIncludable, ResponseInput,
-    ResponsePrompt, ResponsePromptVariable, ResponsesReasoningOptions, ResponsesRequestOptions,
-    SearchContentType, SearchContextSize, ShellTool, ShellToolEnvironment, SpecificToolChoice,
-    StorageRouting, StreamOptions, Tool, ToolCallerKind, ToolChoice as ResponsesToolChoice,
-    ToolChoiceMode, ToolSearchExecution, ToolSearchTool, Truncation, WebSearchImageSettings,
-    WebSearchPreviewTool,
-    WebSearchTool, WebSearchToolFilters,
+    AllowedToolDefinition, AllowedToolSelector, AllowedToolsMode, CyberAccessProgram,
+    PromptCacheMode, PromptCacheRetention, PromptCacheTtl, ReasoningConfig as WireReasoningConfig,
+    ReasoningContext, ReasoningEffort, ReasoningMode, ReasoningSummaryMode, ResponsePrompt,
+    ResponsePromptVariable, SpecificToolChoice, ToolChoice as ResponsesToolChoice, ToolChoiceMode, Truncation,
 };
 use aelita_protocol_serialization::{
     ApiProtocol, Context, HostedTool, InferenceConfig, MaxOutputTokens, ModelId, ReasoningConfig,
