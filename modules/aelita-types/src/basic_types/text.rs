@@ -2,14 +2,14 @@
 
 use std::sync::Arc;
 
-use crate::anthropic::CacheControl;
+use aelita_protocol::anthropic::types::tools::CacheControlEphemeral;
 use crate::macros::wire_struct;
 
-wire_struct! { pub struct Text { pub text: Arc<str>, pub cache_control?: CacheControl } }
+wire_struct! { pub struct Text { pub text: Arc<str>, pub cache_control?: CacheControlEphemeral } }
 
 impl Text {
     #[must_use]
-    pub fn new(text: impl Into<Arc<str>>, cache_control: Option<CacheControl>) -> Self {
+    pub fn new(text: impl Into<Arc<str>>, cache_control: Option<CacheControlEphemeral>) -> Self {
         Self {
             text: text.into(),
             cache_control,
@@ -21,7 +21,7 @@ impl Text {
     }
     #[must_use]
     pub fn with_ephemeral_cache(text: impl Into<Arc<str>>) -> Self {
-        Self::new(text, Some(CacheControl::ephemeral()))
+        Self::new(text, Some(CacheControlEphemeral::ephemeral()))
     }
     #[must_use]
     pub fn as_str(&self) -> &str {

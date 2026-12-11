@@ -7,33 +7,52 @@ use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::anthropic::CacheControl;
+use aelita_protocol::anthropic::types::tools::CacheControlEphemeral;
 use crate::id::{ToolCallId, ToolName};
 use crate::macros::{impl_with_opt, join_non_empty, wire_structs};
 
 use super::{File, Image, ImageMediaType, Text};
 
-/// 结构化工具输入参数（JSON 值透明封装）。
+/// 结构化工具输入参数（`Arc<Value>` JSON 值透明封装，`Clone` 为 O(1) 引用计数递增）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct ToolInput(pub Value);
+pub struct ToolInput(Arc<Value>);
 
 impl ToolInput {
     #[must_use]
     pub fn new(value: Value) -> Self {
+        Self(Arc::new(value))
+    }
+
+    #[must_use]
+    pub fn from_arc(value: Arc<Value>) -> Self {
         Self(value)
     }
 
     #[must_use]
     pub fn from_json_str_or_empty(raw: &str) -> Self {
         serde_json::from_str::<Value>(raw)
-            .map(Self)
-            .unwrap_or_else(|_| Self(Value::Object(Map::new())))
+            .map(Self::new)
+            .unwrap_or_else(|_| Self::new(Value::Object(Map::new())))
     }
 
     #[must_use]
     pub fn as_value(&self) -> &Value {
         &self.0
+    }
+
+    #[must_use]
+    pub fn as_arc(&self) -> &Arc<Value> {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_value(self) -> Value {
+        Arc::unwrap_or_clone(self.0)
+    }
+
+    pub fn make_mut(&mut self) -> &mut Value {
+        Arc::make_mut(&mut self.0)
     }
 }
 
@@ -50,12 +69,12 @@ pub fn sanitize_tool_arguments(arguments: &str) -> Cow<'_, str> {
 wire_structs! {
     pub struct ToolUse {
         pub id: ToolCallId, pub name: ToolName, pub input: ToolInput,
-        pub raw_arguments?: Arc<str>, pub cache_control?: CacheControl,
+        pub raw_arguments?: Arc<str>, pub cache_control?: CacheControlEphemeral,
     }
     pub struct ToolSpec { pub name: ToolName, pub description?: Arc<str>, pub parameters: Value }
     pub struct ToolCallResult {
         pub tool_use_id: ToolCallId, pub content: Vec<ToolExecOutput>,
-        pub is_error?: bool, pub cache_control?: CacheControl,
+        pub is_error?: bool, pub cache_control?: CacheControlEphemeral,
     }
 }
 
@@ -73,12 +92,12 @@ impl ToolUse {
 
     impl_with_opt! {
         with_raw_arguments => raw_arguments: into Arc<str>;
-        with_cache_control => cache_control: CacheControl;
+        with_cache_control => cache_control: CacheControlEphemeral;
     }
 
     #[must_use]
     pub fn new_with_default_cache(id: ToolCallId, name: ToolName, input: ToolInput) -> Self {
-        Self::new(id, name, input).with_cache_control(CacheControl::ephemeral())
+        Self::new(id, name, input).with_cache_control(CacheControlEphemeral::ephemeral())
     }
 
     #[must_use]
@@ -88,7 +107,7 @@ impl ToolUse {
         {
             return Cow::Borrowed(raw);
         }
-        serde_json::to_string(&self.input.0)
+        serde_json::to_string(self.input.as_value())
             .map(Cow::Owned)
             .unwrap_or(Cow::Borrowed("{}"))
     }
@@ -135,7 +154,7 @@ pub enum ToolExecOutput {
 
 impl ToolExecOutput {
     #[must_use]
-    pub fn text(result: impl Into<Arc<str>>, cache_control: Option<CacheControl>) -> Self {
+    pub fn text(result: impl Into<Arc<str>>, cache_control: Option<CacheControlEphemeral>) -> Self {
         Self::Text(Text::new(result, cache_control))
     }
     #[must_use]
@@ -146,7 +165,7 @@ impl ToolExecOutput {
     pub fn base64_image(
         data: impl Into<Arc<str>>,
         media_type: ImageMediaType,
-        cache_control: Option<CacheControl>,
+        cache_control: Option<CacheControlEphemeral>,
     ) -> Self {
         Self::Image(Image::base64(data, media_type, cache_control))
     }
@@ -158,7 +177,7 @@ impl ToolExecOutput {
         Self::Image(Image::base64(
             data,
             media_type,
-            Some(CacheControl::ephemeral()),
+            Some(CacheControlEphemeral::ephemeral()),
         ))
     }
     #[must_use]
@@ -190,7 +209,7 @@ impl ToolCallResult {
     pub fn deny(tool_use_id: ToolCallId, source: ToolDenialSource, why: &str) -> Self {
         Self::error_text(tool_use_id, source.format_message(why))
     }
-    impl_with_opt! { with_cache_control => cache_control: CacheControl; }
+    impl_with_opt! { with_cache_control => cache_control: CacheControlEphemeral; }
     #[must_use]
     pub fn text_content(&self) -> String {
         join_non_empty(self.content.iter().filter_map(|item| match item {

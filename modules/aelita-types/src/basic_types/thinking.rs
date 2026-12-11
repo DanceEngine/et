@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize, de::Error as DeError};
 
-use crate::openai::responses::ReasoningItem as ResponsesReasoning;
+use aelita_protocol::openai::responses::items::ReasoningItem as ResponsesReasoning;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Thinking {
@@ -53,12 +53,14 @@ impl Thinking {
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.thinking.is_empty()
-            && self.signature.is_none()
-            && self
-                .responses
-                .as_ref()
-                .is_none_or(ResponsesReasoning::is_empty)
+        let responses_empty = match self.responses.as_ref() {
+            Some(native) => native.is_empty(),
+            None => {
+                // 未附带 Responses 原生推理条目时视为该部分为空。
+                true
+            }
+        };
+        self.thinking.is_empty() && self.signature.is_none() && responses_empty
     }
 }
 

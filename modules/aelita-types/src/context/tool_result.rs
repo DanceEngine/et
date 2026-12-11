@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::anthropic::CacheControl;
+use aelita_protocol::anthropic::types::tools::CacheControlEphemeral;
 use crate::basic_types::{ToolCallResult, ToolDenialSource, ToolExecOutput};
 use crate::id::ToolCallId;
 use crate::macros::{impl_with_opt, is_false, join_non_empty, wire_struct};
@@ -12,7 +12,7 @@ wire_struct! {
         pub tool_call_id: ToolCallId,
         pub content: Vec<ToolExecOutput>,
         #[serde(default, skip_serializing_if = "is_false")] pub is_error: bool,
-        pub cache_control?: CacheControl,
+        pub cache_control?: CacheControlEphemeral,
     }
 }
 
@@ -50,7 +50,7 @@ impl ToolResultItem {
     pub fn deny(tool_call_id: ToolCallId, source: ToolDenialSource, why: &str) -> Self {
         Self::error_text(tool_call_id, source.format_message(why))
     }
-    impl_with_opt! { with_cache_control => cache_control: CacheControl; }
+    impl_with_opt! { with_cache_control => cache_control: CacheControlEphemeral; }
     #[must_use]
     pub fn text_content(&self) -> String {
         join_non_empty(self.content.iter().filter_map(|item| match item {

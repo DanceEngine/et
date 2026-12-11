@@ -1,4 +1,4 @@
-//! 跨协议共享的协议类型、推理等级、推理摘要与助手输出阶段定义。
+//! 跨协议共享的协议类型、推理等级与推理摘要定义。
 
 use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::ops::{Add, AddAssign};
@@ -135,22 +135,6 @@ impl ReasoningSummary {
 impl Display for ReasoningSummary {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         f.write_str(self.as_str())
-    }
-}
-
-/// 供应商原生的助手输出阶段；框架判定的最终输出另由 `final_output` 保存。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AssistantPhase {
-    Commentary,
-    PartialAnswer,
-    FinalAnswer,
-}
-
-impl AssistantPhase {
-    #[must_use]
-    pub const fn is_nonterminal(self) -> bool {
-        matches!(self, Self::Commentary | Self::PartialAnswer)
     }
 }
 

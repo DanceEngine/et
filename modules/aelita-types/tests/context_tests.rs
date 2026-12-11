@@ -8,10 +8,21 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use aelita_types::anthropic::{
-    CacheControl, CacheScope, CacheTtl, CompactionBlock as AnthropicCompactionBlock, ImageBlock,
-    ImageSource as AnthropicImageSource, MessagesContentBlock, RedactedThinkingBlock, TextBlock,
-    ThinkingBlock,
+use aelita_protocol::anthropic::types::content::{
+    CompactionBlock as AnthropicCompactionBlock, ContentBlock as AnthropicContentBlock, ImageBlock,
+    ImageMediaType as AnthropicImageMediaType, ImageSource as AnthropicImageSource,
+    RedactedThinkingBlock, TextBlock, ThinkingBlock,
+};
+use aelita_protocol::anthropic::types::tools::{CacheControlEphemeral, CacheTtl};
+use aelita_protocol::openai::completions::input::{AssistantAudioRef, RefusalContentPart};
+use aelita_protocol::openai::responses::compaction::{
+    CompactItem, CompactMessageContent, CompactMessageRole,
+};
+use aelita_protocol::openai::responses::items::{
+    AssistantPhase, AssistantRole, CodeInterpreterCallStatus, CodeInterpreterToolCall,
+    CustomToolCall, ItemStatus, OutputItem, OutputMessageItem,
+    ReasoningItem as ResponsesReasoningItem, ReasoningTextContent, SummaryTextContent,
+    WebSearchAction, WebSearchCallStatus, WebSearchToolCall,
 };
 use aelita_types::basic_types::{
     Audio, Base64Image, ContentBlock, File, Image, ImageDetail, ImageMediaType, ImageSource, Text,
@@ -29,16 +40,10 @@ use aelita_types::id::{
     HttpStatusCode, MediaUrl, MessageId, ModelFingerprint, ModelId, PromptId, PromptSegmentSource,
     ProviderMessageId, ResponseId, SessionId, Timestamp, TokenCount, ToolCallId, ToolName,
 };
-use aelita_types::openai::completions::{AudioReference, RefusalContent};
-use aelita_types::openai::responses::{
-    CodeInterpreterToolCall, CompactItem, CompactMessageContent, CustomToolCall, OutputItem,
-    OutputMessageItem, ReasoningItem as ResponsesReasoningItem, ReasoningTextContent,
-    SummaryTextContent, WebSearchAction, WebSearchToolCall,
-};
 use aelita_types::prompt::{
     Delivery, Prompt, PromptContent, PromptSource, SystemPrompt, SystemPromptSegment, TrustLevel,
 };
-use aelita_types::protocol::{ApiProtocol, AssistantPhase, ReasoningEffort};
+use aelita_types::protocol::{ApiProtocol, ReasoningEffort};
 use aelita_types::truncate_bytes;
 use serde_json::json;
 
@@ -173,10 +178,10 @@ fn conversation_item_all_nine_variants_roundtrip() {
     let file_id = FileId::try_new(Arc::<str>::from("file_01")).unwrap();
 
     // 1. System
-    let system_item =
-        ConversationItem::System(SystemItem::primary("You are Aelita.").with_cache_control(
-            CacheControl::ephemeral_with_ttl(CacheTtl::OneHour).with_scope(CacheScope::Global),
-        ));
+    let system_item = ConversationItem::System(
+        SystemItem::primary("You are Aelita.")
+            .with_cache_control(CacheControlEphemeral::ephemeral_with_ttl(CacheTtl::OneHour)),
+    );
 
     // 2. User (multimodal + provenance + interrupt)
     let prompt = Prompt {
@@ -220,22 +225,22 @@ fn conversation_item_all_nine_variants_roundtrip() {
                     tool_name,
                     ToolInput::new(json!({"cmd": "ls"})),
                 )),
-                ContentBlock::Refusal(RefusalContent::new("cannot comply")),
+                ContentBlock::Refusal(RefusalContentPart {
+                    refusal: "cannot comply".to_owned(),
+                }),
             ],
         )
         .with_provider_id(ProviderMessageId::try_new("msg_123".to_owned()).unwrap())
         .with_model_fingerprint(ModelFingerprint::try_new("fp_abc".to_owned()).unwrap())
         .with_phase(AssistantPhase::Commentary)
         .with_final_output(false)
-        .with_messages_content(vec![MessagesContentBlock::Text(TextBlock {
+        .with_messages_content(vec![AnthropicContentBlock::Text(TextBlock {
             text: "Running tool".to_owned(),
             citations: None,
             cache_control: None,
         })])
-        .with_audio(AudioReference {
-            id: Arc::<str>::from("audio_01"),
-            expires_at: Some(9_999_999),
-            transcript: Some(Arc::<str>::from("hi")),
+        .with_audio(AssistantAudioRef {
+            id: "audio_01".to_owned(),
         }),
     );
 
@@ -249,19 +254,20 @@ fn conversation_item_all_nine_variants_roundtrip() {
             ],
             false,
         )
-        .with_cache_control(CacheControl::ephemeral()),
+        .with_cache_control(CacheControlEphemeral::ephemeral()),
     );
 
     // 5. BackendToolCall
     let backend_web = ConversationItem::BackendToolCall(BackendToolCallItem::new(
         BackendToolKind::WebSearch(WebSearchToolCall {
             id: "ws_1".to_owned(),
-            status: Some("completed".to_owned()),
+            status: Some(WebSearchCallStatus::Completed),
             action: Some(WebSearchAction::Search {
                 query: Some("rust serde".to_owned()),
                 queries: Vec::new(),
                 sources: Vec::new(),
             }),
+            results: None,
         }),
     ));
     let backend_x = ConversationItem::BackendToolCall(BackendToolCallItem::new(
@@ -281,7 +287,7 @@ fn conversation_item_all_nine_variants_roundtrip() {
             code: Some("print('hello')".to_owned()),
             container_id: None,
             outputs: None,
-            status: Some("completed".to_owned()),
+            status: Some(CodeInterpreterCallStatus::Completed),
         }),
     ));
 
@@ -292,7 +298,7 @@ fn conversation_item_all_nine_variants_roundtrip() {
             summary: vec![SummaryTextContent::new("plan")],
             content: vec![ReasoningTextContent::new("details")],
             encrypted_content: Some("enc_99".to_owned()),
-            status: Some("completed".to_owned()),
+            status: Some(ItemStatus::Completed),
         }));
     let reasoning_anthropic = ConversationItem::Reasoning(ReasoningItem::from_anthropic(
         ThinkingBlock::new("deep thought", Some("sig_1".to_owned())),
@@ -307,9 +313,9 @@ fn conversation_item_all_nine_variants_roundtrip() {
         vec![OutputItem::Message(OutputMessageItem {
             id: "msg_rs_1".to_owned(),
             phase: Some(AssistantPhase::FinalAnswer),
-            role: Some("assistant".to_owned()),
+            role: Some(AssistantRole::Assistant),
             content: Vec::new(),
-            status: Some("completed".to_owned()),
+            status: Some(ItemStatus::Completed),
         })],
         vec![ConversationItem::System(SystemItem::synthetic(
             "projected",
@@ -319,7 +325,7 @@ fn conversation_item_all_nine_variants_roundtrip() {
 
     // 8. MessagesPause
     let messages_pause = ConversationItem::MessagesPause(MessagesPauseHistory::new(
-        vec![MessagesContentBlock::Text(TextBlock {
+        vec![AnthropicContentBlock::Text(TextBlock {
             text: "paused progress".to_owned(),
             citations: None,
             cache_control: None,
@@ -342,7 +348,7 @@ fn conversation_item_all_nine_variants_roundtrip() {
             },
             CompactItem::Message {
                 id: None,
-                role: "user".to_owned(),
+                role: CompactMessageRole::User,
                 content: CompactMessageContent::Text("retained".to_owned()),
                 status: None,
                 phase: None,
@@ -401,7 +407,7 @@ fn conversation_item_all_nine_variants_roundtrip() {
     // 验证 fork 生成独立副本，修改互不影响
     let mut forked = ctx.fork();
     let stripped = forked.strip_images_by_url(&[img_url]);
-    assert_eq!(stripped, 1);
+    assert_eq!(stripped.count, 1);
     assert_eq!(
         forked.conversations()[1].text_content(),
         format!("Inspect these\n{IMAGE_STRIP_PLACEHOLDER}")
@@ -412,11 +418,12 @@ fn conversation_item_all_nine_variants_roundtrip() {
 
 #[test]
 fn system_prompt_and_utf8_safe_truncation() {
+    let ephemeral = CacheControlEphemeral::ephemeral();
     let segment = SystemPromptSegment::new(
         PromptSegmentSource::try_new(Arc::<str>::from("core")).unwrap(),
         "rules",
     )
-    .with_cache_control(CacheControl::ephemeral());
+    .with_cache_control(ephemeral);
     let sp = Arc::new(SystemPrompt::new(vec![segment]));
     assert!(!sp.is_empty());
 
@@ -427,7 +434,7 @@ fn system_prompt_and_utf8_safe_truncation() {
     assert_eq!(truncate_bytes(text, 100), text);
 
     let plain = Text::with_ephemeral_cache("cached");
-    assert_eq!(plain.cache_control, Some(CacheControl::ephemeral()));
+    assert_eq!(plain.cache_control, Some(ephemeral));
     assert_eq!(
         ImageSource::base64("QUFB", ImageMediaType::Png),
         ImageSource::Base64(Base64Image::new("QUFB", ImageMediaType::Png))
@@ -516,14 +523,18 @@ fn assistant_has_visible_content_matches_text_tool_refusal_semantics() {
             now,
             model.clone(),
             ReasoningEffort::None,
-            vec![ContentBlock::Refusal(RefusalContent::new(""))],
+            vec![ContentBlock::Refusal(RefusalContentPart {
+                refusal: String::new(),
+            })],
         ),
         AssistantItem::new(
             ResponseId::now_v7(),
             now,
             model.clone(),
             ReasoningEffort::None,
-            vec![ContentBlock::Refusal(RefusalContent::new("denied"))],
+            vec![ContentBlock::Refusal(RefusalContentPart {
+                refusal: "denied".to_owned(),
+            })],
         ),
         AssistantItem::new(
             ResponseId::now_v7(),
@@ -543,7 +554,7 @@ fn assistant_has_visible_content_matches_text_tool_refusal_semantics() {
             ReasoningEffort::None,
             vec![],
         )
-        .with_messages_content(vec![MessagesContentBlock::Text(TextBlock {
+        .with_messages_content(vec![AnthropicContentBlock::Text(TextBlock {
             text: String::new(),
             citations: None,
             cache_control: None,
@@ -555,7 +566,7 @@ fn assistant_has_visible_content_matches_text_tool_refusal_semantics() {
             ReasoningEffort::None,
             vec![],
         )
-        .with_messages_content(vec![MessagesContentBlock::Text(TextBlock {
+        .with_messages_content(vec![AnthropicContentBlock::Text(TextBlock {
             text: "from messages_content".to_owned(),
             citations: None,
             cache_control: None,
@@ -593,12 +604,12 @@ fn strip_images_covers_assistant_messages_pause_hashset_and_depth_guard() {
             ],
         )
         .with_messages_content(vec![
-            MessagesContentBlock::Text(TextBlock {
+            AnthropicContentBlock::Text(TextBlock {
                 text: "answer".to_owned(),
                 citations: None,
                 cache_control: None,
             }),
-            MessagesContentBlock::Image(ImageBlock {
+            AnthropicContentBlock::Image(ImageBlock {
                 source: AnthropicImageSource::Url {
                     url: target_url.as_str().to_owned(),
                 },
@@ -608,15 +619,15 @@ fn strip_images_covers_assistant_messages_pause_hashset_and_depth_guard() {
     ));
     ctx.push(ConversationItem::MessagesPause(MessagesPauseHistory::new(
         vec![
-            MessagesContentBlock::Image(ImageBlock {
+            AnthropicContentBlock::Image(ImageBlock {
                 source: AnthropicImageSource::Url {
                     url: target_url.as_str().to_owned(),
                 },
                 cache_control: None,
             }),
-            MessagesContentBlock::Image(ImageBlock {
+            AnthropicContentBlock::Image(ImageBlock {
                 source: AnthropicImageSource::Base64 {
-                    media_type: "image/png".to_owned(),
+                    media_type: AnthropicImageMediaType::ImagePng,
                     data: "QUFB".to_owned(),
                 },
                 cache_control: None,
@@ -626,7 +637,7 @@ fn strip_images_covers_assistant_messages_pause_hashset_and_depth_guard() {
     )));
 
     // Empty target slice is a no-op
-    assert_eq!(ctx.strip_images_by_url(&[]), 0);
+    assert_eq!(ctx.strip_images_by_url(&[]).count, 0);
 
     // >8 URLs exercises HashSet matcher path and strips Assistant + MessagesPause URL images
     let mut url_batch: Vec<MediaUrl> = (0..10)
@@ -634,12 +645,16 @@ fn strip_images_covers_assistant_messages_pause_hashset_and_depth_guard() {
             MediaUrl::try_new(Arc::<str>::from(format!("https://example.com/u{i}.png"))).unwrap()
         })
         .collect();
-    url_batch.push(target_url);
-    assert_eq!(ctx.strip_images_by_url(&url_batch), 3);
+    url_batch.push(target_url.clone());
+    let by_url = ctx.strip_images_by_url(&url_batch);
+    assert_eq!(by_url.count, 3);
+    assert_eq!(by_url.urls, vec![target_url]);
 
     // Remaining images (keep_url in Assistant + base64 in MessagesPause) are removed by strip_images
-    let remaining_urls = ctx.strip_images();
-    assert_eq!(remaining_urls, vec![keep_url]);
+    let remaining = ctx.strip_images();
+    assert_eq!(remaining.count, 2);
+    assert_eq!(remaining.urls, vec![keep_url]);
+    assert_eq!(ctx.image_count(), 0);
 
     // Recursion depth guard (> 16 nested ResponsesOutput) must not overflow stack
     let leaf_url = MediaUrl::try_new(Arc::<str>::from("https://example.com/deep.png")).unwrap();
@@ -661,5 +676,5 @@ fn strip_images_covers_assistant_messages_pause_hashset_and_depth_guard() {
         ));
     }
     let mut deep_ctx = Context::from_conversations(vec![nested]);
-    assert_eq!(deep_ctx.strip_images_by_url(&[leaf_url]), 0);
+    assert_eq!(deep_ctx.strip_images_by_url(&[leaf_url]).count, 0);
 }

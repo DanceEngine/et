@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::anthropic::CacheControl;
+use aelita_protocol::anthropic::types::tools::CacheControlEphemeral;
 use crate::basic_types::{Audio, File, Image, Text, Video};
 use crate::id::{PromptId, PromptSegmentSource, Timestamp};
 use crate::macros::{impl_with_opt, join_non_empty, wire_structs};
@@ -18,7 +18,7 @@ wire_structs! {
 
     /// 系统提示词单个有序段落。
     pub struct SystemPromptSegment {
-        pub source: PromptSegmentSource, pub content: Arc<str>, pub cache_control?: CacheControl,
+        pub source: PromptSegmentSource, pub content: Arc<str>, pub cache_control?: CacheControlEphemeral,
     }
 }
 
@@ -36,11 +36,11 @@ impl Prompt {
     }
 
     #[must_use]
-    pub fn system_injection_text(
+    pub fn system_injection(
         id: PromptId,
         created_at: Timestamp,
         delivery: Delivery,
-        text: impl Into<Arc<str>>,
+        content: Vec<PromptContent>,
     ) -> Self {
         Self {
             id,
@@ -48,8 +48,18 @@ impl Prompt {
             delivery,
             created_at,
             trust: TrustLevel::Internal,
-            content: vec![PromptContent::text(text)],
+            content,
         }
+    }
+
+    #[must_use]
+    pub fn system_injection_text(
+        id: PromptId,
+        created_at: Timestamp,
+        delivery: Delivery,
+        text: impl Into<Arc<str>>,
+    ) -> Self {
+        Self::system_injection(id, created_at, delivery, vec![PromptContent::text(text)])
     }
 
     #[must_use]
@@ -107,7 +117,10 @@ impl PromptContent {
     }
 
     #[must_use]
-    pub fn text_with_cache(text: impl Into<Arc<str>>, cache_control: Option<CacheControl>) -> Self {
+    pub fn text_with_cache(
+        text: impl Into<Arc<str>>,
+        cache_control: Option<CacheControlEphemeral>,
+    ) -> Self {
         Self::Text(Text::new(text, cache_control))
     }
 }
@@ -140,5 +153,5 @@ impl SystemPromptSegment {
             cache_control: None,
         }
     }
-    impl_with_opt! { with_cache_control => cache_control: CacheControl; }
+    impl_with_opt! { with_cache_control => cache_control: CacheControlEphemeral; }
 }

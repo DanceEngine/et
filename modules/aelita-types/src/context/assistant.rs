@@ -2,12 +2,13 @@
 
 use std::sync::Arc;
 
-use crate::anthropic::MessagesContentBlock;
+use aelita_protocol::anthropic::types::content::ContentBlock as AnthropicContentBlock;
+use aelita_protocol::openai::completions::input::AssistantAudioRef;
+use aelita_protocol::openai::responses::items::AssistantPhase;
 use crate::basic_types::{ContentBlock, ToolUse};
 use crate::id::{ModelFingerprint, ModelId, ProviderMessageId, ResponseId, Timestamp};
 use crate::macros::{impl_with_opt, is_false, join_non_empty, wire_struct};
-use crate::openai::completions::AudioReference;
-use crate::protocol::{AssistantPhase, ReasoningEffort};
+use crate::protocol::ReasoningEffort;
 
 wire_struct! {
     no_eq pub struct AssistantItem {
@@ -16,8 +17,8 @@ wire_struct! {
         pub model_fingerprint?: ModelFingerprint, pub phase?: AssistantPhase,
         #[serde(default, skip_serializing_if = "is_false")] pub final_output: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")] pub content: Vec<ContentBlock>,
-        pub messages_content?: Arc<[MessagesContentBlock]>,
-        pub audio?: AudioReference,
+        pub messages_content?: Arc<[AnthropicContentBlock]>,
+        pub audio?: AssistantAudioRef,
     }
 }
 
@@ -52,8 +53,8 @@ impl AssistantItem {
         with_model_fingerprint => model_fingerprint: ModelFingerprint;
         with_phase => phase: AssistantPhase;
         with_final_output = final_output: bool;
-        with_messages_content => messages_content: into Arc<[MessagesContentBlock]>;
-        with_audio => audio: AudioReference;
+        with_messages_content => messages_content: into Arc<[AnthropicContentBlock]>;
+        with_audio => audio: AssistantAudioRef;
     }
 
     pub fn tool_uses(&self) -> impl Iterator<Item = &ToolUse> {
@@ -65,7 +66,7 @@ impl AssistantItem {
 
     pub fn refusals(&self) -> impl Iterator<Item = &str> {
         self.content.iter().filter_map(|b| match b {
-            ContentBlock::Refusal(r) => Some(r.as_str()),
+            ContentBlock::Refusal(r) => Some(r.refusal.as_str()),
             _ => None,
         })
     }
@@ -84,7 +85,7 @@ impl AssistantItem {
         self.messages_content
             .as_deref()
             .map_or_else(String::new, |blocks| {
-                join_non_empty(blocks.iter().filter_map(MessagesContentBlock::plain_text))
+                join_non_empty(blocks.iter().filter_map(AnthropicContentBlock::plain_text))
             })
     }
 
@@ -94,12 +95,12 @@ impl AssistantItem {
         self.content.iter().any(|block| match block {
             ContentBlock::Text(text) => !text.is_empty(),
             ContentBlock::ToolUse(_) => true,
-            ContentBlock::Refusal(refusal) => !refusal.as_str().is_empty(),
+            ContentBlock::Refusal(refusal) => !refusal.refusal.is_empty(),
             _ => false,
         }) || self.messages_content.as_deref().is_some_and(|blocks| {
             blocks
                 .iter()
-                .any(|b| b.plain_text().is_some_and(|t| !t.is_empty()))
+                .any(|block| block.plain_text().is_some_and(|text| !text.is_empty()))
         })
     }
 }

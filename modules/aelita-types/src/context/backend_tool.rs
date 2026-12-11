@@ -1,11 +1,12 @@
 //! 服务端托管执行的工具调用上下文条目。
 
+use aelita_protocol::openai::responses::items::{
+    CodeInterpreterToolCall, CustomToolCall, WebSearchAction, WebSearchToolCall,
+};
+use aelita_protocol::openai::responses::tools::ResponsesToolCall;
 use serde::{Deserialize, Serialize};
 
 use crate::macros::{truncate_bytes, wire_struct};
-use crate::openai::responses::{
-    CodeInterpreterToolCall, CustomToolCall, ResponsesToolCall, WebSearchAction, WebSearchToolCall,
-};
 
 wire_struct! { no_eq pub struct BackendToolCallItem { pub kind: BackendToolKind } }
 
@@ -31,18 +32,22 @@ impl BackendToolCallItem {
             BackendToolKind::WebSearch(ws) => {
                 let desc = match ws.action.as_ref() {
                     Some(WebSearchAction::Search { query, queries, .. }) => {
-                        let q = query
+                        match query
                             .as_deref()
                             .or_else(|| queries.first().map(String::as_str))
-                            .unwrap_or("");
-                        format!("search: {q}")
+                        {
+                            Some(term) => format!("search: {term}"),
+                            None => "search".to_owned(),
+                        }
                     }
-                    Some(WebSearchAction::OpenPage { url }) => {
-                        format!("open: {}", url.as_deref().unwrap_or("?"))
-                    }
-                    Some(WebSearchAction::FindInPage { pattern, url }) => {
-                        format!("find \"{pattern}\" in {url}")
-                    }
+                    Some(WebSearchAction::OpenPage { url }) => match url.as_deref() {
+                        Some(target) => format!("open: {target}"),
+                        None => "open".to_owned(),
+                    },
+                    Some(WebSearchAction::FindInPage { pattern, url }) => match url.as_deref() {
+                        Some(target) => format!("find \"{pattern}\" in {target}"),
+                        None => format!("find \"{pattern}\""),
+                    },
                     Some(WebSearchAction::Unknown) | None => "search".to_owned(),
                 };
                 format!("[backend web_search] {desc}")

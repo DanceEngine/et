@@ -4,9 +4,10 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::anthropic::{CacheControl, RedactedThinkingBlock};
+use aelita_protocol::anthropic::types::content::RedactedThinkingBlock;
+use aelita_protocol::anthropic::types::tools::CacheControlEphemeral;
+use aelita_protocol::openai::completions::input::RefusalContentPart;
 use crate::context::NativeCompaction;
-use crate::openai::completions::RefusalContent;
 
 use super::{Audio, File, Image, Text, Thinking, ToolCallResult, ToolUse, Video};
 
@@ -23,13 +24,13 @@ pub enum ContentBlock {
     RedactedThinking(RedactedThinkingBlock),
     ToolUse(ToolUse),
     ToolResult(ToolCallResult),
-    Refusal(RefusalContent),
+    Refusal(RefusalContentPart),
     Compaction(Box<NativeCompaction>),
 }
 
 impl ContentBlock {
     #[must_use]
-    pub fn text(text: impl Into<Arc<str>>, cache_control: Option<CacheControl>) -> Self {
+    pub fn text(text: impl Into<Arc<str>>, cache_control: Option<CacheControlEphemeral>) -> Self {
         Self::Text(Text::new(text, cache_control))
     }
 

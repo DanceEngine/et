@@ -2,10 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::anthropic::CompactionBlock as AnthropicCompactionBlock;
+use aelita_protocol::anthropic::types::content::CompactionBlock as AnthropicCompactionBlock;
+use aelita_protocol::openai::responses::compaction::CompactItem as ResponsesCompactItem;
 use crate::id::{CompactionSummaryText, EndpointUrl, ModelId, Timestamp, TokenCount};
 use crate::macros::wire_structs;
-use crate::openai::responses::CompactItem as ResponsesCompactItem;
 use crate::protocol::ApiProtocol;
 
 wire_structs! {
@@ -99,14 +99,21 @@ impl CompactionItem {
     }
     #[must_use]
     pub fn text_summary(&self) -> Option<&str> {
-        if let Some(summary) = self.summary.as_ref() {
-            return Some(summary.as_str());
+        match self.summary.as_ref() {
+            Some(summary) => Some(summary.as_str()),
+            None => match self.native.as_deref() {
+                Some(native) => match &native.payload {
+                    CompactionPayload::Anthropic(block) => block.content.as_deref(),
+                    CompactionPayload::Responses { .. } => {
+                        // Responses 原生压缩载荷为结构化输出条目，无单一明文摘要字段。
+                        None
+                    }
+                },
+                None => {
+                    // 无通用摘要且无原生压缩载荷。
+                    None
+                }
+            },
         }
-        if let Some(native) = self.native.as_deref()
-            && let CompactionPayload::Anthropic(block) = &native.payload
-        {
-            return block.content.as_deref();
-        }
-        None
     }
 }

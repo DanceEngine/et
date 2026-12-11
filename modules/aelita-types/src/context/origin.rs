@@ -86,6 +86,36 @@ impl SyntheticReason {
             | Self::WorkingDirectorySwitch => false,
         }
     }
+
+    /// 环境/元信息注入（不构成待模型续跑的历史条目，也不打断前序待续条目）。
+    #[must_use]
+    pub const fn is_context_ambient(self) -> bool {
+        match self {
+            Self::SystemReminder
+            | Self::ProjectInstructions
+            | Self::SessionPrefix
+            | Self::CompactionMeta
+            | Self::WorkingDirectorySwitch
+            | Self::GoalSummary
+            | Self::Primary => true,
+            Self::Human
+            | Self::LengthContinue
+            | Self::AutoContinue
+            | Self::AutoRecovery
+            | Self::Interjection
+            | Self::AgentMessage
+            | Self::TaskCompleted
+            | Self::SubagentCompleted
+            | Self::NotificationDrain
+            | Self::GoalClassifierNudge
+            | Self::SchedulerFired
+            | Self::StopHookFeedback
+            | Self::ParentHumanMessage
+            | Self::DirectBash
+            | Self::GoalSetup
+            | Self::Unknown => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

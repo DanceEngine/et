@@ -83,7 +83,7 @@ macro_rules! num_id {
 }
 
 non_blank_arc_id! {
-    ToolName; ToolAlias; ToolCallId; ModelId; EndpointUrl @ url; FileId;
+    ToolName; ToolAlias; ToolCallId; ModelId; EndpointUrl @ url; RequestPath; FileId;
     ModeName; HookName; MimeType; MediaUrl @ url; Namespace;
     PromptSegmentSource; InjectionTag; TaskId; CompactionSummaryText @ no_ord;
 }

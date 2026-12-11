@@ -2,16 +2,15 @@
 
 use std::sync::Arc;
 
-use crate::anthropic::MessagesContentBlock;
+use aelita_protocol::anthropic::types::content::ContentBlock as AnthropicContentBlock;
+use aelita_protocol::openai::responses::items::OutputItem;
 use crate::id::ContainerId;
 use crate::macros::{join_non_empty, join_non_empty_owned, wire_structs};
-use crate::openai::responses::OutputItem;
-
 use super::ConversationItem;
 
 wire_structs! {
     no_eq pub struct ResponsesOutputHistory { pub output: Arc<[OutputItem]>, pub items: Vec<ConversationItem> }
-    pub struct MessagesPauseHistory { pub content: Arc<[MessagesContentBlock]>, pub container_id?: ContainerId }
+    pub struct MessagesPauseHistory { pub content: Arc<[AnthropicContentBlock]>, pub container_id?: ContainerId }
 }
 
 impl ResponsesOutputHistory {
@@ -31,7 +30,7 @@ impl ResponsesOutputHistory {
 impl MessagesPauseHistory {
     #[must_use]
     pub fn new(
-        content: impl Into<Arc<[MessagesContentBlock]>>,
+        content: impl Into<Arc<[AnthropicContentBlock]>>,
         container_id: Option<ContainerId>,
     ) -> Self {
         Self {
@@ -41,10 +40,6 @@ impl MessagesPauseHistory {
     }
     #[must_use]
     pub fn text_content(&self) -> String {
-        join_non_empty(
-            self.content
-                .iter()
-                .filter_map(MessagesContentBlock::plain_text),
-        )
+        join_non_empty(self.content.iter().filter_map(AnthropicContentBlock::plain_text))
     }
 }

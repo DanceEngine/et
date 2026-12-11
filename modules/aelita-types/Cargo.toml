@@ -5,6 +5,7 @@ edition.workspace = true
 description = "Unified strong-typed common data models across Aelita"
 
 [dependencies]
+aelita-protocol = { workspace = true }
 nutype = { workspace = true, features = ["serde"] }
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true }

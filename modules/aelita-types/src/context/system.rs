@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::anthropic::CacheControl;
+use aelita_protocol::anthropic::types::tools::CacheControlEphemeral;
 use crate::macros::{impl_with_opt, wire_struct};
 
 use super::origin::SyntheticReason;
@@ -12,7 +12,7 @@ wire_struct! {
         pub content: Arc<str>,
         #[serde(default = "SyntheticReason::primary", skip_serializing_if = "SyntheticReason::is_primary")]
         pub synthetic_reason: SyntheticReason,
-        pub cache_control?: CacheControl,
+        pub cache_control?: CacheControlEphemeral,
     }
 }
 
@@ -29,7 +29,7 @@ impl SystemItem {
             cache_control: None,
         }
     }
-    impl_with_opt! { with_cache_control => cache_control: CacheControl; }
+    impl_with_opt! { with_cache_control => cache_control: CacheControlEphemeral; }
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.content

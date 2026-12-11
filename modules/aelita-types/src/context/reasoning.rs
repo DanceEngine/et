@@ -4,9 +4,10 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::anthropic::{RedactedThinkingBlock, ThinkingBlock};
+use aelita_protocol::anthropic::types::content::{RedactedThinkingBlock, ThinkingBlock};
+use aelita_protocol::openai::responses::items::ReasoningItem as ResponsesReasoningItem;
+
 use crate::basic_types::Thinking;
-use crate::openai::responses::ReasoningItem as ResponsesReasoningItem;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "protocol", rename_all = "snake_case")]

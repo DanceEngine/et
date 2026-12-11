@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::anthropic::CacheControl;
+use aelita_protocol::anthropic::types::tools::CacheControlEphemeral;
 use crate::id::{FileId, MediaUrl};
 use crate::macros::{impl_with_opt, wire_structs};
 
@@ -34,7 +34,7 @@ impl ImageMediaType {
 
 wire_structs! {
     pub struct Base64Image { pub data: Arc<str>, pub media_type: ImageMediaType }
-    pub struct Image { pub source: ImageSource, pub detail?: ImageDetail, pub cache_control?: CacheControl }
+    pub struct Image { pub source: ImageSource, pub detail?: ImageDetail, pub cache_control?: CacheControlEphemeral }
 }
 
 impl Base64Image {
@@ -94,7 +94,7 @@ pub enum ImageDetail {
 
 impl Image {
     #[must_use]
-    pub fn new(source: ImageSource, cache_control: Option<CacheControl>) -> Self {
+    pub fn new(source: ImageSource, cache_control: Option<CacheControlEphemeral>) -> Self {
         Self {
             source,
             detail: None,
@@ -103,30 +103,42 @@ impl Image {
     }
     impl_with_opt! { with_detail => detail: ImageDetail; }
     #[must_use]
-    pub fn from_url(url: MediaUrl, cache_control: Option<CacheControl>) -> Self {
+    pub fn from_url(url: MediaUrl, cache_control: Option<CacheControlEphemeral>) -> Self {
         Self::new(ImageSource::Url(url), cache_control)
     }
     #[must_use]
-    pub fn base64_jpeg(data: impl Into<Arc<str>>, cache_control: Option<CacheControl>) -> Self {
+    pub fn base64_jpeg(
+        data: impl Into<Arc<str>>,
+        cache_control: Option<CacheControlEphemeral>,
+    ) -> Self {
         Self::base64(data, ImageMediaType::Jpeg, cache_control)
     }
     #[must_use]
-    pub fn base64_png(data: impl Into<Arc<str>>, cache_control: Option<CacheControl>) -> Self {
+    pub fn base64_png(
+        data: impl Into<Arc<str>>,
+        cache_control: Option<CacheControlEphemeral>,
+    ) -> Self {
         Self::base64(data, ImageMediaType::Png, cache_control)
     }
     #[must_use]
-    pub fn base64_webp(data: impl Into<Arc<str>>, cache_control: Option<CacheControl>) -> Self {
+    pub fn base64_webp(
+        data: impl Into<Arc<str>>,
+        cache_control: Option<CacheControlEphemeral>,
+    ) -> Self {
         Self::base64(data, ImageMediaType::Webp, cache_control)
     }
     #[must_use]
-    pub fn base64_gif(data: impl Into<Arc<str>>, cache_control: Option<CacheControl>) -> Self {
+    pub fn base64_gif(
+        data: impl Into<Arc<str>>,
+        cache_control: Option<CacheControlEphemeral>,
+    ) -> Self {
         Self::base64(data, ImageMediaType::Gif, cache_control)
     }
     #[must_use]
     pub fn base64(
         data: impl Into<Arc<str>>,
         media_type: ImageMediaType,
-        cache_control: Option<CacheControl>,
+        cache_control: Option<CacheControlEphemeral>,
     ) -> Self {
         Self::new(ImageSource::base64(data, media_type), cache_control)
     }

@@ -2,12 +2,10 @@
 
 mod macros;
 
-pub mod anthropic;
 pub mod basic_types;
 pub mod context;
 pub mod error;
 pub mod id;
-pub mod openai;
 pub mod prompt;
 pub mod protocol;
 

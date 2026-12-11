@@ -3,29 +3,7 @@
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
 use serde::de::{Error as DeError, Visitor};
-use serde::{Deserialize, Deserializer};
-
-pub(crate) fn deserialize_open_str<'de, D: Deserializer<'de>, T>(
-    deserializer: D,
-    expecting: &'static str,
-    from_str: fn(&str) -> T,
-    from_string: fn(String) -> T,
-) -> Result<T, D::Error> {
-    struct OpenStrVisitor<T>(&'static str, fn(&str) -> T, fn(String) -> T);
-    impl<T> Visitor<'_> for OpenStrVisitor<T> {
-        type Value = T;
-        fn expecting(&self, f: &mut Formatter<'_>) -> FmtResult {
-            f.write_str(self.0)
-        }
-        fn visit_str<E: DeError>(self, v: &str) -> Result<T, E> {
-            Ok((self.1)(v))
-        }
-        fn visit_string<E: DeError>(self, v: String) -> Result<T, E> {
-            Ok((self.2)(v))
-        }
-    }
-    deserializer.deserialize_str(OpenStrVisitor(expecting, from_str, from_string))
-}
+use serde::Deserializer;
 
 pub(crate) fn deserialize_try_str<'de, D: Deserializer<'de>, T, E: Display>(
     deserializer: D,
@@ -43,39 +21,6 @@ pub(crate) fn deserialize_try_str<'de, D: Deserializer<'de>, T, E: Display>(
         }
     }
     deserializer.deserialize_str(TryStrVisitor(expecting, parse))
-}
-
-/// 开放字符串枚举：已知变体零分配匹配，未知值保留在 `Unknown(String)` 中。
-macro_rules! define_open_string_enum {
-    ($(#[$meta:meta])* $vis:vis enum $name:ident { $($variant:ident => $wire:literal),+ $(,)? }) => {
-        $(#[$meta])*
-        #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-        $vis enum $name { $($variant,)+ Unknown(String) }
-        impl $name {
-            #[must_use]
-            pub fn as_str(&self) -> &str {
-                match self { $(Self::$variant => $wire,)+ Self::Unknown(v) => v.as_str() }
-            }
-        }
-        impl std::fmt::Display for $name {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.as_str()) }
-        }
-        impl<'de> serde::Deserialize<'de> for $name {
-            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                $crate::macros::deserialize_open_str(
-                    d,
-                    stringify!($name),
-                    |s| match s { $($wire => Self::$variant,)+ _ => Self::Unknown(s.to_owned()) },
-                    |s| match s.as_str() { $($wire => Self::$variant,)+ _ => Self::Unknown(s) },
-                )
-            }
-        }
-        impl serde::Serialize for $name {
-            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-                s.serialize_str(self.as_str())
-            }
-        }
-    };
 }
 
 /// 生成线格式结构体：`field?: T` 自动附加 `#[serde(default, skip_serializing_if = "Option::is_none")]`。
@@ -158,20 +103,14 @@ macro_rules! impl_with_opt {
     };
 }
 
-pub(crate) use {define_open_string_enum, impl_with_opt, wire_enum, wire_struct, wire_structs};
-
-pub(crate) fn deserialize_null_default<'de, D: Deserializer<'de>, T: Default + Deserialize<'de>>(
-    d: D,
-) -> Result<T, D::Error> {
-    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
-}
+pub(crate) use {impl_with_opt, wire_enum, wire_struct, wire_structs};
 
 #[must_use]
 pub(crate) const fn is_false(value: &bool) -> bool {
     !*value
 }
 
-pub(crate) fn write_non_empty<'a>(out: &mut String, parts: impl Iterator<Item = &'a str> + Clone) {
+fn write_non_empty<'a>(out: &mut String, parts: impl Iterator<Item = &'a str> + Clone) {
     let (mut count, mut bytes) = (0_usize, 0_usize);
     for s in parts.clone() {
         if !s.is_empty() {
