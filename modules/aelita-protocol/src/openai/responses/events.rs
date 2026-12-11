@@ -4,9 +4,11 @@ use crate::macros::{ci_headers, deserialize_null_default, wire_structs};
 use crate::openai::errors::RetryAfterHeaders;
 
 use super::items::{
-    Annotation, LogProb, OutputContent, OutputItem, ShellOutputChunk, SummaryTextContent,
+    Annotation, ItemStatus, LogProb, OutputContent, OutputItem, ShellOutputChunk,
+    SummaryTextContent,
 };
-use super::types::Response;
+use super::tools::{ImageGenerationBackground, ImageOutputFormat, ImageQuality, ImageSize};
+use super::types::{Response, ResponseErrorCode};
 
 wire_structs! {
     #[derive(Default)]
@@ -59,6 +61,8 @@ macro_rules! responses_events {
                     item_id: String,
                     output_index: u32,
                     delta: String,
+                    #[serde(default, skip_serializing_if = "Option::is_none")]
+                    obfuscation: Option<String>,
                     #[serde(default)] sequence_number: u32,
                 },
             )*
@@ -94,6 +98,7 @@ responses_events! {
         Completed => "response.completed",
         Incomplete => "response.incomplete",
         Failed => "response.failed",
+        Cancelled => "response.cancelled",
         Queued => "response.queued",
     ],
     item_status: [
@@ -129,6 +134,7 @@ responses_events! {
         OutputTextDelta => "response.output_text.delta" {
             content_index: u32, delta: String,
             #[serde(default, deserialize_with = "deserialize_null_default")] logprobs: Vec<LogProb>,
+            ? obfuscation: String,
         },
         OutputTextDone => "response.output_text.done" {
             content_index: u32, text: String,
@@ -137,28 +143,33 @@ responses_events! {
         OutputTextAnnotationAdded => "response.output_text.annotation.added" {
             content_index: u32, annotation_index: u32, ? annotation: Annotation,
         },
-        RefusalDelta => "response.refusal.delta" { content_index: u32, delta: String, },
+        RefusalDelta => "response.refusal.delta" { content_index: u32, delta: String, ? obfuscation: String, },
         RefusalDone => "response.refusal.done" { content_index: u32, refusal: String, },
         ReasoningSummaryPartAdded => "response.reasoning_summary_part.added" {
             summary_index: u32, part: SummaryTextContent,
         },
         ReasoningSummaryPartDone => "response.reasoning_summary_part.done" {
-            summary_index: u32, part: SummaryTextContent, ? status: String,
+            summary_index: u32, part: SummaryTextContent, ? status: ItemStatus,
         },
-        ReasoningSummaryTextDelta => "response.reasoning_summary_text.delta" { summary_index: u32, delta: String, },
+        ReasoningSummaryTextDelta => "response.reasoning_summary_text.delta" {
+            summary_index: u32, delta: String, ? obfuscation: String,
+        },
         ReasoningSummaryTextDone => "response.reasoning_summary_text.done" { summary_index: u32, text: String, },
-        ReasoningTextDelta => "response.reasoning_text.delta" { content_index: u32, delta: String, },
+        ReasoningTextDelta => "response.reasoning_text.delta" {
+            content_index: u32, delta: String, ? obfuscation: String,
+        },
         ReasoningTextDone => "response.reasoning_text.done" { content_index: u32, text: String, },
         FunctionCallArgumentsDone => "response.function_call_arguments.done" { arguments: String, ? name: String, },
         CustomToolCallInputDone => "response.custom_tool_call_input.done" { input: String, },
         CodeInterpreterCallCodeDone => "response.code_interpreter_call_code.done" { code: String, },
         ImageGenerationCallPartialImage => "response.image_generation_call.partial_image" {
             partial_image_b64: String, partial_image_index: u32,
-            ? background: String, ? output_format: String, ? quality: String, ? size: String,
+            ? background: ImageGenerationBackground, ? output_format: ImageOutputFormat,
+            ? quality: ImageQuality, ? size: ImageSize,
         },
         McpCallArgumentsDone => "response.mcp_call_arguments.done" { arguments: String, },
         ShellCallOutputContentDelta => "response.shell_call_output_content.delta" {
-            command_index: u32, delta: ShellCallOutputContentDelta,
+            command_index: u32, delta: ShellCallOutputContentDelta, ? obfuscation: String,
         },
         ShellCallOutputContentDone => "response.shell_call_output_content.done" {
             command_index: u32, output: Vec<ShellOutputChunk>,
@@ -167,9 +178,9 @@ responses_events! {
     seq_extra: [
         OutputItemAdded => "response.output_item.added" { output_index: u32, item: Box<OutputItem>, },
         OutputItemDone => "response.output_item.done" { output_index: u32, item: Box<OutputItem>, },
-        AudioDelta => "response.audio.delta" { delta: String, },
+        AudioDelta => "response.audio.delta" { delta: String, ? obfuscation: String, },
         AudioDone => "response.audio.done" {},
-        AudioTranscriptDelta => "response.audio.transcript.delta" { delta: String, },
+        AudioTranscriptDelta => "response.audio.transcript.delta" { delta: String, ? obfuscation: String, },
         AudioTranscriptDone => "response.audio.transcript.done" {},
         ShellCallCommandAdded => "response.shell_call_command.added" { command: String, command_index: u32, output_index: u32, },
         ShellCallCommandDelta => "response.shell_call_command.delta" {
@@ -178,7 +189,7 @@ responses_events! {
         ShellCallCommandDone => "response.shell_call_command.done" { command: String, command_index: u32, output_index: u32, },
         #[serde(alias = "response.error")]
         ResponseError => "error" {
-            message: String, ? code: String, ? headers: RetryAfterHeaders, ? param: String,
+            message: String, ? code: ResponseErrorCode, ? headers: RetryAfterHeaders, ? param: String,
         },
     ],
 }

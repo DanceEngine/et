@@ -1,10 +1,39 @@
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 use crate::macros::{
     define_open_string_enum, deserialize_null_default, wire_structs, wire_tagged_enum,
 };
 pub use crate::openai::utils::ServiceTier;
 use crate::openai::utils::{Moderation, first_non_empty_reasoning};
+
+macro_rules! define_object_literal {
+    ($( $vis:vis enum $name:ident { $variant:ident => $wire:literal } )+) => {
+        $(
+            #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+            $vis enum $name {
+                #[default]
+                #[serde(rename = $wire)]
+                $variant,
+            }
+
+            impl $name {
+                #[must_use]
+                pub const fn as_str(self) -> &'static str {
+                    $wire
+                }
+            }
+        )+
+    };
+}
+
+define_object_literal! {
+    pub enum ChatCompletionObject { ChatCompletion => "chat.completion" }
+    pub enum ChatCompletionChunkObject { ChatCompletionChunk => "chat.completion.chunk" }
+    pub enum ChatCompletionDeletedObject { ChatCompletionDeleted => "chat.completion.deleted" }
+    pub enum AssistantRole { Assistant => "assistant" }
+}
 
 define_open_string_enum! {
     pub enum FinishReason {
@@ -16,6 +45,11 @@ define_open_string_enum! {
         System => "system", User => "user", Assistant => "assistant",
         Tool => "tool", Function => "function", Developer => "developer",
     }
+
+    pub enum ToolCallType {
+        Function => "function",
+        Custom => "custom",
+    }
 }
 
 wire_structs! {
@@ -23,7 +57,7 @@ wire_structs! {
     pub struct ChatCompletionStreamResponse {
         id: String, choices: Vec<ChatChoiceStream>, created: u64, model: String,
         ? moderation: Moderation, ? obfuscation: String, ? service_tier: ServiceTier,
-        ? system_fingerprint: String, ? object: String, ? usage: CompletionUsage,
+        ? system_fingerprint: String, ? object: ChatCompletionChunkObject, ? usage: CompletionUsage,
     }
 
     pub struct ChatChoiceStream {
@@ -32,7 +66,7 @@ wire_structs! {
     }
 
     pub struct ChatCompletionResponse {
-        id: String, object: String, created: u64, model: String, choices: Vec<ChatChoice>,
+        id: String, object: ChatCompletionObject, created: u64, model: String, choices: Vec<ChatChoice>,
         ? usage: CompletionUsage, ? metadata: BTreeMap<String, String>, ? moderation: Moderation,
         ? system_fingerprint: String, ? service_tier: ServiceTier,
     }
@@ -60,6 +94,7 @@ wire_structs! {
     #[derive(Default)]
     pub struct ChatCompletionStreamResponseDelta {
         ? content: String, ? role: Role, ? refusal: String,
+        ? annotations: Vec<ChatCompletionAnnotation>,
         ? tool_calls: Vec<ChatCompletionMessageToolCallChunk>,
         ? audio: AudioDelta, ? function_call: FunctionCallStream,
         ? reasoning_content: String, ? reasoning: String, ? reasoning_text: String,
@@ -67,7 +102,7 @@ wire_structs! {
 
     pub struct ChatCompletionMessageToolCallChunk {
         index: u32, ? id: String, ? function: FunctionChunk,
-        ? custom: CustomToolCallChunk, ? r#type: String,
+        ? custom: CustomToolCallChunk, ? r#type: ToolCallType,
     }
 
     pub struct FunctionChunk { ? arguments: String, ? name: String, }
@@ -97,13 +132,16 @@ wire_structs! {
     pub struct FunctionCallStream { ? name: String, ? arguments: String, }
     pub struct ChatCompletionUrlCitation { end_index: u32, start_index: u32, title: String, url: String, }
     pub struct ChatCompletionAudio { id: String, data: String, expires_at: u64, transcript: String, }
+    #[serde(deny_unknown_fields)]
     pub struct ChatCompletionFunctionCall { name: String, arguments: String, }
+    #[serde(deny_unknown_fields)]
     pub struct ChatCompletionMessageToolCallFunction { name: String, arguments: String, }
+    #[serde(deny_unknown_fields)]
     pub struct ChatCompletionMessageToolCallCustom { name: String, input: String, }
-    pub struct ChatCompletionDeleted { id: String, deleted: bool, object: String, }
+    pub struct ChatCompletionDeleted { id: String, deleted: bool, object: ChatCompletionDeletedObject, }
 
     pub struct ChatCompletionMessage {
-        role: Role,
+        role: AssistantRole,
         ? content: String, ? refusal: String,
         ? annotations: Vec<ChatCompletionAnnotation>, ? audio: ChatCompletionAudio,
         ? function_call: ChatCompletionFunctionCall, ? tool_calls: Vec<ChatCompletionMessageToolCall>,

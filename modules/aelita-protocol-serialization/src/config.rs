@@ -3,6 +3,12 @@
 use std::fmt::Debug;
 use std::sync::Arc;
 
+use aelita_protocol::anthropic::types::request::AnthropicRequestOptions;
+use aelita_protocol::anthropic::types::tools::Tool as AnthropicTool;
+use aelita_protocol::openai::completions::request::ChatCompletionRequestOptions;
+use aelita_protocol::openai::responses::types::{
+    ResponsesRequestOptions, Tool as OpenAiResponsesTool, ToolCallerKind,
+};
 use aelita_types::anthropic::CacheControl;
 use aelita_types::basic_types::{ToolChoice, ToolSpec};
 use aelita_types::context::{Context, ConversationItem};
@@ -88,6 +94,29 @@ impl<'a> SchemaName<'a> {
     #[must_use]
     pub const fn as_str(self) -> &'a str {
         self.0
+    }
+}
+
+/// 已通过 [`SchemaName::try_new`] 校验的所有权 Schema 名称；借用转换不可失败且免重复校验。
+#[derive(Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct OwnedSchemaName(Arc<str>);
+
+impl OwnedSchemaName {
+    pub fn try_new(raw: impl Into<Arc<str>>) -> Result<Self, ConfigError> {
+        let arc: Arc<str> = raw.into();
+        let _ = SchemaName::try_new(arc.as_ref())?;
+        Ok(Self(arc))
+    }
+
+    #[must_use]
+    pub fn as_borrowed(&self) -> SchemaName<'_> {
+        SchemaName(&self.0)
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
@@ -241,6 +270,9 @@ pub struct ToolDefinition<'a> {
     pub cache_control: Option<&'a CacheControl>,
     pub strict: Option<bool>,
     pub defer_loading: Option<bool>,
+    pub allowed_callers: Option<&'a [ToolCallerKind]>,
+    pub is_async: Option<bool>,
+    pub output_schema: Option<ToolSchemaRef<'a>>,
 }
 
 impl<'a> ToolDefinition<'a> {
@@ -257,6 +289,9 @@ impl<'a> ToolDefinition<'a> {
             cache_control: None,
             strict: None,
             defer_loading: None,
+            allowed_callers: None,
+            is_async: None,
+            output_schema: None,
         }
     }
     #[must_use]
@@ -272,6 +307,9 @@ impl<'a> ToolDefinition<'a> {
             cache_control: None,
             strict: None,
             defer_loading: None,
+            allowed_callers: None,
+            is_async: None,
+            output_schema: None,
         }
     }
     #[must_use]
@@ -279,7 +317,14 @@ impl<'a> ToolDefinition<'a> {
         Self::new(&spec.name, spec.description.as_deref(), &spec.parameters)
     }
 
-    opt_with!(with_cache_control(cc: &'a CacheControl) => cache_control, with_strict(s: bool) => strict, with_defer_loading(d: bool) => defer_loading);
+    opt_with!(
+        with_cache_control(cc: &'a CacheControl) => cache_control,
+        with_strict(s: bool) => strict,
+        with_defer_loading(d: bool) => defer_loading,
+        with_allowed_callers(callers: &'a [ToolCallerKind]) => allowed_callers,
+        with_async(is_async: bool) => is_async,
+        with_output_schema(schema: ToolSchemaRef<'a>) => output_schema,
+    );
 }
 
 pub trait ToolDefSource: Send + Sync + Debug {
@@ -322,11 +367,12 @@ macro_rules! impl_tool_source_deref {
 impl_tool_source_deref!(deref Vec<ToolDefinition<'a>> => ['a], deref Vec<ToolSpec> => [], deref &T => [T: ToolDefSource + ?Sized], deref Box<T> => [T: ToolDefSource + ?Sized], deref Arc<T> => [T: ToolDefSource + ?Sized]);
 impl_tool_source_deref!(slice [ToolDefinition<'_>; N] => [const N: usize], slice [ToolSpec; N] => [const N: usize]);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum HostedTool<'a> {
     WebSearch,
     CodeExecution,
-    Custom(&'a Value),
+    Anthropic(&'a AnthropicTool),
+    OpenAiResponses(&'a OpenAiResponsesTool),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -463,8 +509,10 @@ pub enum ServiceTier {
     Auto,
     Standard,
     Flex,
+    Scale,
     Priority,
     Fast,
+    Ultrafast,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -568,6 +616,9 @@ pub struct InferenceConfig<'a> {
     pub user_id: Option<&'a str>,
     pub container_id: Option<&'a ContainerId>,
     pub endpoint_url: Option<&'a EndpointUrl>,
+    pub anthropic: Option<&'a AnthropicRequestOptions>,
+    pub openai_chat_completions: Option<&'a ChatCompletionRequestOptions>,
+    pub openai_responses: Option<&'a ResponsesRequestOptions>,
 }
 
 impl<'a> InferenceConfig<'a> {
@@ -591,6 +642,9 @@ impl<'a> InferenceConfig<'a> {
             user_id: None,
             container_id: None,
             endpoint_url: None,
+            anthropic: None,
+            openai_chat_completions: None,
+            openai_responses: None,
         }
     }
     #[must_use]
@@ -607,21 +661,31 @@ impl<'a> InferenceConfig<'a> {
         with_service_tier(v: ServiceTier) => service_tier, with_prompt_cache_key(v: &'a str) => prompt_cache_key,
         with_store(v: bool) => store, with_user_id(v: &'a str) => user_id,
         with_container_id(v: &'a ContainerId) => container_id, with_endpoint_url(v: &'a EndpointUrl) => endpoint_url,
+        with_anthropic(v: &'a AnthropicRequestOptions) => anthropic,
+        with_openai_chat_completions(v: &'a ChatCompletionRequestOptions) => openai_chat_completions,
+        with_openai_responses(v: &'a ResponsesRequestOptions) => openai_responses,
     }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct SerializationRequest<'a> {
-    pub context: &'a Context,
+    pub items: &'a [ConversationItem],
     pub config: &'a InferenceConfig<'a>,
     pub mode: RequestMode<'a>,
 }
 
 impl<'a> SerializationRequest<'a> {
     #[must_use]
-    pub const fn new(context: &'a Context, config: &'a InferenceConfig<'a>) -> Self {
+    pub fn new(context: &'a Context, config: &'a InferenceConfig<'a>) -> Self {
+        Self::from_items(context.conversations(), config)
+    }
+    #[must_use]
+    pub const fn from_items(
+        items: &'a [ConversationItem],
+        config: &'a InferenceConfig<'a>,
+    ) -> Self {
         Self {
-            context,
+            items,
             config,
             mode: RequestMode::Standard,
         }

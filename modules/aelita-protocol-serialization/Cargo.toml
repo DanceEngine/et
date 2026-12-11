@@ -5,6 +5,7 @@ edition.workspace = true
 description = "Zero-copy protocol-agnostic LLM request serialization for OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages"
 
 [dependencies]
+aelita-protocol = { workspace = true }
 aelita-types = { workspace = true }
 bytes = { workspace = true }
 itoa = "1.0.19"
@@ -15,7 +16,6 @@ thiserror = { workspace = true }
 zmij = "1.0.23"
 
 [dev-dependencies]
-aelita-protocol = { workspace = true }
 criterion = { workspace = true }
 jsonschema = { workspace = true }
 

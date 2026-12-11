@@ -201,7 +201,7 @@ fn reasoning_is_sendable(r: &ReasoningItem) -> bool {
     }
 }
 
-fn messages_block_is_sendable(block: &MessagesContentBlock) -> bool {
+pub(super) fn messages_block_is_sendable(block: &MessagesContentBlock) -> bool {
     match block {
         MessagesContentBlock::Text(tb) => non_blank(&tb.text).is_some(),
         MessagesContentBlock::Thinking(tb) => {

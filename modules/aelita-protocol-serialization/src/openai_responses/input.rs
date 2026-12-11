@@ -6,7 +6,9 @@ use aelita_types::basic_types::{
 };
 use aelita_types::context::{AssistantItem, CompactionPayload, ConversationItem, ReasoningItem};
 use aelita_types::id::{EndpointUrl, FileId, MediaUrl, ResponseId};
-use aelita_types::openai::responses::OutputItem;
+use aelita_types::openai::responses::{
+    CompactContentBlock, CompactItem, CompactMessageContent, OutputItem,
+};
 use aelita_types::prompt::PromptContent;
 use aelita_types::protocol::{ApiProtocol, AssistantPhase};
 use serde::{
@@ -159,6 +161,7 @@ impl Serialize for ResponsesInputView<'_> {
                     match resolve_compaction(c, ApiProtocol::OpenAiResponses, self.endpoint_url) {
                         CompactionResolution::NativeResponses(out) => {
                             for ci in out {
+                                validate_compact_item::<S::Error>(ci)?;
                                 seq.serialize_element(ci)?;
                             }
                         }
@@ -212,6 +215,7 @@ fn serialize_assistant_item<S: SerializeSeq>(
                 && let CompactionPayload::Responses { output } = &s.payload
             {
                 for ci in output {
+                    validate_compact_item::<S::Error>(ci)?;
                     seq.serialize_element(ci)?;
                 }
             }
@@ -372,6 +376,7 @@ impl<T: Serialize> Serialize for OutputPartsView<'_, T> {
             seq.serialize_element(&OutputPartView::OutputText {
                 text,
                 annotations: &[],
+                logprobs: &[],
             })?;
         }
         if let Some(refusal) = self.refusal {
@@ -387,10 +392,37 @@ enum OutputPartView<'a, T: Serialize> {
     OutputText {
         text: &'a T,
         annotations: &'static [()],
+        logprobs: &'static [()],
     },
     Refusal {
         refusal: &'a str,
     },
+}
+
+fn validate_compact_content<E: SerializeError>(content: &CompactMessageContent) -> Result<(), E> {
+    let CompactMessageContent::Blocks(blocks) = content else {
+        return Ok(());
+    };
+    for block in blocks {
+        if matches!(
+            block,
+            CompactContentBlock::InputAudio { .. } | CompactContentBlock::InputVideo { .. }
+        ) {
+            return Err(E::custom(
+                "OpenAI Responses compaction replay does not support input_audio or input_video blocks",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_compact_item<E: SerializeError>(item: &CompactItem) -> Result<(), E> {
+    match item {
+        CompactItem::Message { content, .. } | CompactItem::FunctionCallOutput { output: content, .. } => {
+            validate_compact_content(content)
+        }
+        _ => Ok(()),
+    }
 }
 
 #[derive(Serialize)]

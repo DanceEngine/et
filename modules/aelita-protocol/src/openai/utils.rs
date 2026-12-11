@@ -7,13 +7,18 @@ define_open_string_enum! {
         Auto => "auto", Default => "default", Flex => "flex", Scale => "scale",
         Priority => "priority", Fast => "fast", Ultrafast => "ultrafast",
     }
+
+    pub enum ModerationInputType {
+        Text => "text",
+        Image => "image",
+    }
 }
 
 wire_structs! {
     @no_eq
     pub struct ModerationResult {
         categories: BTreeMap<String, bool>,
-        category_applied_input_types: BTreeMap<String, Vec<String>>,
+        category_applied_input_types: BTreeMap<String, Vec<ModerationInputType>>,
         category_scores: BTreeMap<String, f64>,
         flagged: bool, model: String,
         ? #[serde(rename = "type")] ty: String,
@@ -29,7 +34,7 @@ wire_tagged_enum! {
         ModerationResults { model: String, results: Vec<ModerationResult>, },
         ModerationResult {
             categories: BTreeMap<String, bool>,
-            category_applied_input_types: BTreeMap<String, Vec<String>>,
+            category_applied_input_types: BTreeMap<String, Vec<ModerationInputType>>,
             category_scores: BTreeMap<String, f64>,
             flagged: bool, model: String,
         },

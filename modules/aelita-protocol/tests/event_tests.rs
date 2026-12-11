@@ -1,14 +1,14 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use aelita_protocol::anthropic::types::content::{
-    Citation, CitationCharLocation, ContentBlock, ToolCaller, WebSearchToolResultContent,
+    AssistantRole, Citation, CitationCharLocation, ContentBlock, MessageObjectType, RefusalType,
+    ServerToolName, ToolCaller, WebSearchResultType, WebSearchToolResultContent,
 };
 use aelita_protocol::anthropic::types::error::ErrorType;
 use aelita_protocol::anthropic::types::event::{
     CitationsDelta, ContentBlockDelta, StopReason, StreamEvent,
 };
 use aelita_protocol::anthropic::types::usage::{ServiceTier, UsageIteration};
-use serde_json::json;
 
 fn parse_sse_events(raw_sse: &str) -> Vec<StreamEvent> {
     raw_sse
@@ -54,8 +54,8 @@ data: {"type":"message_stop"}
     match &events[0] {
         StreamEvent::MessageStart(start) => {
             assert_eq!(start.message.id, "msg_4QpJur2dWWDjF6C758FbBw5vm12BaVipnK");
-            assert_eq!(start.message.ty, "message");
-            assert_eq!(start.message.role, "assistant");
+            assert_eq!(start.message.ty, MessageObjectType::Message);
+            assert_eq!(start.message.role, AssistantRole::Assistant);
             assert!(start.message.content.is_empty());
             assert_eq!(start.message.model, "claude-opus-4-8");
             assert_eq!(start.message.stop_reason, None);
@@ -190,7 +190,7 @@ data: {"type":"message_stop"}
                 ContentBlock::ToolUse(tu) => {
                     assert_eq!(tu.id, "toolu_01NRLabsLyVHZPKxbKvkfSMn");
                     assert_eq!(tu.name, "get_weather");
-                    assert_eq!(tu.input, json!({}));
+                    assert!(tu.input.is_empty());
                     assert_eq!(tu.caller, None);
                     assert_eq!(tu.toolset_name, None);
                 }
@@ -309,8 +309,8 @@ data: {"type":"message_stop"}
         StreamEvent::ContentBlockStart(ev) => match &ev.content_block {
             ContentBlock::ServerToolUse(stu) => {
                 assert_eq!(stu.id, "srvtoolu_fixture_a_0001");
-                assert_eq!(stu.name, "web_search");
-                assert_eq!(stu.input, json!({}));
+                assert_eq!(stu.name, ServerToolName::WebSearch);
+                assert!(stu.input.is_empty());
             }
             other => panic!("expected ServerToolUse, got {other:?}"),
         },
@@ -325,7 +325,7 @@ data: {"type":"message_stop"}
                 match &ws.content {
                     WebSearchToolResultContent::Results(results) => {
                         assert_eq!(results.len(), 2);
-                        assert_eq!(results[0].ty.as_deref(), Some("web_search_result"));
+                        assert_eq!(results[0].ty, WebSearchResultType::WebSearchResult);
                         assert_eq!(
                             results[0].title,
                             "How to Watch a Solar Eclipse Safely | Example Observatory"
@@ -350,7 +350,7 @@ data: {"type":"message_stop"}
         StreamEvent::MessageDelta(md) => {
             assert_eq!(md.delta.stop_reason, Some(StopReason::Refusal));
             let details = md.delta.stop_details.as_ref().unwrap();
-            assert_eq!(details.ty, "refusal");
+            assert_eq!(details.ty, RefusalType::Refusal);
             assert_eq!(details.category, None);
             assert_eq!(details.explanation, None);
             assert_eq!(

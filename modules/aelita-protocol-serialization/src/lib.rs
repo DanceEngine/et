@@ -16,6 +16,18 @@ use std::io::Write;
 use bytes::Bytes;
 use serde::{Serialize, Serializer};
 
+pub use aelita_protocol::anthropic as anthropic_types;
+pub use aelita_protocol::anthropic::types::request::{
+    AnthropicRequestOptions, CreateMessageRequest,
+};
+pub use aelita_protocol::openai::completions as openai_chat_completions_types;
+pub use aelita_protocol::openai::completions::request::{
+    ChatCompletionRequestOptions, CreateChatCompletionRequest,
+};
+pub use aelita_protocol::openai::responses as openai_responses_types;
+pub use aelita_protocol::openai::responses::types::{
+    CreateResponseRequest, ResponsesRequestOptions, ToolCallerKind,
+};
 pub use aelita_types::anthropic::CacheControl;
 pub use aelita_types::basic_types::{ToolChoice, ToolSpec};
 pub use aelita_types::context::Context;
@@ -23,17 +35,20 @@ pub use aelita_types::id::{ContainerId, EndpointUrl, MaxOutputTokens, ModelId, T
 pub use aelita_types::prompt::SystemPrompt;
 pub use aelita_types::protocol::{ApiProtocol, ReasoningEffort, ReasoningSummary};
 pub use config::{
-    HostedTool, InferenceConfig, OutputFormat, ReasoningConfig, ReasoningLevel, RequestMode,
-    SchemaName, SerializationRequest, ServiceTier, StopSequences, Temperature, TextVerbosity,
-    ThinkingBudget, ToolDefSource, ToolDefinition, ToolSchemaRef, ToolsConfig, TopP,
+    HostedTool, InferenceConfig, OutputFormat, OwnedSchemaName, ReasoningConfig, ReasoningLevel,
+    RequestMode, SchemaName, SerializationRequest, ServiceTier, StopSequences, Temperature,
+    TextVerbosity, ThinkingBudget, ToolDefSource, ToolDefinition, ToolSchemaRef, ToolsConfig, TopP,
     WebSocketFrame, WebSocketMetadata,
 };
 pub use error::{ConfigError, SerializationError};
 
-use anthropic::AnthropicView;
+use anthropic::{AnthropicView, CreateMessageRequestView};
+pub use anthropic::CreateMessageRequestView as AnthropicMessageRequestView;
 use fast_json::FastJsonSerializer;
-use openai_completions::OpenAICompletionView;
-use openai_responses::OpenAIResponsesView;
+use openai_completions::{CreateChatCompletionRequestView, OpenAICompletionView};
+pub use openai_completions::CreateChatCompletionRequestView as OpenAiChatCompletionsRequestView;
+use openai_responses::{CreateResponseRequestView, OpenAIResponsesView};
+pub use openai_responses::CreateResponseRequestView as OpenAiResponsesRequestView;
 
 #[derive(Clone, Copy)]
 pub struct ProtocolRequestView<'a> {
@@ -128,5 +143,77 @@ pub fn serialize_request_to_writer<W: Write>(
     writer: W,
 ) -> Result<(), SerializationError> {
     serde_json::to_writer(writer, &ProtocolRequestView::new(protocol, request))?;
+    Ok(())
+}
+
+pub fn serialize_openai_responses_request(
+    request: &CreateResponseRequest,
+) -> Result<Vec<u8>, SerializationError> {
+    let mut buf = Vec::with_capacity(256);
+    serialize_openai_responses_request_into(request, &mut buf)?;
+    Ok(buf)
+}
+
+pub fn serialize_openai_responses_request_into(
+    request: &CreateResponseRequest,
+    buf: &mut Vec<u8>,
+) -> Result<(), SerializationError> {
+    let mut guard = TruncateOnDrop {
+        start_len: buf.len(),
+        buf,
+        armed: true,
+    };
+    let view = CreateResponseRequestView::new(request);
+    let mut ser = FastJsonSerializer::new(guard.buf);
+    view.serialize(&mut ser)?;
+    guard.armed = false;
+    Ok(())
+}
+
+pub fn serialize_anthropic_messages_request(
+    request: &CreateMessageRequest,
+) -> Result<Vec<u8>, SerializationError> {
+    let mut buf = Vec::with_capacity(256);
+    serialize_anthropic_messages_request_into(request, &mut buf)?;
+    Ok(buf)
+}
+
+pub fn serialize_anthropic_messages_request_into(
+    request: &CreateMessageRequest,
+    buf: &mut Vec<u8>,
+) -> Result<(), SerializationError> {
+    let mut guard = TruncateOnDrop {
+        start_len: buf.len(),
+        buf,
+        armed: true,
+    };
+    let view = CreateMessageRequestView::new(request);
+    let mut ser = FastJsonSerializer::new(guard.buf);
+    view.serialize(&mut ser)?;
+    guard.armed = false;
+    Ok(())
+}
+
+pub fn serialize_openai_chat_completions_request(
+    request: &CreateChatCompletionRequest,
+) -> Result<Vec<u8>, SerializationError> {
+    let mut buf = Vec::with_capacity(256);
+    serialize_openai_chat_completions_request_into(request, &mut buf)?;
+    Ok(buf)
+}
+
+pub fn serialize_openai_chat_completions_request_into(
+    request: &CreateChatCompletionRequest,
+    buf: &mut Vec<u8>,
+) -> Result<(), SerializationError> {
+    let mut guard = TruncateOnDrop {
+        start_len: buf.len(),
+        buf,
+        armed: true,
+    };
+    let view = CreateChatCompletionRequestView::new(request);
+    let mut ser = FastJsonSerializer::new(guard.buf);
+    view.serialize(&mut ser)?;
+    guard.armed = false;
     Ok(())
 }

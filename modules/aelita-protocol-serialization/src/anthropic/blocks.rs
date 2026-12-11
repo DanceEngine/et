@@ -118,7 +118,7 @@ impl<'a> ContentBlockView<'a> {
             ContentBlock::ToolUse(tu) => Some(Self::ToolUse {
                 id: tu.id.as_str(),
                 name: tu.name.as_str(),
-                input: &tu.input.0,
+                input: tu.input.as_value(),
                 cache_control: tu.cache_control.as_ref(),
             }),
             _ => None,
@@ -228,25 +228,23 @@ impl<'a> DocumentSourceView<'a> {
                     });
             }
         }
-        let is_plain = file
+        let ext = file
             .filename
             .as_deref()
             .and_then(|n| n.rsplit_once('.'))
-            .is_some_and(|(_, ext)| {
-                ["txt", "md", "csv", "json"]
-                    .iter()
-                    .any(|k| ext.eq_ignore_ascii_case(k))
-            });
-        Some(if is_plain {
-            Self::Text {
+            .map(|(_, ext)| ext)?;
+        if ["txt", "md", "csv", "json"]
+            .iter()
+            .any(|k| ext.eq_ignore_ascii_case(k))
+        {
+            return Some(Self::Text {
                 media_type: "text/plain",
                 data: raw,
-            }
-        } else {
-            Self::Base64 {
-                media_type: "application/pdf",
-                data: raw,
-            }
+            });
+        }
+        ext.eq_ignore_ascii_case("pdf").then_some(Self::Base64 {
+            media_type: "application/pdf",
+            data: raw,
         })
     }
 }

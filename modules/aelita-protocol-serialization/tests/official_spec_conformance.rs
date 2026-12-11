@@ -2,7 +2,8 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    clippy::str_to_string
+    clippy::str_to_string,
+    clippy::string_slice
 )]
 
 //! Real official JSON Schema conformance tests.
@@ -22,14 +23,39 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::{env, fs};
 
-use aelita_protocol_serialization::{
-    ApiProtocol, CacheControl, ConfigError, Context, HostedTool, InferenceConfig, MaxOutputTokens,
-    OutputFormat, ReasoningConfig, ReasoningEffort, ReasoningSummary, RequestMode, SchemaName,
-    SerializationRequest, ServiceTier, StopSequences, Temperature, TextVerbosity, ThinkingBudget,
-    ToolChoice, ToolDefinition, ToolSpec, ToolsConfig, TopP, WebSocketFrame, WebSocketMetadata,
-    serialize_request, serialize_request_to_writer,
+use aelita_protocol_serialization::anthropic_types::types::input::{
+    MessageContent, MessageParam, SystemMessageContent,
 };
+use aelita_protocol_serialization::anthropic_types::types::request::{
+    JsonOutputFormat, JsonOutputFormatType, Metadata, OutputConfig, RequestSpeed,
+};
+use aelita_protocol_serialization::anthropic_types::types::tools::{
+    BuiltInTool as AnthropicBuiltInTool, Tool as AnthropicTool,
+};
+use aelita_protocol_serialization::openai_chat_completions_types::input::{
+    AssistantContentPart, AssistantMessageContent, ChatCompletionMessageParam,
+};
+use aelita_protocol_serialization::openai_chat_completions_types::request::{
+    ChatCompletionStreamOptions, ChatModality, WireNumber,
+};
+use aelita_protocol_serialization::openai_chat_completions_types::tools::{
+    AllowedToolRef, AllowedToolsMode, ChatCompletionAllowedTools, ChatCompletionTool,
+    ChatCompletionToolChoice, ChatCompletionToolChoiceObject, CustomToolDefinition,
+    CustomToolFormat, CustomToolGrammar, GrammarSyntax, ToolNameRef,
+};
+use aelita_protocol_serialization::{
+    AnthropicMessageRequestView, AnthropicRequestOptions, ApiProtocol, CacheControl,
+    ChatCompletionRequestOptions, ConfigError, Context, CreateChatCompletionRequest,
+    CreateMessageRequest, HostedTool, InferenceConfig, MaxOutputTokens,
+    OpenAiChatCompletionsRequestView, OutputFormat, ReasoningConfig, ReasoningEffort,
+    ReasoningSummary, RequestMode, SchemaName, SerializationRequest, ServiceTier, StopSequences,
+    Temperature, TextVerbosity, ThinkingBudget, ToolChoice, ToolDefinition, ToolSpec, ToolsConfig,
+    TopP, WebSocketFrame, WebSocketMetadata, serialize_anthropic_messages_request,
+    serialize_openai_chat_completions_request, serialize_request, serialize_request_to_writer,
+};
+use aelita_types::anthropic::CacheScope;
 use aelita_types::anthropic::{
     AdvisorResultBlock, AdvisorToolResultBlock, AdvisorToolResultContent,
     BashCodeExecutionOutputBlock, BashCodeExecutionResultBlock, BashCodeExecutionToolResultBlock,
@@ -1571,4 +1597,609 @@ fn semantic_rejections_and_cross_protocol_invariants() {
     );
     assert_eq!(img_val["messages"].as_array().unwrap().len(), 1);
     assert_anthropic_semantic_invariants(&img_val, "anthropic_skip_image_only_assistant");
+}
+
+const OFFICIAL_ANTHROPIC_DOC: &str =
+    include_str!("../../../Doc/References/Anthropic/messages.md");
+
+fn extract_anthropic_doc_curl_requests(doc: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut rest = doc;
+    while let Some(fence_pos) = rest.find("```bash cURL") {
+        let after_fence = &rest[fence_pos + "```bash cURL".len()..];
+        let end_pos = after_fence.find("```").unwrap();
+        let block = &after_fence[..end_pos];
+        let mut cursor = block;
+        while let Some(d_pos) = cursor.find("-d ") {
+            let after_d = cursor[d_pos + 3..].trim_start();
+            if let Some(after_quote) = after_d.strip_prefix('\'') {
+                let close = after_quote.find('\'').unwrap();
+                let json_str = after_quote[..close].trim();
+                if json_str.starts_with('{') {
+                    out.push(serde_json::from_str(json_str).unwrap());
+                }
+                cursor = &after_quote[close + 1..];
+            } else if let Some(after_eof) = after_d.strip_prefix("@- <<EOF") {
+                let close = after_eof
+                    .find("\r\n  EOF")
+                    .or_else(|| after_eof.find("\n  EOF"))
+                    .or_else(|| after_eof.find("\r\nEOF"))
+                    .or_else(|| after_eof.find("\nEOF"))
+                    .unwrap();
+                out.push(serde_json::from_str(after_eof[..close].trim()).unwrap());
+                cursor = &after_eof[close..];
+            } else {
+                cursor = after_d;
+            }
+        }
+        rest = &after_fence[end_pos + 3..];
+    }
+    out
+}
+
+fn assert_exact_json(expected: &Value, actual: &Value, path: &str) {
+    match (expected, actual) {
+        (Value::Null, Value::Null) => {}
+        (Value::Bool(eb), Value::Bool(ab)) => assert_eq!(eb, ab, "bool mismatch at {path}"),
+        (Value::String(es), Value::String(as_)) => assert_eq!(es, as_, "string mismatch at {path}"),
+        (Value::Number(en), Value::Number(an)) => {
+            assert_eq!(en.is_u64(), an.is_u64(), "u64 kind mismatch at {path}");
+            assert_eq!(en.is_i64(), an.is_i64(), "i64 kind mismatch at {path}");
+            assert_eq!(en.is_f64(), an.is_f64(), "f64 kind mismatch at {path}");
+            assert_eq!(en, an, "number mismatch at {path}");
+        }
+        (Value::Array(ea), Value::Array(aa)) => {
+            assert_eq!(ea.len(), aa.len(), "array length mismatch at {path}");
+            for (i, (ev, av)) in ea.iter().zip(aa.iter()).enumerate() {
+                assert_exact_json(ev, av, &format!("{path}[{i}]"));
+            }
+        }
+        (Value::Object(em), Value::Object(am)) => {
+            assert_eq!(em.len(), am.len(), "key count mismatch at {path}: {actual}");
+            for (k, ev) in em {
+                let av = am
+                    .get(k)
+                    .unwrap_or_else(|| panic!("missing key {path}.{k} in {actual}"));
+                assert_exact_json(ev, av, &format!("{path}.{k}"));
+            }
+        }
+        (exp, act) => panic!("type mismatch at {path}: expected {exp}, got {act}"),
+    }
+}
+
+#[test]
+fn official_anthropic_messages_md_requests_serialize_and_match_schema_and_live() {
+    let v_anth_ga = compile_schema(SCHEMA_ANTHROPIC_GA);
+    let doc_requests = extract_anthropic_doc_curl_requests(OFFICIAL_ANTHROPIC_DOC);
+    assert_eq!(doc_requests.len(), 6);
+
+    for (idx, expected) in doc_requests.iter().enumerate() {
+        let typed: CreateMessageRequest = serde_json::from_value(expected.clone()).unwrap();
+        let bytes = serialize_anthropic_messages_request(&typed).unwrap();
+        assert_eq!(
+            bytes,
+            serde_json::to_vec(&AnthropicMessageRequestView::new(&typed)).unwrap(),
+            "FastJsonSerializer drifted from serde_json on messages.md request[{idx}]"
+        );
+        let actual = validate_bytes(&v_anth_ga, &bytes, &format!("messages_md_req_{idx}"));
+        assert_exact_json(expected, &actual, &format!("messages_md_req_{idx}"));
+    }
+
+    // Unified SerializationRequest with InferenceConfig::with_anthropic preserves string system & messages.
+    let sys_req: CreateMessageRequest = serde_json::from_value(doc_requests[3].clone()).unwrap();
+    let model = model_id(&sys_req.model);
+    let opts = AnthropicRequestOptions {
+        system: sys_req.system.clone(),
+        messages: Some(sys_req.messages.clone()),
+        ..AnthropicRequestOptions::default()
+    };
+    let empty_ctx = Context::new();
+    let cfg = InferenceConfig::new(&model, max_tok(sys_req.max_tokens))
+        .with_stream(false)
+        .with_anthropic(&opts);
+    let unified_bytes = serialize_request(
+        ApiProtocol::AnthropicMessages,
+        &SerializationRequest::new(&empty_ctx, &cfg),
+    )
+    .unwrap();
+    let unified_val = validate_bytes(&v_anth_ga, &unified_bytes, "messages_md_req_3_unified");
+    let mut expected_with_stream = doc_requests[3].clone();
+    expected_with_stream["stream"] = json!(false);
+    assert_exact_json(&expected_with_stream, &unified_val, "messages_md_req_3_unified");
+
+    // Live HTTP-200 requests captured from configured endpoint match byte-typed serialization & schema.
+    if let Ok(path) = env::var("AELITA_LIVE_ANTHROPIC_CAPTURE_PATH") {
+        let raw = fs::read_to_string(path).unwrap();
+        let root: Value = serde_json::from_str(&raw).unwrap();
+        let mut verified = 0usize;
+        for (ep_name, ep_val) in root["endpoints"].as_object().unwrap() {
+            for (case_name, case_val) in ep_val["cases"].as_object().unwrap() {
+                if case_val["status"].as_i64() != Some(200) {
+                    continue;
+                }
+                let expected = &case_val["request"];
+                let typed: CreateMessageRequest =
+                    serde_json::from_value(expected.clone()).unwrap();
+                let bytes = serialize_anthropic_messages_request(&typed).unwrap();
+                let actual =
+                    validate_bytes(&v_anth_ga, &bytes, &format!("live_{ep_name}_{case_name}"));
+                assert_exact_json(expected, &actual, &format!("live_{ep_name}_{case_name}"));
+                verified += 1;
+            }
+        }
+        assert!(verified > 0, "expected at least one HTTP 200 live request capture");
+    }
+
+    // Regression checks derived from real messages.md requests (T5).
+    let mut zero_max: CreateMessageRequest =
+        serde_json::from_value(doc_requests[0].clone()).unwrap();
+    zero_max.max_tokens = 0;
+    assert!(serialize_anthropic_messages_request(&zero_max).is_err());
+
+    let mut mid_system: CreateMessageRequest =
+        serde_json::from_value(doc_requests[0].clone()).unwrap();
+    mid_system.messages.push(MessageParam::System {
+        content: Some(SystemMessageContent::Text("Answer in one line.".to_owned())),
+        clear_at: None,
+        output_config: None,
+    });
+    let mid_bytes = serialize_anthropic_messages_request(&mid_system).unwrap();
+    validate_bytes(&v_anth_ga, &mid_bytes, "anthropic_mid_conversation_system");
+
+    let mut leading_system: CreateMessageRequest =
+        serde_json::from_value(doc_requests[0].clone()).unwrap();
+    leading_system.messages.insert(
+        0,
+        MessageParam::System {
+            content: Some(SystemMessageContent::Text("Invalid position.".to_owned())),
+            clear_at: None,
+            output_config: None,
+        },
+    );
+    assert!(serialize_anthropic_messages_request(&leading_system).is_err());
+
+    let mut ws_prefill: CreateMessageRequest =
+        serde_json::from_value(doc_requests[2].clone()).unwrap();
+    ws_prefill.messages[1] = MessageParam::Assistant {
+        content: MessageContent::Text("The answer is ( ".to_owned()),
+    };
+    assert!(serialize_anthropic_messages_request(&ws_prefill).is_err());
+
+    let mut prefill_with_schema: CreateMessageRequest =
+        serde_json::from_value(doc_requests[2].clone()).unwrap();
+    let strict_schema: BTreeMap<String, Value> = serde_json::from_value(json!({
+        "type": "object",
+        "properties": {"answer": {"type": "string"}},
+        "required": ["answer"],
+        "additionalProperties": false
+    }))
+    .unwrap();
+    prefill_with_schema.output_config = Some(OutputConfig {
+        effort: None,
+        format: Some(JsonOutputFormat {
+            ty: JsonOutputFormatType::JsonSchema,
+            schema: strict_schema,
+        }),
+        task_budget: None,
+    });
+    assert!(serialize_anthropic_messages_request(&prefill_with_schema).is_err());
+
+    // ToolDefinition regressions: preserve defer_loading: Some(false), reject non-object input_schema,
+    // reject unsupported CacheControl scope, reject OpenAI-only tool knobs, accept typed HostedTool::Anthropic.
+    let mut ctx_user = Context::new();
+    ctx_user.push(make_user(vec![PromptContent::text("Hello, Claude")]));
+    let tool_name = ToolName::try_new(Arc::<str>::from("get_weather")).unwrap();
+    let ok_params = json!({"type": "object", "properties": {"city": {"type": "string"}}});
+    let bad_params = json!({"type": "string"});
+    let ws_tool = AnthropicTool::BuiltIn(AnthropicBuiltInTool::WebSearch20250305(Box::default()));
+    let defer_false = [ToolDefinition::new(&tool_name, None, &ok_params).with_defer_loading(false)];
+    let hosted_typed = [HostedTool::Anthropic(&ws_tool)];
+    let cfg_defer = InferenceConfig::new(&model, max_tok(1024))
+        .with_tools(ToolsConfig::try_new(Some(&defer_false), &hosted_typed, None, None).unwrap());
+    let defer_val = validate_bytes(
+        &v_anth_ga,
+        &serialize_request(
+            ApiProtocol::AnthropicMessages,
+            &SerializationRequest::new(&ctx_user, &cfg_defer),
+        )
+        .unwrap(),
+        "anthropic_defer_loading_false",
+    );
+    assert_eq!(defer_val["tools"][0]["defer_loading"], false);
+
+    let bad_tool_val = [ToolDefinition::new(&tool_name, None, &bad_params)];
+    let cfg_bad_tool =
+        InferenceConfig::new(&model, max_tok(1024)).with_tools(ToolsConfig::from_custom(&bad_tool_val));
+    assert!(
+        serialize_request(
+            ApiProtocol::AnthropicMessages,
+            &SerializationRequest::new(&ctx_user, &cfg_bad_tool),
+        )
+        .is_err()
+    );
+
+    let bad_tool_raw = [ToolDefinition::from_raw_schema(&tool_name, None, r#"{"type":"array"}"#)];
+    let cfg_bad_raw =
+        InferenceConfig::new(&model, max_tok(1024)).with_tools(ToolsConfig::from_custom(&bad_tool_raw));
+    assert!(
+        serialize_request(
+            ApiProtocol::AnthropicMessages,
+            &SerializationRequest::new(&ctx_user, &cfg_bad_raw),
+        )
+        .is_err()
+    );
+
+    let async_tool = [ToolDefinition::new(&tool_name, None, &ok_params).with_async(true)];
+    let cfg_async =
+        InferenceConfig::new(&model, max_tok(1024)).with_tools(ToolsConfig::from_custom(&async_tool));
+    assert!(
+        serialize_request(
+            ApiProtocol::AnthropicMessages,
+            &SerializationRequest::new(&ctx_user, &cfg_async),
+        )
+        .is_err()
+    );
+
+    let scoped_cc = CacheControl::ephemeral().with_scope(CacheScope::Global);
+    let scoped_tool = [ToolDefinition::new(&tool_name, None, &ok_params).with_cache_control(&scoped_cc)];
+    let cfg_scoped =
+        InferenceConfig::new(&model, max_tok(1024)).with_tools(ToolsConfig::from_custom(&scoped_tool));
+    assert!(
+        serialize_request(
+            ApiProtocol::AnthropicMessages,
+            &SerializationRequest::new(&ctx_user, &cfg_scoped),
+        )
+        .is_err()
+    );
+
+    // Unsupported raw un-prefixed file extension must not be emitted as application/pdf.
+    let mut ctx_zip = Context::new();
+    ctx_zip.push(make_user(vec![PromptContent::File(
+        File::new().with_file_data("UEsDBAo=", "archive.zip"),
+    )]));
+    let cfg_plain = InferenceConfig::new(&model, max_tok(1024));
+    assert!(
+        serialize_request(
+            ApiProtocol::AnthropicMessages,
+            &SerializationRequest::new(&ctx_zip, &cfg_plain),
+        )
+        .is_err()
+    );
+
+    // Replay validation rejects malformed aelita-types blocks before emitting any bytes.
+    let mut ctx_bad_replay = Context::new();
+    ctx_bad_replay.push(make_user(vec![PromptContent::text("Hello, Claude")]));
+    ctx_bad_replay.push(ConversationItem::Assistant(
+        make_assistant(Vec::new()).with_messages_content(vec![MessagesContentBlock::ToolUse(
+            ToolUseBlock {
+                id: "toolu_1".to_owned(),
+                input: json!("not_an_object"),
+                name: "get_weather".to_owned(),
+                caller: None,
+                toolset_name: None,
+                cache_control: None,
+            },
+        )]),
+    ));
+    let mut sink = Vec::new();
+    assert!(
+        serialize_request_to_writer(
+            ApiProtocol::AnthropicMessages,
+            &SerializationRequest::new(&ctx_bad_replay, &cfg_plain),
+            &mut sink,
+        )
+        .is_err()
+    );
+    assert!(sink.is_empty());
+
+    // Conflicting InferenceConfig and AnthropicRequestOptions fail fast.
+    let conflict_opts = AnthropicRequestOptions {
+        metadata: Some(Metadata {
+            user_id: Some("u2".to_owned()),
+        }),
+        speed: Some(RequestSpeed::Fast),
+        ..AnthropicRequestOptions::default()
+    };
+    let cfg_conflict = InferenceConfig::new(&model, max_tok(1024))
+        .with_user_id("u1")
+        .with_service_tier(ServiceTier::Standard)
+        .with_anthropic(&conflict_opts);
+    assert!(
+        serialize_request(
+            ApiProtocol::AnthropicMessages,
+            &SerializationRequest::new(&ctx_user, &cfg_conflict),
+        )
+        .is_err()
+    );
+}
+
+const OFFICIAL_COMPLETION_DOC: &str = include_str!("../../../Doc/References/openai/completion.md");
+
+fn extract_completion_doc_curl_requests(doc: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut rest = doc;
+    while let Some(fence) = rest.find("```http") {
+        let after = &rest[fence + "```http".len()..];
+        let end = after.find("```").unwrap();
+        let block = &after[..end];
+        if let Some(d_pos) = block.find("-d '") {
+            let after_d = &block[d_pos + 4..];
+            let close = after_d.rfind('\'').unwrap();
+            out.push(serde_json::from_str(after_d[..close].trim()).unwrap());
+        }
+        rest = &after[end + 3..];
+    }
+    out
+}
+
+#[test]
+fn official_openai_completion_md_requests_serialize_and_match_schema_and_live() {
+    let v_chat = compile_schema(SCHEMA_OPENAI_CHAT);
+    let doc_requests = extract_completion_doc_curl_requests(OFFICIAL_COMPLETION_DOC);
+    assert_eq!(doc_requests.len(), 5);
+
+    for (idx, expected) in doc_requests.iter().enumerate() {
+        let typed: CreateChatCompletionRequest = serde_json::from_value(expected.clone()).unwrap();
+        let bytes = serialize_openai_chat_completions_request(&typed).unwrap();
+        assert_eq!(
+            bytes,
+            serde_json::to_vec(&OpenAiChatCompletionsRequestView::new(&typed)).unwrap(),
+            "FastJsonSerializer drifted from serde_json on completion.md request[{idx}]"
+        );
+        let actual = validate_bytes(&v_chat, &bytes, &format!("completion_md_req_{idx}"));
+        assert_exact_json(expected, &actual, &format!("completion_md_req_{idx}"));
+    }
+
+    // Unified SerializationRequest with InferenceConfig::with_openai_chat_completions preserves logprobs/top_logprobs.
+    let logprob_req: CreateChatCompletionRequest =
+        serde_json::from_value(doc_requests[3].clone()).unwrap();
+    let model = model_id(&logprob_req.model);
+    let chat_opts = ChatCompletionRequestOptions {
+        messages: Some(logprob_req.messages.clone()),
+        reasoning_effort: logprob_req.reasoning_effort,
+        logprobs: logprob_req.logprobs,
+        top_logprobs: logprob_req.top_logprobs,
+        ..ChatCompletionRequestOptions::default()
+    };
+    let empty_ctx = Context::new();
+    let cfg_unified = InferenceConfig::new(&model, max_tok(512))
+        .with_stream(false)
+        .with_openai_chat_completions(&chat_opts);
+    let unified_bytes = serialize_request(
+        ApiProtocol::OpenAiChatCompletions,
+        &SerializationRequest::new(&empty_ctx, &cfg_unified),
+    )
+    .unwrap();
+    let unified_val = validate_bytes(&v_chat, &unified_bytes, "completion_md_req_3_unified");
+    let mut expected_unified = doc_requests[3].clone();
+    expected_unified["max_completion_tokens"] = json!(512);
+    expected_unified["stream"] = json!(false);
+    assert_exact_json(&expected_unified, &unified_val, "completion_md_req_3_unified");
+
+    // Live HTTP-200 requests captured from configured endpoint match serialization & official schema.
+    if let Ok(path) = env::var("AELITA_LIVE_COMPLETION_CAPTURE_PATH") {
+        let raw = fs::read_to_string(path).unwrap();
+        let root: Value = serde_json::from_str(&raw).unwrap();
+        let mut verified = 0usize;
+        for (ep_name, ep_val) in root["endpoints"].as_object().unwrap() {
+            for (case_name, case_val) in ep_val["cases"].as_object().unwrap() {
+                if case_val["status"].as_i64() != Some(200) {
+                    continue;
+                }
+                let expected = &case_val["request"];
+                let typed: CreateChatCompletionRequest =
+                    serde_json::from_value(expected.clone()).unwrap();
+                let bytes = serialize_openai_chat_completions_request(&typed).unwrap();
+                let actual =
+                    validate_bytes(&v_chat, &bytes, &format!("live_chat_{ep_name}_{case_name}"));
+                assert_exact_json(expected, &actual, &format!("live_chat_{ep_name}_{case_name}"));
+                verified += 1;
+            }
+        }
+        assert!(verified > 0, "expected HTTP 200 live chat completion requests");
+    }
+
+    // Targeted constraint regressions derived from real completion.md requests (T5).
+    let base: CreateChatCompletionRequest =
+        serde_json::from_value(doc_requests[0].clone()).unwrap();
+
+    let mut bad_stream_opts = base.clone();
+    bad_stream_opts.stream = Some(false);
+    bad_stream_opts.stream_options = Some(ChatCompletionStreamOptions {
+        include_obfuscation: None,
+        include_usage: Some(true),
+    });
+    assert!(serialize_openai_chat_completions_request(&bad_stream_opts).is_err());
+
+    let mut bad_top_logprobs = base.clone();
+    bad_top_logprobs.top_logprobs = Some(2);
+    assert!(serialize_openai_chat_completions_request(&bad_top_logprobs).is_err());
+
+    let mut over_top_logprobs = base.clone();
+    over_top_logprobs.logprobs = Some(true);
+    over_top_logprobs.top_logprobs = Some(21);
+    assert!(serialize_openai_chat_completions_request(&over_top_logprobs).is_err());
+
+    let mut bad_temp = base.clone();
+    bad_temp.temperature = Some(WireNumber::Float(2.5));
+    assert!(serialize_openai_chat_completions_request(&bad_temp).is_err());
+
+    let mut bad_penalty = base.clone();
+    bad_penalty.frequency_penalty = Some(WireNumber::Float(-2.5));
+    assert!(serialize_openai_chat_completions_request(&bad_penalty).is_err());
+
+    let mut bad_bias = base.clone();
+    bad_bias.logit_bias = Some(BTreeMap::from([("1".to_owned(), WireNumber::Int(101))]));
+    assert!(serialize_openai_chat_completions_request(&bad_bias).is_err());
+
+    let mut bad_n = base.clone();
+    bad_n.n = Some(0);
+    assert!(serialize_openai_chat_completions_request(&bad_n).is_err());
+
+    let mut missing_audio = base.clone();
+    missing_audio.modalities = Some(vec![ChatModality::Audio]);
+    assert!(serialize_openai_chat_completions_request(&missing_audio).is_err());
+
+    let mut mixed_assistant = base.clone();
+    mixed_assistant.messages.push(ChatCompletionMessageParam::Assistant {
+        audio: None,
+        content: Some(AssistantMessageContent::Parts(vec![
+            AssistantContentPart::Text {
+                text: "hi".to_owned(),
+                prompt_cache_breakpoint: None,
+            },
+            AssistantContentPart::Refusal {
+                refusal: "no".to_owned(),
+            },
+        ])),
+        function_call: None,
+        name: None,
+        refusal: None,
+        tool_calls: None,
+    });
+    assert!(serialize_openai_chat_completions_request(&mixed_assistant).is_err());
+
+    // Custom grammar tool + strongly typed allowed_tools validate against official schema.
+    let mut custom_tool_req = base;
+    custom_tool_req.tools = Some(vec![ChatCompletionTool::Custom {
+        custom: CustomToolDefinition {
+            name: "sql_exec".to_owned(),
+            description: Some("Execute read-only SQL".to_owned()),
+            format: Some(CustomToolFormat::Grammar {
+                grammar: CustomToolGrammar {
+                    definition: "start: \"SELECT 1\"".to_owned(),
+                    syntax: GrammarSyntax::Lark,
+                },
+            }),
+        },
+    }]);
+    custom_tool_req.tool_choice = Some(ChatCompletionToolChoice::Named(
+        ChatCompletionToolChoiceObject::AllowedTools {
+            allowed_tools: ChatCompletionAllowedTools {
+                mode: AllowedToolsMode::Required,
+                tools: vec![AllowedToolRef::Custom {
+                    custom: ToolNameRef {
+                        name: "sql_exec".to_owned(),
+                    },
+                }],
+            },
+        },
+    ));
+    let custom_bytes = serialize_openai_chat_completions_request(&custom_tool_req).unwrap();
+    validate_bytes(&v_chat, &custom_bytes, "completion_custom_tool_allowed");
+
+    // Unified ToolDefinition regressions: non-object parameters and unsupported cross-protocol flags rejected.
+    let mut ctx_user = Context::new();
+    ctx_user.push(make_user(vec![PromptContent::text("Hello!")]));
+    let tool_name = ToolName::try_new(Arc::<str>::from("get_current_weather")).unwrap();
+    let arr_params = json!([]);
+    let bad_val_tools = [ToolDefinition::new(&tool_name, None, &arr_params)];
+    let cfg_bad_val = InferenceConfig::new(&model, max_tok(512))
+        .with_tools(ToolsConfig::from_custom(&bad_val_tools));
+    assert!(
+        serialize_request(
+            ApiProtocol::OpenAiChatCompletions,
+            &SerializationRequest::new(&ctx_user, &cfg_bad_val),
+        )
+        .is_err()
+    );
+
+    let bad_raw_tools = [ToolDefinition::from_raw_schema(&tool_name, None, "[1,2]")];
+    let cfg_bad_raw = InferenceConfig::new(&model, max_tok(512))
+        .with_tools(ToolsConfig::from_custom(&bad_raw_tools));
+    assert!(
+        serialize_request(
+            ApiProtocol::OpenAiChatCompletions,
+            &SerializationRequest::new(&ctx_user, &cfg_bad_raw),
+        )
+        .is_err()
+    );
+
+    let ok_params = json!({"type": "object"});
+    let defer_tools = [ToolDefinition::new(&tool_name, None, &ok_params).with_defer_loading(false)];
+    let cfg_defer = InferenceConfig::new(&model, max_tok(512))
+        .with_tools(ToolsConfig::from_custom(&defer_tools));
+    assert!(
+        serialize_request(
+            ApiProtocol::OpenAiChatCompletions,
+            &SerializationRequest::new(&ctx_user, &cfg_defer),
+        )
+        .is_err()
+    );
+
+    // Cross-protocol rejection of openai_chat_completions options & conflict rollback with 0 bytes written.
+    let empty_opts = ChatCompletionRequestOptions::default();
+    let cfg_other = InferenceConfig::new(&model, max_tok(512))
+        .with_openai_chat_completions(&empty_opts);
+    assert!(
+        serialize_request(
+            ApiProtocol::OpenAiResponses,
+            &SerializationRequest::new(&ctx_user, &cfg_other),
+        )
+        .is_err()
+    );
+    assert!(
+        serialize_request(
+            ApiProtocol::AnthropicMessages,
+            &SerializationRequest::new(&ctx_user, &cfg_other),
+        )
+        .is_err()
+    );
+
+    let conflict_opts = ChatCompletionRequestOptions {
+        temperature: Some(WireNumber::Float(0.5)),
+        ..ChatCompletionRequestOptions::default()
+    };
+    let cfg_conflict = InferenceConfig::new(&model, max_tok(512))
+        .with_temperature(temp(0.2))
+        .with_openai_chat_completions(&conflict_opts);
+    let mut sink = Vec::new();
+    assert!(
+        serialize_request_to_writer(
+            ApiProtocol::OpenAiChatCompletions,
+            &SerializationRequest::new(&ctx_user, &cfg_conflict),
+            &mut sink,
+        )
+        .is_err()
+    );
+    assert!(sink.is_empty());
+}
+
+const OSS_RECORDED_CHAT_CASSETTES: &str =
+    include_str!("../../aelita-protocol/tests/fixtures/openai_chat_recorded_cassettes.json");
+
+#[test]
+fn oss_recorded_openai_chat_cassettes_serialize_and_match_schema() {
+    let v_chat = compile_schema(SCHEMA_OPENAI_CHAT);
+    let entries: Vec<Value> = serde_json::from_str(OSS_RECORDED_CHAT_CASSETTES).unwrap();
+    let mut verified = 0usize;
+
+    for entry in &entries {
+        if entry["status"].as_i64() != Some(200) {
+            continue;
+        }
+        let Some(req) = entry.get("request").filter(|v| v.is_object()) else {
+            continue;
+        };
+        let name = entry["name"].as_str().unwrap();
+        let typed: CreateChatCompletionRequest = serde_json::from_value(req.clone())
+            .unwrap_or_else(|err| panic!("{name} deserialize failed: {err}"));
+        let bytes = serialize_openai_chat_completions_request(&typed)
+            .unwrap_or_else(|err| panic!("{name} serialize failed: {err}"));
+        assert_eq!(
+            bytes,
+            serde_json::to_vec(&OpenAiChatCompletionsRequestView::new(&typed)).unwrap(),
+            "FastJsonSerializer drifted from serde_json on {name}"
+        );
+        let actual = validate_bytes(&v_chat, &bytes, &format!("oss_chat_{name}"));
+        let mut expected = req.clone();
+        if name == "allowed_tools_turn1_assistant_null_content" {
+            // Optional nullable assistant.content: null is normalized to omission when serialized.
+            let assistant = expected["messages"][1].as_object_mut().unwrap();
+            assert_eq!(assistant.remove("content"), Some(Value::Null));
+        }
+        assert_exact_json(&expected, &actual, &format!("oss_chat_{name}"));
+        verified += 1;
+    }
+    assert_eq!(verified, 19);
 }

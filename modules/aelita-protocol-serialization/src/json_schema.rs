@@ -51,6 +51,32 @@ pub(crate) fn validate_raw_strict_schema<E: SerializeError>(
     .validate_root()
 }
 
+pub(crate) fn validate_raw_root_object_schema<E: SerializeError>(raw: &str) -> Result<(), E> {
+    RawSchemaValidator {
+        bytes: raw.as_bytes(),
+        avx2: detect_avx2(),
+        dialect: SchemaDialect::AnthropicStrict,
+    }
+    .validate_root_object_only()
+}
+
+pub(crate) fn validate_raw_json_object<E: SerializeError>(raw: &str) -> Result<(), E> {
+    let validator = RawSchemaValidator {
+        bytes: raw.as_bytes(),
+        avx2: detect_avx2(),
+        dialect: SchemaDialect::OpenAiStrict,
+    };
+    let start = skip_ws(validator.bytes, 0);
+    let end = validator.skip(start, 0)?;
+    if skip_ws(validator.bytes, end) != validator.bytes.len() {
+        return Err(bad_raw_json());
+    }
+    if validator.bytes.get(start) != Some(&b'{') {
+        return Err(E::custom("tool parameters schema must be a JSON object"));
+    }
+    Ok(())
+}
+
 fn ap_error<E: SerializeError>(dialect: SchemaDialect) -> E {
     E::custom(match dialect {
         SchemaDialect::OpenAiStrict => {
@@ -419,6 +445,56 @@ impl<'a> RawSchemaValidator<'a> {
             return Err(bad_raw_json());
         }
         if !root_is_obj {
+            return Err(E::custom(
+                "structured output json_schema root must declare \"type\": \"object\"",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_root_object_only<E: SerializeError>(&self) -> Result<(), E> {
+        let start = skip_ws(self.bytes, 0);
+        if self.bytes.get(start) != Some(&b'{') {
+            let end = self.skip(start, 0)?;
+            if skip_ws(self.bytes, end) != self.bytes.len() {
+                return Err(bad_raw_json());
+            }
+            return Err(E::custom(
+                "structured output json_schema root must be a JSON object",
+            ));
+        }
+        let mut i = skip_ws(self.bytes, start + 1);
+        let mut tstate = RawTypeState::Missing;
+        if self.bytes.get(i) == Some(&b'}') {
+            i += 1;
+        } else {
+            loop {
+                let (key, ak) =
+                    JsonStr::parse(self.bytes, i, self.avx2).ok_or_else(bad_raw_json)?;
+                let colon = skip_ws(self.bytes, ak);
+                if self.bytes.get(colon) != Some(&b':') {
+                    return Err(bad_raw_json());
+                }
+                let vs = skip_ws(self.bytes, colon + 1);
+                let mut key_buf = [0u8; 8];
+                let ve = if self.decode(key, &mut key_buf) == b"type" {
+                    self.parse_type_field(vs, 1, &mut tstate)?
+                } else {
+                    self.skip(vs, 1)?
+                };
+                match next_delim(self.bytes, ve, b'}').ok_or_else(bad_raw_json)? {
+                    Delim::Next(n) => i = n,
+                    Delim::End(e) => {
+                        i = e;
+                        break;
+                    }
+                }
+            }
+        }
+        if skip_ws(self.bytes, i) != self.bytes.len() {
+            return Err(bad_raw_json());
+        }
+        if !matches!(tstate, RawTypeState::ObjectString) {
             return Err(E::custom(
                 "structured output json_schema root must declare \"type\": \"object\"",
             ));

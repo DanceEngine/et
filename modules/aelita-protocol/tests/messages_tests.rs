@@ -1,21 +1,29 @@
-#![allow(clippy::unwrap_used, clippy::panic)]
+#![allow(clippy::unwrap_used, clippy::panic, clippy::str_to_string, clippy::string_slice)]
+
+use std::{env, fs};
 
 use aelita_protocol::anthropic::types::content::{
-    AdvisorToolResultContent, AdvisorToolResultErrorCode, BashCodeExecutionToolResultContent,
-    CacheMissReason, Citation, CodeExecutionToolResultContent, ContainerSkillType, ContentBlock,
+    AdvisorToolResultContent, AdvisorToolResultErrorCode, AssistantRole,
+    BashCodeExecutionToolResultContent, CacheMissReason, Citation,
+    CodeExecutionToolResultContent, CompactionBlock, ContainerSkillType, ContentBlock,
     ContextManagementEditResponse, DocumentSource, InputTransformation, InputTransformationReason,
-    McpToolResultContent, RawMessage, RefusalCategory, TextEditorCodeExecutionToolResultContent,
-    TextEditorFileType, ToolCaller, ToolSearchToolResultContent, WebFetchToolResultContent,
-    WebSearchToolResultContent, WebSearchToolResultErrorCode,
+    McpToolResultContent, MessageObjectType, PlainTextMediaType, RawMessage, RefusalCategory,
+    ServerToolName, TextEditorCodeExecutionToolResultContent, TextEditorFileType, ToolCaller,
+    ToolSearchToolResultContent, WebFetchToolResultContent, WebSearchToolResultContent,
+    WebSearchToolResultErrorCode, WebSearchToolResultErrorType,
 };
-use aelita_protocol::anthropic::types::error::{ErrorResponse, ErrorType};
-use aelita_protocol::anthropic::types::event::StopReason;
+use aelita_protocol::anthropic::types::error::{ErrorResponse, ErrorResponseType, ErrorType};
+use aelita_protocol::anthropic::types::event::{StopReason, StreamEvent};
 use aelita_protocol::anthropic::types::model::{ModelLifecycle, ModelLine, ModelsListResponse};
+use aelita_protocol::anthropic::types::request::CreateMessageRequest;
+use aelita_protocol::anthropic::types::tools::{
+    ToolAdditionTarget, ToolChangeBlock, ToolRemovalTarget,
+};
 use aelita_protocol::anthropic::types::usage::{
     FallbackCreditNotAppliedReason, FallbackCreditStatus, MessageTokensCount, ServiceTier, Speed,
     UsageIteration,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 #[test]
 fn real_anthropic_recorded_messages_response_tool_runner_fixture() {
@@ -55,8 +63,8 @@ fn real_anthropic_recorded_messages_response_tool_runner_fixture() {
 
     let msg: RawMessage = serde_json::from_str(raw).unwrap();
     assert_eq!(msg.id, "msg_012foMGXNQ1eqhaq3QvA5dY6");
-    assert_eq!(msg.ty, "message");
-    assert_eq!(msg.role, "assistant");
+    assert_eq!(msg.ty, MessageObjectType::Message);
+    assert_eq!(msg.role, AssistantRole::Assistant);
     assert_eq!(msg.model, "claude-opus-4-8");
     assert_eq!(msg.stop_reason, Some(StopReason::ToolUse));
     assert_eq!(msg.stop_sequence, None);
@@ -81,7 +89,7 @@ fn real_anthropic_recorded_messages_response_tool_runner_fixture() {
         ContentBlock::ToolUse(tu) => {
             assert_eq!(tu.id, "toolu_011LF2VkWpAfJnTKJcmh1PNf");
             assert_eq!(tu.name, "test_tool");
-            assert_eq!(tu.input, json!({"value": "test"}));
+            assert_eq!(serde_json::to_value(&tu.input).unwrap(), json!({"value": "test"}));
             assert_eq!(tu.caller, None);
             assert_eq!(tu.toolset_name, None);
         }
@@ -388,10 +396,15 @@ fn real_anthropic_full_ga_and_beta_content_blocks_and_metadata() {
         other => panic!("expected ToolUse, got {other:?}"),
     }
 
+    match &msg.content[4] {
+        ContentBlock::ServerToolUse(stu) => assert_eq!(stu.name, ServerToolName::WebFetch),
+        other => panic!("expected ServerToolUse, got {other:?}"),
+    }
+
     match &msg.content[5] {
         ContentBlock::WebSearchToolResult(ws) => match &ws.content {
             WebSearchToolResultContent::Error(err) => {
-                assert_eq!(err.ty.as_deref(), Some("web_search_tool_result_error"));
+                assert_eq!(err.ty, WebSearchToolResultErrorType::WebSearchToolResultError);
                 assert_eq!(
                     err.error_code,
                     WebSearchToolResultErrorCode::MaxUsesExceeded
@@ -413,7 +426,7 @@ fn real_anthropic_full_ga_and_beta_content_blocks_and_metadata() {
                     res.content.source,
                     DocumentSource::Text {
                         data: "hello spec".to_owned(),
-                        media_type: "text/plain".to_owned(),
+                        media_type: PlainTextMediaType::TextPlain,
                     }
                 );
             }
@@ -485,7 +498,7 @@ fn real_anthropic_full_ga_and_beta_content_blocks_and_metadata() {
             assert_eq!(m.id, "mcptu_1");
             assert_eq!(m.name, "list_issues");
             assert_eq!(m.server_name, "github");
-            assert_eq!(m.input, json!({"repo": "aelita"}));
+            assert_eq!(serde_json::to_value(&m.input).unwrap(), json!({"repo": "aelita"}));
         }
         other => panic!("expected McpToolUse, got {other:?}"),
     }
@@ -664,7 +677,7 @@ fn real_anthropic_models_list_and_empty_page_and_count_tokens_and_error() {
 
     let err_raw = r#"{"type":"error","error":{"type":"rate_limit_error","message":"Number of request tokens has exceeded your per-minute rate limit"},"request_id":"req_011CVLotQepAqEAyhJpvkpZN"}"#;
     let err: ErrorResponse = serde_json::from_str(err_raw).unwrap();
-    assert_eq!(err.ty, "error");
+    assert_eq!(err.ty, ErrorResponseType::Error);
     assert_eq!(err.error.error_type, ErrorType::RateLimitError);
     assert_eq!(
         err.error.message,
@@ -674,4 +687,302 @@ fn real_anthropic_models_list_and_empty_page_and_count_tokens_and_error() {
         err.request_id.as_deref(),
         Some("req_011CVLotQepAqEAyhJpvkpZN")
     );
+}
+
+const OFFICIAL_MESSAGES_DOC: &str = include_str!("../../../Doc/References/Anthropic/messages.md");
+
+const LOCAL_GATEWAY_USAGE_TELEMETRY_KEYS: &[&str] = &[
+    "prefix_tokens",
+    "state_source",
+    "lost_state",
+    "reuse_end",
+    "reuse_end_tokens",
+];
+
+fn extract_doc_curl_requests(doc: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut rest = doc;
+    while let Some(fence_pos) = rest.find("```bash cURL") {
+        let after_fence = &rest[fence_pos + "```bash cURL".len()..];
+        let end_pos = after_fence.find("```").unwrap();
+        let block = &after_fence[..end_pos];
+        let mut cursor = block;
+        while let Some(d_pos) = cursor.find("-d ") {
+            let after_d = cursor[d_pos + 3..].trim_start();
+            if let Some(after_quote) = after_d.strip_prefix('\'') {
+                let close = after_quote.find('\'').unwrap();
+                let json_str = after_quote[..close].trim();
+                if json_str.starts_with('{') {
+                    out.push(serde_json::from_str(json_str).unwrap());
+                }
+                cursor = &after_quote[close + 1..];
+            } else if let Some(after_eof) = after_d.strip_prefix("@- <<EOF") {
+                let close = after_eof
+                    .find("\r\n  EOF")
+                    .or_else(|| after_eof.find("\n  EOF"))
+                    .or_else(|| after_eof.find("\r\nEOF"))
+                    .or_else(|| after_eof.find("\nEOF"))
+                    .unwrap();
+                let json_str = after_eof[..close].trim();
+                out.push(serde_json::from_str(json_str).unwrap());
+                cursor = &after_eof[close..];
+            } else {
+                cursor = after_d;
+            }
+        }
+        rest = &after_fence[end_pos + 3..];
+    }
+    out
+}
+
+fn extract_doc_json_outputs(doc: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut rest = doc;
+    while let Some(fence_pos) = rest.find("```json Output") {
+        let after_fence = &rest[fence_pos + "```json Output".len()..];
+        let end_pos = after_fence.find("```").unwrap();
+        let json_str = after_fence[..end_pos].trim();
+        out.push(serde_json::from_str(json_str).unwrap());
+        rest = &after_fence[end_pos + 3..];
+    }
+    out
+}
+
+fn assert_exact_json_type_and_value(expected: &Value, actual: &Value, path: &str, ignore_nulls: bool) {
+    match (expected, actual) {
+        (Value::Null, Value::Null) => {}
+        (Value::Null, _) if ignore_nulls => {}
+        (Value::Bool(eb), Value::Bool(ab)) => assert_eq!(eb, ab, "bool mismatch at {path}"),
+        (Value::String(es), Value::String(as_)) => assert_eq!(es, as_, "string mismatch at {path}"),
+        (Value::Number(en), Value::Number(an)) => {
+            assert_eq!(en.is_u64(), an.is_u64(), "u64 kind mismatch at {path}: {en} vs {an}");
+            assert_eq!(en.is_i64(), an.is_i64(), "i64 kind mismatch at {path}: {en} vs {an}");
+            assert_eq!(en.is_f64(), an.is_f64(), "f64 kind mismatch at {path}: {en} vs {an}");
+            assert_eq!(en, an, "number mismatch at {path}");
+        }
+        (Value::Array(ea), Value::Array(aa)) => {
+            assert_eq!(ea.len(), aa.len(), "array length mismatch at {path}");
+            for (idx, (ev, av)) in ea.iter().zip(aa.iter()).enumerate() {
+                assert_exact_json_type_and_value(ev, av, &format!("{path}[{idx}]"), ignore_nulls);
+            }
+        }
+        (Value::Object(em), Value::Object(am)) => {
+            for (k, ev) in em {
+                if ignore_nulls && ev.is_null() {
+                    continue;
+                }
+                let av = am
+                    .get(k)
+                    .unwrap_or_else(|| panic!("missing key {path}.{k} in actual: {actual}"));
+                assert_exact_json_type_and_value(ev, av, &format!("{path}.{k}"), ignore_nulls);
+            }
+            for (k, av) in am {
+                if !em.contains_key(k) {
+                    if ignore_nulls && av.is_null() {
+                        continue;
+                    }
+                    panic!("unexpected key {path}.{k} = {av}");
+                }
+            }
+        }
+        (exp, act) => panic!("JSON type mismatch at {path}: expected {exp}, got {act}"),
+    }
+}
+
+fn strip_local_gateway_telemetry(value: &Value) -> Value {
+    let mut cloned = value.clone();
+    if let Some(obj) = cloned.as_object_mut() {
+        obj.remove("timings");
+        if let Some(usage) = obj.get_mut("usage").and_then(Value::as_object_mut) {
+            for key in LOCAL_GATEWAY_USAGE_TELEMETRY_KEYS {
+                usage.remove(*key);
+            }
+        }
+        if let Some(msg) = obj.get_mut("message") {
+            *msg = strip_local_gateway_telemetry(msg);
+        }
+    }
+    cloned
+}
+
+#[test]
+fn official_anthropic_messages_md_requests_and_responses_exact_roundtrip() {
+    let requests = extract_doc_curl_requests(OFFICIAL_MESSAGES_DOC);
+    let outputs = extract_doc_json_outputs(OFFICIAL_MESSAGES_DOC);
+    assert_eq!(requests.len(), 6, "expected 6 cURL request examples in messages.md");
+    assert_eq!(outputs.len(), 5, "expected 5 JSON output examples in messages.md");
+
+    for (idx, expected) in requests.iter().enumerate() {
+        let parsed: CreateMessageRequest = serde_json::from_value(expected.clone())
+            .unwrap_or_else(|err| panic!("messages.md request[{idx}] failed to deserialize: {err}"));
+        let roundtripped = serde_json::to_value(&parsed).unwrap();
+        assert_exact_json_type_and_value(
+            expected,
+            &roundtripped,
+            &format!("messages.md.request[{idx}]"),
+            false,
+        );
+    }
+
+    for (idx, expected) in outputs.iter().enumerate() {
+        let parsed: RawMessage = serde_json::from_value(expected.clone())
+            .unwrap_or_else(|err| panic!("messages.md output[{idx}] failed to deserialize: {err}"));
+        assert_eq!(parsed.ty, MessageObjectType::Message);
+        assert_eq!(parsed.role, AssistantRole::Assistant);
+        assert_eq!(parsed.stop_sequence, None);
+        let roundtripped = serde_json::to_value(&parsed).unwrap();
+        assert_exact_json_type_and_value(
+            expected,
+            &roundtripped,
+            &format!("messages.md.output[{idx}]"),
+            false,
+        );
+    }
+}
+
+#[test]
+fn anthropic_messages_strong_typing_rejects_invalid_mutations_of_real_payloads() {
+    let requests = extract_doc_curl_requests(OFFICIAL_MESSAGES_DOC);
+    let outputs = extract_doc_json_outputs(OFFICIAL_MESSAGES_DOC);
+
+    // 2026-10-21 forbids temperature, top_p, top_k and unknown fields on CreateMessageRequest.
+    for (field, bad_val) in [
+        ("temperature", json!(0.5)),
+        ("top_p", json!(0.9)),
+        ("top_k", json!(40)),
+        ("unknown_field", json!(true)),
+    ] {
+        let mut mutated = requests[0].clone();
+        mutated[field] = bad_val;
+        assert!(
+            serde_json::from_value::<CreateMessageRequest>(mutated).is_err(),
+            "CreateMessageRequest must reject `{field}`"
+        );
+    }
+
+    // Unsupported image media_type mutated onto messages.md base64 vision request.
+    let mut bad_media = requests[4].clone();
+    bad_media["messages"][0]["content"][0]["source"]["media_type"] = json!("image/bmp");
+    assert!(serde_json::from_value::<CreateMessageRequest>(bad_media).is_err());
+
+    // Wrong literal type/role and float token count mutated onto messages.md output[0].
+    let mut bad_type = outputs[0].clone();
+    bad_type["type"] = json!("chat.completion");
+    assert!(serde_json::from_value::<RawMessage>(bad_type).is_err());
+
+    let mut bad_role = outputs[0].clone();
+    bad_role["role"] = json!("user");
+    assert!(serde_json::from_value::<RawMessage>(bad_role).is_err());
+
+    let mut float_tokens = outputs[0].clone();
+    float_tokens["usage"]["input_tokens"] = json!(12.5);
+    assert!(serde_json::from_value::<RawMessage>(float_tokens).is_err());
+
+    // Non-object tool_use.input must be rejected on RawMessage.
+    let mut bad_tool_input = outputs[0].clone();
+    bad_tool_input["content"] = json!([{"type": "tool_use", "id": "toolu_011LF2VkWpAfJnTKJcmh1PNf", "name": "test_tool", "input": "not_an_object"}]);
+    assert!(serde_json::from_value::<RawMessage>(bad_tool_input).is_err());
+
+    // Wrong ErrorResponse wrapper literal must be rejected.
+    let bad_err = json!({"type": "failure", "error": {"type": "rate_limit_error", "message": "limit"}});
+    assert!(serde_json::from_value::<ErrorResponse>(bad_err).is_err());
+
+    // CompactionBlock.tool_changes is strongly typed (no raw Value bypass).
+    let typed_compaction: CompactionBlock = serde_json::from_value(json!({
+        "content": "summary",
+        "tool_changes": [
+            {"type": "tool_addition", "tool": {"type": "tool_reference", "name": "get_weather"}},
+            {"type": "tool_removal", "tool": {"type": "mcp_tool_reference", "name": "list_issues", "server_name": "github"}}
+        ]
+    }))
+    .unwrap();
+    let changes = typed_compaction.tool_changes.as_ref().unwrap();
+    assert_eq!(changes.len(), 2);
+    assert!(matches!(
+        &changes[0],
+        ToolChangeBlock::ToolAddition(add) if matches!(&add.tool, ToolAdditionTarget::ToolReference { name } if name == "get_weather")
+    ));
+    assert!(matches!(
+        &changes[1],
+        ToolChangeBlock::ToolRemoval(rem) if matches!(&rem.tool, ToolRemovalTarget::McpToolReference { name, server_name } if name == "list_issues" && server_name == "github")
+    ));
+    assert!(
+        serde_json::from_value::<CompactionBlock>(json!({
+            "content": "summary",
+            "tool_changes": [{"unexpected": true}]
+        }))
+        .is_err()
+    );
+}
+
+#[test]
+fn live_anthropic_capture_deserializes_with_exact_field_types_and_values() {
+    let Ok(path) = env::var("AELITA_LIVE_ANTHROPIC_CAPTURE_PATH") else {
+        return;
+    };
+    let raw = fs::read_to_string(&path).unwrap();
+    let root: Value = serde_json::from_str(&raw).unwrap();
+    let endpoints = root["endpoints"].as_object().unwrap();
+
+    let mut verified_unary = 0usize;
+    let mut verified_events = 0usize;
+    let mut verified_errors = 0usize;
+    for (ep_name, ep_val) in endpoints {
+        let cases = ep_val["cases"].as_object().unwrap();
+        for (case_name, case_val) in cases {
+            let status = case_val["status"].as_i64().unwrap();
+            let req_val = &case_val["request"];
+            let parsed_req: CreateMessageRequest = serde_json::from_value(req_val.clone()).unwrap();
+            assert_exact_json_type_and_value(
+                req_val,
+                &serde_json::to_value(&parsed_req).unwrap(),
+                &format!("{ep_name}.{case_name}.request"),
+                false,
+            );
+            if status == 200 {
+                if let Some(resp_val) = case_val.get("response") {
+                    let parsed: RawMessage = serde_json::from_value(resp_val.clone()).unwrap();
+                    let stripped = strip_local_gateway_telemetry(resp_val);
+                    assert_exact_json_type_and_value(
+                        &stripped,
+                        &serde_json::to_value(&parsed).unwrap(),
+                        &format!("{ep_name}.{case_name}.response"),
+                        false,
+                    );
+                    verified_unary += 1;
+                } else if let Some(events) = case_val.get("events").and_then(Value::as_array) {
+                    for (idx, frame) in events.iter().enumerate() {
+                        let data = &frame["data"];
+                        let parsed: StreamEvent = serde_json::from_value(data.clone()).unwrap();
+                        assert!(
+                            !matches!(parsed, StreamEvent::Unknown),
+                            "unexpected Unknown event at {ep_name}.{case_name}.events[{idx}]: {data}"
+                        );
+                        let stripped = strip_local_gateway_telemetry(data);
+                        assert_exact_json_type_and_value(
+                            &stripped,
+                            &serde_json::to_value(&parsed).unwrap(),
+                            &format!("{ep_name}.{case_name}.events[{idx}]"),
+                            true,
+                        );
+                        verified_events += 1;
+                    }
+                }
+            } else if status >= 400
+                && let Some(err_val) = case_val.get("response")
+            {
+                let parsed: ErrorResponse = serde_json::from_value(err_val.clone()).unwrap();
+                assert_exact_json_type_and_value(
+                    err_val,
+                    &serde_json::to_value(&parsed).unwrap(),
+                    &format!("{ep_name}.{case_name}.error"),
+                    false,
+                );
+                verified_errors += 1;
+            }
+        }
+    }
+    assert!(verified_unary > 0, "expected at least one HTTP 200 unary capture");
+    assert!(verified_events > 0, "expected at least one HTTP 200 SSE event capture");
+    let _ = verified_errors;
 }

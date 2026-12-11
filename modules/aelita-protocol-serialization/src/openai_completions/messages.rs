@@ -146,7 +146,8 @@ fn collect_reasoning_turn(iter: &mut FlatItemIter<'_>) -> usize {
 }
 
 fn chat_file_is_sendable(file: &File) -> bool {
-    file.file_id.is_some() || file.file_data.is_some()
+    file.file_id.as_ref().is_some_and(|id| !id.as_str().is_empty())
+        || file.file_data.as_deref().is_some_and(|data| !data.is_empty())
 }
 
 pub(super) fn chat_user_part_is_sendable(part: &PromptContent) -> bool {

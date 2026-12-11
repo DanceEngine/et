@@ -10,9 +10,9 @@ use std::sync::Arc;
 
 use aelita_protocol::openai::completions::types::ChatCompletionMessageToolCall;
 use aelita_protocol::openai::responses::types::{
-    ReasoningConfig as WireReasoningConfig, ResponseTextConfig as WireResponseTextConfig,
-    ResponseTextFormat as WireResponseTextFormat, ServiceTier as WireServiceTier,
-    ToolChoice as WireResponsesToolChoice,
+    ReasoningConfig as WireReasoningConfig, ReasoningSummaryMode as WireReasoningSummaryMode,
+    ResponseTextConfig as WireResponseTextConfig, ResponseTextFormat as WireResponseTextFormat,
+    ServiceTier as WireServiceTier, ToolChoice as WireResponsesToolChoice,
 };
 use aelita_protocol_serialization::{
     ApiProtocol, CacheControl, ConfigError, Context, HostedTool, InferenceConfig, MaxOutputTokens,
@@ -323,7 +323,7 @@ fn unified_protocol_switch_requires_only_protocol_enum() {
         wire_text.format,
         Some(WireResponseTextFormat::JsonSchema {
             name: "result_schema".to_owned(),
-            schema: schema.clone(),
+            schema: serde_json::from_value(schema.clone()).unwrap(),
             description: Some("Structured output".to_owned()),
             strict: Some(true),
         })
@@ -1213,14 +1213,17 @@ fn structured_output_json_schema_validation_and_protocol_wire_cross_check() {
         wire_text.format,
         Some(WireResponseTextFormat::JsonSchema {
             name: "user_profile".to_owned(),
-            schema: valid_strict_schema.clone(),
+            schema: serde_json::from_value(valid_strict_schema.clone()).unwrap(),
             description: None,
             strict: Some(true),
         })
     );
     let wire_reasoning: WireReasoningConfig =
         serde_json::from_value(resp["reasoning"].clone()).unwrap();
-    assert_eq!(wire_reasoning.summary.as_deref(), Some("detailed"));
+    assert_eq!(
+        wire_reasoning.summary,
+        Some(WireReasoningSummaryMode::Detailed)
+    );
 
     // Anthropic: exact official output_config.format + verbatim schema
     let anth = parse_bytes(&serialize_request(ApiProtocol::AnthropicMessages, &req).unwrap());

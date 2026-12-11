@@ -1,8 +1,13 @@
-#![allow(clippy::unwrap_used, clippy::panic)]
+#![allow(clippy::unwrap_used, clippy::panic, clippy::str_to_string, clippy::string_slice)]
 
+use std::{env, fs};
+
+use aelita_protocol::openai::completions::request::CreateChatCompletionRequest;
 use aelita_protocol::openai::completions::types::{
-    ChatCompletionAnnotation, ChatCompletionDeleted, ChatCompletionMessageToolCall,
+    AssistantRole, ChatCompletionAnnotation, ChatCompletionChunkObject, ChatCompletionDeleted,
+    ChatCompletionDeletedObject, ChatCompletionMessageToolCall, ChatCompletionObject,
     ChatCompletionResponse, ChatCompletionStreamResponse, FinishReason, Role, ServiceTier,
+    ToolCallType,
 };
 use aelita_protocol::openai::errors::{
     ErrorCode, ErrorResponse, MisalignmentErrorType, RetryAfterHeaders,
@@ -10,7 +15,7 @@ use aelita_protocol::openai::errors::{
 use aelita_protocol::openai::models::{ModelDeleted, ModelsListResponse};
 use aelita_protocol::openai::responses::events::RoutingHeaders;
 use aelita_protocol::openai::utils::ModerationOutcome;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 #[test]
 fn real_openai_chat_completion_recorded_snapshot_field_by_field() {
@@ -44,7 +49,7 @@ fn real_openai_chat_completion_recorded_snapshot_field_by_field() {
 
     let resp: ChatCompletionResponse = serde_json::from_str(raw).unwrap();
     assert_eq!(resp.id, "chatcmpl-A6zyLEtubMlUvGplOmr92S0mK0kiG");
-    assert_eq!(resp.object, "chat.completion");
+    assert_eq!(resp.object, ChatCompletionObject::ChatCompletion);
     assert_eq!(resp.created, 1_726_231_553);
     assert_eq!(resp.model, "gpt-4o-2024-08-06");
     assert_eq!(resp.system_fingerprint.as_deref(), Some("fp_143bb8492c"));
@@ -57,7 +62,7 @@ fn real_openai_chat_completion_recorded_snapshot_field_by_field() {
     assert_eq!(choice.index, 0);
     assert_eq!(choice.logprobs, None);
     assert_eq!(choice.finish_reason, Some(FinishReason::Stop));
-    assert_eq!(choice.message.role, Role::Assistant);
+    assert_eq!(choice.message.role, AssistantRole::Assistant);
     assert_eq!(
         choice.message.content.as_deref(),
         Some(r#"{"first":{"baz":true},"second":{"baz":false}}"#)
@@ -97,7 +102,10 @@ fn real_openai_chat_completion_streaming_logprobs_and_refusal_snapshots() {
         .collect();
 
     assert_eq!(parsed[0].id, "chatcmpl-9tZXFsqeQOozn5YU8I6SbjkmDnN76");
-    assert_eq!(parsed[0].object.as_deref(), Some("chat.completion.chunk"));
+    assert_eq!(
+        parsed[0].object,
+        Some(ChatCompletionChunkObject::ChatCompletionChunk)
+    );
     assert_eq!(parsed[0].created, 1_723_031_665);
     assert_eq!(parsed[0].choices[0].delta.role, Some(Role::Assistant));
     assert_eq!(parsed[0].choices[0].delta.content.as_deref(), Some(""));
@@ -334,7 +342,7 @@ fn real_openai_chat_completion_full_fields_tool_calls_audio_annotations_moderati
     let cc: ChatCompletionStreamResponse = serde_json::from_str(chunk_custom).unwrap();
     assert_eq!(cc.obfuscation.as_deref(), Some("ab12"));
     let tc = &cc.choices[0].delta.tool_calls.as_ref().unwrap()[0];
-    assert_eq!(tc.r#type.as_deref(), Some("custom"));
+    assert_eq!(tc.r#type, Some(ToolCallType::Custom));
     assert_eq!(
         tc.custom.as_ref().unwrap().name.as_deref(),
         Some("sql_exec")
@@ -364,7 +372,10 @@ fn real_openai_models_deleted_and_error_with_misalignment() {
     .unwrap();
     assert_eq!(del_chat.id, "chatcmpl-123");
     assert!(del_chat.deleted);
-    assert_eq!(del_chat.object, "chat.completion.deleted");
+    assert_eq!(
+        del_chat.object,
+        ChatCompletionDeletedObject::ChatCompletionDeleted
+    );
 
     let del_model: ModelDeleted =
         serde_json::from_str(r#"{"id":"ft:gpt-4o","deleted":true,"object":"model"}"#).unwrap();
@@ -469,4 +480,487 @@ fn retry_after_and_routing_headers_json_roundtrip_preserves_all_fields() {
     assert_eq!(routing_json, r#"{"x-codex-turn-state":"turn_xyz"}"#);
     let routing_rt: RoutingHeaders = serde_json::from_str(&routing_json).unwrap();
     assert_eq!(routing_rt, routing);
+}
+
+const OFFICIAL_COMPLETION_DOC: &str = include_str!("../../../Doc/References/openai/completion.md");
+
+const LOCAL_PROMPT_DETAILS_TELEMETRY_KEYS: &[&str] = &[
+    "prefix_tokens",
+    "state_source",
+    "lost_state",
+    "reuse_end",
+    "reuse_end_tokens",
+];
+
+fn extract_completion_doc_requests(doc: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut rest = doc;
+    while let Some(fence) = rest.find("```http") {
+        let after = &rest[fence + "```http".len()..];
+        let end = after.find("```").unwrap();
+        let block = &after[..end];
+        if let Some(d_pos) = block.find("-d '") {
+            let after_d = &block[d_pos + 4..];
+            let close = after_d.rfind('\'').unwrap();
+            let raw = after_d[..close].trim();
+            out.push(serde_json::from_str(raw).unwrap());
+        }
+        rest = &after[end + 3..];
+    }
+    out
+}
+
+fn extract_completion_doc_responses_and_chunks(doc: &str) -> (Vec<Value>, Vec<Value>) {
+    let mut responses = Vec::new();
+    let mut chunks = Vec::new();
+    let mut rest = doc;
+    while let Some(hdr) = rest.find("#### Response example") {
+        let after_hdr = &rest[hdr + "#### Response example".len()..];
+        let fence = after_hdr.find("```json").unwrap();
+        let after_fence = &after_hdr[fence + "```json".len()..];
+        let end = after_fence.find("```").unwrap();
+        let body = after_fence[..end].trim();
+        if body.starts_with("data:") {
+            for line in body.lines() {
+                if let Some(payload) = line.strip_prefix("data:") {
+                    let trimmed = payload.trim();
+                    if trimmed != "[DONE]" {
+                        chunks.push(serde_json::from_str(trimmed).unwrap());
+                    }
+                }
+            }
+        } else {
+            responses.push(serde_json::from_str(body).unwrap());
+        }
+        rest = &after_fence[end + 3..];
+    }
+    (responses, chunks)
+}
+
+fn assert_json_types_and_values(expected: &Value, actual: &Value, path: &str, ignore_nulls: bool) {
+    match (expected, actual) {
+        (Value::Null, Value::Null) => {}
+        (Value::Null, _) if ignore_nulls => {}
+        (Value::Bool(eb), Value::Bool(ab)) => assert_eq!(eb, ab, "bool mismatch at {path}"),
+        (Value::String(es), Value::String(as_)) => assert_eq!(es, as_, "string mismatch at {path}"),
+        (Value::Number(en), Value::Number(an)) => {
+            assert_eq!(en.is_u64(), an.is_u64(), "u64 kind mismatch at {path}: {en} vs {an}");
+            assert_eq!(en.is_i64(), an.is_i64(), "i64 kind mismatch at {path}: {en} vs {an}");
+            assert_eq!(en.is_f64(), an.is_f64(), "f64 kind mismatch at {path}: {en} vs {an}");
+            assert_eq!(en, an, "number mismatch at {path}");
+        }
+        (Value::Array(ea), Value::Array(aa)) => {
+            assert_eq!(ea.len(), aa.len(), "array length mismatch at {path}");
+            for (idx, (ev, av)) in ea.iter().zip(aa.iter()).enumerate() {
+                assert_json_types_and_values(ev, av, &format!("{path}[{idx}]"), ignore_nulls);
+            }
+        }
+        (Value::Object(em), Value::Object(am)) => {
+            for (k, ev) in em {
+                if ignore_nulls && ev.is_null() {
+                    continue;
+                }
+                let av = am
+                    .get(k)
+                    .unwrap_or_else(|| panic!("missing key {path}.{k} in actual: {actual}"));
+                assert_json_types_and_values(ev, av, &format!("{path}.{k}"), ignore_nulls);
+            }
+            for (k, av) in am {
+                if !em.contains_key(k) {
+                    if ignore_nulls && av.is_null() {
+                        continue;
+                    }
+                    panic!("unexpected key {path}.{k} = {av}");
+                }
+            }
+        }
+        (exp, act) => panic!("JSON type mismatch at {path}: expected {exp}, got {act}"),
+    }
+}
+
+fn strip_local_chat_telemetry(value: &Value) -> Value {
+    let mut cloned = value.clone();
+    if let Some(obj) = cloned.as_object_mut() {
+        obj.remove("metrics");
+        obj.remove("timings");
+        if let Some(ptd) = obj
+            .get_mut("usage")
+            .and_then(Value::as_object_mut)
+            .and_then(|u| u.get_mut("prompt_tokens_details"))
+            .and_then(Value::as_object_mut)
+        {
+            for key in LOCAL_PROMPT_DETAILS_TELEMETRY_KEYS {
+                ptd.remove(*key);
+            }
+        }
+    }
+    cloned
+}
+
+#[test]
+fn official_openai_completion_md_requests_responses_and_sse_exact_roundtrip() {
+    let requests = extract_completion_doc_requests(OFFICIAL_COMPLETION_DOC);
+    let (responses, chunks) = extract_completion_doc_responses_and_chunks(OFFICIAL_COMPLETION_DOC);
+    assert_eq!(requests.len(), 5, "expected 5 cURL requests in completion.md");
+    assert_eq!(responses.len(), 4, "expected 4 JSON responses in completion.md");
+    assert_eq!(chunks.len(), 3, "expected 3 SSE chunks in completion.md");
+
+    for (idx, expected) in requests.iter().enumerate() {
+        let parsed: CreateChatCompletionRequest = serde_json::from_value(expected.clone())
+            .unwrap_or_else(|e| panic!("completion.md request[{idx}] deserialize failed: {e}"));
+        let roundtripped = serde_json::to_value(&parsed).unwrap();
+        assert_json_types_and_values(
+            expected,
+            &roundtripped,
+            &format!("completion.md.request[{idx}]"),
+            false,
+        );
+    }
+
+    for (idx, expected) in responses.iter().enumerate() {
+        let parsed: ChatCompletionResponse = serde_json::from_value(expected.clone())
+            .unwrap_or_else(|e| panic!("completion.md response[{idx}] deserialize failed: {e}"));
+        assert_eq!(parsed.object, ChatCompletionObject::ChatCompletion);
+        assert_eq!(parsed.choices[0].message.role, AssistantRole::Assistant);
+        let roundtripped = serde_json::to_value(&parsed).unwrap();
+        assert_json_types_and_values(
+            expected,
+            &roundtripped,
+            &format!("completion.md.response[{idx}]"),
+            true,
+        );
+    }
+
+    for (idx, expected) in chunks.iter().enumerate() {
+        let parsed: ChatCompletionStreamResponse = serde_json::from_value(expected.clone())
+            .unwrap_or_else(|e| panic!("completion.md chunk[{idx}] deserialize failed: {e}"));
+        assert_eq!(
+            parsed.object,
+            Some(ChatCompletionChunkObject::ChatCompletionChunk)
+        );
+        let roundtripped = serde_json::to_value(&parsed).unwrap();
+        assert_json_types_and_values(
+            expected,
+            &roundtripped,
+            &format!("completion.md.chunk[{idx}]"),
+            true,
+        );
+    }
+}
+
+#[test]
+fn openai_completion_strong_typing_rejects_invalid_mutations_of_doc_payloads() {
+    let requests = extract_completion_doc_requests(OFFICIAL_COMPLETION_DOC);
+    let (responses, chunks) = extract_completion_doc_responses_and_chunks(OFFICIAL_COMPLETION_DOC);
+
+    // ultrafast is Responses-only; Chat Completions rejects it and rejects unknown top-level keys.
+    let mut bad_tier = requests[0].clone();
+    bad_tier["service_tier"] = json!("ultrafast");
+    assert!(serde_json::from_value::<CreateChatCompletionRequest>(bad_tier).is_err());
+
+    let mut unknown_key = requests[0].clone();
+    unknown_key["unknown_field"] = json!(1);
+    assert!(serde_json::from_value::<CreateChatCompletionRequest>(unknown_key).is_err());
+
+    // prompt_cache_options.ttl only permits "30m", while per-block breakpoint permits "30m" or "12h".
+    let mut bad_cache_ttl = requests[0].clone();
+    bad_cache_ttl["prompt_cache_options"] = json!({"mode": "explicit", "ttl": "12h"});
+    assert!(serde_json::from_value::<CreateChatCompletionRequest>(bad_cache_ttl).is_err());
+
+    let mut valid_cache = requests[0].clone();
+    valid_cache["prompt_cache_options"] = json!({"mode": "explicit", "ttl": "30m"});
+    valid_cache["messages"][0]["content"] = json!([{
+        "type": "text",
+        "text": "You are a helpful assistant.",
+        "prompt_cache_breakpoint": {"mode": "explicit", "ttl": "12h"}
+    }]);
+    let parsed_cache: CreateChatCompletionRequest =
+        serde_json::from_value(valid_cache.clone()).unwrap();
+    assert_json_types_and_values(
+        &valid_cache,
+        &serde_json::to_value(&parsed_cache).unwrap(),
+        "completion.cache_breakpoint",
+        false,
+    );
+
+    // image_url.detail accepts "original" and rejects unsupported strings.
+    let mut orig_detail = requests[2].clone();
+    orig_detail["messages"][0]["content"][1]["image_url"]["detail"] = json!("original");
+    assert!(serde_json::from_value::<CreateChatCompletionRequest>(orig_detail).is_ok());
+
+    let mut bad_detail = requests[2].clone();
+    bad_detail["messages"][0]["content"][1]["image_url"]["detail"] = json!("ultra");
+    assert!(serde_json::from_value::<CreateChatCompletionRequest>(bad_detail).is_err());
+
+    // Non-object function tool parameters must fail deserialization.
+    let mut bad_params = requests[1].clone();
+    bad_params["tools"][0]["function"]["parameters"] = json!([]);
+    assert!(serde_json::from_value::<CreateChatCompletionRequest>(bad_params).is_err());
+
+    // Wrong literal object/role and float token count mutated onto completion.md response[0] / chunk[0].
+    let mut bad_obj = responses[0].clone();
+    bad_obj["object"] = json!("response");
+    assert!(serde_json::from_value::<ChatCompletionResponse>(bad_obj).is_err());
+
+    let mut bad_role = responses[0].clone();
+    bad_role["choices"][0]["message"]["role"] = json!("user");
+    assert!(serde_json::from_value::<ChatCompletionResponse>(bad_role).is_err());
+
+    let mut float_tokens = responses[0].clone();
+    float_tokens["usage"]["prompt_tokens"] = json!(19.5);
+    assert!(serde_json::from_value::<ChatCompletionResponse>(float_tokens).is_err());
+
+    let mut bad_chunk_obj = chunks[0].clone();
+    bad_chunk_obj["object"] = json!("chat.completion");
+    assert!(serde_json::from_value::<ChatCompletionStreamResponse>(bad_chunk_obj).is_err());
+}
+
+#[test]
+fn live_openai_completion_capture_deserializes_with_exact_field_types_and_values() {
+    let Ok(path) = env::var("AELITA_LIVE_COMPLETION_CAPTURE_PATH") else {
+        return;
+    };
+    let raw = fs::read_to_string(&path).unwrap();
+    let root: Value = serde_json::from_str(&raw).unwrap();
+    let mut verified_unary = 0usize;
+    let mut verified_chunks = 0usize;
+
+    for (ep_name, ep_val) in root["endpoints"].as_object().unwrap() {
+        for (case_name, case_val) in ep_val["cases"].as_object().unwrap() {
+            let status = case_val["status"].as_i64().unwrap();
+            let req_val = &case_val["request"];
+            let parsed_req: CreateChatCompletionRequest =
+                serde_json::from_value(req_val.clone()).unwrap();
+            assert_json_types_and_values(
+                req_val,
+                &serde_json::to_value(&parsed_req).unwrap(),
+                &format!("{ep_name}.{case_name}.request"),
+                false,
+            );
+            if status == 200 {
+                if let Some(resp_val) = case_val.get("response") {
+                    let parsed: ChatCompletionResponse =
+                        serde_json::from_value(resp_val.clone()).unwrap();
+                    let stripped = strip_local_chat_telemetry(resp_val);
+                    assert_json_types_and_values(
+                        &stripped,
+                        &serde_json::to_value(&parsed).unwrap(),
+                        &format!("{ep_name}.{case_name}.response"),
+                        true,
+                    );
+                    verified_unary += 1;
+                } else if let Some(chunks) = case_val.get("chunks").and_then(Value::as_array) {
+                    for (idx, chunk) in chunks.iter().enumerate() {
+                        let parsed: ChatCompletionStreamResponse =
+                            serde_json::from_value(chunk.clone()).unwrap();
+                        let stripped = strip_local_chat_telemetry(chunk);
+                        assert_json_types_and_values(
+                            &stripped,
+                            &serde_json::to_value(&parsed).unwrap(),
+                            &format!("{ep_name}.{case_name}.chunks[{idx}]"),
+                            true,
+                        );
+                        verified_chunks += 1;
+                    }
+                }
+            } else if status >= 400
+                && let Some(err_val) = case_val.get("response")
+            {
+                let parsed: ErrorResponse = serde_json::from_value(err_val.clone()).unwrap();
+                assert_json_types_and_values(
+                    err_val,
+                    &serde_json::to_value(&parsed).unwrap(),
+                    &format!("{ep_name}.{case_name}.error"),
+                    true,
+                );
+            }
+        }
+    }
+    assert!(verified_unary > 0, "expected HTTP 200 unary chat completions");
+    assert!(verified_chunks > 0, "expected HTTP 200 streamed chat completion chunks");
+}
+
+const OSS_RECORDED_CHAT_CASSETTES: &str =
+    include_str!("fixtures/openai_chat_recorded_cassettes.json");
+
+#[test]
+fn oss_recorded_openai_chat_cassettes_roundtrip_with_exact_types_and_values() {
+    let entries: Vec<Value> = serde_json::from_str(OSS_RECORDED_CHAT_CASSETTES).unwrap();
+    assert_eq!(entries.len(), 24, "expected 24 verbatim recorded fixtures");
+
+    let mut req_ok = 0usize;
+    let mut resp_ok = 0usize;
+    let mut chunk_ok = 0usize;
+    let mut err_ok = 0usize;
+
+    for entry in &entries {
+        let name = entry["name"].as_str().unwrap();
+        let status = entry["status"].as_i64().unwrap();
+
+        if let Some(req) = entry.get("request").filter(|v| v.is_object()) {
+            if name == "service_tier_ultrafast_rejected_400" {
+                assert_eq!(status, 400);
+                assert!(serde_json::from_value::<CreateChatCompletionRequest>(req.clone()).is_err());
+            } else {
+                let parsed: CreateChatCompletionRequest = serde_json::from_value(req.clone())
+                    .unwrap_or_else(|err| panic!("{name}.request deserialize failed: {err}"));
+                let roundtripped = serde_json::to_value(&parsed).unwrap();
+                let allow_omitted_optional_null =
+                    name == "allowed_tools_turn1_assistant_null_content";
+                assert_json_types_and_values(
+                    req,
+                    &roundtripped,
+                    &format!("{name}.request"),
+                    allow_omitted_optional_null,
+                );
+                req_ok += 1;
+            }
+        }
+
+        if status == 200 {
+            if let Some(resp) = entry.get("response").filter(|v| v.is_object()) {
+                let parsed: ChatCompletionResponse = serde_json::from_value(resp.clone())
+                    .unwrap_or_else(|err| panic!("{name}.response deserialize failed: {err}"));
+                assert_eq!(parsed.object, ChatCompletionObject::ChatCompletion);
+                assert_eq!(parsed.choices[0].message.role, AssistantRole::Assistant);
+                let roundtripped = serde_json::to_value(&parsed).unwrap();
+                assert_json_types_and_values(resp, &roundtripped, &format!("{name}.response"), true);
+                match name {
+                    "annotations_unary" => match &parsed.choices[0].message.annotations.as_ref().unwrap()[0] {
+                        ChatCompletionAnnotation::UrlCitation { url_citation } => {
+                            assert_eq!(url_citation.start_index, 119);
+                            assert_eq!(url_citation.end_index, 205);
+                            assert!(url_citation.url.contains("pydantic/pydantic-ai"));
+                        }
+                        other => panic!("expected UrlCitation in {name}, got {other:?}"),
+                    },
+                    "moderation_unary_clean" => {
+                        let moderation = parsed.moderation.as_ref().unwrap();
+                        match &moderation.input {
+                            ModerationOutcome::ModerationResults { model, results } => {
+                                assert_eq!(model, "omni-moderation-latest");
+                                assert!(!results[0].flagged);
+                            }
+                            other => panic!("expected ModerationResults in {name}, got {other:?}"),
+                        }
+                    }
+                    "moderation_unary_block_policy_flagged" => {
+                        let moderation = parsed.moderation.as_ref().unwrap();
+                        match &moderation.input {
+                            ModerationOutcome::ModerationResults { results, .. } => {
+                                assert!(results[0].flagged);
+                                assert_eq!(results[0].categories.get("violence"), Some(&true));
+                            }
+                            other => panic!("expected ModerationResults in {name}, got {other:?}"),
+                        }
+                    }
+                    "prompt_cache_explicit_write" => {
+                        let usage = parsed.usage.as_ref().unwrap();
+                        assert_eq!(usage.cache_write_tokens(), 4012);
+                        assert_eq!(usage.cache_read_tokens(), 0);
+                    }
+                    "prompt_cache_explicit_hit" => {
+                        let usage = parsed.usage.as_ref().unwrap();
+                        assert_eq!(usage.cache_write_tokens(), 0);
+                        assert_eq!(usage.cache_read_tokens(), 4012);
+                    }
+                    "prompt_cache_implicit_system_breakpoint_write" => {
+                        let usage = parsed.usage.as_ref().unwrap();
+                        assert_eq!(usage.cache_write_tokens(), 4021);
+                    }
+                    "deprecated_functions_and_function_call" => {
+                        let choice = &parsed.choices[0];
+                        assert_eq!(choice.finish_reason, Some(FinishReason::FunctionCall));
+                        assert_eq!(
+                            choice.message.function_call.as_ref().unwrap().name,
+                            "get_current_weather"
+                        );
+                    }
+                    "refusal_unary" => {
+                        assert_eq!(parsed.choices[0].message.content, None);
+                        assert!(
+                            parsed.choices[0]
+                                .message
+                                .refusal
+                                .as_deref()
+                                .unwrap()
+                                .contains("can't assist")
+                        );
+                    }
+                    "refusal_logprobs_unary" => {
+                        assert!(parsed.choices[0].message.refusal.is_some());
+                        assert!(
+                            !parsed.choices[0]
+                                .logprobs
+                                .as_ref()
+                                .unwrap()
+                                .refusal
+                                .as_ref()
+                                .unwrap()
+                                .is_empty()
+                        );
+                    }
+                    "service_tier_fast" => {
+                        assert_eq!(parsed.service_tier, Some(ServiceTier::Fast));
+                    }
+                    _ => {}
+                }
+                resp_ok += 1;
+            }
+            if let Some(chunks) = entry.get("chunks").and_then(Value::as_array) {
+                let mut saw_stream_annotation = false;
+                let mut saw_stream_moderation = false;
+                let mut saw_stream_refusal = false;
+                for (ci, ch) in chunks.iter().enumerate() {
+                    let parsed: ChatCompletionStreamResponse = serde_json::from_value(ch.clone())
+                        .unwrap_or_else(|err| panic!("{name}.chunks[{ci}] deserialize failed: {err}"));
+                    assert_eq!(
+                        parsed.object,
+                        Some(ChatCompletionChunkObject::ChatCompletionChunk)
+                    );
+                    let roundtripped = serde_json::to_value(&parsed).unwrap();
+                    assert_json_types_and_values(
+                        ch,
+                        &roundtripped,
+                        &format!("{name}.chunks[{ci}]"),
+                        true,
+                    );
+                    if parsed.moderation.is_some() {
+                        saw_stream_moderation = true;
+                    }
+                    if let Some(choice) = parsed.choices.first() {
+                        if let Some(anns) = choice.delta.annotations.as_ref()
+                            && let Some(ChatCompletionAnnotation::UrlCitation { url_citation }) = anns.first()
+                        {
+                            assert_eq!(url_citation.start_index, 249);
+                            assert_eq!(url_citation.end_index, 335);
+                            saw_stream_annotation = true;
+                        }
+                        if choice.delta.refusal.as_deref().is_some_and(|s| !s.is_empty()) {
+                            saw_stream_refusal = true;
+                        }
+                    }
+                    chunk_ok += 1;
+                }
+                match name {
+                    "annotations_stream" => assert!(saw_stream_annotation),
+                    "moderation_stream" => assert!(saw_stream_moderation),
+                    "refusal_stream" | "refusal_logprobs_stream" => assert!(saw_stream_refusal),
+                    _ => {}
+                }
+            }
+        } else if status >= 400
+            && let Some(resp) = entry.get("response").filter(|v| v.is_object())
+        {
+            let parsed: ErrorResponse = serde_json::from_value(resp.clone()).unwrap();
+            assert_eq!(parsed.error.param.as_deref(), Some("service_tier"));
+            assert_eq!(parsed.error.error_type.as_deref(), Some("invalid_request_error"));
+            err_ok += 1;
+        }
+    }
+
+    assert_eq!(req_ok, 19);
+    assert_eq!(resp_ok, 19);
+    assert!(chunk_ok >= 35, "expected recorded SSE chunks, got {chunk_ok}");
+    assert_eq!(err_ok, 1);
 }

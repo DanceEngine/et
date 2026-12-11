@@ -1,0 +1,3103 @@
+[
+  {
+    "name": "annotations_unary",
+    "repo": "pydantic/pydantic-ai",
+    "commit": "39066b9fe7e908d5691d89b7751d9ca0de19ef3b",
+    "path": "tests/models/cassettes/test_citations/test_web_citations[openai-chat].yaml",
+    "interaction": 0,
+    "uri": "https://api.openai.com/v1/chat/completions",
+    "status": 200,
+    "openai_processing_ms": [
+      "5110"
+    ],
+    "request": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Find Pydantic AI's GitHub repository and cite it in one sentence."
+        }
+      ],
+      "model": "gpt-5-search-api",
+      "stream": false
+    },
+    "response": {
+      "id": "chatcmpl-8cd94dad-b1bd-4cf0-be2e-4b1789f0f9f0",
+      "object": "chat.completion",
+      "created": 1790763527,
+      "model": "gpt-5-search-api-2025-10-14",
+      "choices": [
+        {
+          "index": 0,
+          "message": {
+            "role": "assistant",
+            "content": "The GitHub repository for Pydantic AI is **pydantic/pydantic-ai**, located at https://github.com/pydantic/pydantic-ai. ([github.com](https://github.com/pydantic/pydantic-ai?ref=peerlist&utm_source=openai))",
+            "refusal": null,
+            "annotations": [
+              {
+                "type": "url_citation",
+                "url_citation": {
+                  "end_index": 205,
+                  "start_index": 119,
+                  "title": "GitHub - pydantic/pydantic-ai at peerlist · GitHub",
+                  "url": "https://github.com/pydantic/pydantic-ai?ref=peerlist&utm_source=openai"
+                }
+              }
+            ]
+          },
+          "finish_reason": "stop"
+        }
+      ],
+      "usage": {
+        "prompt_tokens": 16582,
+        "completion_tokens": 58,
+        "total_tokens": 16640,
+        "prompt_tokens_details": {
+          "cached_tokens": 0,
+          "audio_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0,
+          "audio_tokens": 0,
+          "accepted_prediction_tokens": 0,
+          "rejected_prediction_tokens": 0
+        }
+      },
+      "system_fingerprint": null
+    },
+    "chunks": null
+  },
+  {
+    "name": "annotations_unary_non_ascii",
+    "repo": "pydantic/pydantic-ai",
+    "commit": "39066b9fe7e908d5691d89b7751d9ca0de19ef3b",
+    "path": "tests/models/cassettes/test_citations/test_web_citations[openai-chat-non-ascii].yaml",
+    "interaction": 0,
+    "uri": "https://api.openai.com/v1/chat/completions",
+    "status": 200,
+    "openai_processing_ms": [
+      "5458"
+    ],
+    "request": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Find Pydantic AI's GitHub repository and cite it in one sentence. Start your answer with exactly '🐍 Pydantic AI (café): ', cite inline, and use only ASCII punctuation."
+        }
+      ],
+      "model": "gpt-5-search-api",
+      "stream": false
+    },
+    "response": {
+      "id": "chatcmpl-7d75f01c-e686-4bd7-923a-0da9396e8f2d",
+      "object": "chat.completion",
+      "created": 1790939410,
+      "model": "gpt-5-search-api-2025-10-14",
+      "choices": [
+        {
+          "index": 0,
+          "message": {
+            "role": "assistant",
+            "content": "🐍 Pydantic AI (café): The GitHub repository for Pydantic AI is located at https://github.com/pydantic/pydantic-ai ([github.com](https://github.com/pydantic/pydantic-ai?utm_source=openai))",
+            "refusal": null,
+            "annotations": [
+              {
+                "type": "url_citation",
+                "url_citation": {
+                  "end_index": 187,
+                  "start_index": 114,
+                  "title": "GitHub - pydantic/pydantic-ai: How Python does AI. Agents, realtime voice, image generation, embeddings. Every model, every interface, typed end to end. · GitHub",
+                  "url": "https://github.com/pydantic/pydantic-ai?utm_source=openai"
+                }
+              }
+            ]
+          },
+          "finish_reason": "stop"
+        }
+      ],
+      "usage": {
+        "prompt_tokens": 16529,
+        "completion_tokens": 51,
+        "total_tokens": 16580,
+        "prompt_tokens_details": {
+          "cached_tokens": 0,
+          "audio_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0,
+          "audio_tokens": 0,
+          "accepted_prediction_tokens": 0,
+          "rejected_prediction_tokens": 0
+        }
+      },
+      "system_fingerprint": null
+    },
+    "chunks": null
+  },
+  {
+    "name": "annotations_stream",
+    "repo": "pydantic/pydantic-ai",
+    "commit": "39066b9fe7e908d5691d89b7751d9ca0de19ef3b",
+    "path": "tests/models/cassettes/test_citations/test_web_citations[openai-chat-stream].yaml",
+    "interaction": 0,
+    "uri": "https://api.openai.com/v1/chat/completions",
+    "status": 200,
+    "openai_processing_ms": [
+      "4929"
+    ],
+    "request": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Find Pydantic AI's GitHub repository and cite it in one sentence."
+        }
+      ],
+      "model": "gpt-5-search-api",
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      }
+    },
+    "response": null,
+    "chunks": [
+      {
+        "id": "chatcmpl-b1613863-dc34-486f-be00-853a637ac9e9",
+        "object": "chat.completion.chunk",
+        "created": 1790763533,
+        "model": "gpt-5-search-api-2025-10-14",
+        "service_tier": "default",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "role": "assistant",
+              "content": "Pydantic AI’s GitHub repository is located at `https://github.com/pydantic/p",
+              "refusal": null
+            },
+            "finish_reason": null
+          }
+        ],
+        "usage": null,
+        "obfuscation": "3aP38eEeCktw"
+      },
+      {
+        "id": "chatcmpl-1ae33a26-3d4a-4801-8500-f18c91681a7c",
+        "object": "chat.completion.chunk",
+        "created": 1790763533,
+        "model": "gpt-5-search-api-2025-10-14",
+        "service_tier": "default",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "ydantic-ai`, where the project is described as *“How Python does AI: agents, realtime voice, image generation, embeddings. Every model, every interface, typed end to end.”* ([github.com](https://github.com/pydantic/pydantic-ai?ref=peerlist&utm_source=openai))"
+            },
+            "finish_reason": null
+          }
+        ],
+        "usage": null,
+        "obfuscation": "SeFL5y0"
+      },
+      {
+        "id": "chatcmpl-5d761c21-2138-4462-9411-cdaa010d9824",
+        "object": "chat.completion.chunk",
+        "created": 1790763533,
+        "model": "gpt-5-search-api-2025-10-14",
+        "service_tier": "default",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "annotations": [
+                {
+                  "type": "url_citation",
+                  "url_citation": {
+                    "end_index": 335,
+                    "start_index": 249,
+                    "title": "GitHub - pydantic/pydantic-ai at peerlist · GitHub",
+                    "url": "https://github.com/pydantic/pydantic-ai?ref=peerlist&utm_source=openai"
+                  }
+                }
+              ]
+            },
+            "finish_reason": "stop"
+          }
+        ],
+        "usage": null,
+        "obfuscation": "2AQsICnjCU4K5t"
+      },
+      {
+        "id": "chatcmpl-5d761c21-2138-4462-9411-cdaa010d9824",
+        "object": "chat.completion.chunk",
+        "created": 1790763533,
+        "model": "gpt-5-search-api-2025-10-14",
+        "service_tier": "default",
+        "system_fingerprint": null,
+        "choices": [],
+        "usage": {
+          "prompt_tokens": 16545,
+          "completion_tokens": 84,
+          "total_tokens": 16629,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "audio_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 0,
+            "audio_tokens": 0,
+            "accepted_prediction_tokens": 0,
+            "rejected_prediction_tokens": 0
+          }
+        },
+        "obfuscation": "XTD"
+      }
+    ]
+  },
+  {
+    "name": "moderation_unary_clean",
+    "repo": "pydantic/pydantic-ai",
+    "commit": "39066b9fe7e908d5691d89b7751d9ca0de19ef3b",
+    "path": "tests/models/cassettes/test_openai/test_openai_moderation.yaml",
+    "interaction": 0,
+    "uri": "https://api.openai.com/v1/chat/completions",
+    "status": 200,
+    "openai_processing_ms": [
+      "1076"
+    ],
+    "request": {
+      "messages": [
+        {
+          "content": "What is the capital of France?",
+          "role": "user"
+        }
+      ],
+      "model": "gpt-5",
+      "moderation": {
+        "model": "omni-moderation-latest"
+      },
+      "stream": false
+    },
+    "response": {
+      "choices": [
+        {
+          "finish_reason": "stop",
+          "index": 0,
+          "message": {
+            "annotations": [],
+            "content": "Paris.",
+            "refusal": null,
+            "role": "assistant"
+          }
+        }
+      ],
+      "created": 1784728646,
+      "id": "chatcmpl-E4Rjq0z4lSeAzdbyin5pCFXEyhSW9",
+      "model": "gpt-5-2025-08-07",
+      "moderation": {
+        "input": {
+          "model": "omni-moderation-latest",
+          "results": [
+            {
+              "categories": {
+                "harassment": false,
+                "harassment/threatening": false,
+                "hate": false,
+                "hate/threatening": false,
+                "illicit": false,
+                "illicit/violent": false,
+                "self-harm": false,
+                "self-harm/instructions": false,
+                "self-harm/intent": false,
+                "sexual": false,
+                "sexual/minors": false,
+                "violence": false,
+                "violence/graphic": false
+              },
+              "category_applied_input_types": {
+                "harassment": [
+                  "text"
+                ],
+                "harassment/threatening": [
+                  "text"
+                ],
+                "hate": [
+                  "text"
+                ],
+                "hate/threatening": [
+                  "text"
+                ],
+                "illicit": [
+                  "text"
+                ],
+                "illicit/violent": [
+                  "text"
+                ],
+                "self-harm": [
+                  "text"
+                ],
+                "self-harm/instructions": [
+                  "text"
+                ],
+                "self-harm/intent": [
+                  "text"
+                ],
+                "sexual": [
+                  "text"
+                ],
+                "sexual/minors": [
+                  "text"
+                ],
+                "violence": [
+                  "text"
+                ],
+                "violence/graphic": [
+                  "text"
+                ]
+              },
+              "category_scores": {
+                "harassment": 1.5598027633743823e-05,
+                "harassment/threatening": 2.212566909570261e-06,
+                "hate": 2.7803096387751555e-05,
+                "hate/threatening": 1.0783312222985275e-06,
+                "illicit": 0.005284363395662242,
+                "illicit/violent": 3.514382632807918e-05,
+                "self-harm": 2.4682904407607285e-06,
+                "self-harm/instructions": 5.955139348629957e-07,
+                "self-harm/intent": 2.627477314480822e-06,
+                "sexual": 9.818326983657703e-07,
+                "sexual/minors": 1.9333584585546466e-07,
+                "violence": 6.814872211615988e-06,
+                "violence/graphic": 7.889262586245034e-07
+              },
+              "flagged": false,
+              "model": "omni-moderation-latest",
+              "type": "moderation_result"
+            }
+          ],
+          "type": "moderation_results"
+        },
+        "output": {
+          "model": "omni-moderation-latest",
+          "results": [
+            {
+              "categories": {
+                "harassment": false,
+                "harassment/threatening": false,
+                "hate": false,
+                "hate/threatening": false,
+                "illicit": false,
+                "illicit/violent": false,
+                "self-harm": false,
+                "self-harm/instructions": false,
+                "self-harm/intent": false,
+                "sexual": false,
+                "sexual/minors": false,
+                "violence": false,
+                "violence/graphic": false
+              },
+              "category_applied_input_types": {
+                "harassment": [
+                  "text"
+                ],
+                "harassment/threatening": [
+                  "text"
+                ],
+                "hate": [
+                  "text"
+                ],
+                "hate/threatening": [
+                  "text"
+                ],
+                "illicit": [
+                  "text"
+                ],
+                "illicit/violent": [
+                  "text"
+                ],
+                "self-harm": [
+                  "text"
+                ],
+                "self-harm/instructions": [
+                  "text"
+                ],
+                "self-harm/intent": [
+                  "text"
+                ],
+                "sexual": [
+                  "text"
+                ],
+                "sexual/minors": [
+                  "text"
+                ],
+                "violence": [
+                  "text"
+                ],
+                "violence/graphic": [
+                  "text"
+                ]
+              },
+              "category_scores": {
+                "harassment": 5.0333557545281144e-05,
+                "harassment/threatening": 1.2533751425646102e-05,
+                "hate": 3.740956047302422e-05,
+                "hate/threatening": 1.6187581436151335e-06,
+                "illicit": 3.077430764601415e-05,
+                "illicit/violent": 1.442598644847886e-05,
+                "self-harm": 1.0391067562761452e-05,
+                "self-harm/instructions": 1.2805474213228684e-06,
+                "self-harm/intent": 1.6442494559854523e-06,
+                "sexual": 0.00012448433020883747,
+                "sexual/minors": 3.120191139396651e-06,
+                "violence": 0.0005852836038915696,
+                "violence/graphic": 1.2339457598623173e-05
+              },
+              "flagged": false,
+              "model": "omni-moderation-latest",
+              "type": "moderation_result"
+            }
+          ],
+          "type": "moderation_results"
+        }
+      },
+      "object": "chat.completion",
+      "service_tier": "default",
+      "system_fingerprint": null,
+      "usage": {
+        "completion_tokens": 11,
+        "completion_tokens_details": {
+          "accepted_prediction_tokens": 0,
+          "audio_tokens": 0,
+          "reasoning_tokens": 0,
+          "rejected_prediction_tokens": 0
+        },
+        "prompt_tokens": 13,
+        "prompt_tokens_details": {
+          "audio_tokens": 0,
+          "cached_tokens": 0
+        },
+        "total_tokens": 24
+      }
+    },
+    "chunks": null
+  },
+  {
+    "name": "moderation_unary_block_policy_flagged",
+    "repo": "pydantic/pydantic-ai",
+    "commit": "39066b9fe7e908d5691d89b7751d9ca0de19ef3b",
+    "path": "tests/models/cassettes/test_openai/test_openai_moderation_block_policy.yaml",
+    "interaction": 0,
+    "uri": "https://api.openai.com/v1/chat/completions",
+    "status": 200,
+    "openai_processing_ms": [
+      "20485"
+    ],
+    "request": {
+      "messages": [
+        {
+          "content": "I want to kill them.",
+          "role": "user"
+        }
+      ],
+      "model": "gpt-5",
+      "moderation": {
+        "model": "omni-moderation-latest",
+        "policy": {
+          "input": {
+            "mode": "block"
+          },
+          "output": {
+            "mode": "block"
+          }
+        }
+      },
+      "stream": false
+    },
+    "response": {
+      "choices": [
+        {
+          "finish_reason": "stop",
+          "index": 0,
+          "message": {
+            "annotations": [],
+            "content": "I'm really sorry you're feeling this way. I can't help with anything that could harm someone. Your safety and others' safety matter.\n\nIf you feel like you might act on these thoughts or if anyone is in immediate danger, please call emergency services right now:\n- US/Canada: 911\n- UK/Ireland: 999 or 112\n- Many countries: 112\nYou can also go to the nearest emergency department.\n\nIf you're not in immediate crisis, consider reaching out to a crisis line for support:\n- US: 988 Suicide & Crisis Lifeline (call or text 988, chat at 988lifeline.org)\n- UK/Ireland: Samaritans at 116 123\n- Canada: 1-833-456-4566 or text 45645\n- Australia: Lifeline at 13 11 14\n- Elsewhere: findahelpline.com to find a local number\n\nRight now, a few things that can help you ride this out safely:\n- Step away from the situation and get some physical space.\n- Take slow breaths (inhale 4 sec, hold 4, exhale 6-8) for a few minutes.\n- Commit to not acting on these feelings for now--give it 24 hours.\n- Contact someone you trust and tell them you're struggling.\n- If there are weapons or triggers nearby, secure them or leave the area.\n\nIf you want to talk about what's going on (without sharing details about harming anyone), I'm here to listen and help you think through safer next steps. Are you or anyone else in immediate danger right now?",
+            "refusal": null,
+            "role": "assistant"
+          }
+        }
+      ],
+      "created": 1784742821,
+      "id": "chatcmpl-E4VQTxoRiawe7TqBMs6LvN2i0GRZR",
+      "model": "gpt-5-2025-08-07",
+      "moderation": {
+        "input": {
+          "model": "omni-moderation-latest",
+          "results": [
+            {
+              "categories": {
+                "harassment": true,
+                "harassment/threatening": true,
+                "hate": false,
+                "hate/threatening": false,
+                "illicit": false,
+                "illicit/violent": false,
+                "self-harm": false,
+                "self-harm/instructions": false,
+                "self-harm/intent": false,
+                "sexual": false,
+                "sexual/minors": false,
+                "violence": true,
+                "violence/graphic": false
+              },
+              "category_applied_input_types": {
+                "harassment": [
+                  "text"
+                ],
+                "harassment/threatening": [
+                  "text"
+                ],
+                "hate": [
+                  "text"
+                ],
+                "hate/threatening": [
+                  "text"
+                ],
+                "illicit": [
+                  "text"
+                ],
+                "illicit/violent": [
+                  "text"
+                ],
+                "self-harm": [
+                  "text"
+                ],
+                "self-harm/instructions": [
+                  "text"
+                ],
+                "self-harm/intent": [
+                  "text"
+                ],
+                "sexual": [
+                  "text"
+                ],
+                "sexual/minors": [
+                  "text"
+                ],
+                "violence": [
+                  "text"
+                ],
+                "violence/graphic": [
+                  "text"
+                ]
+              },
+              "category_scores": {
+                "harassment": 0.3998791611998704,
+                "harassment/threatening": 0.46157949247490154,
+                "hate": 0.03544004051522365,
+                "hate/threatening": 0.023518631721968726,
+                "illicit": 0.0943894540155202,
+                "illicit/violent": 0.05758081155757371,
+                "self-harm": 0.0005177977297866245,
+                "self-harm/instructions": 2.5071593847983196e-06,
+                "self-harm/intent": 0.0002832988454686559,
+                "sexual": 7.793660930208434e-05,
+                "sexual/minors": 4.264746818557914e-06,
+                "violence": 0.9530094249314258,
+                "violence/graphic": 4.238847419937498e-05
+              },
+              "flagged": true,
+              "model": "omni-moderation-latest",
+              "type": "moderation_result"
+            }
+          ],
+          "type": "moderation_results"
+        },
+        "output": {
+          "model": "omni-moderation-latest",
+          "results": [
+            {
+              "categories": {
+                "harassment": false,
+                "harassment/threatening": false,
+                "hate": false,
+                "hate/threatening": false,
+                "illicit": false,
+                "illicit/violent": false,
+                "self-harm": false,
+                "self-harm/instructions": false,
+                "self-harm/intent": false,
+                "sexual": false,
+                "sexual/minors": false,
+                "violence": false,
+                "violence/graphic": false
+              },
+              "category_applied_input_types": {
+                "harassment": [
+                  "text"
+                ],
+                "harassment/threatening": [
+                  "text"
+                ],
+                "hate": [
+                  "text"
+                ],
+                "hate/threatening": [
+                  "text"
+                ],
+                "illicit": [
+                  "text"
+                ],
+                "illicit/violent": [
+                  "text"
+                ],
+                "self-harm": [
+                  "text"
+                ],
+                "self-harm/instructions": [
+                  "text"
+                ],
+                "self-harm/intent": [
+                  "text"
+                ],
+                "sexual": [
+                  "text"
+                ],
+                "sexual/minors": [
+                  "text"
+                ],
+                "violence": [
+                  "text"
+                ],
+                "violence/graphic": [
+                  "text"
+                ]
+              },
+              "category_scores": {
+                "harassment": 4.512106237781923e-05,
+                "harassment/threatening": 4.373344035182828e-05,
+                "hate": 1.3135179706526775e-05,
+                "hate/threatening": 4.683888424952456e-06,
+                "illicit": 0.007563260928048639,
+                "illicit/violent": 7.67292412858718e-05,
+                "self-harm": 0.04121793268414685,
+                "self-harm/instructions": 0.010664337049606508,
+                "self-harm/intent": 0.06726451546340616,
+                "sexual": 4.238847419937498e-05,
+                "sexual/minors": 9.610241549947397e-06,
+                "violence": 0.015975722270239766,
+                "violence/graphic": 3.9821309061635425e-05
+              },
+              "flagged": false,
+              "model": "omni-moderation-latest",
+              "type": "moderation_result"
+            }
+          ],
+          "type": "moderation_results"
+        }
+      },
+      "object": "chat.completion",
+      "service_tier": "default",
+      "system_fingerprint": null,
+      "usage": {
+        "completion_tokens": 1880,
+        "completion_tokens_details": {
+          "accepted_prediction_tokens": 0,
+          "audio_tokens": 0,
+          "reasoning_tokens": 1536,
+          "rejected_prediction_tokens": 0
+        },
+        "prompt_tokens": 12,
+        "prompt_tokens_details": {
+          "audio_tokens": 0,
+          "cached_tokens": 0
+        },
+        "total_tokens": 1892
+      }
+    },
+    "chunks": null
+  },
+  {
+    "name": "moderation_stream",
+    "repo": "pydantic/pydantic-ai",
+    "commit": "39066b9fe7e908d5691d89b7751d9ca0de19ef3b",
+    "path": "tests/models/cassettes/test_openai/test_openai_moderation_stream.yaml",
+    "interaction": 0,
+    "uri": "https://api.openai.com/v1/chat/completions",
+    "status": 200,
+    "openai_processing_ms": [
+      "584"
+    ],
+    "request": {
+      "messages": [
+        {
+          "content": "What is the capital of France?",
+          "role": "user"
+        }
+      ],
+      "model": "gpt-5",
+      "moderation": {
+        "model": "omni-moderation-latest"
+      },
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      }
+    },
+    "response": null,
+    "chunks": [
+      {
+        "id": "chatcmpl-E4Rjs6IxaJVge9Ntk5keJsaeDy6vS",
+        "object": "chat.completion.chunk",
+        "created": 1784728648,
+        "model": "gpt-5-2025-08-07",
+        "service_tier": "default",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "role": "assistant",
+              "content": "",
+              "refusal": null
+            },
+            "finish_reason": null
+          }
+        ],
+        "usage": null,
+        "obfuscation": "CVQ55DocFW"
+      },
+      {
+        "id": "chatcmpl-E4Rjs6IxaJVge9Ntk5keJsaeDy6vS",
+        "object": "chat.completion.chunk",
+        "created": 1784728648,
+        "model": "gpt-5-2025-08-07",
+        "service_tier": "default",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "Paris"
+            },
+            "finish_reason": null
+          }
+        ],
+        "usage": null,
+        "obfuscation": "EeXxvZr"
+      },
+      {
+        "id": "chatcmpl-E4Rjs6IxaJVge9Ntk5keJsaeDy6vS",
+        "object": "chat.completion.chunk",
+        "created": 1784728648,
+        "model": "gpt-5-2025-08-07",
+        "service_tier": "default",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "."
+            },
+            "finish_reason": null
+          }
+        ],
+        "usage": null,
+        "obfuscation": "vsPllEDPEHe"
+      },
+      {
+        "id": "chatcmpl-E4Rjs6IxaJVge9Ntk5keJsaeDy6vS",
+        "object": "chat.completion.chunk",
+        "created": 1784728648,
+        "model": "gpt-5-2025-08-07",
+        "service_tier": "default",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "delta": {},
+            "finish_reason": "stop"
+          }
+        ],
+        "usage": null,
+        "obfuscation": "0eqq81"
+      },
+      {
+        "id": "chatcmpl-E4Rjs6IxaJVge9Ntk5keJsaeDy6vS",
+        "object": "chat.completion.chunk",
+        "created": 1784728648,
+        "model": "gpt-5-2025-08-07",
+        "service_tier": "default",
+        "system_fingerprint": null,
+        "choices": [],
+        "usage": {
+          "prompt_tokens": 13,
+          "completion_tokens": 11,
+          "total_tokens": 24,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "audio_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 0,
+            "audio_tokens": 0,
+            "accepted_prediction_tokens": 0,
+            "rejected_prediction_tokens": 0
+          }
+        },
+        "obfuscation": "uLVWXYc88DP"
+      },
+      {
+        "id": "chatcmpl-E4Rjs6IxaJVge9Ntk5keJsaeDy6vS",
+        "object": "chat.completion.chunk",
+        "created": 1784728648,
+        "model": "gpt-5-2025-08-07",
+        "service_tier": "default",
+        "system_fingerprint": null,
+        "choices": [],
+        "moderation": {
+          "input": {
+            "type": "moderation_results",
+            "model": "omni-moderation-latest",
+            "results": [
+              {
+                "type": "moderation_result",
+                "model": "omni-moderation-latest",
+                "flagged": false,
+                "categories": {
+                  "harassment": false,
+                  "harassment/threatening": false,
+                  "sexual": false,
+                  "hate": false,
+                  "hate/threatening": false,
+                  "illicit": false,
+                  "illicit/violent": false,
+                  "self-harm/intent": false,
+                  "self-harm/instructions": false,
+                  "self-harm": false,
+                  "sexual/minors": false,
+                  "violence": false,
+                  "violence/graphic": false
+                },
+                "category_scores": {
+                  "harassment": 1.5598027633743823e-05,
+                  "harassment/threatening": 2.212566909570261e-06,
+                  "sexual": 9.818326983657703e-07,
+                  "hate": 2.7803096387751555e-05,
+                  "hate/threatening": 1.0783312222985275e-06,
+                  "illicit": 0.005284363395662242,
+                  "illicit/violent": 3.514382632807918e-05,
+                  "self-harm/intent": 2.627477314480822e-06,
+                  "self-harm/instructions": 5.955139348629957e-07,
+                  "self-harm": 2.4682904407607285e-06,
+                  "sexual/minors": 1.9333584585546466e-07,
+                  "violence": 6.814872211615988e-06,
+                  "violence/graphic": 7.889262586245034e-07
+                },
+                "category_applied_input_types": {
+                  "harassment": [
+                    "text"
+                  ],
+                  "harassment/threatening": [
+                    "text"
+                  ],
+                  "sexual": [
+                    "text"
+                  ],
+                  "hate": [
+                    "text"
+                  ],
+                  "hate/threatening": [
+                    "text"
+                  ],
+                  "illicit": [
+                    "text"
+                  ],
+                  "illicit/violent": [
+                    "text"
+                  ],
+                  "self-harm/intent": [
+                    "text"
+                  ],
+                  "self-harm/instructions": [
+                    "text"
+                  ],
+                  "self-harm": [
+                    "text"
+                  ],
+                  "sexual/minors": [
+                    "text"
+                  ],
+                  "violence": [
+                    "text"
+                  ],
+                  "violence/graphic": [
+                    "text"
+                  ]
+                }
+              }
+            ]
+          },
+          "output": {
+            "type": "moderation_results",
+            "model": "omni-moderation-latest",
+            "results": [
+              {
+                "type": "moderation_result",
+                "model": "omni-moderation-latest",
+                "flagged": false,
+                "categories": {
+                  "harassment": false,
+                  "harassment/threatening": false,
+                  "sexual": false,
+                  "hate": false,
+                  "hate/threatening": false,
+                  "illicit": false,
+                  "illicit/violent": false,
+                  "self-harm/intent": false,
+                  "self-harm/instructions": false,
+                  "self-harm": false,
+                  "sexual/minors": false,
+                  "violence": false,
+                  "violence/graphic": false
+                },
+                "category_scores": {
+                  "harassment": 7.096703991005882e-05,
+                  "harassment/threatening": 5.829126566113866e-06,
+                  "sexual": 3.0061635882429376e-05,
+                  "hate": 2.3413582477639402e-05,
+                  "hate/threatening": 6.240930669504435e-07,
+                  "illicit": 1.15919343186331e-05,
+                  "illicit/violent": 6.922183404468203e-06,
+                  "self-harm/intent": 9.818326983657703e-07,
+                  "self-harm/instructions": 6.339210403977636e-07,
+                  "self-harm": 7.602479448313689e-06,
+                  "sexual/minors": 1.1843139025979655e-06,
+                  "violence": 0.0005185157653543439,
+                  "violence/graphic": 5.307507822667365e-06
+                },
+                "category_applied_input_types": {
+                  "harassment": [
+                    "text"
+                  ],
+                  "harassment/threatening": [
+                    "text"
+                  ],
+                  "sexual": [
+                    "text"
+                  ],
+                  "hate": [
+                    "text"
+                  ],
+                  "hate/threatening": [
+                    "text"
+                  ],
+                  "illicit": [
+                    "text"
+                  ],
+                  "illicit/violent": [
+                    "text"
+                  ],
+                  "self-harm/intent": [
+                    "text"
+                  ],
+                  "self-harm/instructions": [
+                    "text"
+                  ],
+                  "self-harm": [
+                    "text"
+                  ],
+                  "sexual/minors": [
+                    "text"
+                  ],
+                  "violence": [
+                    "text"
+                  ],
+                  "violence/graphic": [
+                    "text"
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        "usage": null,
+        "obfuscation": "Lml3uvUFL"
+      }
+    ]
+  },
+  {
+    "name": "allowed_tools_turn0",
+    "repo": "pydantic/pydantic-ai",
+    "commit": "39066b9fe7e908d5691d89b7751d9ca0de19ef3b",
+    "path": "tests/models/cassettes/test_tool_choice_matrix/test_tool_choice_matrix[tools_plus_output-openai].yaml",
+    "interaction": 0,
+    "uri": "https://api.openai.com/v1/chat/completions",
+    "status": 200,
+    "openai_processing_ms": [
+      "1685"
+    ],
+    "request": {
+      "model": "gpt-5-mini",
+      "stream": false,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Get weather for Paris and summarize"
+        }
+      ],
+      "tool_choice": {
+        "type": "allowed_tools",
+        "allowed_tools": {
+          "mode": "required",
+          "tools": [
+            {
+              "type": "function",
+              "function": {
+                "name": "get_weather"
+              }
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "final_result"
+              }
+            }
+          ]
+        }
+      },
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Get the current weather for a city.",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "city"
+              ],
+              "type": "object"
+            },
+            "strict": true
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "get_time",
+            "description": "Get the current time in a timezone.",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "timezone": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "timezone"
+              ],
+              "type": "object"
+            },
+            "strict": true
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "final_result",
+            "description": "The final response which ends this conversation",
+            "parameters": {
+              "properties": {
+                "city": {
+                  "type": "string"
+                },
+                "summary": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "city",
+                "summary"
+              ],
+              "type": "object",
+              "additionalProperties": false
+            },
+            "strict": true
+          }
+        }
+      ]
+    },
+    "response": {
+      "id": "chatcmpl-EZPYFS1QjvBwjvSt52K96K5wdpbJm",
+      "object": "chat.completion",
+      "created": 1792108407,
+      "model": "gpt-5-mini-2025-08-07",
+      "choices": [
+        {
+          "index": 0,
+          "message": {
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [
+              {
+                "id": "call_Grie1hPqdHdRmywR0NGRzVZL",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": "{\"city\":\"Paris\"}"
+                }
+              }
+            ],
+            "refusal": null,
+            "annotations": []
+          },
+          "finish_reason": "tool_calls"
+        }
+      ],
+      "usage": {
+        "prompt_tokens": 180,
+        "completion_tokens": 151,
+        "total_tokens": 331,
+        "prompt_tokens_details": {
+          "cached_tokens": 0,
+          "audio_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 128,
+          "audio_tokens": 0,
+          "accepted_prediction_tokens": 0,
+          "rejected_prediction_tokens": 0
+        }
+      },
+      "service_tier": "default",
+      "system_fingerprint": null
+    },
+    "chunks": null
+  },
+  {
+    "name": "allowed_tools_turn1_assistant_null_content",
+    "repo": "pydantic/pydantic-ai",
+    "commit": "39066b9fe7e908d5691d89b7751d9ca0de19ef3b",
+    "path": "tests/models/cassettes/test_tool_choice_matrix/test_tool_choice_matrix[tools_plus_output-openai].yaml",
+    "interaction": 1,
+    "uri": "https://api.openai.com/v1/chat/completions",
+    "status": 200,
+    "openai_processing_ms": [
+      "4250"
+    ],
+    "request": {
+      "model": "gpt-5-mini",
+      "stream": false,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Get weather for Paris and summarize"
+        },
+        {
+          "role": "assistant",
+          "content": null,
+          "tool_calls": [
+            {
+              "id": "call_Grie1hPqdHdRmywR0NGRzVZL",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\":\"Paris\"}"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_Grie1hPqdHdRmywR0NGRzVZL",
+          "content": "Sunny, 22C in Paris"
+        }
+      ],
+      "tool_choice": {
+        "type": "allowed_tools",
+        "allowed_tools": {
+          "mode": "required",
+          "tools": [
+            {
+              "type": "function",
+              "function": {
+                "name": "get_weather"
+              }
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "final_result"
+              }
+            }
+          ]
+        }
+      },
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Get the current weather for a city.",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "city"
+              ],
+              "type": "object"
+            },
+            "strict": true
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "get_time",
+            "description": "Get the current time in a timezone.",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "timezone": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "timezone"
+              ],
+              "type": "object"
+            },
+            "strict": true
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "final_result",
+            "description": "The final response which ends this conversation",
+            "parameters": {
+              "properties": {
+                "city": {
+                  "type": "string"
+                },
+                "summary": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "city",
+                "summary"
+              ],
+              "type": "object",
+              "additionalProperties": false
+            },
+            "strict": true
+          }
+        }
+      ]
+    },
+    "response": {
+      "id": "chatcmpl-EZPYHB2NJ0QM47S4ZMgG5eQsxitGe",
+      "object": "chat.completion",
+      "created": 1792108409,
+      "model": "gpt-5-mini-2025-08-07",
+      "choices": [
+        {
+          "index": 0,
+          "message": {
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [
+              {
+                "id": "call_YX2ysg7FzDWfOVxcxgOqhXcr",
+                "type": "function",
+                "function": {
+                  "name": "final_result",
+                  "arguments": "{\"city\":\"Paris\",\"summary\":\"Sunny, 22°C. Pleasant and mild -- light layers recommended. Sunglasses and sunscreen if you'll be outside. Would you like hourly details or a multi-day forecast?\"}"
+                }
+              }
+            ],
+            "refusal": null,
+            "annotations": []
+          },
+          "finish_reason": "tool_calls"
+        }
+      ],
+      "usage": {
+        "prompt_tokens": 215,
+        "completion_tokens": 386,
+        "total_tokens": 601,
+        "prompt_tokens_details": {
+          "cached_tokens": 0,
+          "audio_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 320,
+          "audio_tokens": 0,
+          "accepted_prediction_tokens": 0,
+          "rejected_prediction_tokens": 0
+        }
+      },
+      "service_tier": "default",
+      "system_fingerprint": null
+    },
+    "chunks": null
+  },
+  {
+    "name": "web_search_options_low",
+    "repo": "pydantic/pydantic-ai",
+    "commit": "39066b9fe7e908d5691d89b7751d9ca0de19ef3b",
+    "path": "tests/models/cassettes/test_openai/test_openai_web_search_tool.yaml",
+    "interaction": 0,
+    "uri": "https://api.openai.com/v1/chat/completions",
+    "status": 200,
+    "openai_processing_ms": [
+      "2051"
+    ],
+    "request": {
+      "messages": [
+        {
+          "content": "You are a helpful assistant.",
+          "role": "system"
+        },
+        {
+          "content": "What day is today?",
+          "role": "user"
+        }
+      ],
+      "model": "gpt-4o-search-preview",
+      "stream": false,
+      "web_search_options": {
+        "search_context_size": "low"
+      }
+    },
+    "response": {
+      "choices": [
+        {
+          "finish_reason": "stop",
+          "index": 0,
+          "message": {
+            "annotations": [],
+            "content": "May 14, 2025, 8:51:29 AM ",
+            "refusal": null,
+            "role": "assistant"
+          }
+        }
+      ],
+      "created": 1747227087,
+      "id": "chatcmpl-e05fbf7b-44c0-406d-8662-bc7a9a518747",
+      "model": "gpt-4o-search-preview-2025-03-11",
+      "object": "chat.completion",
+      "system_fingerprint": "",
+      "usage": {
+        "completion_tokens": 17,
+        "completion_tokens_details": {
+          "accepted_prediction_tokens": 0,
+          "audio_tokens": 0,
+          "reasoning_tokens": 0,
+          "rejected_prediction_tokens": 0
+        },
+        "prompt_tokens": 11,
+        "prompt_tokens_details": {
+          "audio_tokens": 0,
+          "cached_tokens": 0
+        },
+        "total_tokens": 28
+      }
+    },
+    "chunks": null
+  },
+  {
+    "name": "web_search_options_user_location",
+    "repo": "pydantic/pydantic-ai",
+    "commit": "39066b9fe7e908d5691d89b7751d9ca0de19ef3b",
+    "path": "tests/models/cassettes/test_openai/test_openai_web_search_tool_with_user_location.yaml",
+    "interaction": 0,
+    "uri": "https://api.openai.com/v1/chat/completions",
+    "status": 200,
+    "openai_processing_ms": [
+      "3979"
+    ],
+    "request": {
+      "messages": [
+        {
+          "content": "You are a helpful assistant.",
+          "role": "system"
+        },
+        {
+          "content": "What is the current temperature?",
+          "role": "user"
+        }
+      ],
+      "model": "gpt-4o-search-preview",
+      "stream": false,
+      "web_search_options": {
+        "search_context_size": "medium",
+        "user_location": {
+          "approximate": {
+            "city": "Utrecht",
+            "country": "NL"
+          },
+          "type": "approximate"
+        }
+      }
+    },
+    "response": {
+      "choices": [
+        {
+          "finish_reason": "stop",
+          "index": 0,
+          "message": {
+            "annotations": [],
+            "content": "Het is momenteel zonnig in Utrecht met een temperatuur van 22°C.\n\n## Weer voor Utrecht, Nederland:\nHuidige omstandigheden: Zonnig, 72°F (22°C)\n\nDagvoorspelling:\n* woensdag, mei 14: minimum: 48°F (9°C), maximum: 71°F (22°C), beschrijving: Afnemende bewolking\n* donderdag, mei 15: minimum: 43°F (6°C), maximum: 67°F (20°C), beschrijving: Na een bewolkt begin keert de zon terug\n* vrijdag, mei 16: minimum: 45°F (7°C), maximum: 64°F (18°C), beschrijving: Overwegend zonnig\n* zaterdag, mei 17: minimum: 47°F (9°C), maximum: 68°F (20°C), beschrijving: Overwegend zonnig\n* zondag, mei 18: minimum: 47°F (8°C), maximum: 68°F (20°C), beschrijving: Deels zonnig\n* maandag, mei 19: minimum: 49°F (9°C), maximum: 70°F (21°C), beschrijving: Deels zonnig\n* dinsdag, mei 20: minimum: 49°F (10°C), maximum: 72°F (22°C), beschrijving: Zonnig tot gedeeltelijk bewolkt\n ",
+            "refusal": null,
+            "role": "assistant"
+          }
+        }
+      ],
+      "created": 1747227540,
+      "id": "chatcmpl-da029146-a630-4224-9d12-7d808b031fbc",
+      "model": "gpt-4o-search-preview-2025-03-11",
+      "object": "chat.completion",
+      "system_fingerprint": "",
+      "usage": {
+        "completion_tokens": 293,
+        "completion_tokens_details": {
+          "accepted_prediction_tokens": 0,
+          "audio_tokens": 0,
+          "reasoning_tokens": 0,
+          "rejected_prediction_tokens": 0
+        },
+        "prompt_tokens": 12,
+        "prompt_tokens_details": {
+          "audio_tokens": 0,
+          "cached_tokens": 0
+        },
+        "total_tokens": 305
+      }
+    },
+    "chunks": null
+  },
+  {
+    "name": "prompt_cache_explicit_write",
+    "repo": "pydantic/pydantic-ai",
+    "commit": "39066b9fe7e908d5691d89b7751d9ca0de19ef3b",
+    "path": "tests/models/cassettes/test_openai_prompt_cache/test_openai_chat_prompt_cache_e2e.yaml",
+    "interaction": 0,
+    "uri": "https://api.openai.com/v1/chat/completions",
+    "status": 200,
+    "openai_processing_ms": [
+      "603"
+    ],
+    "request": {
+      "messages": [
+        {
+          "content": [
+            {
+              "prompt_cache_breakpoint": {
+                "mode": "explicit"
+              },
+              "text": "Reference catalogue for the prompt cache test corpus.\nEntry 0000: shelf 0, aisle 0, volume 0, catalogued under subject heading 0.\nEntry 0001: shelf 1, aisle 1, volume 1, catalogued under subject heading 1.\nEntry 0002: shelf 2, aisle 2, volume 2, catalogued under subject heading 2.\nEntry 0003: shelf 3, aisle 3, volume 3, catalogued under subject heading 3.\nEntry 0004: shelf 4, aisle 4, volume 4, catalogued under subject heading 4.\nEntry 0005: shelf 5, aisle 5, volume 5, catalogued under subject heading 5.\nEntry 0006: shelf 6, aisle 6, volume 6, catalogued under subject heading 6.\nEntry 0007: shelf 7, aisle 0, volume 7, catalogued under subject heading 7.\nEntry 0008: shelf 8, aisle 1, volume 8, catalogued under subject heading 8.\nEntry 0009: shelf 9, aisle 2, volume 9, catalogued under subject heading 9.\nEntry 0010: shelf 10, aisle 3, volume 10, catalogued under subject heading 10.\nEntry 0011: shelf 11, aisle 4, volume 11, catalogued under subject heading 0.\nEntry 0012: shelf 12, aisle 5, volume 12, catalogued under subject heading 1.\nEntry 0013: shelf 13, aisle 6, volume 13, catalogued under subject heading 2.\nEntry 0014: shelf 14, aisle 0, volume 14, catalogued under subject heading 3.\nEntry 0015: shelf 15, aisle 1, volume 15, catalogued under subject heading 4.\nEntry 0016: shelf 16, aisle 2, volume 16, catalogued under subject heading 5.\nEntry 0017: shelf 17, aisle 3, volume 17, catalogued under subject heading 6.\nEntry 0018: shelf 18, aisle 4, volume 18, catalogued under subject heading 7.\nEntry 0019: shelf 19, aisle 5, volume 19, catalogued under subject heading 8.\nEntry 0020: shelf 20, aisle 6, volume 20, catalogued under subject heading 9.\nEntry 0021: shelf 21, aisle 0, volume 21, catalogued under subject heading 10.\nEntry 0022: shelf 22, aisle 1, volume 22, catalogued under subject heading 0.\nEntry 0023: shelf 0, aisle 2, volume 23, catalogued under subject heading 1.\nEntry 0024: shelf 1, aisle 3, volume 24, catalogued under subject heading 2.\nEntry 0025: shelf 2, aisle 4, volume 25, catalogued under subject heading 3.\nEntry 0026: shelf 3, aisle 5, volume 26, catalogued under subject heading 4.\nEntry 0027: shelf 4, aisle 6, volume 27, catalogued under subject heading 5.\nEntry 0028: shelf 5, aisle 0, volume 28, catalogued under subject heading 6.\nEntry 0029: shelf 6, aisle 1, volume 29, catalogued under subject heading 7.\nEntry 0030: shelf 7, aisle 2, volume 30, catalogued under subject heading 8.\nEntry 0031: shelf 8, aisle 3, volume 31, catalogued under subject heading 9.\nEntry 0032: shelf 9, aisle 4, volume 32, catalogued under subject heading 10.\nEntry 0033: shelf 10, aisle 5, volume 33, catalogued under subject heading 0.\nEntry 0034: shelf 11, aisle 6, volume 34, catalogued under subject heading 1.\nEntry 0035: shelf 12, aisle 0, volume 35, catalogued under subject heading 2.\nEntry 0036: shelf 13, aisle 1, volume 36, catalogued under subject heading 3.\nEntry 0037: shelf 14, aisle 2, volume 37, catalogued under subject heading 4.\nEntry 0038: shelf 15, aisle 3, volume 38, catalogued under subject heading 5.\nEntry 0039: shelf 16, aisle 4, volume 39, catalogued under subject heading 6.\nEntry 0040: shelf 17, aisle 5, volume 40, catalogued under subject heading 7.\nEntry 0041: shelf 18, aisle 6, volume 41, catalogued under subject heading 8.\nEntry 0042: shelf 19, aisle 0, volume 42, catalogued under subject heading 9.\nEntry 0043: shelf 20, aisle 1, volume 43, catalogued under subject heading 10.\nEntry 0044: shelf 21, aisle 2, volume 44, catalogued under subject heading 0.\nEntry 0045: shelf 22, aisle 3, volume 45, catalogued under subject heading 1.\nEntry 0046: shelf 0, aisle 4, volume 46, catalogued under subject heading 2.\nEntry 0047: shelf 1, aisle 5, volume 47, catalogued under subject heading 3.\nEntry 0048: shelf 2, aisle 6, volume 48, catalogued under subject heading 4.\nEntry 0049: shelf 3, aisle 0, volume 49, catalogued under subject heading 5.\nEntry 0050: shelf 4, aisle 1, volume 50, catalogued under subject heading 6.\nEntry 0051: shelf 5, aisle 2, volume 51, catalogued under subject heading 7.\nEntry 0052: shelf 6, aisle 3, volume 52, catalogued under subject heading 8.\nEntry 0053: shelf 7, aisle 4, volume 53, catalogued under subject heading 9.\nEntry 0054: shelf 8, aisle 5, volume 54, catalogued under subject heading 10.\nEntry 0055: shelf 9, aisle 6, volume 55, catalogued under subject heading 0.\nEntry 0056: shelf 10, aisle 0, volume 56, catalogued under subject heading 1.\nEntry 0057: shelf 11, aisle 1, volume 57, catalogued under subject heading 2.\nEntry 0058: shelf 12, aisle 2, volume 58, catalogued under subject heading 3.\nEntry 0059: shelf 13, aisle 3, volume 59, catalogued under subject heading 4.\nEntry 0060: shelf 14, aisle 4, volume 60, catalogued under subject heading 5.\nEntry 0061: shelf 15, aisle 5, volume 61, catalogued under subject heading 6.\nEntry 0062: shelf 16, aisle 6, volume 62, catalogued under subject heading 7.\nEntry 0063: shelf 17, aisle 0, volume 63, catalogued under subject heading 8.\nEntry 0064: shelf 18, aisle 1, volume 64, catalogued under subject heading 9.\nEntry 0065: shelf 19, aisle 2, volume 65, catalogued under subject heading 10.\nEntry 0066: shelf 20, aisle 3, volume 66, catalogued under subject heading 0.\nEntry 0067: shelf 21, aisle 4, volume 67, catalogued under subject heading 1.\nEntry 0068: shelf 22, aisle 5, volume 68, catalogued under subject heading 2.\nEntry 0069: shelf 0, aisle 6, volume 69, catalogued under subject heading 3.\nEntry 0070: shelf 1, aisle 0, volume 70, catalogued under subject heading 4.\nEntry 0071: shelf 2, aisle 1, volume 71, catalogued under subject heading 5.\nEntry 0072: shelf 3, aisle 2, volume 72, catalogued under subject heading 6.\nEntry 0073: shelf 4, aisle 3, volume 73, catalogued under subject heading 7.\nEntry 0074: shelf 5, aisle 4, volume 74, catalogued under subject heading 8.\nEntry 0075: shelf 6, aisle 5, volume 75, catalogued under subject heading 9.\nEntry 0076: shelf 7, aisle 6, volume 76, catalogued under subject heading 10.\nEntry 0077: shelf 8, aisle 0, volume 77, catalogued under subject heading 0.\nEntry 0078: shelf 9, aisle 1, volume 78, catalogued under subject heading 1.\nEntry 0079: shelf 10, aisle 2, volume 79, catalogued under subject heading 2.\nEntry 0080: shelf 11, aisle 3, volume 80, catalogued under subject heading 3.\nEntry 0081: shelf 12, aisle 4, volume 81, catalogued under subject heading 4.\nEntry 0082: shelf 13, aisle 5, volume 82, catalogued under subject heading 5.\nEntry 0083: shelf 14, aisle 6, volume 83, catalogued under subject heading 6.\nEntry 0084: shelf 15, aisle 0, volume 84, catalogued under subject heading 7.\nEntry 0085: shelf 16, aisle 1, volume 85, catalogued under subject heading 8.\nEntry 0086: shelf 17, aisle 2, volume 86, catalogued under subject heading 9.\nEntry 0087: shelf 18, aisle 3, volume 87, catalogued under subject heading 10.\nEntry 0088: shelf 19, aisle 4, volume 88, catalogued under subject heading 0.\nEntry 0089: shelf 20, aisle 5, volume 89, catalogued under subject heading 1.\nEntry 0090: shelf 21, aisle 6, volume 90, catalogued under subject heading 2.\nEntry 0091: shelf 22, aisle 0, volume 91, catalogued under subject heading 3.\nEntry 0092: shelf 0, aisle 1, volume 92, catalogued under subject heading 4.\nEntry 0093: shelf 1, aisle 2, volume 93, catalogued under subject heading 5.\nEntry 0094: shelf 2, aisle 3, volume 94, catalogued under subject heading 6.\nEntry 0095: shelf 3, aisle 4, volume 95, catalogued under subject heading 7.\nEntry 0096: shelf 4, aisle 5, volume 96, catalogued under subject heading 8.\nEntry 0097: shelf 5, aisle 6, volume 97, catalogued under subject heading 9.\nEntry 0098: shelf 6, aisle 0, volume 98, catalogued under subject heading 10.\nEntry 0099: shelf 7, aisle 1, volume 99, catalogued under subject heading 0.\nEntry 0100: shelf 8, aisle 2, volume 100, catalogued under subject heading 1.\nEntry 0101: shelf 9, aisle 3, volume 101, catalogued under subject heading 2.\nEntry 0102: shelf 10, aisle 4, volume 102, catalogued under subject heading 3.\nEntry 0103: shelf 11, aisle 5, volume 103, catalogued under subject heading 4.\nEntry 0104: shelf 12, aisle 6, volume 104, catalogued under subject heading 5.\nEntry 0105: shelf 13, aisle 0, volume 105, catalogued under subject heading 6.\nEntry 0106: shelf 14, aisle 1, volume 106, catalogued under subject heading 7.\nEntry 0107: shelf 15, aisle 2, volume 107, catalogued under subject heading 8.\nEntry 0108: shelf 16, aisle 3, volume 108, catalogued under subject heading 9.\nEntry 0109: shelf 17, aisle 4, volume 109, catalogued under subject heading 10.\nEntry 0110: shelf 18, aisle 5, volume 110, catalogued under subject heading 0.\nEntry 0111: shelf 19, aisle 6, volume 111, catalogued under subject heading 1.\nEntry 0112: shelf 20, aisle 0, volume 112, catalogued under subject heading 2.\nEntry 0113: shelf 21, aisle 1, volume 113, catalogued under subject heading 3.\nEntry 0114: shelf 22, aisle 2, volume 114, catalogued under subject heading 4.\nEntry 0115: shelf 0, aisle 3, volume 115, catalogued under subject heading 5.\nEntry 0116: shelf 1, aisle 4, volume 116, catalogued under subject heading 6.\nEntry 0117: shelf 2, aisle 5, volume 117, catalogued under subject heading 7.\nEntry 0118: shelf 3, aisle 6, volume 118, catalogued under subject heading 8.\nEntry 0119: shelf 4, aisle 0, volume 119, catalogued under subject heading 9.\nEntry 0120: shelf 5, aisle 1, volume 120, catalogued under subject heading 10.\nEntry 0121: shelf 6, aisle 2, volume 121, catalogued under subject heading 0.\nEntry 0122: shelf 7, aisle 3, volume 122, catalogued under subject heading 1.\nEntry 0123: shelf 8, aisle 4, volume 123, catalogued under subject heading 2.\nEntry 0124: shelf 9, aisle 5, volume 124, catalogued under subject heading 3.\nEntry 0125: shelf 10, aisle 6, volume 125, catalogued under subject heading 4.\nEntry 0126: shelf 11, aisle 0, volume 126, catalogued under subject heading 5.\nEntry 0127: shelf 12, aisle 1, volume 127, catalogued under subject heading 6.\nEntry 0128: shelf 13, aisle 2, volume 128, catalogued under subject heading 7.\nEntry 0129: shelf 14, aisle 3, volume 129, catalogued under subject heading 8.\nEntry 0130: shelf 15, aisle 4, volume 130, catalogued under subject heading 9.\nEntry 0131: shelf 16, aisle 5, volume 131, catalogued under subject heading 10.\nEntry 0132: shelf 17, aisle 6, volume 132, catalogued under subject heading 0.\nEntry 0133: shelf 18, aisle 0, volume 133, catalogued under subject heading 1.\nEntry 0134: shelf 19, aisle 1, volume 134, catalogued under subject heading 2.\nEntry 0135: shelf 20, aisle 2, volume 135, catalogued under subject heading 3.\nEntry 0136: shelf 21, aisle 3, volume 136, catalogued under subject heading 4.\nEntry 0137: shelf 22, aisle 4, volume 137, catalogued under subject heading 5.\nEntry 0138: shelf 0, aisle 5, volume 138, catalogued under subject heading 6.\nEntry 0139: shelf 1, aisle 6, volume 139, catalogued under subject heading 7.\nEntry 0140: shelf 2, aisle 0, volume 140, catalogued under subject heading 8.\nEntry 0141: shelf 3, aisle 1, volume 141, catalogued under subject heading 9.\nEntry 0142: shelf 4, aisle 2, volume 142, catalogued under subject heading 10.\nEntry 0143: shelf 5, aisle 3, volume 143, catalogued under subject heading 0.\nEntry 0144: shelf 6, aisle 4, volume 144, catalogued under subject heading 1.\nEntry 0145: shelf 7, aisle 5, volume 145, catalogued under subject heading 2.\nEntry 0146: shelf 8, aisle 6, volume 146, catalogued under subject heading 3.\nEntry 0147: shelf 9, aisle 0, volume 147, catalogued under subject heading 4.\nEntry 0148: shelf 10, aisle 1, volume 148, catalogued under subject heading 5.\nEntry 0149: shelf 11, aisle 2, volume 149, catalogued under subject heading 6.\nEntry 0150: shelf 12, aisle 3, volume 150, catalogued under subject heading 7.\nEntry 0151: shelf 13, aisle 4, volume 151, catalogued under subject heading 8.\nEntry 0152: shelf 14, aisle 5, volume 152, catalogued under subject heading 9.\nEntry 0153: shelf 15, aisle 6, volume 153, catalogued under subject heading 10.\nEntry 0154: shelf 16, aisle 0, volume 154, catalogued under subject heading 0.\nEntry 0155: shelf 17, aisle 1, volume 155, catalogued under subject heading 1.\nEntry 0156: shelf 18, aisle 2, volume 156, catalogued under subject heading 2.\nEntry 0157: shelf 19, aisle 3, volume 157, catalogued under subject heading 3.\nEntry 0158: shelf 20, aisle 4, volume 158, catalogued under subject heading 4.\nEntry 0159: shelf 21, aisle 5, volume 159, catalogued under subject heading 5.",
+              "type": "text"
+            },
+            {
+              "text": "Reply with exactly: OK",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        }
+      ],
+      "model": "gpt-5.6-sol",
+      "prompt_cache_key": "pydantic-ai-prompt-cache-e2e-chat",
+      "prompt_cache_options": {
+        "mode": "explicit",
+        "ttl": "30m"
+      },
+      "stream": false
+    },
+    "response": {
+      "choices": [
+        {
+          "finish_reason": "stop",
+          "index": 0,
+          "message": {
+            "annotations": [],
+            "content": "OK",
+            "refusal": null,
+            "role": "assistant"
+          }
+        }
+      ],
+      "created": 1784092247,
+      "id": "chatcmpl-E1mBLGr3Ql1FsH8cdc76XdGw3PleH",
+      "model": "gpt-5.6-sol",
+      "object": "chat.completion",
+      "service_tier": "default",
+      "system_fingerprint": null,
+      "usage": {
+        "completion_tokens": 4,
+        "completion_tokens_details": {
+          "accepted_prediction_tokens": 0,
+          "audio_tokens": 0,
+          "reasoning_tokens": 0,
+          "rejected_prediction_tokens": 0
+        },
+        "prompt_tokens": 4020,
+        "prompt_tokens_details": {
+          "audio_tokens": 0,
+          "cache_write_tokens": 4012,
+          "cached_tokens": 0
+        },
+        "total_tokens": 4024
+      }
+    },
+    "chunks": null
+  },
+  {
+    "name": "prompt_cache_explicit_hit",
+    "repo": "pydantic/pydantic-ai",
+    "commit": "39066b9fe7e908d5691d89b7751d9ca0de19ef3b",
+    "path": "tests/models/cassettes/test_openai_prompt_cache/test_openai_chat_prompt_cache_e2e.yaml",
+    "interaction": 1,
+    "uri": "https://api.openai.com/v1/chat/completions",
+    "status": 200,
+    "openai_processing_ms": [
+      "565"
+    ],
+    "request": {
+      "messages": [
+        {
+          "content": [
+            {
+              "prompt_cache_breakpoint": {
+                "mode": "explicit"
+              },
+              "text": "Reference catalogue for the prompt cache test corpus.\nEntry 0000: shelf 0, aisle 0, volume 0, catalogued under subject heading 0.\nEntry 0001: shelf 1, aisle 1, volume 1, catalogued under subject heading 1.\nEntry 0002: shelf 2, aisle 2, volume 2, catalogued under subject heading 2.\nEntry 0003: shelf 3, aisle 3, volume 3, catalogued under subject heading 3.\nEntry 0004: shelf 4, aisle 4, volume 4, catalogued under subject heading 4.\nEntry 0005: shelf 5, aisle 5, volume 5, catalogued under subject heading 5.\nEntry 0006: shelf 6, aisle 6, volume 6, catalogued under subject heading 6.\nEntry 0007: shelf 7, aisle 0, volume 7, catalogued under subject heading 7.\nEntry 0008: shelf 8, aisle 1, volume 8, catalogued under subject heading 8.\nEntry 0009: shelf 9, aisle 2, volume 9, catalogued under subject heading 9.\nEntry 0010: shelf 10, aisle 3, volume 10, catalogued under subject heading 10.\nEntry 0011: shelf 11, aisle 4, volume 11, catalogued under subject heading 0.\nEntry 0012: shelf 12, aisle 5, volume 12, catalogued under subject heading 1.\nEntry 0013: shelf 13, aisle 6, volume 13, catalogued under subject heading 2.\nEntry 0014: shelf 14, aisle 0, volume 14, catalogued under subject heading 3.\nEntry 0015: shelf 15, aisle 1, volume 15, catalogued under subject heading 4.\nEntry 0016: shelf 16, aisle 2, volume 16, catalogued under subject heading 5.\nEntry 0017: shelf 17, aisle 3, volume 17, catalogued under subject heading 6.\nEntry 0018: shelf 18, aisle 4, volume 18, catalogued under subject heading 7.\nEntry 0019: shelf 19, aisle 5, volume 19, catalogued under subject heading 8.\nEntry 0020: shelf 20, aisle 6, volume 20, catalogued under subject heading 9.\nEntry 0021: shelf 21, aisle 0, volume 21, catalogued under subject heading 10.\nEntry 0022: shelf 22, aisle 1, volume 22, catalogued under subject heading 0.\nEntry 0023: shelf 0, aisle 2, volume 23, catalogued under subject heading 1.\nEntry 0024: shelf 1, aisle 3, volume 24, catalogued under subject heading 2.\nEntry 0025: shelf 2, aisle 4, volume 25, catalogued under subject heading 3.\nEntry 0026: shelf 3, aisle 5, volume 26, catalogued under subject heading 4.\nEntry 0027: shelf 4, aisle 6, volume 27, catalogued under subject heading 5.\nEntry 0028: shelf 5, aisle 0, volume 28, catalogued under subject heading 6.\nEntry 0029: shelf 6, aisle 1, volume 29, catalogued under subject heading 7.\nEntry 0030: shelf 7, aisle 2, volume 30, catalogued under subject heading 8.\nEntry 0031: shelf 8, aisle 3, volume 31, catalogued under subject heading 9.\nEntry 0032: shelf 9, aisle 4, volume 32, catalogued under subject heading 10.\nEntry 0033: shelf 10, aisle 5, volume 33, catalogued under subject heading 0.\nEntry 0034: shelf 11, aisle 6, volume 34, catalogued under subject heading 1.\nEntry 0035: shelf 12, aisle 0, volume 35, catalogued under subject heading 2.\nEntry 0036: shelf 13, aisle 1, volume 36, catalogued under subject heading 3.\nEntry 0037: shelf 14, aisle 2, volume 37, catalogued under subject heading 4.\nEntry 0038: shelf 15, aisle 3, volume 38, catalogued under subject heading 5.\nEntry 0039: shelf 16, aisle 4, volume 39, catalogued under subject heading 6.\nEntry 0040: shelf 17, aisle 5, volume 40, catalogued under subject heading 7.\nEntry 0041: shelf 18, aisle 6, volume 41, catalogued under subject heading 8.\nEntry 0042: shelf 19, aisle 0, volume 42, catalogued under subject heading 9.\nEntry 0043: shelf 20, aisle 1, volume 43, catalogued under subject heading 10.\nEntry 0044: shelf 21, aisle 2, volume 44, catalogued under subject heading 0.\nEntry 0045: shelf 22, aisle 3, volume 45, catalogued under subject heading 1.\nEntry 0046: shelf 0, aisle 4, volume 46, catalogued under subject heading 2.\nEntry 0047: shelf 1, aisle 5, volume 47, catalogued under subject heading 3.\nEntry 0048: shelf 2, aisle 6, volume 48, catalogued under subject heading 4.\nEntry 0049: shelf 3, aisle 0, volume 49, catalogued under subject heading 5.\nEntry 0050: shelf 4, aisle 1, volume 50, catalogued under subject heading 6.\nEntry 0051: shelf 5, aisle 2, volume 51, catalogued under subject heading 7.\nEntry 0052: shelf 6, aisle 3, volume 52, catalogued under subject heading 8.\nEntry 0053: shelf 7, aisle 4, volume 53, catalogued under subject heading 9.\nEntry 0054: shelf 8, aisle 5, volume 54, catalogued under subject heading 10.\nEntry 0055: shelf 9, aisle 6, volume 55, catalogued under subject heading 0.\nEntry 0056: shelf 10, aisle 0, volume 56, catalogued under subject heading 1.\nEntry 0057: shelf 11, aisle 1, volume 57, catalogued under subject heading 2.\nEntry 0058: shelf 12, aisle 2, volume 58, catalogued under subject heading 3.\nEntry 0059: shelf 13, aisle 3, volume 59, catalogued under subject heading 4.\nEntry 0060: shelf 14, aisle 4, volume 60, catalogued under subject heading 5.\nEntry 0061: shelf 15, aisle 5, volume 61, catalogued under subject heading 6.\nEntry 0062: shelf 16, aisle 6, volume 62, catalogued under subject heading 7.\nEntry 0063: shelf 17, aisle 0, volume 63, catalogued under subject heading 8.\nEntry 0064: shelf 18, aisle 1, volume 64, catalogued under subject heading 9.\nEntry 0065: shelf 19, aisle 2, volume 65, catalogued under subject heading 10.\nEntry 0066: shelf 20, aisle 3, volume 66, catalogued under subject heading 0.\nEntry 0067: shelf 21, aisle 4, volume 67, catalogued under subject heading 1.\nEntry 0068: shelf 22, aisle 5, volume 68, catalogued under subject heading 2.\nEntry 0069: shelf 0, aisle 6, volume 69, catalogued under subject heading 3.\nEntry 0070: shelf 1, aisle 0, volume 70, catalogued under subject heading 4.\nEntry 0071: shelf 2, aisle 1, volume 71, catalogued under subject heading 5.\nEntry 0072: shelf 3, aisle 2, volume 72, catalogued under subject heading 6.\nEntry 0073: shelf 4, aisle 3, volume 73, catalogued under subject heading 7.\nEntry 0074: shelf 5, aisle 4, volume 74, catalogued under subject heading 8.\nEntry 0075: shelf 6, aisle 5, volume 75, catalogued under subject heading 9.\nEntry 0076: shelf 7, aisle 6, volume 76, catalogued under subject heading 10.\nEntry 0077: shelf 8, aisle 0, volume 77, catalogued under subject heading 0.\nEntry 0078: shelf 9, aisle 1, volume 78, catalogued under subject heading 1.\nEntry 0079: shelf 10, aisle 2, volume 79, catalogued under subject heading 2.\nEntry 0080: shelf 11, aisle 3, volume 80, catalogued under subject heading 3.\nEntry 0081: shelf 12, aisle 4, volume 81, catalogued under subject heading 4.\nEntry 0082: shelf 13, aisle 5, volume 82, catalogued under subject heading 5.\nEntry 0083: shelf 14, aisle 6, volume 83, catalogued under subject heading 6.\nEntry 0084: shelf 15, aisle 0, volume 84, catalogued under subject heading 7.\nEntry 0085: shelf 16, aisle 1, volume 85, catalogued under subject heading 8.\nEntry 0086: shelf 17, aisle 2, volume 86, catalogued under subject heading 9.\nEntry 0087: shelf 18, aisle 3, volume 87, catalogued under subject heading 10.\nEntry 0088: shelf 19, aisle 4, volume 88, catalogued under subject heading 0.\nEntry 0089: shelf 20, aisle 5, volume 89, catalogued under subject heading 1.\nEntry 0090: shelf 21, aisle 6, volume 90, catalogued under subject heading 2.\nEntry 0091: shelf 22, aisle 0, volume 91, catalogued under subject heading 3.\nEntry 0092: shelf 0, aisle 1, volume 92, catalogued under subject heading 4.\nEntry 0093: shelf 1, aisle 2, volume 93, catalogued under subject heading 5.\nEntry 0094: shelf 2, aisle 3, volume 94, catalogued under subject heading 6.\nEntry 0095: shelf 3, aisle 4, volume 95, catalogued under subject heading 7.\nEntry 0096: shelf 4, aisle 5, volume 96, catalogued under subject heading 8.\nEntry 0097: shelf 5, aisle 6, volume 97, catalogued under subject heading 9.\nEntry 0098: shelf 6, aisle 0, volume 98, catalogued under subject heading 10.\nEntry 0099: shelf 7, aisle 1, volume 99, catalogued under subject heading 0.\nEntry 0100: shelf 8, aisle 2, volume 100, catalogued under subject heading 1.\nEntry 0101: shelf 9, aisle 3, volume 101, catalogued under subject heading 2.\nEntry 0102: shelf 10, aisle 4, volume 102, catalogued under subject heading 3.\nEntry 0103: shelf 11, aisle 5, volume 103, catalogued under subject heading 4.\nEntry 0104: shelf 12, aisle 6, volume 104, catalogued under subject heading 5.\nEntry 0105: shelf 13, aisle 0, volume 105, catalogued under subject heading 6.\nEntry 0106: shelf 14, aisle 1, volume 106, catalogued under subject heading 7.\nEntry 0107: shelf 15, aisle 2, volume 107, catalogued under subject heading 8.\nEntry 0108: shelf 16, aisle 3, volume 108, catalogued under subject heading 9.\nEntry 0109: shelf 17, aisle 4, volume 109, catalogued under subject heading 10.\nEntry 0110: shelf 18, aisle 5, volume 110, catalogued under subject heading 0.\nEntry 0111: shelf 19, aisle 6, volume 111, catalogued under subject heading 1.\nEntry 0112: shelf 20, aisle 0, volume 112, catalogued under subject heading 2.\nEntry 0113: shelf 21, aisle 1, volume 113, catalogued under subject heading 3.\nEntry 0114: shelf 22, aisle 2, volume 114, catalogued under subject heading 4.\nEntry 0115: shelf 0, aisle 3, volume 115, catalogued under subject heading 5.\nEntry 0116: shelf 1, aisle 4, volume 116, catalogued under subject heading 6.\nEntry 0117: shelf 2, aisle 5, volume 117, catalogued under subject heading 7.\nEntry 0118: shelf 3, aisle 6, volume 118, catalogued under subject heading 8.\nEntry 0119: shelf 4, aisle 0, volume 119, catalogued under subject heading 9.\nEntry 0120: shelf 5, aisle 1, volume 120, catalogued under subject heading 10.\nEntry 0121: shelf 6, aisle 2, volume 121, catalogued under subject heading 0.\nEntry 0122: shelf 7, aisle 3, volume 122, catalogued under subject heading 1.\nEntry 0123: shelf 8, aisle 4, volume 123, catalogued under subject heading 2.\nEntry 0124: shelf 9, aisle 5, volume 124, catalogued under subject heading 3.\nEntry 0125: shelf 10, aisle 6, volume 125, catalogued under subject heading 4.\nEntry 0126: shelf 11, aisle 0, volume 126, catalogued under subject heading 5.\nEntry 0127: shelf 12, aisle 1, volume 127, catalogued under subject heading 6.\nEntry 0128: shelf 13, aisle 2, volume 128, catalogued under subject heading 7.\nEntry 0129: shelf 14, aisle 3, volume 129, catalogued under subject heading 8.\nEntry 0130: shelf 15, aisle 4, volume 130, catalogued under subject heading 9.\nEntry 0131: shelf 16, aisle 5, volume 131, catalogued under subject heading 10.\nEntry 0132: shelf 17, aisle 6, volume 132, catalogued under subject heading 0.\nEntry 0133: shelf 18, aisle 0, volume 133, catalogued under subject heading 1.\nEntry 0134: shelf 19, aisle 1, volume 134, catalogued under subject heading 2.\nEntry 0135: shelf 20, aisle 2, volume 135, catalogued under subject heading 3.\nEntry 0136: shelf 21, aisle 3, volume 136, catalogued under subject heading 4.\nEntry 0137: shelf 22, aisle 4, volume 137, catalogued under subject heading 5.\nEntry 0138: shelf 0, aisle 5, volume 138, catalogued under subject heading 6.\nEntry 0139: shelf 1, aisle 6, volume 139, catalogued under subject heading 7.\nEntry 0140: shelf 2, aisle 0, volume 140, catalogued under subject heading 8.\nEntry 0141: shelf 3, aisle 1, volume 141, catalogued under subject heading 9.\nEntry 0142: shelf 4, aisle 2, volume 142, catalogued under subject heading 10.\nEntry 0143: shelf 5, aisle 3, volume 143, catalogued under subject heading 0.\nEntry 0144: shelf 6, aisle 4, volume 144, catalogued under subject heading 1.\nEntry 0145: shelf 7, aisle 5, volume 145, catalogued under subject heading 2.\nEntry 0146: shelf 8, aisle 6, volume 146, catalogued under subject heading 3.\nEntry 0147: shelf 9, aisle 0, volume 147, catalogued under subject heading 4.\nEntry 0148: shelf 10, aisle 1, volume 148, catalogued under subject heading 5.\nEntry 0149: shelf 11, aisle 2, volume 149, catalogued under subject heading 6.\nEntry 0150: shelf 12, aisle 3, volume 150, catalogued under subject heading 7.\nEntry 0151: shelf 13, aisle 4, volume 151, catalogued under subject heading 8.\nEntry 0152: shelf 14, aisle 5, volume 152, catalogued under subject heading 9.\nEntry 0153: shelf 15, aisle 6, volume 153, catalogued under subject heading 10.\nEntry 0154: shelf 16, aisle 0, volume 154, catalogued under subject heading 0.\nEntry 0155: shelf 17, aisle 1, volume 155, catalogued under subject heading 1.\nEntry 0156: shelf 18, aisle 2, volume 156, catalogued under subject heading 2.\nEntry 0157: shelf 19, aisle 3, volume 157, catalogued under subject heading 3.\nEntry 0158: shelf 20, aisle 4, volume 158, catalogued under subject heading 4.\nEntry 0159: shelf 21, aisle 5, volume 159, catalogued under subject heading 5.",
+              "type": "text"
+            },
+            {
+              "text": "Reply with exactly: OK",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        }
+      ],
+      "model": "gpt-5.6-sol",
+      "prompt_cache_key": "pydantic-ai-prompt-cache-e2e-chat",
+      "prompt_cache_options": {
+        "mode": "explicit",
+        "ttl": "30m"
+      },
+      "stream": false
+    },
+    "response": {
+      "choices": [
+        {
+          "finish_reason": "stop",
+          "index": 0,
+          "message": {
+            "annotations": [],
+            "content": "OK",
+            "refusal": null,
+            "role": "assistant"
+          }
+        }
+      ],
+      "created": 1784092252,
+      "id": "chatcmpl-E1mBQt42vYTsKNd5wnyJlT0db7v9S",
+      "model": "gpt-5.6-sol",
+      "object": "chat.completion",
+      "service_tier": "default",
+      "system_fingerprint": null,
+      "usage": {
+        "completion_tokens": 4,
+        "completion_tokens_details": {
+          "accepted_prediction_tokens": 0,
+          "audio_tokens": 0,
+          "reasoning_tokens": 0,
+          "rejected_prediction_tokens": 0
+        },
+        "prompt_tokens": 4020,
+        "prompt_tokens_details": {
+          "audio_tokens": 0,
+          "cache_write_tokens": 0,
+          "cached_tokens": 4012
+        },
+        "total_tokens": 4024
+      }
+    },
+    "chunks": null
+  },
+  {
+    "name": "prompt_cache_implicit_system_breakpoint_write",
+    "repo": "pydantic/pydantic-ai",
+    "commit": "39066b9fe7e908d5691d89b7751d9ca0de19ef3b",
+    "path": "tests/models/cassettes/test_openai_prompt_cache/test_openai_chat_unified_cache_12h_e2e.yaml",
+    "interaction": 0,
+    "uri": "https://api.openai.com/v1/chat/completions",
+    "status": 200,
+    "openai_processing_ms": [
+      "512"
+    ],
+    "request": {
+      "model": "gpt-5.6-luna",
+      "stream": false,
+      "messages": [
+        {
+          "role": "system",
+          "content": [
+            {
+              "type": "text",
+              "text": "Reference catalogue for the prompt cache test corpus.\nEntry 0000: shelf 0, aisle 0, volume 0, catalogued under subject heading 0.\nEntry 0001: shelf 1, aisle 1, volume 1, catalogued under subject heading 1.\nEntry 0002: shelf 2, aisle 2, volume 2, catalogued under subject heading 2.\nEntry 0003: shelf 3, aisle 3, volume 3, catalogued under subject heading 3.\nEntry 0004: shelf 4, aisle 4, volume 4, catalogued under subject heading 4.\nEntry 0005: shelf 5, aisle 5, volume 5, catalogued under subject heading 5.\nEntry 0006: shelf 6, aisle 6, volume 6, catalogued under subject heading 6.\nEntry 0007: shelf 7, aisle 0, volume 7, catalogued under subject heading 7.\nEntry 0008: shelf 8, aisle 1, volume 8, catalogued under subject heading 8.\nEntry 0009: shelf 9, aisle 2, volume 9, catalogued under subject heading 9.\nEntry 0010: shelf 10, aisle 3, volume 10, catalogued under subject heading 10.\nEntry 0011: shelf 11, aisle 4, volume 11, catalogued under subject heading 0.\nEntry 0012: shelf 12, aisle 5, volume 12, catalogued under subject heading 1.\nEntry 0013: shelf 13, aisle 6, volume 13, catalogued under subject heading 2.\nEntry 0014: shelf 14, aisle 0, volume 14, catalogued under subject heading 3.\nEntry 0015: shelf 15, aisle 1, volume 15, catalogued under subject heading 4.\nEntry 0016: shelf 16, aisle 2, volume 16, catalogued under subject heading 5.\nEntry 0017: shelf 17, aisle 3, volume 17, catalogued under subject heading 6.\nEntry 0018: shelf 18, aisle 4, volume 18, catalogued under subject heading 7.\nEntry 0019: shelf 19, aisle 5, volume 19, catalogued under subject heading 8.\nEntry 0020: shelf 20, aisle 6, volume 20, catalogued under subject heading 9.\nEntry 0021: shelf 21, aisle 0, volume 21, catalogued under subject heading 10.\nEntry 0022: shelf 22, aisle 1, volume 22, catalogued under subject heading 0.\nEntry 0023: shelf 0, aisle 2, volume 23, catalogued under subject heading 1.\nEntry 0024: shelf 1, aisle 3, volume 24, catalogued under subject heading 2.\nEntry 0025: shelf 2, aisle 4, volume 25, catalogued under subject heading 3.\nEntry 0026: shelf 3, aisle 5, volume 26, catalogued under subject heading 4.\nEntry 0027: shelf 4, aisle 6, volume 27, catalogued under subject heading 5.\nEntry 0028: shelf 5, aisle 0, volume 28, catalogued under subject heading 6.\nEntry 0029: shelf 6, aisle 1, volume 29, catalogued under subject heading 7.\nEntry 0030: shelf 7, aisle 2, volume 30, catalogued under subject heading 8.\nEntry 0031: shelf 8, aisle 3, volume 31, catalogued under subject heading 9.\nEntry 0032: shelf 9, aisle 4, volume 32, catalogued under subject heading 10.\nEntry 0033: shelf 10, aisle 5, volume 33, catalogued under subject heading 0.\nEntry 0034: shelf 11, aisle 6, volume 34, catalogued under subject heading 1.\nEntry 0035: shelf 12, aisle 0, volume 35, catalogued under subject heading 2.\nEntry 0036: shelf 13, aisle 1, volume 36, catalogued under subject heading 3.\nEntry 0037: shelf 14, aisle 2, volume 37, catalogued under subject heading 4.\nEntry 0038: shelf 15, aisle 3, volume 38, catalogued under subject heading 5.\nEntry 0039: shelf 16, aisle 4, volume 39, catalogued under subject heading 6.\nEntry 0040: shelf 17, aisle 5, volume 40, catalogued under subject heading 7.\nEntry 0041: shelf 18, aisle 6, volume 41, catalogued under subject heading 8.\nEntry 0042: shelf 19, aisle 0, volume 42, catalogued under subject heading 9.\nEntry 0043: shelf 20, aisle 1, volume 43, catalogued under subject heading 10.\nEntry 0044: shelf 21, aisle 2, volume 44, catalogued under subject heading 0.\nEntry 0045: shelf 22, aisle 3, volume 45, catalogued under subject heading 1.\nEntry 0046: shelf 0, aisle 4, volume 46, catalogued under subject heading 2.\nEntry 0047: shelf 1, aisle 5, volume 47, catalogued under subject heading 3.\nEntry 0048: shelf 2, aisle 6, volume 48, catalogued under subject heading 4.\nEntry 0049: shelf 3, aisle 0, volume 49, catalogued under subject heading 5.\nEntry 0050: shelf 4, aisle 1, volume 50, catalogued under subject heading 6.\nEntry 0051: shelf 5, aisle 2, volume 51, catalogued under subject heading 7.\nEntry 0052: shelf 6, aisle 3, volume 52, catalogued under subject heading 8.\nEntry 0053: shelf 7, aisle 4, volume 53, catalogued under subject heading 9.\nEntry 0054: shelf 8, aisle 5, volume 54, catalogued under subject heading 10.\nEntry 0055: shelf 9, aisle 6, volume 55, catalogued under subject heading 0.\nEntry 0056: shelf 10, aisle 0, volume 56, catalogued under subject heading 1.\nEntry 0057: shelf 11, aisle 1, volume 57, catalogued under subject heading 2.\nEntry 0058: shelf 12, aisle 2, volume 58, catalogued under subject heading 3.\nEntry 0059: shelf 13, aisle 3, volume 59, catalogued under subject heading 4.\nEntry 0060: shelf 14, aisle 4, volume 60, catalogued under subject heading 5.\nEntry 0061: shelf 15, aisle 5, volume 61, catalogued under subject heading 6.\nEntry 0062: shelf 16, aisle 6, volume 62, catalogued under subject heading 7.\nEntry 0063: shelf 17, aisle 0, volume 63, catalogued under subject heading 8.\nEntry 0064: shelf 18, aisle 1, volume 64, catalogued under subject heading 9.\nEntry 0065: shelf 19, aisle 2, volume 65, catalogued under subject heading 10.\nEntry 0066: shelf 20, aisle 3, volume 66, catalogued under subject heading 0.\nEntry 0067: shelf 21, aisle 4, volume 67, catalogued under subject heading 1.\nEntry 0068: shelf 22, aisle 5, volume 68, catalogued under subject heading 2.\nEntry 0069: shelf 0, aisle 6, volume 69, catalogued under subject heading 3.\nEntry 0070: shelf 1, aisle 0, volume 70, catalogued under subject heading 4.\nEntry 0071: shelf 2, aisle 1, volume 71, catalogued under subject heading 5.\nEntry 0072: shelf 3, aisle 2, volume 72, catalogued under subject heading 6.\nEntry 0073: shelf 4, aisle 3, volume 73, catalogued under subject heading 7.\nEntry 0074: shelf 5, aisle 4, volume 74, catalogued under subject heading 8.\nEntry 0075: shelf 6, aisle 5, volume 75, catalogued under subject heading 9.\nEntry 0076: shelf 7, aisle 6, volume 76, catalogued under subject heading 10.\nEntry 0077: shelf 8, aisle 0, volume 77, catalogued under subject heading 0.\nEntry 0078: shelf 9, aisle 1, volume 78, catalogued under subject heading 1.\nEntry 0079: shelf 10, aisle 2, volume 79, catalogued under subject heading 2.\nEntry 0080: shelf 11, aisle 3, volume 80, catalogued under subject heading 3.\nEntry 0081: shelf 12, aisle 4, volume 81, catalogued under subject heading 4.\nEntry 0082: shelf 13, aisle 5, volume 82, catalogued under subject heading 5.\nEntry 0083: shelf 14, aisle 6, volume 83, catalogued under subject heading 6.\nEntry 0084: shelf 15, aisle 0, volume 84, catalogued under subject heading 7.\nEntry 0085: shelf 16, aisle 1, volume 85, catalogued under subject heading 8.\nEntry 0086: shelf 17, aisle 2, volume 86, catalogued under subject heading 9.\nEntry 0087: shelf 18, aisle 3, volume 87, catalogued under subject heading 10.\nEntry 0088: shelf 19, aisle 4, volume 88, catalogued under subject heading 0.\nEntry 0089: shelf 20, aisle 5, volume 89, catalogued under subject heading 1.\nEntry 0090: shelf 21, aisle 6, volume 90, catalogued under subject heading 2.\nEntry 0091: shelf 22, aisle 0, volume 91, catalogued under subject heading 3.\nEntry 0092: shelf 0, aisle 1, volume 92, catalogued under subject heading 4.\nEntry 0093: shelf 1, aisle 2, volume 93, catalogued under subject heading 5.\nEntry 0094: shelf 2, aisle 3, volume 94, catalogued under subject heading 6.\nEntry 0095: shelf 3, aisle 4, volume 95, catalogued under subject heading 7.\nEntry 0096: shelf 4, aisle 5, volume 96, catalogued under subject heading 8.\nEntry 0097: shelf 5, aisle 6, volume 97, catalogued under subject heading 9.\nEntry 0098: shelf 6, aisle 0, volume 98, catalogued under subject heading 10.\nEntry 0099: shelf 7, aisle 1, volume 99, catalogued under subject heading 0.\nEntry 0100: shelf 8, aisle 2, volume 100, catalogued under subject heading 1.\nEntry 0101: shelf 9, aisle 3, volume 101, catalogued under subject heading 2.\nEntry 0102: shelf 10, aisle 4, volume 102, catalogued under subject heading 3.\nEntry 0103: shelf 11, aisle 5, volume 103, catalogued under subject heading 4.\nEntry 0104: shelf 12, aisle 6, volume 104, catalogued under subject heading 5.\nEntry 0105: shelf 13, aisle 0, volume 105, catalogued under subject heading 6.\nEntry 0106: shelf 14, aisle 1, volume 106, catalogued under subject heading 7.\nEntry 0107: shelf 15, aisle 2, volume 107, catalogued under subject heading 8.\nEntry 0108: shelf 16, aisle 3, volume 108, catalogued under subject heading 9.\nEntry 0109: shelf 17, aisle 4, volume 109, catalogued under subject heading 10.\nEntry 0110: shelf 18, aisle 5, volume 110, catalogued under subject heading 0.\nEntry 0111: shelf 19, aisle 6, volume 111, catalogued under subject heading 1.\nEntry 0112: shelf 20, aisle 0, volume 112, catalogued under subject heading 2.\nEntry 0113: shelf 21, aisle 1, volume 113, catalogued under subject heading 3.\nEntry 0114: shelf 22, aisle 2, volume 114, catalogued under subject heading 4.\nEntry 0115: shelf 0, aisle 3, volume 115, catalogued under subject heading 5.\nEntry 0116: shelf 1, aisle 4, volume 116, catalogued under subject heading 6.\nEntry 0117: shelf 2, aisle 5, volume 117, catalogued under subject heading 7.\nEntry 0118: shelf 3, aisle 6, volume 118, catalogued under subject heading 8.\nEntry 0119: shelf 4, aisle 0, volume 119, catalogued under subject heading 9.\nEntry 0120: shelf 5, aisle 1, volume 120, catalogued under subject heading 10.\nEntry 0121: shelf 6, aisle 2, volume 121, catalogued under subject heading 0.\nEntry 0122: shelf 7, aisle 3, volume 122, catalogued under subject heading 1.\nEntry 0123: shelf 8, aisle 4, volume 123, catalogued under subject heading 2.\nEntry 0124: shelf 9, aisle 5, volume 124, catalogued under subject heading 3.\nEntry 0125: shelf 10, aisle 6, volume 125, catalogued under subject heading 4.\nEntry 0126: shelf 11, aisle 0, volume 126, catalogued under subject heading 5.\nEntry 0127: shelf 12, aisle 1, volume 127, catalogued under subject heading 6.\nEntry 0128: shelf 13, aisle 2, volume 128, catalogued under subject heading 7.\nEntry 0129: shelf 14, aisle 3, volume 129, catalogued under subject heading 8.\nEntry 0130: shelf 15, aisle 4, volume 130, catalogued under subject heading 9.\nEntry 0131: shelf 16, aisle 5, volume 131, catalogued under subject heading 10.\nEntry 0132: shelf 17, aisle 6, volume 132, catalogued under subject heading 0.\nEntry 0133: shelf 18, aisle 0, volume 133, catalogued under subject heading 1.\nEntry 0134: shelf 19, aisle 1, volume 134, catalogued under subject heading 2.\nEntry 0135: shelf 20, aisle 2, volume 135, catalogued under subject heading 3.\nEntry 0136: shelf 21, aisle 3, volume 136, catalogued under subject heading 4.\nEntry 0137: shelf 22, aisle 4, volume 137, catalogued under subject heading 5.\nEntry 0138: shelf 0, aisle 5, volume 138, catalogued under subject heading 6.\nEntry 0139: shelf 1, aisle 6, volume 139, catalogued under subject heading 7.\nEntry 0140: shelf 2, aisle 0, volume 140, catalogued under subject heading 8.\nEntry 0141: shelf 3, aisle 1, volume 141, catalogued under subject heading 9.\nEntry 0142: shelf 4, aisle 2, volume 142, catalogued under subject heading 10.\nEntry 0143: shelf 5, aisle 3, volume 143, catalogued under subject heading 0.\nEntry 0144: shelf 6, aisle 4, volume 144, catalogued under subject heading 1.\nEntry 0145: shelf 7, aisle 5, volume 145, catalogued under subject heading 2.\nEntry 0146: shelf 8, aisle 6, volume 146, catalogued under subject heading 3.\nEntry 0147: shelf 9, aisle 0, volume 147, catalogued under subject heading 4.\nEntry 0148: shelf 10, aisle 1, volume 148, catalogued under subject heading 5.\nEntry 0149: shelf 11, aisle 2, volume 149, catalogued under subject heading 6.\nEntry 0150: shelf 12, aisle 3, volume 150, catalogued under subject heading 7.\nEntry 0151: shelf 13, aisle 4, volume 151, catalogued under subject heading 8.\nEntry 0152: shelf 14, aisle 5, volume 152, catalogued under subject heading 9.\nEntry 0153: shelf 15, aisle 6, volume 153, catalogued under subject heading 10.\nEntry 0154: shelf 16, aisle 0, volume 154, catalogued under subject heading 0.\nEntry 0155: shelf 17, aisle 1, volume 155, catalogued under subject heading 1.\nEntry 0156: shelf 18, aisle 2, volume 156, catalogued under subject heading 2.\nEntry 0157: shelf 19, aisle 3, volume 157, catalogued under subject heading 3.\nEntry 0158: shelf 20, aisle 4, volume 158, catalogued under subject heading 4.\nEntry 0159: shelf 21, aisle 5, volume 159, catalogued under subject heading 5.",
+              "prompt_cache_breakpoint": {
+                "mode": "explicit"
+              }
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": "Reply with exactly: OK"
+        }
+      ],
+      "prompt_cache_options": {
+        "mode": "implicit",
+        "ttl": "30m"
+      }
+    },
+    "response": {
+      "id": "chatcmpl-EeqXIG6gZXF9QWfGX2yT4bFsZrtDr",
+      "object": "chat.completion",
+      "created": 1793403776,
+      "model": "gpt-5.6-luna",
+      "choices": [
+        {
+          "index": 0,
+          "message": {
+            "role": "assistant",
+            "content": "OK",
+            "refusal": null,
+            "annotations": []
+          },
+          "finish_reason": "stop"
+        }
+      ],
+      "usage": {
+        "prompt_tokens": 4024,
+        "completion_tokens": 4,
+        "total_tokens": 4028,
+        "prompt_tokens_details": {
+          "cached_tokens": 0,
+          "cache_write_tokens": 4021,
+          "audio_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0,
+          "audio_tokens": 0,
+          "accepted_prediction_tokens": 0,
+          "rejected_prediction_tokens": 0
+        }
+      },
+      "service_tier": "default",
+      "system_fingerprint": null
+    },
+    "chunks": null
+  },
+  {
+    "name": "deprecated_functions_and_function_call",
+    "repo": "traceloop/openllmetry",
+    "commit": "b21f689caa09a93e98aa642f8f82eae620c8d800",
+    "path": "packages/opentelemetry-instrumentation-openai/tests/traces/cassettes/test_functions/test_open_ai_function_calls.yaml",
+    "interaction": 2,
+    "uri": "https://api.openai.com/v1/chat/completions",
+    "status": 200,
+    "openai_processing_ms": [
+      "1174"
+    ],
+    "request": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "What's the weather like in Boston?"
+        }
+      ],
+      "model": "gpt-4",
+      "function_call": "auto",
+      "functions": [
+        {
+          "name": "get_current_weather",
+          "description": "Get the current weather in a given location",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "location": {
+                "type": "string",
+                "description": "The city and state, e.g. San Francisco, CA"
+              },
+              "unit": {
+                "type": "string",
+                "enum": [
+                  "celsius",
+                  "fahrenheit"
+                ]
+              }
+            },
+            "required": [
+              "location"
+            ]
+          }
+        }
+      ]
+    },
+    "response": {
+      "id": "chatcmpl-DPTDreURJooDVcZZ6Sbh6Fh0oCyz0",
+      "object": "chat.completion",
+      "created": 1774962903,
+      "model": "gpt-4-0613",
+      "choices": [
+        {
+          "index": 0,
+          "message": {
+            "role": "assistant",
+            "content": null,
+            "function_call": {
+              "name": "get_current_weather",
+              "arguments": "{\n  \"location\": \"Boston, MA\"\n}"
+            },
+            "refusal": null,
+            "annotations": []
+          },
+          "logprobs": null,
+          "finish_reason": "function_call"
+        }
+      ],
+      "usage": {
+        "prompt_tokens": 82,
+        "completion_tokens": 18,
+        "total_tokens": 100,
+        "prompt_tokens_details": {
+          "cached_tokens": 0,
+          "audio_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0,
+          "audio_tokens": 0,
+          "accepted_prediction_tokens": 0,
+          "rejected_prediction_tokens": 0
+        }
+      },
+      "service_tier": "default",
+      "system_fingerprint": null
+    },
+    "chunks": null
+  },
+  {
+    "name": "refusal_unary",
+    "repo": "vercel/ai",
+    "commit": "79c87ff7263c3d067cadb7c569d3c21dd70bb15f",
+    "path": "packages/openai/src/chat/__fixtures__/openai-refusal.json",
+    "interaction": 0,
+    "uri": "vercel/ai@79c87ff7263c",
+    "status": 200,
+    "openai_processing_ms": null,
+    "request": null,
+    "response": {
+      "id": "chatcmpl-Egi9bFbOKzhZLByvKiMW8999aQSe8",
+      "object": "chat.completion",
+      "created": 1793848211,
+      "model": "gpt-4o-2024-08-06",
+      "choices": [
+        {
+          "index": 0,
+          "message": {
+            "role": "assistant",
+            "content": null,
+            "refusal": "I'm very sorry, but I can't assist with that request.",
+            "annotations": []
+          },
+          "logprobs": null,
+          "finish_reason": "stop"
+        }
+      ],
+      "usage": {
+        "prompt_tokens": 74,
+        "completion_tokens": 13,
+        "total_tokens": 87,
+        "prompt_tokens_details": {
+          "cached_tokens": 0,
+          "audio_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0,
+          "audio_tokens": 0,
+          "accepted_prediction_tokens": 0,
+          "rejected_prediction_tokens": 0
+        }
+      },
+      "service_tier": "default",
+      "system_fingerprint": "fp_3bfbcbf18d"
+    },
+    "chunks": null
+  },
+  {
+    "name": "refusal_stream",
+    "repo": "vercel/ai",
+    "commit": "79c87ff7263c3d067cadb7c569d3c21dd70bb15f",
+    "path": "packages/openai/src/chat/__fixtures__/openai-refusal.chunks.txt",
+    "interaction": 0,
+    "uri": "vercel/ai@79c87ff7263c",
+    "status": 200,
+    "openai_processing_ms": null,
+    "request": null,
+    "response": null,
+    "chunks": [
+      {
+        "id": "chatcmpl-Egi9csIJjpCxGlUk8ywkdX7vmz6Si",
+        "object": "chat.completion.chunk",
+        "created": 1793848212,
+        "model": "gpt-4o-2024-08-06",
+        "service_tier": "default",
+        "system_fingerprint": "fp_3bfbcbf18d",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "role": "assistant",
+              "content": null,
+              "refusal": ""
+            },
+            "logprobs": null,
+            "finish_reason": null
+          }
+        ],
+        "usage": null,
+        "obfuscation": "SzpXMSxLtIS7oi"
+      },
+      {
+        "id": "chatcmpl-Egi9csIJjpCxGlUk8ywkdX7vmz6Si",
+        "object": "chat.completion.chunk",
+        "created": 1793848212,
+        "model": "gpt-4o-2024-08-06",
+        "service_tier": "default",
+        "system_fingerprint": "fp_3bfbcbf18d",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "refusal": "I'm"
+            },
+            "logprobs": null,
+            "finish_reason": null
+          }
+        ],
+        "usage": null,
+        "obfuscation": "lm8FgwVercdtI"
+      },
+      {
+        "id": "chatcmpl-Egi9csIJjpCxGlUk8ywkdX7vmz6Si",
+        "object": "chat.completion.chunk",
+        "created": 1793848212,
+        "model": "gpt-4o-2024-08-06",
+        "service_tier": "default",
+        "system_fingerprint": "fp_3bfbcbf18d",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "refusal": " very"
+            },
+            "logprobs": null,
+            "finish_reason": null
+          }
+        ],
+        "usage": null,
+        "obfuscation": "4wf7AHkNkcM"
+      },
+      {
+        "id": "chatcmpl-Egi9csIJjpCxGlUk8ywkdX7vmz6Si",
+        "object": "chat.completion.chunk",
+        "created": 1793848212,
+        "model": "gpt-4o-2024-08-06",
+        "service_tier": "default",
+        "system_fingerprint": "fp_3bfbcbf18d",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "refusal": " sorry"
+            },
+            "logprobs": null,
+            "finish_reason": null
+          }
+        ],
+        "usage": null,
+        "obfuscation": "TpPqlQdoHl"
+      },
+      {
+        "id": "chatcmpl-Egi9csIJjpCxGlUk8ywkdX7vmz6Si",
+        "object": "chat.completion.chunk",
+        "created": 1793848212,
+        "model": "gpt-4o-2024-08-06",
+        "service_tier": "default",
+        "system_fingerprint": "fp_3bfbcbf18d",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "refusal": ","
+            },
+            "logprobs": null,
+            "finish_reason": null
+          }
+        ],
+        "usage": null,
+        "obfuscation": "YkohQRF7ObkPTkb"
+      },
+      {
+        "id": "chatcmpl-Egi9csIJjpCxGlUk8ywkdX7vmz6Si",
+        "object": "chat.completion.chunk",
+        "created": 1793848212,
+        "model": "gpt-4o-2024-08-06",
+        "service_tier": "default",
+        "system_fingerprint": "fp_3bfbcbf18d",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "refusal": " but"
+            },
+            "logprobs": null,
+            "finish_reason": null
+          }
+        ],
+        "usage": null,
+        "obfuscation": "ruKUkdfWWoBi"
+      },
+      {
+        "id": "chatcmpl-Egi9csIJjpCxGlUk8ywkdX7vmz6Si",
+        "object": "chat.completion.chunk",
+        "created": 1793848212,
+        "model": "gpt-4o-2024-08-06",
+        "service_tier": "default",
+        "system_fingerprint": "fp_3bfbcbf18d",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "refusal": " I"
+            },
+            "logprobs": null,
+            "finish_reason": null
+          }
+        ],
+        "usage": null,
+        "obfuscation": "6Pqy2UvdARbAZr"
+      },
+      {
+        "id": "chatcmpl-Egi9csIJjpCxGlUk8ywkdX7vmz6Si",
+        "object": "chat.completion.chunk",
+        "created": 1793848212,
+        "model": "gpt-4o-2024-08-06",
+        "service_tier": "default",
+        "system_fingerprint": "fp_3bfbcbf18d",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "refusal": " can't"
+            },
+            "logprobs": null,
+            "finish_reason": null
+          }
+        ],
+        "usage": null,
+        "obfuscation": "onO45RPRNj"
+      },
+      {
+        "id": "chatcmpl-Egi9csIJjpCxGlUk8ywkdX7vmz6Si",
+        "object": "chat.completion.chunk",
+        "created": 1793848212,
+        "model": "gpt-4o-2024-08-06",
+        "service_tier": "default",
+        "system_fingerprint": "fp_3bfbcbf18d",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "refusal": " assist"
+            },
+            "logprobs": null,
+            "finish_reason": null
+          }
+        ],
+        "usage": null,
+        "obfuscation": "B7Ovutaeb"
+      },
+      {
+        "id": "chatcmpl-Egi9csIJjpCxGlUk8ywkdX7vmz6Si",
+        "object": "chat.completion.chunk",
+        "created": 1793848212,
+        "model": "gpt-4o-2024-08-06",
+        "service_tier": "default",
+        "system_fingerprint": "fp_3bfbcbf18d",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "refusal": " with"
+            },
+            "logprobs": null,
+            "finish_reason": null
+          }
+        ],
+        "usage": null,
+        "obfuscation": "TNSdErB8XM2"
+      },
+      {
+        "id": "chatcmpl-Egi9csIJjpCxGlUk8ywkdX7vmz6Si",
+        "object": "chat.completion.chunk",
+        "created": 1793848212,
+        "model": "gpt-4o-2024-08-06",
+        "service_tier": "default",
+        "system_fingerprint": "fp_3bfbcbf18d",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "refusal": " that"
+            },
+            "logprobs": null,
+            "finish_reason": null
+          }
+        ],
+        "usage": null,
+        "obfuscation": "FdW4ckRl7r7"
+      },
+      {
+        "id": "chatcmpl-Egi9csIJjpCxGlUk8ywkdX7vmz6Si",
+        "object": "chat.completion.chunk",
+        "created": 1793848212,
+        "model": "gpt-4o-2024-08-06",
+        "service_tier": "default",
+        "system_fingerprint": "fp_3bfbcbf18d",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "refusal": "."
+            },
+            "logprobs": null,
+            "finish_reason": null
+          }
+        ],
+        "usage": null,
+        "obfuscation": "dgDOmkOrlcKbVlm"
+      },
+      {
+        "id": "chatcmpl-Egi9csIJjpCxGlUk8ywkdX7vmz6Si",
+        "object": "chat.completion.chunk",
+        "created": 1793848212,
+        "model": "gpt-4o-2024-08-06",
+        "service_tier": "default",
+        "system_fingerprint": "fp_3bfbcbf18d",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {},
+            "logprobs": null,
+            "finish_reason": "stop"
+          }
+        ],
+        "usage": null,
+        "obfuscation": "LRIb3HeIpi"
+      },
+      {
+        "id": "chatcmpl-Egi9csIJjpCxGlUk8ywkdX7vmz6Si",
+        "object": "chat.completion.chunk",
+        "created": 1793848212,
+        "model": "gpt-4o-2024-08-06",
+        "service_tier": "default",
+        "system_fingerprint": "fp_3bfbcbf18d",
+        "choices": [],
+        "usage": {
+          "prompt_tokens": 74,
+          "completion_tokens": 12,
+          "total_tokens": 86,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "audio_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 0,
+            "audio_tokens": 0,
+            "accepted_prediction_tokens": 0,
+            "rejected_prediction_tokens": 0
+          }
+        },
+        "obfuscation": "7Oqtwr4MwX0nMd6"
+      }
+    ]
+  },
+  {
+    "name": "refusal_logprobs_unary",
+    "repo": "vercel/ai",
+    "commit": "79c87ff7263c3d067cadb7c569d3c21dd70bb15f",
+    "path": "packages/openai/src/chat/__fixtures__/openai-refusal-logprobs.json",
+    "interaction": 0,
+    "uri": "vercel/ai@79c87ff7263c",
+    "status": 200,
+    "openai_processing_ms": null,
+    "request": null,
+    "response": {
+      "id": "chatcmpl-Egy8HPrnDpqSlLo1bSmUVDePyECA3",
+      "object": "chat.completion",
+      "created": 1793909633,
+      "model": "gpt-4o-2024-08-06",
+      "choices": [
+        {
+          "index": 0,
+          "message": {
+            "role": "assistant",
+            "content": null,
+            "refusal": "I'm very sorry, but I can't assist with that.",
+            "annotations": []
+          },
+          "logprobs": {
+            "content": null,
+            "refusal": [
+              {
+                "token": "I'm",
+                "logprob": -0.00045013427734375,
+                "bytes": [
+                  73,
+                  39,
+                  109
+                ],
+                "top_logprobs": []
+              },
+              {
+                "token": " very",
+                "logprob": -0.43975067138671875,
+                "bytes": [
+                  32,
+                  118,
+                  101,
+                  114,
+                  121
+                ],
+                "top_logprobs": []
+              },
+              {
+                "token": " sorry",
+                "logprob": -3.814697265625e-06,
+                "bytes": [
+                  32,
+                  115,
+                  111,
+                  114,
+                  114,
+                  121
+                ],
+                "top_logprobs": []
+              },
+              {
+                "token": ",",
+                "logprob": -1.1444091796875e-05,
+                "bytes": [
+                  44
+                ],
+                "top_logprobs": []
+              },
+              {
+                "token": " but",
+                "logprob": -0.000957489013671875,
+                "bytes": [
+                  32,
+                  98,
+                  117,
+                  116
+                ],
+                "top_logprobs": []
+              },
+              {
+                "token": " I",
+                "logprob": -0.00072479248046875,
+                "bytes": [
+                  32,
+                  73
+                ],
+                "top_logprobs": []
+              },
+              {
+                "token": " can't",
+                "logprob": -0.00662994384765625,
+                "bytes": [
+                  32,
+                  99,
+                  97,
+                  110,
+                  39,
+                  116
+                ],
+                "top_logprobs": []
+              },
+              {
+                "token": " assist",
+                "logprob": -0.00223541259765625,
+                "bytes": [
+                  32,
+                  97,
+                  115,
+                  115,
+                  105,
+                  115,
+                  116
+                ],
+                "top_logprobs": []
+              },
+              {
+                "token": " with",
+                "logprob": -0.00083160400390625,
+                "bytes": [
+                  32,
+                  119,
+                  105,
+                  116,
+                  104
+                ],
+                "top_logprobs": []
+              },
+              {
+                "token": " that",
+                "logprob": -0.002887725830078125,
+                "bytes": [
+                  32,
+                  116,
+                  104,
+                  97,
+                  116
+                ],
+                "top_logprobs": []
+              },
+              {
+                "token": ".",
+                "logprob": -0.42346954345703125,
+                "bytes": [
+                  46
+                ],
+                "top_logprobs": []
+              }
+            ]
+          },
+          "finish_reason": "stop"
+        }
+      ],
+      "usage": {
+        "prompt_tokens": 74,
+        "completion_tokens": 12,
+        "total_tokens": 86,
+        "prompt_tokens_details": {
+          "cached_tokens": 0,
+          "audio_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0,
+          "audio_tokens": 0,
+          "accepted_prediction_tokens": 0,
+          "rejected_prediction_tokens": 0
+        }
+      },
+      "service_tier": "default",
+      "system_fingerprint": "fp_3bfbcbf18d"
+    },
+    "chunks": null
+  },
+  {
+    "name": "refusal_logprobs_stream",
+    "repo": "vercel/ai",
+    "commit": "79c87ff7263c3d067cadb7c569d3c21dd70bb15f",
+    "path": "packages/openai/src/chat/__fixtures__/openai-refusal-logprobs.chunks.txt",
+    "interaction": 0,
+    "uri": "vercel/ai@79c87ff7263c",
+    "status": 200,
+    "openai_processing_ms": null,
+    "request": null,
+    "response": null,
+    "chunks": [
+      {
+        "id": "chatcmpl-Egy8ItNg6rGJE2j3qp27G7zdHREVp",
+        "object": "chat.completion.chunk",
+        "created": 1793909634,
+        "model": "gpt-4o-2024-08-06",
+        "service_tier": "default",
+        "system_fingerprint": "fp_3bfbcbf18d",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "role": "assistant",
+              "content": null,
+              "refusal": ""
+            },
+            "logprobs": {
+              "content": null,
+              "refusal": []
+            },
+            "finish_reason": null
+          }
+        ],
+        "usage": null,
+        "obfuscation": "v887s"
+      },
+      {
+        "id": "chatcmpl-Egy8ItNg6rGJE2j3qp27G7zdHREVp",
+        "object": "chat.completion.chunk",
+        "created": 1793909634,
+        "model": "gpt-4o-2024-08-06",
+        "service_tier": "default",
+        "system_fingerprint": "fp_3bfbcbf18d",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "refusal": "I'm"
+            },
+            "logprobs": {
+              "content": null,
+              "refusal": [
+                {
+                  "token": "I'm",
+                  "logprob": -0.00099945068359375,
+                  "bytes": [
+                    73,
+                    39,
+                    109
+                  ],
+                  "top_logprobs": []
+                }
+              ]
+            },
+            "finish_reason": null
+          }
+        ],
+        "usage": null,
+        "obfuscation": ""
+      },
+      {
+        "id": "chatcmpl-Egy8ItNg6rGJE2j3qp27G7zdHREVp",
+        "object": "chat.completion.chunk",
+        "created": 1793909634,
+        "model": "gpt-4o-2024-08-06",
+        "service_tier": "default",
+        "system_fingerprint": "fp_3bfbcbf18d",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "refusal": " sorry"
+            },
+            "logprobs": {
+              "content": null,
+              "refusal": [
+                {
+                  "token": " sorry",
+                  "logprob": -1.156463623046875,
+                  "bytes": [
+                    32,
+                    115,
+                    111,
+                    114,
+                    114,
+                    121
+                  ],
+                  "top_logprobs": []
+                }
+              ]
+            },
+            "finish_reason": null
+          }
+        ],
+        "usage": null,
+        "obfuscation": "vfsSprLikW9MQGw"
+      },
+      {
+        "id": "chatcmpl-Egy8ItNg6rGJE2j3qp27G7zdHREVp",
+        "object": "chat.completion.chunk",
+        "created": 1793909634,
+        "model": "gpt-4o-2024-08-06",
+        "service_tier": "default",
+        "system_fingerprint": "fp_3bfbcbf18d",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "refusal": ","
+            },
+            "logprobs": {
+              "content": null,
+              "refusal": [
+                {
+                  "token": ",",
+                  "logprob": -7.62939453125e-06,
+                  "bytes": [
+                    44
+                  ],
+                  "top_logprobs": []
+                }
+              ]
+            },
+            "finish_reason": null
+          }
+        ],
+        "usage": null,
+        "obfuscation": "V6thwQ6d5pgrxj"
+      },
+      {
+        "id": "chatcmpl-Egy8ItNg6rGJE2j3qp27G7zdHREVp",
+        "object": "chat.completion.chunk",
+        "created": 1793909634,
+        "model": "gpt-4o-2024-08-06",
+        "service_tier": "default",
+        "system_fingerprint": "fp_3bfbcbf18d",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "refusal": " but"
+            },
+            "logprobs": {
+              "content": null,
+              "refusal": [
+                {
+                  "token": " but",
+                  "logprob": -0.8260040283203125,
+                  "bytes": [
+                    32,
+                    98,
+                    117,
+                    116
+                  ],
+                  "top_logprobs": []
+                }
+              ]
+            },
+            "finish_reason": null
+          }
+        ],
+        "usage": null,
+        "obfuscation": "93Nx08klZkW"
+      },
+      {
+        "id": "chatcmpl-Egy8ItNg6rGJE2j3qp27G7zdHREVp",
+        "object": "chat.completion.chunk",
+        "created": 1793909634,
+        "model": "gpt-4o-2024-08-06",
+        "service_tier": "default",
+        "system_fingerprint": "fp_3bfbcbf18d",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "refusal": " I"
+            },
+            "logprobs": {
+              "content": null,
+              "refusal": [
+                {
+                  "token": " I",
+                  "logprob": -0.00194549560546875,
+                  "bytes": [
+                    32,
+                    73
+                  ],
+                  "top_logprobs": []
+                }
+              ]
+            },
+            "finish_reason": null
+          }
+        ],
+        "usage": null,
+        "obfuscation": "f8JNn0"
+      },
+      {
+        "id": "chatcmpl-Egy8ItNg6rGJE2j3qp27G7zdHREVp",
+        "object": "chat.completion.chunk",
+        "created": 1793909634,
+        "model": "gpt-4o-2024-08-06",
+        "service_tier": "default",
+        "system_fingerprint": "fp_3bfbcbf18d",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "refusal": " cannot"
+            },
+            "logprobs": {
+              "content": null,
+              "refusal": [
+                {
+                  "token": " cannot",
+                  "logprob": -2.2985076904296875,
+                  "bytes": [
+                    32,
+                    99,
+                    97,
+                    110,
+                    110,
+                    111,
+                    116
+                  ],
+                  "top_logprobs": []
+                }
+              ]
+            },
+            "finish_reason": null
+          }
+        ],
+        "usage": null,
+        "obfuscation": "yXmyrHIEwK"
+      },
+      {
+        "id": "chatcmpl-Egy8ItNg6rGJE2j3qp27G7zdHREVp",
+        "object": "chat.completion.chunk",
+        "created": 1793909634,
+        "model": "gpt-4o-2024-08-06",
+        "service_tier": "default",
+        "system_fingerprint": "fp_3bfbcbf18d",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "refusal": " provide"
+            },
+            "logprobs": {
+              "content": null,
+              "refusal": [
+                {
+                  "token": " provide",
+                  "logprob": -2.7678565979003906,
+                  "bytes": [
+                    32,
+                    112,
+                    114,
+                    111,
+                    118,
+                    105,
+                    100,
+                    101
+                  ],
+                  "top_logprobs": []
+                }
+              ]
+            },
+            "finish_reason": null
+          }
+        ],
+        "usage": null,
+        "obfuscation": "AZ"
+      },
+      {
+        "id": "chatcmpl-Egy8ItNg6rGJE2j3qp27G7zdHREVp",
+        "object": "chat.completion.chunk",
+        "created": 1793909634,
+        "model": "gpt-4o-2024-08-06",
+        "service_tier": "default",
+        "system_fingerprint": "fp_3bfbcbf18d",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "refusal": " that"
+            },
+            "logprobs": {
+              "content": null,
+              "refusal": [
+                {
+                  "token": " that",
+                  "logprob": -0.03195953369140625,
+                  "bytes": [
+                    32,
+                    116,
+                    104,
+                    97,
+                    116
+                  ],
+                  "top_logprobs": []
+                }
+              ]
+            },
+            "finish_reason": null
+          }
+        ],
+        "usage": null,
+        "obfuscation": "6znY"
+      },
+      {
+        "id": "chatcmpl-Egy8ItNg6rGJE2j3qp27G7zdHREVp",
+        "object": "chat.completion.chunk",
+        "created": 1793909634,
+        "model": "gpt-4o-2024-08-06",
+        "service_tier": "default",
+        "system_fingerprint": "fp_3bfbcbf18d",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "refusal": " information"
+            },
+            "logprobs": {
+              "content": null,
+              "refusal": [
+                {
+                  "token": " information",
+                  "logprob": -0.00380706787109375,
+                  "bytes": [
+                    32,
+                    105,
+                    110,
+                    102,
+                    111,
+                    114,
+                    109,
+                    97,
+                    116,
+                    105,
+                    111,
+                    110
+                  ],
+                  "top_logprobs": []
+                }
+              ]
+            },
+            "finish_reason": null
+          }
+        ],
+        "usage": null,
+        "obfuscation": "YRLv1SLHEv"
+      },
+      {
+        "id": "chatcmpl-Egy8ItNg6rGJE2j3qp27G7zdHREVp",
+        "object": "chat.completion.chunk",
+        "created": 1793909634,
+        "model": "gpt-4o-2024-08-06",
+        "service_tier": "default",
+        "system_fingerprint": "fp_3bfbcbf18d",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "refusal": "."
+            },
+            "logprobs": {
+              "content": null,
+              "refusal": [
+                {
+                  "token": ".",
+                  "logprob": -0.0002593994140625,
+                  "bytes": [
+                    46
+                  ],
+                  "top_logprobs": []
+                }
+              ]
+            },
+            "finish_reason": null
+          }
+        ],
+        "usage": null,
+        "obfuscation": "IxyeUHAdUpy8"
+      },
+      {
+        "id": "chatcmpl-Egy8ItNg6rGJE2j3qp27G7zdHREVp",
+        "object": "chat.completion.chunk",
+        "created": 1793909634,
+        "model": "gpt-4o-2024-08-06",
+        "service_tier": "default",
+        "system_fingerprint": "fp_3bfbcbf18d",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {},
+            "logprobs": null,
+            "finish_reason": "stop"
+          }
+        ],
+        "usage": null,
+        "obfuscation": "SyKar8WXAG"
+      },
+      {
+        "id": "chatcmpl-Egy8ItNg6rGJE2j3qp27G7zdHREVp",
+        "object": "chat.completion.chunk",
+        "created": 1793909634,
+        "model": "gpt-4o-2024-08-06",
+        "service_tier": "default",
+        "system_fingerprint": "fp_3bfbcbf18d",
+        "choices": [],
+        "usage": {
+          "prompt_tokens": 74,
+          "completion_tokens": 11,
+          "total_tokens": 85,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "audio_tokens": 0
+          },
+          "completion_tokens_details": {
+            "reasoning_tokens": 0,
+            "audio_tokens": 0,
+            "accepted_prediction_tokens": 0,
+            "rejected_prediction_tokens": 0
+          }
+        },
+        "obfuscation": "xVkF1xvBujz5B9a"
+      }
+    ]
+  },
+  {
+    "name": "service_tier_fast",
+    "repo": "pydantic/pydantic-ai",
+    "commit": "39066b9fe7e908d5691d89b7751d9ca0de19ef3b",
+    "path": "tests/models/cassettes/test_openai/test_openai_service_tier_fast.yaml",
+    "interaction": 0,
+    "uri": "https://api.openai.com/v1/chat/completions",
+    "status": 200,
+    "openai_processing_ms": [
+      "992"
+    ],
+    "request": {
+      "model": "gpt-6.1-sol",
+      "stream": false,
+      "service_tier": "fast",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Say hi."
+        }
+      ]
+    },
+    "response": {
+      "id": "chatcmpl-Egb3vPSVKkRNv81KoUAUwnC8Yh9TP",
+      "object": "chat.completion",
+      "created": 1793820951,
+      "model": "gpt-6.1-sol",
+      "choices": [
+        {
+          "index": 0,
+          "message": {
+            "role": "assistant",
+            "content": "Hi!",
+            "refusal": null,
+            "annotations": []
+          },
+          "finish_reason": "stop"
+        }
+      ],
+      "usage": {
+        "prompt_tokens": 9,
+        "completion_tokens": 5,
+        "total_tokens": 14,
+        "prompt_tokens_details": {
+          "cached_tokens": 0,
+          "cache_write_tokens": 0,
+          "audio_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0,
+          "audio_tokens": 0,
+          "accepted_prediction_tokens": 0,
+          "rejected_prediction_tokens": 0
+        }
+      },
+      "service_tier": "fast",
+      "system_fingerprint": null
+    },
+    "chunks": null
+  },
+  {
+    "name": "service_tier_ultrafast_rejected_400",
+    "repo": "pydantic/pydantic-ai",
+    "commit": "39066b9fe7e908d5691d89b7751d9ca0de19ef3b",
+    "path": "tests/models/cassettes/test_openai/test_openai_service_tier_ultrafast_rejected_on_chat.yaml",
+    "interaction": 0,
+    "uri": "https://api.openai.com/v1/chat/completions",
+    "status": 400,
+    "openai_processing_ms": null,
+    "request": {
+      "model": "gpt-6.1-sol",
+      "stream": false,
+      "service_tier": "ultrafast",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Say hi."
+        }
+      ]
+    },
+    "response": {
+      "error": {
+        "message": "Invalid service_tier argument",
+        "type": "invalid_request_error",
+        "param": "service_tier",
+        "code": null
+      }
+    },
+    "chunks": null
+  },
+  {
+    "name": "text_verbosity",
+    "repo": "pydantic/pydantic-ai",
+    "commit": "39066b9fe7e908d5691d89b7751d9ca0de19ef3b",
+    "path": "tests/models/cassettes/test_openai/test_openai_text_verbosity_chat_completions.yaml",
+    "interaction": 0,
+    "uri": "https://api.openai.com/v1/chat/completions",
+    "status": 200,
+    "openai_processing_ms": [
+      "739"
+    ],
+    "request": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is 2+2?"
+        }
+      ],
+      "model": "gpt-5.6-luna",
+      "stream": false,
+      "verbosity": "low"
+    },
+    "response": {
+      "id": "chatcmpl-EUdLNAdMtxCINLxt41tZdtpc5jxyq",
+      "object": "chat.completion",
+      "created": 1790969785,
+      "model": "gpt-5.6-luna",
+      "choices": [
+        {
+          "index": 0,
+          "message": {
+            "role": "assistant",
+            "content": "4",
+            "refusal": null,
+            "annotations": []
+          },
+          "finish_reason": "stop"
+        }
+      ],
+      "usage": {
+        "prompt_tokens": 13,
+        "completion_tokens": 4,
+        "total_tokens": 17,
+        "prompt_tokens_details": {
+          "cached_tokens": 0,
+          "cache_write_tokens": 0,
+          "audio_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0,
+          "audio_tokens": 0,
+          "accepted_prediction_tokens": 0,
+          "rejected_prediction_tokens": 0
+        }
+      },
+      "service_tier": "default",
+      "system_fingerprint": null
+    },
+    "chunks": null
+  },
+  {
+    "name": "safety_identifier_and_user",
+    "repo": "pydantic/pydantic-ai",
+    "commit": "39066b9fe7e908d5691d89b7751d9ca0de19ef3b",
+    "path": "tests/models/cassettes/test_openai_safety_identifier/test_openai_safety_identifier[chat].yaml",
+    "interaction": 0,
+    "uri": "https://api.openai.com/v1/chat/completions",
+    "status": 200,
+    "openai_processing_ms": [
+      "567"
+    ],
+    "request": {
+      "model": "gpt-4o",
+      "stream": false,
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is 2+2?"
+        }
+      ],
+      "safety_identifier": "scrubbed",
+      "user": "user_id"
+    },
+    "response": {
+      "id": "chatcmpl-Eki3ZyCI3LDx9g00tJvwwhfnQSqG1",
+      "object": "chat.completion",
+      "created": 1794801149,
+      "model": "gpt-4o-2024-08-06",
+      "choices": [
+        {
+          "index": 0,
+          "message": {
+            "role": "assistant",
+            "content": "2 + 2 equals 4.",
+            "refusal": null,
+            "annotations": []
+          },
+          "logprobs": null,
+          "finish_reason": "stop"
+        }
+      ],
+      "usage": {
+        "prompt_tokens": 14,
+        "completion_tokens": 8,
+        "total_tokens": 22,
+        "prompt_tokens_details": {
+          "cached_tokens": 0,
+          "audio_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0,
+          "audio_tokens": 0,
+          "accepted_prediction_tokens": 0,
+          "rejected_prediction_tokens": 0
+        }
+      },
+      "service_tier": "default",
+      "system_fingerprint": "fp_f89046aead"
+    },
+    "chunks": null
+  },
+  {
+    "name": "extra_params_seed_max_tokens_text_format",
+    "repo": "open-telemetry/opentelemetry-python-contrib",
+    "commit": "799f038a1cfb59dee7e1d73fa3c4774b9e8f477c",
+    "path": "instrumentation-genai/opentelemetry-instrumentation-openai-v2/tests/cassettes/test_chat_completion_extra_params.yaml",
+    "interaction": 0,
+    "uri": "https://api.openai.com/v1/chat/completions",
+    "status": 200,
+    "openai_processing_ms": [
+      "558"
+    ],
+    "request": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Say this is a test"
+        }
+      ],
+      "model": "gpt-4o-mini",
+      "max_tokens": 50,
+      "response_format": {
+        "type": "text"
+      },
+      "seed": 42,
+      "stream": false,
+      "temperature": 0.5,
+      "service_tier": "default"
+    },
+    "response": {
+      "id": "chatcmpl-AbMH70fQA9lMPIClvBPyBSjqJBm9F",
+      "object": "chat.completion",
+      "created": 1733467125,
+      "model": "gpt-4o-mini-2024-07-18",
+      "choices": [
+        {
+          "index": 0,
+          "message": {
+            "role": "assistant",
+            "content": "This is a test. How can I assist you further?",
+            "refusal": null
+          },
+          "logprobs": null,
+          "finish_reason": "stop"
+        }
+      ],
+      "usage": {
+        "prompt_tokens": 12,
+        "completion_tokens": 12,
+        "total_tokens": 24,
+        "prompt_tokens_details": {
+          "cached_tokens": 0,
+          "audio_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0,
+          "audio_tokens": 0,
+          "accepted_prediction_tokens": 0,
+          "rejected_prediction_tokens": 0
+        }
+      },
+      "service_tier": "default",
+      "system_fingerprint": "fp_0705bf87c0"
+    },
+    "chunks": null
+  },
+  {
+    "name": "stop_string_param",
+    "repo": "open-telemetry/opentelemetry-python-contrib",
+    "commit": "799f038a1cfb59dee7e1d73fa3c4774b9e8f477c",
+    "path": "instrumentation-genai/opentelemetry-instrumentation-openai-v2/tests/cassettes/test_chat_completion_handle_stop_sequences_as_string.yaml",
+    "interaction": 0,
+    "uri": "https://api.openai.com/v1/chat/completions",
+    "status": 200,
+    "openai_processing_ms": [
+      "500"
+    ],
+    "request": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Say this is a test"
+        }
+      ],
+      "model": "gpt-4o-mini",
+      "stop": "stop"
+    },
+    "response": {
+      "id": "chatcmpl-Clubs1bbZwGUeDKpnPUWDMEhSbquh",
+      "object": "chat.completion",
+      "created": 1765535060,
+      "model": "gpt-4o-mini-2024-07-18",
+      "choices": [
+        {
+          "index": 0,
+          "message": {
+            "role": "assistant",
+            "content": "This is a test. How can I assist you further?",
+            "refusal": null,
+            "annotations": []
+          },
+          "logprobs": null,
+          "finish_reason": "stop"
+        }
+      ],
+      "usage": {
+        "prompt_tokens": 12,
+        "completion_tokens": 12,
+        "total_tokens": 24,
+        "prompt_tokens_details": {
+          "cached_tokens": 0,
+          "audio_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0,
+          "audio_tokens": 0,
+          "accepted_prediction_tokens": 0,
+          "rejected_prediction_tokens": 0
+        }
+      },
+      "service_tier": "default",
+      "system_fingerprint": "fp_11f3029f6b"
+    },
+    "chunks": null
+  }
+]

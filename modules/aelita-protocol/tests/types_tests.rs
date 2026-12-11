@@ -2,12 +2,13 @@
 
 use aelita_protocol::openai::responses::types::{
     Annotation, ApplyPatchOperation, AssistantPhase, CodeInterpreterOutput, CompactedResponse,
-    ComputerAction, IncompleteReason, ItemCaller, McpCallError, McpToolCallError, MouseButton,
-    MultiAgentAction, OutputContent, OutputItem, PromptCacheDiagnostics, PromptCacheMissReason,
-    ReasoningEffort, Response, ResponseInstructions, ResponseStatus, ResponseTextFormat,
+    ComputerAction, IncompleteReason, ItemCaller, ItemStatus, McpCallError, McpToolCallError,
+    MouseButton, MultiAgentAction, OutputContent, OutputItem, PromptCacheDiagnostics,
+    PromptCacheMissReason, PromptCacheRetention, PromptCacheTtl, ReasoningEffort, Response,
+    ResponseErrorCode, ResponseInstructions, ResponseObject, ResponseStatus, ResponseTextFormat,
     ResponsesStreamEvent, ServiceTier, ShellEnvironment, ShellOutcome, SpecificToolChoice,
     ToolCallOutputContent, ToolChoice, ToolChoiceMode, ToolSearchExecution, Truncation,
-    WebSearchAction,
+    UnixTimestamp, WebSearchAction,
 };
 use serde_json::json;
 
@@ -40,8 +41,8 @@ fn real_openai_responses_recorded_reasoning_stream_snapshot_field_by_field() {
         } => {
             assert_eq!(*sequence_number, 0);
             assert_eq!(response.id, "resp_reason_1");
-            assert_eq!(response.object.as_deref(), Some("response"));
-            assert_eq!(response.created_at, Some(1_723_031_666));
+            assert_eq!(response.object, Some(ResponseObject::Response));
+            assert_eq!(response.created_at, Some(UnixTimestamp::Seconds(1_723_031_666)));
             assert_eq!(response.model.as_deref(), Some("o3"));
             assert_eq!(response.status, ResponseStatus::InProgress);
             assert_eq!(response.parallel_tool_calls, Some(false));
@@ -57,12 +58,14 @@ fn real_openai_responses_recorded_reasoning_stream_snapshot_field_by_field() {
             output_index,
             content_index,
             delta,
+            obfuscation,
             sequence_number,
         } => {
             assert_eq!(item_id, "r1");
             assert_eq!(*output_index, 0);
             assert_eq!(*content_index, 0);
             assert_eq!(delta, "Chain: Step 1. ");
+            assert_eq!(*obfuscation, None);
             assert_eq!(*sequence_number, 3);
         }
         other => panic!("expected ReasoningTextDelta, got {other:?}"),
@@ -75,6 +78,7 @@ fn real_openai_responses_recorded_reasoning_stream_snapshot_field_by_field() {
             content_index,
             delta,
             logprobs,
+            obfuscation,
             sequence_number,
         } => {
             assert_eq!(item_id, "msg_2");
@@ -82,6 +86,7 @@ fn real_openai_responses_recorded_reasoning_stream_snapshot_field_by_field() {
             assert_eq!(*content_index, 0);
             assert_eq!(delta, "The answer is ");
             assert!(logprobs.is_empty());
+            assert_eq!(*obfuscation, None);
             assert_eq!(*sequence_number, 7);
         }
         other => panic!("expected OutputTextDelta, got {other:?}"),
@@ -240,8 +245,8 @@ fn real_openai_responses_full_response_and_compacted_response() {
         resp.id,
         "resp_686eef60237881a2bd1180bb8b13de430e34c516d176ff86"
     );
-    assert_eq!(resp.created_at, Some(1_752_100_704));
-    assert_eq!(resp.completed_at, Some(1_752_100_705));
+    assert_eq!(resp.created_at, Some(UnixTimestamp::Seconds(1_752_100_704)));
+    assert_eq!(resp.completed_at, Some(UnixTimestamp::Seconds(1_752_100_705)));
     assert_eq!(resp.status, ResponseStatus::Incomplete);
     assert_eq!(resp.model.as_deref(), Some("gpt-6.2-astra"));
     assert_eq!(resp.background, Some(false));
@@ -274,8 +279,11 @@ fn real_openai_responses_full_response_and_compacted_response() {
         })
     );
     assert_eq!(resp.prompt_cache_key.as_deref(), Some("cache_key_1"));
-    assert_eq!(resp.prompt_cache_options.as_ref().unwrap().ttl, "12h");
-    assert_eq!(resp.prompt_cache_retention.as_deref(), Some("24h"));
+    assert_eq!(
+        resp.prompt_cache_options.as_ref().unwrap().ttl,
+        PromptCacheTtl::Ttl12h
+    );
+    assert_eq!(resp.prompt_cache_retention, Some(PromptCacheRetention::Hours24));
     assert_eq!(
         resp.reasoning.as_ref().unwrap().effort,
         Some(ReasoningEffort::High)
@@ -579,7 +587,7 @@ fn openai_responses_all_additional_stream_events_verified() {
             status: Some(ref s),
             sequence_number: 5,
             ..
-        } if s == "incomplete"
+        } if *s == ItemStatus::Incomplete
     ));
     assert!(matches!(
         parsed[1],
@@ -628,7 +636,7 @@ fn openai_responses_all_additional_stream_events_verified() {
             sequence_number,
             ..
         } => {
-            assert_eq!(code.as_deref(), Some("rate_limit_exceeded"));
+            assert_eq!(*code, Some(ResponseErrorCode::RateLimitExceeded));
             assert_eq!(message, "slow down");
             assert_eq!(headers.as_ref().unwrap().retry_after.as_deref(), Some("5"));
             assert_eq!(*sequence_number, 36);

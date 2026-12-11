@@ -22,8 +22,10 @@ pub(crate) const fn openai_service_tier_wire(tier: ServiceTier) -> &'static str 
         ServiceTier::Auto => "auto",
         ServiceTier::Standard => "default",
         ServiceTier::Flex => "flex",
+        ServiceTier::Scale => "scale",
         ServiceTier::Priority => "priority",
         ServiceTier::Fast => "fast",
+        ServiceTier::Ultrafast => "ultrafast",
     }
 }
 

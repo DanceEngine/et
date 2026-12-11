@@ -124,7 +124,7 @@ impl Serialize for ToolArgumentsView<'_> {
         {
             return serializer.serialize_str(raw);
         }
-        serializer.collect_str(&JsonArgumentsView(&self.0.input.0))
+        serializer.collect_str(&JsonArgumentsView(self.0.input.as_value()))
     }
 }
 

@@ -30,7 +30,7 @@ pub(crate) fn estimate_request_bytes(req: &SerializationRequest<'_>) -> usize {
     }
     let items = match req.mode {
         RequestMode::WebSocket(f) => f.delta_items,
-        _ => req.context.conversations(),
+        _ => req.items,
     };
     bytes += items.iter().map(estimate_item_bytes).sum::<usize>();
     bytes + (bytes >> 3)

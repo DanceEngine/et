@@ -1,15 +1,63 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::macros::{define_open_string_enum, wire_structs, wire_tagged_enum};
 
 use super::event::StopReason;
+pub use super::tools::{McpToolDefinition, ToolChangeBlock};
 use super::usage::Usage;
 
 pub type Message = RawMessage;
 
+macro_rules! define_literal_enum {
+    ($( $vis:vis enum $name:ident { $variant:ident => $wire:literal } )+) => {
+        $(
+            #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+            $vis enum $name {
+                #[default]
+                #[serde(rename = $wire)]
+                $variant,
+            }
+
+            impl $name {
+                #[must_use]
+                pub const fn as_str(self) -> &'static str {
+                    $wire
+                }
+            }
+        )+
+    };
+}
+
+define_literal_enum! {
+    pub enum MessageObjectType { Message => "message" }
+    pub enum AssistantRole { Assistant => "assistant" }
+    pub enum RefusalType { Refusal => "refusal" }
+    pub enum TextBlockType { Text => "text" }
+    pub enum DocumentBlockType { Document => "document" }
+    pub enum PdfMediaType { ApplicationPdf => "application/pdf" }
+    pub enum PlainTextMediaType { TextPlain => "text/plain" }
+    pub enum WebSearchToolResultErrorType { WebSearchToolResultError => "web_search_tool_result_error" }
+    pub enum WebSearchResultType { WebSearchResult => "web_search_result" }
+    pub enum CodeExecutionOutputType { CodeExecutionOutput => "code_execution_output" }
+    pub enum BashCodeExecutionOutputType { BashCodeExecutionOutput => "bash_code_execution_output" }
+    pub enum ToolReferenceType { ToolReference => "tool_reference" }
+}
+
 define_open_string_enum! {
     pub enum ContainerSkillType { Anthropic => "anthropic", Custom => "custom", }
+    pub enum ServerToolName {
+        Advisor => "advisor",
+        BashCodeExecution => "bash_code_execution",
+        CodeExecution => "code_execution",
+        TextEditorCodeExecution => "text_editor_code_execution",
+        ToolSearchToolBm25 => "tool_search_tool_bm25",
+        ToolSearchToolRegex => "tool_search_tool_regex",
+        WebFetch => "web_fetch",
+        WebSearch => "web_search",
+    }
     pub enum RefusalCategory {
         Cyber => "cyber", Bio => "bio", FrontierLlm => "frontier_llm",
         ReasoningExtraction => "reasoning_extraction", GeneralHarms => "general_harms",
@@ -70,19 +118,37 @@ pub enum McpToolResultContent {
     Blocks(Vec<McpToolResultTextBlock>),
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RawMessage {
+    pub id: String,
+    pub content: Vec<ContentBlock>,
+    pub model: String,
+    pub role: AssistantRole,
+    #[serde(rename = "type")]
+    pub ty: MessageObjectType,
+    pub usage: Usage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<ContainerInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_management: Option<ContextManagementResponse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<Diagnostics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_transformations: Option<Vec<InputTransformation>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_details: Option<RefusalStopDetails>,
+    #[serde(default)]
+    pub stop_reason: Option<StopReason>,
+    #[serde(default)]
+    pub stop_sequence: Option<String>,
+}
+
 wire_structs! {
-    pub struct RawMessage {
-        id: String, content: Vec<ContentBlock>, model: String, role: String,
-        #[serde(rename = "type")] ty: String, usage: Usage,
-        ? container: ContainerInfo, ? context_management: ContextManagementResponse,
-        ? diagnostics: Diagnostics, ? input_transformations: Vec<InputTransformation>,
-        ? stop_details: RefusalStopDetails, ? stop_reason: StopReason, ? stop_sequence: String,
-    }
     pub struct ContainerSkill { skill_id: String, #[serde(rename = "type")] ty: ContainerSkillType, version: String, }
     pub struct ContainerInfo { id: String, expires_at: String, ? skills: Vec<ContainerSkill>, }
     pub struct Diagnostics { ? cache_miss_reason: CacheMissReason, }
     pub struct RefusalStopDetails {
-        #[serde(rename = "type")] ty: String, ? category: RefusalCategory, ? explanation: String,
+        #[serde(rename = "type")] ty: RefusalType, ? category: RefusalCategory, ? explanation: String,
         ? fallback_credit_token: String, ? fallback_has_prefill_claim: bool, ? recommended_model: String,
     }
     pub struct ContextManagementResponse { applied_edits: Vec<ContextManagementEditResponse>, }
@@ -109,29 +175,37 @@ wire_structs! {
     pub struct ThinkingBlock { thinking: String, ? signature: String, }
     pub struct RedactedThinkingBlock { data: String, }
     pub struct ToolUseBlock {
-        id: String, input: Value, name: String, #[serde(skip)] partial_json: String,
+        id: String, input: BTreeMap<String, Value>, name: String, #[serde(skip)] partial_json: String,
         ? caller: ToolCaller, ? toolset_name: String,
     }
     pub struct ServerToolUseBlock {
-        id: String, input: Value, name: String, #[serde(skip)] partial_json: String, ? caller: ToolCaller,
+        id: String, input: BTreeMap<String, Value>, name: ServerToolName, #[serde(skip)] partial_json: String,
+        ? caller: ToolCaller,
     }
-    pub struct WebSearchToolResultError { error_code: WebSearchToolResultErrorCode, ? #[serde(rename = "type")] ty: String, }
+    pub struct WebSearchToolResultError {
+        #[serde(rename = "type")] ty: WebSearchToolResultErrorType,
+        error_code: WebSearchToolResultErrorCode,
+    }
     pub struct WebSearchResultBlock {
+        #[serde(rename = "type")] ty: WebSearchResultType,
         encrypted_content: String, title: String, url: String,
-        ? #[serde(rename = "type")] ty: String, ? page_age: String,
+        ? page_age: String,
     }
     pub struct WebSearchToolResultBlock { tool_use_id: String, content: WebSearchToolResultContent, ? caller: ToolCaller, }
     pub struct WebFetchToolResultErrorBlock { error_code: WebFetchToolResultErrorCode, }
     pub struct CitationsConfig { enabled: bool, }
-    pub struct DocumentBlock { source: DocumentSource, ? #[serde(rename = "type")] ty: String, ? citations: CitationsConfig, ? title: String, }
+    pub struct DocumentBlock {
+        #[serde(rename = "type")] ty: DocumentBlockType,
+        source: DocumentSource, ? citations: CitationsConfig, ? title: String,
+    }
     pub struct WebFetchBlock { content: DocumentBlock, url: String, ? retrieved_at: String, }
     pub struct WebFetchToolResultBlock { tool_use_id: String, content: WebFetchToolResultContent, ? caller: ToolCaller, }
-    pub struct CodeExecutionOutputBlock { file_id: String, ? #[serde(rename = "type")] ty: String, }
+    pub struct CodeExecutionOutputBlock { #[serde(rename = "type")] ty: CodeExecutionOutputType, file_id: String, }
     pub struct CodeExecutionResultBlock { content: Vec<CodeExecutionOutputBlock>, return_code: i32, stderr: String, stdout: String, }
     pub struct EncryptedCodeExecutionResultBlock { content: Vec<CodeExecutionOutputBlock>, encrypted_stdout: String, return_code: i32, stderr: String, }
     pub struct CodeExecutionToolResultError { error_code: CodeExecutionToolResultErrorCode, }
     pub struct CodeExecutionToolResultBlock { tool_use_id: String, content: CodeExecutionToolResultContent, }
-    pub struct BashCodeExecutionOutputBlock { file_id: String, ? #[serde(rename = "type")] ty: String, }
+    pub struct BashCodeExecutionOutputBlock { #[serde(rename = "type")] ty: BashCodeExecutionOutputType, file_id: String, }
     pub struct BashCodeExecutionResultBlock { content: Vec<BashCodeExecutionOutputBlock>, return_code: i32, stderr: String, stdout: String, }
     pub struct BashCodeExecutionToolResultError { error_code: BashCodeExecutionToolResultErrorCode, }
     pub struct BashCodeExecutionToolResultBlock { tool_use_id: String, content: BashCodeExecutionToolResultContent, }
@@ -145,25 +219,26 @@ wire_structs! {
         ? lines: Vec<String>, ? new_lines: u32, ? new_start: u32, ? old_lines: u32, ? old_start: u32,
     }
     pub struct TextEditorCodeExecutionToolResultBlock { tool_use_id: String, content: TextEditorCodeExecutionToolResultContent, }
-    pub struct ToolReferenceBlock { tool_name: String, ? #[serde(rename = "type")] ty: String, }
+    pub struct ToolReferenceBlock { #[serde(rename = "type")] ty: ToolReferenceType, tool_name: String, }
     pub struct ToolSearchToolResultError { error_code: ToolSearchToolResultErrorCode, ? error_message: String, }
     pub struct ToolSearchToolSearchResultBlock { tool_references: Vec<ToolReferenceBlock>, }
     pub struct ToolSearchToolResultBlock { tool_use_id: String, content: ToolSearchToolResultContent, }
     pub struct ContainerUploadBlock { file_id: String, }
     pub struct AdvisorToolResultError { error_code: AdvisorToolResultErrorCode, }
-    pub struct AdvisorResultBlock { text: String, ? stop_reason: String, }
-    pub struct AdvisorRedactedResultBlock { encrypted_content: String, ? stop_reason: String, }
+    pub struct AdvisorResultBlock { text: String, ? stop_reason: StopReason, }
+    pub struct AdvisorRedactedResultBlock { encrypted_content: String, ? stop_reason: StopReason, }
     pub struct AdvisorToolResultBlock { tool_use_id: String, content: AdvisorToolResultContent, }
-    pub struct McpToolUseBlock { id: String, input: Value, name: String, server_name: String, #[serde(skip)] partial_json: String, }
-    pub struct McpToolResultTextBlock { text: String, ? #[serde(rename = "type")] ty: String, ? citations: Vec<Citation>, }
+    pub struct McpToolUseBlock {
+        id: String, input: BTreeMap<String, Value>, name: String, server_name: String, #[serde(skip)] partial_json: String,
+    }
+    pub struct McpToolResultTextBlock { #[serde(rename = "type")] ty: TextBlockType, text: String, ? citations: Vec<Citation>, }
     pub struct McpToolResultBlock { content: McpToolResultContent, is_error: bool, tool_use_id: String, }
-    pub struct McpToolDefinition { input_schema: Value, name: String, ? description: String, }
     pub struct McpToolListingBlock { mcp_server_name: String, tools: Vec<McpToolDefinition>, }
     pub struct CompactionBlock {
-        ? content: String, ? encrypted_content: String, ? signature: String, ? tool_changes: Vec<Value>,
+        ? content: String, ? encrypted_content: String, ? signature: String, ? tool_changes: Vec<ToolChangeBlock>,
     }
     pub struct FallbackInfo { model: String, }
-    pub struct FallbackRefusalTrigger { #[serde(rename = "type")] ty: String, ? category: RefusalCategory, }
+    pub struct FallbackRefusalTrigger { #[serde(rename = "type")] ty: RefusalType, ? category: RefusalCategory, }
     pub struct FallbackBlock { from: FallbackInfo, to: FallbackInfo, trigger: FallbackRefusalTrigger, }
 }
 
@@ -209,8 +284,8 @@ wire_tagged_enum! {
 
     #[serde(tag = "type", rename_all = "snake_case")]
     pub enum DocumentSource {
-        Base64 { data: String, media_type: String, },
-        Text { data: String, media_type: String, },
+        Base64 { data: String, media_type: PdfMediaType, },
+        Text { data: String, media_type: PlainTextMediaType, },
     }
 
     #[serde(tag = "type")]
