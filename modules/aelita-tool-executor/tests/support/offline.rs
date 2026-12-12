@@ -1,6 +1,7 @@
 //! 只回放真实流式响应里的 ToolUse。每个用例用公开接口装配工具，重新访问文件系统。
 
 use std::fs;
+use std::future::ready;
 use std::io::{BufRead, Cursor};
 use std::mem::size_of;
 use std::num::NonZeroUsize;
@@ -19,7 +20,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use tempfile::NamedTempFile;
 use tokio::fs as async_fs;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::time::timeout;
 
 use crate::libraries::{
@@ -44,7 +45,9 @@ async fn empty_batch_and_repeated_submissions_preserve_every_call() {
     let set = tools();
     let (tx, mut rx) = mpsc::channel(1);
     let empty = ToolExecutor::new(config(Arc::clone(&set), directory.path()), move |info| {
-        tx.try_send(info.order).unwrap();
+        let tx = tx.clone();
+        let order = info.order;
+        async move { tx.send(order).await.unwrap() }
     });
     assert!(empty.wait_all().await.unwrap().is_empty());
     assert!(rx.recv().await.is_none());
@@ -64,7 +67,7 @@ async fn empty_batch_and_repeated_submissions_preserve_every_call() {
     let disconnected = Arc::new(AtomicUsize::new(0));
     let failures = Arc::clone(&disconnected);
     let start = Instant::now();
-    let mut executor = ToolExecutor::new(config(set, directory.path()), move |info| {
+    let executor = ToolExecutor::new(config(set, directory.path()), move |info| {
         // UI 的接收端已释放，发送失败由持有发送端的调用方处理。
         if tx.try_send(info.order).is_err() {
             failures.fetch_add(1, Ordering::Relaxed);
@@ -77,11 +80,12 @@ async fn empty_batch_and_repeated_submissions_preserve_every_call() {
                 // 仅采集首条调用的启动延迟。
             }
         }
+        ready(())
     });
     let results = timeout(Duration::from_secs(15), async {
         for order in 0..count {
             let call = inputs[order % 2].clone();
-            assert_eq!(executor.add(call).await.unwrap(), order);
+            executor.add(order, call).await.unwrap();
         }
         executor.wait_all().await.unwrap()
     })
@@ -142,20 +146,25 @@ async fn observer_and_tool_panics_are_isolated_from_other_file_results() {
     let (tx, rx) = mpsc::channel(1);
     drop(rx);
     let (observer, mut notices) = mpsc::channel(4);
-    let mut executor = ToolExecutor::new(config(set, directory.path()), move |info| {
+    let executor = ToolExecutor::new(config(set, directory.path()), move |info| {
         let outcome = match info.phase {
             ExecutionPhase::Before(_) => None,
             ExecutionPhase::After(end) => Some(end.tool_result.is_error),
         };
-        observer.try_send((info.order, outcome)).unwrap();
-        if info.order == 1 {
-            // 监听端已关闭，上层没有处理发送错误，回调异常不得改变业务结果。
-            tx.try_send(info.order).unwrap();
+        let order = info.order;
+        let observer = observer.clone();
+        let tx = tx.clone();
+        async move {
+            observer.send((order, outcome)).await.unwrap();
+            if order == 1 {
+                // 接收端已关闭，异步回调的异常不得改变工具结果。
+                tx.send(order).await.unwrap();
+            }
         }
     });
     let [bytes, lines, _backup] = calls();
-    executor.add(bytes).await.unwrap();
-    executor.add(lines).await.unwrap();
+    executor.add(0, bytes).await.unwrap();
+    executor.add(1, lines).await.unwrap();
     let results = executor.wait_all().await.unwrap();
     assert_eq!(results.len(), 2);
     assert!(results[0].tool_result.is_error);
@@ -249,16 +258,42 @@ async fn typed_and_dynamic_contracts_use_final_input_and_keep_original_call() {
                 .as_str(),
             "executor_bytes"
         );
-        let (tx, mut rx) = mpsc::channel(6);
-        let mut executor = ToolExecutor::new(config(set, directory.path()), move |info| {
-            tx.try_send((info.order, info.tool_name.clone())).unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        let executor = ToolExecutor::new(config(set, directory.path()), move |info| {
+            let elapsed = match info.phase {
+                ExecutionPhase::Before(_) => None,
+                ExecutionPhase::After(end) => Some(end.duration_ms),
+            };
+            let notice = (info.order, info.tool_name.clone(), elapsed);
+            let tx = tx.clone();
+            async move { tx.send(notice).await.unwrap() }
         });
-        executor.add(original).await.unwrap();
-        executor.add(unknown).await.unwrap();
-        executor.add(updated.clone()).await.unwrap();
-        let results = executor.wait_all().await.unwrap();
+        // 上层跳过了未放行的调用，保留其余工具在原消息中的位置。
+        executor.add(2, original).await.unwrap();
+        executor.add(5, unknown).await.unwrap();
+        executor.add(8, updated.clone()).await.unwrap();
+        // 开始通知占满通道，宿主取走它之前，结束通知和整批回收都必须等待。
+        let waiting = executor.wait_all();
+        tokio::pin!(waiting);
+        assert!(
+            timeout(Duration::from_millis(150), &mut waiting)
+                .await
+                .is_err()
+        );
+        assert_eq!(rx.recv().await.unwrap(), (8, name("file_bytes"), None));
+        let results = timeout(Duration::from_secs(10), waiting)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(results.len(), 3);
         assert!(results[0].tool_result.is_error);
+        assert_eq!(
+            results.iter().map(|item| item.order).collect::<Vec<_>>(),
+            [2, 5, 8]
+        );
+        assert_eq!(results[0].duration_ms, None);
+        assert_eq!(results[1].duration_ms, None);
+        assert!(results[2].duration_ms.is_some());
         assert!(results[0].tool_result.text_content().contains("path"));
         assert!(results[1].tool_result.is_error);
         assert!(
@@ -276,9 +311,10 @@ async fn typed_and_dynamic_contracts_use_final_input_and_keep_original_call() {
                 .len()
                 .to_string()
         );
-        for _stage in 0..2 {
-            assert_eq!(rx.recv().await.unwrap(), (2, name("file_bytes")));
-        }
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            (8, name("file_bytes"), results[2].duration_ms)
+        );
         assert!(rx.recv().await.is_none());
     }
 }
@@ -305,16 +341,18 @@ async fn failed_file_read_still_notifies_and_does_not_erase_other_results() {
     let set =
         ToolSet::build([missing_file(directory.path().to_path_buf()), rust_sources()]).unwrap();
     let (tx, mut rx) = mpsc::channel(4);
-    let mut executor = ToolExecutor::new(config(set, directory.path()), move |info| {
+    let executor = ToolExecutor::new(config(set, directory.path()), move |info| {
         let observed = match info.phase {
             ExecutionPhase::Before(_) => None,
             ExecutionPhase::After(end) => Some(end.tool_result.is_error),
         };
-        tx.try_send((info.order, observed)).unwrap();
+        let notice = (info.order, observed);
+        let tx = tx.clone();
+        async move { tx.send(notice).await.unwrap() }
     });
     let [bytes, lines, _backup] = calls();
-    executor.add(bytes).await.unwrap();
-    executor.add(lines).await.unwrap();
+    executor.add(0, bytes).await.unwrap();
+    executor.add(1, lines).await.unwrap();
     let results = executor.wait_all().await.unwrap();
     assert_eq!(results.len(), 2);
     assert!(results[0].tool_result.is_error);
@@ -383,8 +421,8 @@ async fn single_block_at_byte_limit_or_one_byte_over_preserves_the_original() {
         let mut settings = config(Arc::clone(&set), directory.path());
         settings.output.max_bytes = NonZeroUsize::new(limit).unwrap();
         let (tx, notices) = mpsc::unbounded_channel();
-        let mut executor = ToolExecutor::new(settings, observe(tx, Instant::now()));
-        executor.add(bytes.clone()).await.unwrap();
+        let executor = ToolExecutor::new(settings, observe(tx, Instant::now()));
+        executor.add(0, bytes.clone()).await.unwrap();
         let results = finish(executor, &[&bytes], notices, &[]).await;
         let result = &results[0].tool_result;
         assert!(!result.is_error);
@@ -437,8 +475,8 @@ async fn lazy_preview_stops_at_overflow_and_late_conversion_panics_stay_local() 
         settings.output.max_blocks = NonZeroUsize::new(limit).unwrap();
         settings.output.spill_directory = None;
         let (tx, notices) = mpsc::unbounded_channel();
-        let mut executor = ToolExecutor::new(settings, observe(tx, Instant::now()));
-        executor.add(bytes.clone()).await.unwrap();
+        let executor = ToolExecutor::new(settings, observe(tx, Instant::now()));
+        executor.add(0, bytes.clone()).await.unwrap();
         let results = finish(executor, &[&bytes], notices, &[]).await;
         let result = &results[0].tool_result;
         if limit == 1 {
@@ -465,15 +503,16 @@ async fn utf8_budget_spills_complete_original_blocks_and_limits_error_text() {
     let mut settings = config(ToolSet::build([source_bytes()]).unwrap(), directory.path());
     settings.output.max_bytes = NonZeroUsize::new(boundary + 1).unwrap();
     let (tx, mut rx) = mpsc::channel(1);
-    let mut executor = ToolExecutor::new(settings, move |info| {
+    let executor = ToolExecutor::new(settings, move |info| {
         match info.phase {
             ExecutionPhase::Before(_) => {
                 // 落盘地址在结束阶段才可用。
             }
             ExecutionPhase::After(end) => tx.try_send(end.tool_result.text_content()).unwrap(),
         }
+        ready(())
     });
-    executor.add(bytes.clone()).await.unwrap();
+    executor.add(0, bytes.clone()).await.unwrap();
     let result = executor
         .wait_all()
         .await
@@ -513,8 +552,11 @@ async fn utf8_budget_spills_complete_original_blocks_and_limits_error_text() {
     let mut settings = config(set, directory.path());
     settings.output.spill_directory = None;
     settings.output.max_bytes = NonZeroUsize::new(bytes.name.as_str().len()).unwrap();
-    let mut executor = ToolExecutor::new(settings, |info| assert_eq!(info.order, 0));
-    executor.add(bytes).await.unwrap();
+    let executor = ToolExecutor::new(settings, |info| {
+        let order = info.order;
+        async move { assert_eq!(order, 0) }
+    });
+    executor.add(0, bytes).await.unwrap();
     let failure = executor
         .wait_all()
         .await
@@ -536,8 +578,11 @@ async fn block_budget_keeps_preview_and_reports_a_real_spill_failure() {
         settings.output.max_blocks = NonZeroUsize::MIN;
         // 文件本身无法用作输出目录，系统应返回实际 I/O 错误。
         settings.output.spill_directory = save.then(|| root().join("src/lib.rs"));
-        let mut executor = ToolExecutor::new(settings, |info| assert_eq!(info.order, 0));
-        executor.add(bytes.clone()).await.unwrap();
+        let executor = ToolExecutor::new(settings, |info| {
+            let order = info.order;
+            async move { assert_eq!(order, 0) }
+        });
+        executor.add(0, bytes.clone()).await.unwrap();
         let result = executor
             .wait_all()
             .await
@@ -556,6 +601,45 @@ async fn block_budget_keeps_preview_and_reports_a_real_spill_failure() {
 }
 
 #[tokio::test]
+async fn cancellation_while_start_notice_is_blocked_skips_the_write() {
+    let [_, _, backup] = calls();
+    let directory = workspace_temp();
+    let settings = config(tools(), directory.path());
+    let stop = settings.cancellation.clone();
+    let (sender, mut receiver) = mpsc::channel(1);
+    // 宿主暂时占用唯一的发送位置，等备份工具确实开始等待后取消本批。
+    let held = sender.reserve().await.unwrap();
+    let waiting = Arc::new(Notify::new());
+    let entered = Arc::clone(&waiting);
+    let tx = sender.clone();
+    let executor = ToolExecutor::new(settings, move |info| {
+        let order = info.order;
+        let tx = tx.clone();
+        let entered = Arc::clone(&entered);
+        async move {
+            entered.notify_one();
+            tx.send(order).await.unwrap();
+        }
+    });
+    executor.add(2, backup).await.unwrap();
+    let deadline = Duration::from_secs(10);
+    timeout(deadline, waiting.notified()).await.unwrap();
+    stop.cancel();
+    let results = timeout(deadline, executor.wait_all())
+        .await
+        .unwrap()
+        .unwrap();
+    drop(held);
+    drop(sender);
+    assert!(receiver.recv().await.is_none());
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].order, 2);
+    assert_eq!(results[0].duration_ms, None);
+    assert!(results[0].tool_result.text_content().contains("未执行"));
+    assert!(!directory.path().join("backup.rs").try_exists().unwrap());
+}
+
+#[tokio::test]
 async fn cancelled_before_submission_runs_no_tools_and_does_not_poison_the_next_batch() {
     let [bytes, lines, backup] = calls();
     let directory = workspace_temp();
@@ -563,10 +647,10 @@ async fn cancelled_before_submission_runs_no_tools_and_does_not_poison_the_next_
     let settings = config(Arc::clone(&set), directory.path());
     settings.cancellation.cancel();
     let (tx, notices) = mpsc::unbounded_channel();
-    let mut executor = ToolExecutor::new(settings, observe(tx, Instant::now()));
+    let executor = ToolExecutor::new(settings, observe(tx, Instant::now()));
     let submitted = [&bytes, &lines, &backup];
     for (index, &call) in submitted.iter().enumerate() {
-        assert_eq!(executor.add(call.clone()).await.unwrap(), index);
+        executor.add(index, call.clone()).await.unwrap();
     }
     let results = finish(executor, &submitted, notices, &[0, 1, 2]).await;
     for record in results {
@@ -580,10 +664,10 @@ async fn cancelled_before_submission_runs_no_tools_and_does_not_poison_the_next_
     let file = directory.path().join("backup.rs");
     assert!(!file.try_exists().unwrap());
 
-    // 同一工具集进入新一轮，取消令牌和执行序号由新批次独立持有。
+    // 同一工具集进入新一轮，调用方传入新的取消令牌。
     let (tx, notices) = mpsc::unbounded_channel();
-    let mut next = ToolExecutor::new(config(set, directory.path()), observe(tx, Instant::now()));
-    assert_eq!(next.add(backup.clone()).await.unwrap(), 0);
+    let next = ToolExecutor::new(config(set, directory.path()), observe(tx, Instant::now()));
+    next.add(0, backup.clone()).await.unwrap();
     let results = finish(next, &[&backup], notices, &[]).await;
     assert!(!results[0].tool_result.is_error);
     assert_eq!(
@@ -630,12 +714,11 @@ async fn preparation_and_exclusive_panics_do_not_stop_the_scheduler() {
         .unwrap();
     let set = ToolSet::build([read, copy, rust_sources()]).unwrap();
     let (tx, notices) = mpsc::unbounded_channel();
-    let mut executor =
-        ToolExecutor::new(config(set, directory.path()), observe(tx, Instant::now()));
+    let executor = ToolExecutor::new(config(set, directory.path()), observe(tx, Instant::now()));
     let [bytes, lines, backup] = calls();
     let submitted = [&bytes, &backup, &lines];
-    for &call in &submitted {
-        executor.add(call.clone()).await.unwrap();
+    for (order, &call) in submitted.iter().enumerate() {
+        executor.add(order, call.clone()).await.unwrap();
     }
     let results = finish(executor, &submitted, notices, &[0]).await;
     let preparation = results[0].tool_result.text_content();
@@ -691,11 +774,10 @@ async fn panic_rendering_completed_write_does_not_retry_or_lose_the_next_result(
     .unwrap();
     let set = ToolSet::build([copy, files()]).unwrap();
     let (tx, notices) = mpsc::unbounded_channel();
-    let mut executor =
-        ToolExecutor::new(config(set, directory.path()), observe(tx, Instant::now()));
+    let executor = ToolExecutor::new(config(set, directory.path()), observe(tx, Instant::now()));
     let [bytes, _lines, backup] = calls();
-    executor.add(backup.clone()).await.unwrap();
-    executor.add(bytes.clone()).await.unwrap();
+    executor.add(0, backup.clone()).await.unwrap();
+    executor.add(1, bytes.clone()).await.unwrap();
     let results = finish(executor, &[&backup, &bytes], notices, &[]).await;
     let failed = &results[0].tool_result;
     assert!(failed.is_error);

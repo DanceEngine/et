@@ -147,25 +147,27 @@ async fn parallel_reads_finish_out_of_order_and_exclusive_backup_separates_versi
     ])
     .unwrap();
     let (tx, mut rx) = mpsc::channel(8);
-    let mut executor = ToolExecutor::new(config(set, directory.path()), move |info| {
+    let executor = ToolExecutor::new(config(set, directory.path()), move |info| {
         let elapsed = match info.phase {
             ExecutionPhase::Before(_) => None,
             ExecutionPhase::After(end) => Some(Duration::from(end.duration_ms)),
         };
-        tx.try_send((info.order, elapsed)).unwrap();
+        let notice = (info.order, elapsed);
+        let tx = tx.clone();
+        async move { tx.send(notice).await.unwrap() }
     });
 
-    assert_eq!(executor.add(bytes.clone()).await.unwrap(), 0);
+    executor.add(0, bytes.clone()).await.unwrap();
     let first = receive(&mut streams).await;
     assert_eq!(receive(&mut rx).await, (0, None));
-    assert_eq!(executor.add(lines).await.unwrap(), 1);
-    assert_eq!(executor.add(backup).await.unwrap(), 2);
+    executor.add(1, lines).await.unwrap();
+    executor.add(2, backup).await.unwrap();
     assert_eq!(receive(&mut rx).await, (1, None));
     assert_eq!(receive(&mut rx).await.0, 1);
-    assert_eq!(
-        timeout(WAIT, executor.add(bytes)).await.unwrap().unwrap(),
-        3
-    );
+    timeout(WAIT, executor.add(3, bytes))
+        .await
+        .unwrap()
+        .unwrap();
     assert!(rx.is_empty());
     assert_eq!(fs::read(&destination).unwrap(), old);
 
@@ -203,7 +205,7 @@ async fn parallel_reads_finish_out_of_order_and_exclusive_backup_separates_versi
 }
 
 #[tokio::test]
-async fn full_queue_waits_and_abandoned_add_does_not_advance_order() {
+async fn full_queue_waits_and_abandoned_add_leaves_caller_orders_intact() {
     let [bytes, lines, backup] = calls();
     let directory = workspace_temp();
     let (pipes, mut streams) = mpsc::channel(1);
@@ -216,23 +218,25 @@ async fn full_queue_waits_and_abandoned_add_does_not_advance_order() {
     let mut settings = config(set, directory.path());
     settings.max_concurrency = NonZeroUsize::MIN;
     let (tx, mut rx) = mpsc::channel(6);
-    let mut executor = ToolExecutor::new(settings, move |info| {
+    let executor = ToolExecutor::new(settings, move |info| {
         let duration = match info.phase {
             ExecutionPhase::Before(_) => None,
             ExecutionPhase::After(end) => Some(Duration::from(end.duration_ms)),
         };
-        tx.try_send((info.order, Instant::now(), duration)).unwrap();
+        let notice = (info.order, Instant::now(), duration);
+        let tx = tx.clone();
+        async move { tx.send(notice).await.unwrap() }
     });
-    executor.add(bytes).await.unwrap();
+    executor.add(1, bytes).await.unwrap();
     let process = receive(&mut streams).await;
-    assert_eq!(executor.add(lines).await.unwrap(), 1);
+    executor.add(3, lines).await.unwrap();
     let start = Instant::now();
-    let blocked = timeout(Duration::from_millis(150), executor.add(backup.clone())).await;
+    let blocked = timeout(Duration::from_millis(150), executor.add(4, backup.clone())).await;
     assert!(blocked.is_err());
     let queued = start.elapsed();
     drop(process.input);
     assert_closed(process.errors).await;
-    assert_eq!(executor.add(backup).await.unwrap(), 2);
+    executor.add(5, backup).await.unwrap();
     let results = timeout(WAIT, executor.wait_all()).await.unwrap().unwrap();
     assert_eq!(results.len(), 3);
     assert!(results.iter().all(|item| !item.tool_result.is_error));
@@ -240,15 +244,18 @@ async fn full_queue_waits_and_abandoned_add_does_not_advance_order() {
         fs::read(directory.path().join("backup.rs")).unwrap(),
         fs::read(root().join("src/run.rs")).unwrap()
     );
-    for order in 0..3 {
+    // 4 号提交在队列满时被放弃，重新提交的 5 号调用只执行一次。
+    for (record, order) in results.iter().zip([1, 3, 5]) {
+        assert_eq!(record.order, order);
         let (started, before, initial) = receive(&mut rx).await;
         assert_eq!((started, initial), (order, None));
         let (finished, after, elapsed) = receive(&mut rx).await;
         assert_eq!(finished, order);
         let duration = elapsed.unwrap();
+        assert_eq!(record.duration_ms.map(Duration::from), Some(duration));
         // 业务计时必须完全落在两次通知之间，磁盘速度不影响断言。
         assert!(duration <= after.duration_since(before));
-        if order == 0 {
+        if order == 1 {
             assert!(duration >= queued.saturating_sub(Duration::from_millis(1)));
         } else {
             assert!(before.duration_since(start) >= queued);
@@ -269,16 +276,18 @@ async fn cancellation_and_timeout_close_process_and_keep_queued_results() {
         settings.max_concurrency = NonZeroUsize::MIN;
         let cancellation = settings.cancellation.clone();
         let (tx, mut rx) = mpsc::channel(4);
-        let mut executor = ToolExecutor::new(settings, move |info| {
+        let executor = ToolExecutor::new(settings, move |info| {
             let error = match info.phase {
                 ExecutionPhase::Before(_) => None,
                 ExecutionPhase::After(end) => Some(end.tool_result.is_error),
             };
-            tx.try_send((info.order, error)).unwrap();
+            let notice = (info.order, error);
+            let tx = tx.clone();
+            async move { tx.send(notice).await.unwrap() }
         });
-        executor.add(bytes).await.unwrap();
+        executor.add(0, bytes).await.unwrap();
         let process = receive(&mut streams).await;
-        executor.add(lines).await.unwrap();
+        executor.add(1, lines).await.unwrap();
         if cancel {
             cancellation.cancel();
         }
@@ -323,18 +332,15 @@ async fn user_stop_during_wait_preserves_success_stops_both_processes_and_skips_
     settings.timeout = None;
     let stop = settings.cancellation.clone();
     let (tx, notices) = mpsc::unbounded_channel();
-    let mut executor = ToolExecutor::new(settings, observe(tx, Instant::now()));
+    let executor = ToolExecutor::new(settings, observe(tx, Instant::now()));
 
     // 只有两个名额。两次读取都拿到管道时，先前的行数统计已经完成并释放名额。
     let submitted = [&lines, &bytes, &bytes, &backup];
     for (order, &call) in submitted.iter().enumerate() {
-        assert_eq!(
-            timeout(WAIT, executor.add(call.clone()))
-                .await
-                .unwrap()
-                .unwrap(),
-            order
-        );
+        timeout(WAIT, executor.add(order, call.clone()))
+            .await
+            .unwrap()
+            .unwrap();
     }
     let first = receive(&mut streams).await;
     let second = receive(&mut streams).await;
@@ -382,23 +388,20 @@ async fn user_stop_unblocks_full_queue_behind_an_exclusive_barrier() {
     settings.queue_capacity = NonZeroUsize::MIN;
     let stop = settings.cancellation.clone();
     let (tx, notices) = mpsc::unbounded_channel();
-    let mut executor = ToolExecutor::new(settings, observe(tx, Instant::now()));
-    executor.add(bytes.clone()).await.unwrap();
+    let executor = ToolExecutor::new(settings, observe(tx, Instant::now()));
+    executor.add(0, bytes.clone()).await.unwrap();
     let process = receive(&mut streams).await;
-    executor.add(backup.clone()).await.unwrap();
+    executor.add(1, backup.clone()).await.unwrap();
     // 后一条统计已入队，表明独占写入已被取出，仍在等待前序读取结束。
-    assert_eq!(
-        timeout(WAIT, executor.add(lines.clone()))
-            .await
-            .unwrap()
-            .unwrap(),
-        2
-    );
-    let mut blocked = Box::pin(executor.add(bytes.clone()));
+    timeout(WAIT, executor.add(2, lines.clone()))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut blocked = Box::pin(executor.add(3, bytes.clone()));
     assert!(poll!(&mut blocked).is_pending());
     stop.cancel();
-    // add 只表示接收。释放队列位置后，本次提交仍须有序号和明确的未执行结果。
-    assert_eq!(timeout(WAIT, blocked).await.unwrap().unwrap(), 3);
+    // 队列释放后仍接收第 3 号调用，回收时应得到明确的未执行结果。
+    timeout(WAIT, blocked).await.unwrap().unwrap();
     let submitted = [&bytes, &backup, &lines, &bytes];
     let results = finish(executor, &submitted, notices, &[1, 2, 3]).await;
     process.assert_stopped().await;
@@ -425,13 +428,13 @@ async fn stopping_exclusive_verification_keeps_the_write_and_skips_queued_reads(
     let settings = config(set, directory.path());
     let stop = settings.cancellation.clone();
     let (tx, notices) = mpsc::unbounded_channel();
-    let mut executor = ToolExecutor::new(settings, observe(tx, Instant::now()));
-    executor.add(backup.clone()).await.unwrap();
+    let executor = ToolExecutor::new(settings, observe(tx, Instant::now()));
+    executor.add(0, backup.clone()).await.unwrap();
     let process = receive(&mut streams).await;
     let destination = directory.path().join("backup.rs");
     let source = fs::read(root().join("src/run.rs")).unwrap();
     assert_eq!(fs::read(&destination).unwrap(), source);
-    executor.add(lines.clone()).await.unwrap();
+    executor.add(1, lines.clone()).await.unwrap();
     stop.cancel();
     let results = finish(executor, &[&backup, &lines], notices, &[1]).await;
     process.assert_stopped().await;
@@ -461,10 +464,10 @@ async fn abandoning_executor_or_pending_wait_releases_child_and_discards_queued_
         settings.max_concurrency = NonZeroUsize::MIN;
         settings.timeout = None;
         let (tx, mut notices) = mpsc::unbounded_channel();
-        let mut executor = ToolExecutor::new(settings, observe(tx, Instant::now()));
-        executor.add(bytes).await.unwrap();
+        let executor = ToolExecutor::new(settings, observe(tx, Instant::now()));
+        executor.add(0, bytes).await.unwrap();
         let process = receive(&mut streams).await;
-        executor.add(backup).await.unwrap();
+        executor.add(1, backup).await.unwrap();
         let before = timeout(WAIT, notices.recv()).await.unwrap().unwrap();
         assert_eq!(before.order, 0);
         assert!(before.result.is_none());
@@ -526,11 +529,11 @@ async fn nonzero_process_exit_is_a_tool_failure_and_explicit_resubmission_can_su
     let set = ToolSet::build([file]).unwrap();
     let [bytes, _lines, _backup] = calls();
     let (tx, notices) = mpsc::unbounded_channel();
-    let mut executor = ToolExecutor::new(
+    let executor = ToolExecutor::new(
         config(Arc::clone(&set), directory.path()),
         observe(tx, Instant::now()),
     );
-    executor.add(bytes.clone()).await.unwrap();
+    executor.add(0, bytes.clone()).await.unwrap();
     let failed = finish(executor, &[&bytes], notices, &[]).await;
     assert!(failed[0].tool_result.is_error);
     let message = failed[0].tool_result.text_content();
@@ -544,8 +547,8 @@ async fn nonzero_process_exit_is_a_tool_failure_and_explicit_resubmission_can_su
     )
     .unwrap();
     let (tx, notices) = mpsc::unbounded_channel();
-    let mut retry = ToolExecutor::new(config(set, directory.path()), observe(tx, Instant::now()));
-    assert_eq!(retry.add(bytes.clone()).await.unwrap(), 0);
+    let retry = ToolExecutor::new(config(set, directory.path()), observe(tx, Instant::now()));
+    retry.add(0, bytes.clone()).await.unwrap();
     let success = finish(retry, &[&bytes], notices, &[]).await;
     assert!(!success[0].tool_result.is_error);
     assert_eq!(success[0].tool_result.text_content(), expected.to_string());

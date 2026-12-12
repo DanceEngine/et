@@ -2,7 +2,7 @@
 //!
 //! 用 [ToolBinding] 绑定契约和业务函数，通过 [ToolSet::build] 装配一批可复用的实现。
 //! 上层每收到一个完整调用就执行 [ToolExecutor::add]。调度任务即时推进，
-//! 全部提交后用 [ToolExecutor::wait_all] 一次取回按添加顺序排列的记录。
+//! 全部提交后用 [ToolExecutor::wait_all] 一次取回按调用方序号排列的记录。
 #![forbid(unsafe_code)]
 
 mod binding;

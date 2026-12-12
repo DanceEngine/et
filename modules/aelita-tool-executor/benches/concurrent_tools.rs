@@ -13,6 +13,7 @@ mod memory;
 
 use std::env;
 use std::fs;
+use std::future::ready;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::Command;
@@ -161,11 +162,11 @@ async fn sample(workload: Workload, count: usize, limit: usize, round: usize) {
     };
 
     // 先实际读取两类文件，使线程池初始化和首次文件访问落在计时区间外。
-    let mut warm = ToolExecutor::new(settings(), |_| {
+    let warm = ToolExecutor::new(settings(), |_| async {
         // 预热不采集通知。
     });
     for order in 0..256 {
-        warm.add(calls[order % 2].clone()).await.unwrap();
+        warm.add(order, calls[order % 2].clone()).await.unwrap();
     }
     let warmed = warm.wait_all().await.unwrap();
     assert_eq!(warmed.len(), 256);
@@ -215,14 +216,15 @@ async fn measure(
         memory::start();
     }
     let start = Instant::now();
-    let mut executor = ToolExecutor::new(settings, move |info| {
+    let executor = ToolExecutor::new(settings, move |info| {
         observer.observe(info, start.elapsed());
+        ready(())
     });
     for order in 0..count {
         // 逐条解码真实调用，让每份 ToolUse 独立持有参数，避免克隆同一份 Arc 低估内存。
         let call = serde_json::from_str(replay.lines[input_index(workload, order)]).unwrap();
         progress.latency_ns[order].store(start.elapsed().as_nanos() as u64, Relaxed);
-        assert_eq!(executor.add(call).await.unwrap(), order);
+        executor.add(order, call).await.unwrap();
     }
     let submitted = start.elapsed();
     let results = executor.wait_all().await.unwrap();

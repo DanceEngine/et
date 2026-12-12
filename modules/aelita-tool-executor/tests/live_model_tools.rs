@@ -16,6 +16,7 @@ mod process;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
+use std::future::{Ready, ready};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -29,7 +30,7 @@ use aelita_tool_executor::{
 };
 use aelita_types::basic_types::ToolUse;
 use aelita_types::context::ToolResultItem;
-use aelita_types::id::{ModelId, ToolCallId, ToolName};
+use aelita_types::id::{DurationMs, ModelId, ToolCallId, ToolName};
 use aelita_types::protocol::ReasoningEffort;
 use futures_util::TryStreamExt;
 use serde::Deserialize;
@@ -73,14 +74,14 @@ struct Notice {
     id: ToolCallId,
     name: ToolName,
     order: usize,
-    result: Option<ToolResultItem>,
+    result: Option<(ToolResultItem, DurationMs)>,
 }
 
 /// 测试端保存回调实参，等回调返回后再断言，避免回调内的断言被异常隔离机制捕获。
 fn observe(
     tx: mpsc::UnboundedSender<Notice>,
     start: Instant,
-) -> impl for<'a> Fn(ToolExecutionInfo<'a>) {
+) -> impl Fn(ToolExecutionInfo<'_>) -> Ready<()> {
     move |info| {
         let result = match info.phase {
             ExecutionPhase::Before(input) => {
@@ -103,7 +104,7 @@ fn observe(
                     end.duration_ms,
                     end.tool_result.text_content()
                 );
-                Some(end.tool_result.clone())
+                Some((end.tool_result.clone(), end.duration_ms))
             }
         };
         tx.send(Notice {
@@ -113,6 +114,7 @@ fn observe(
             result,
         })
         .unwrap();
+        ready(())
     }
 }
 
@@ -144,6 +146,7 @@ async fn finish(
             let mut events = stages.iter().filter(|notice| notice.order == order);
             if unstarted.contains(&order) {
                 assert!(result.tool_result.is_error);
+                assert_eq!(result.duration_ms, None);
                 assert!(events.next().is_none());
                 continue;
             }
@@ -155,7 +158,9 @@ async fn finish(
                 assert_eq!(notice.name, call.name);
             }
             assert!(before.result.is_none());
-            assert_eq!(after.result.as_ref(), Some(&result.tool_result));
+            let (output, duration_ms) = after.result.as_ref().expect("缺少执行结果和耗时");
+            assert_eq!(output, &result.tool_result);
+            assert_eq!(result.duration_ms, Some(*duration_ms));
         }
         results
     })
@@ -166,7 +171,7 @@ async fn finish(
 async fn sample(
     target: LlmTarget<'_>,
     body: &Value,
-    mut executor: Option<&mut ToolExecutor>,
+    executor: Option<&ToolExecutor>,
     expected_stop: StopReason,
     start: Instant,
 ) -> AssistantItem {
@@ -186,13 +191,11 @@ async fn sample(
                         serde_json::to_string(&call).unwrap()
                     );
                     assert!(ids.insert(call.id.clone()), "同一个工具调用被流重复投递");
-                    let order = executor
-                        .as_deref_mut()
+                    executor
                         .expect("最终回复不应再调用工具")
-                        .add(call)
+                        .add(ids.len() - 1, call)
                         .await
                         .unwrap();
-                    assert_eq!(order, ids.len() - 1);
                 }
                 ContentBlock::Refusal(refusal) => panic!("模型拒绝了请求 {refusal:?}"),
                 ContentBlock::Text(_)
@@ -325,12 +328,12 @@ async fn check_dialog(dialog: Dialog) {
     let (tx, notices) = mpsc::unbounded_channel();
     let settings = config(library, directory.path());
     let stop = settings.cancellation.clone();
-    let mut executor = ToolExecutor::new(settings, observe(tx, start));
+    let executor = ToolExecutor::new(settings, observe(tx, start));
     let request = json!({"model":model,"messages":history,"tools":schema,"stream":true});
     let first = sample(
         target(),
         &request,
-        Some(&mut executor),
+        Some(&executor),
         StopReason::ToolUse,
         start,
     )

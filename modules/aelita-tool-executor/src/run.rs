@@ -159,19 +159,21 @@ pub(crate) struct Runner<F> {
     pub limits: OutputLimits,
 }
 
-impl<F> Runner<F>
+impl<F, Fut> Runner<F>
 where
-    F: for<'a> Fn(ToolExecutionInfo<'a>),
+    F: Fn(ToolExecutionInfo<'_>) -> Fut,
+    Fut: Future<Output = ()> + Send,
 {
-    fn notify(&self, order: usize, call: &ToolUse, phase: ExecutionPhase<'_>) {
+    async fn notify(&self, order: usize, call: &ToolUse, phase: ExecutionPhase<'_>) {
         let info = ToolExecutionInfo {
             order,
             tool_use_id: &call.id,
             tool_name: &call.name,
             phase,
         };
-        // Rust 在展开前已通过宿主的 panic hook 报告回调异常，隔离展开以保留业务结果。
-        match catch_unwind(AssertUnwindSafe(|| (self.on_tool)(info))) {
+        // 回调构建和等待阶段的异常均由宿主的 panic hook 报告，保持业务结果独立。
+        let notify = async { (self.on_tool)(info).await };
+        match AssertUnwindSafe(notify).catch_unwind().await {
             Ok(()) => {
                 // 上层自行接收和处理通知。
             }
@@ -211,11 +213,18 @@ where
         call: ToolUse,
         operation: impl Future<Output = Measured>,
     ) -> ToolExecutionResult {
-        if self.cancellation.is_cancelled() {
+        // 开始通知可能在等待宿主通道。此时取消，业务函数尚未启动。
+        let started = tokio::select! {
+            biased;
+            () = self.cancellation.cancelled() => false,
+            () = self.notify(order, &call, ExecutionPhase::Before(&call.input)) => {
+                !self.cancellation.is_cancelled()
+            }
+        };
+        if !started {
             return ToolExecutionResult::failed(order, call, ToolError::NotStarted, &self.limits)
                 .await;
         }
-        self.notify(order, &call, ExecutionPhase::Before(&call.input));
         let measured = self.controlled(operation).await;
         let result = match measured.blocks {
             Ok(blocks) => {
@@ -234,18 +243,21 @@ where
             }
             Err(error) => failure(&call, error, &self.limits).await,
         };
+        let duration_ms = measured.elapsed.into();
         self.notify(
             order,
             &call,
             ExecutionPhase::After(ExecutionEnd {
-                duration_ms: measured.elapsed.into(),
+                duration_ms,
                 tool_result: &result,
             }),
-        );
+        )
+        .await;
         ToolExecutionResult {
             order,
             tool_use: call,
             tool_result: result,
+            duration_ms: Some(duration_ms),
         }
     }
 }

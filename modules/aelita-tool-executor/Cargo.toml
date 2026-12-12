@@ -2,7 +2,7 @@
 name = "aelita-tool-executor"
 version = "0.1.0"
 edition.workspace = true
-description = "强类型工具绑定、流式并发与独占执行、按添加顺序交付结果"
+description = "强类型工具绑定、流式并发与独占执行、按调用方序号交付结果"
 
 [dependencies]
 aelita-tools.workspace = true

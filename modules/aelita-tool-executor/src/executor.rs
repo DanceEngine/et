@@ -1,4 +1,4 @@
-//! 添加端独占计数器，调度任务独占队列和结果位置。等待全部结果不参与启动工作。
+//! 调用方提供序号。调度任务按入队顺序派发工具，回收时按调用方的序号交付结果。
 
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use aelita_types::basic_types::ToolUse;
 use aelita_types::context::ToolResultItem;
+use aelita_types::id::DurationMs;
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio::task::{JoinError, JoinSet};
@@ -33,12 +34,14 @@ pub struct ExecutionConfig<C> {
     pub output: OutputLimits,
 }
 
-/// 每次成功添加都占一个序号，包括未通过校验、取消和业务失败的调用。
+/// 每条结果保留提交时的原始序号，包括未通过校验、取消和业务失败的调用。
 #[derive(Debug)]
 pub struct ToolExecutionResult {
     pub order: usize,
     pub tool_use: ToolUse,
     pub tool_result: ToolResultItem,
+    /// 与 After 通知共用业务执行耗时。未开始执行时为 None。
+    pub duration_ms: Option<DurationMs>,
 }
 
 impl ToolExecutionResult {
@@ -53,6 +56,7 @@ impl ToolExecutionResult {
             order,
             tool_use: call,
             tool_result: result,
+            duration_ms: None,
         }
     }
 }
@@ -60,23 +64,22 @@ impl ToolExecutionResult {
 #[derive(Debug, Error)]
 #[error("执行器已经停止接收，工具 {} 未添加", .tool_use.name)]
 pub struct AddError {
+    pub order: usize,
     pub tool_use: ToolUse,
 }
 
 /// 批次无法完整交付时仍交还已回收的结果。单条工具失败由对应的结果标记。
 #[derive(Debug, Error)]
-#[error("批次回收失败，缺失序号 {missing:?}，原因 {reasons:?}")]
+#[error("批次回收失败，{reasons:?}")]
 pub struct WaitError {
     pub completed: Vec<ToolExecutionResult>,
-    pub missing: Vec<usize>,
     pub reasons: Vec<String>,
 }
 
 /// 每个实例只接收一批调用。释放未等待的实例会终止调度及其拥有的异步任务。
 pub struct ToolExecutor {
-    next_order: usize,
     input: mpsc::Sender<Submission>,
-    driver: AbortOnDropHandle<Results>,
+    driver: AbortOnDropHandle<Result<Vec<ToolExecutionResult>, WaitError>>,
 }
 
 struct Submission {
@@ -84,109 +87,56 @@ struct Submission {
     call: ToolUse,
 }
 
-struct Results {
-    slots: Vec<Option<ToolExecutionResult>>,
-    errors: Vec<String>,
-}
-
-impl Results {
-    fn complete(&mut self, item: Result<ToolExecutionResult, JoinError>) {
-        let done = match item {
-            Ok(done) => done,
-            Err(error) => {
-                self.errors
-                    .push(format!("任务 {} 回收失败，{error}", error.id()));
-                return;
-            }
-        };
-        let order = done.order;
-        match self.slots.get_mut(order) {
-            Some(slot @ None) => *slot = Some(done),
-            Some(Some(_)) => self.errors.push(format!("重复结果，序号 {order}")),
-            None => self.errors.push(format!("结果序号越界，序号 {order}")),
-        }
-    }
-
-    fn finish(self, count: usize) -> Result<Vec<ToolExecutionResult>, WaitError> {
-        let mut missing = Vec::new();
-        let received = self.slots.len();
-        let completed = self
-            .slots
-            .into_iter()
-            .enumerate()
-            .filter_map(|(order, slot)| {
-                if slot.is_none() {
-                    missing.push(order);
-                }
-                slot
-            })
-            .collect();
-        missing.extend(received..count);
-        if missing.is_empty() && self.errors.is_empty() {
-            return Ok(completed);
-        }
-        Err(WaitError {
-            completed,
-            missing,
-            reasons: self.errors,
-        })
-    }
-}
-
 impl ToolExecutor {
-    /// 在当前 Tokio 运行时中启动单一调度任务。回调只观察本批执行事实。
-    pub fn new<C, F>(config: ExecutionConfig<C>, on_tool: F) -> Self
+    /// 启动本批调度。每个工具依次等待开始通知、业务执行和结束通知。
+    pub fn new<C, F, Fut>(config: ExecutionConfig<C>, on_tool: F) -> Self
     where
         C: Send + 'static,
-        F: for<'a> Fn(ToolExecutionInfo<'a>) + Send + Sync + 'static,
+        F: Fn(ToolExecutionInfo<'_>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
     {
         let (input, receiver) = mpsc::channel(config.queue_capacity.get());
         let driver = tokio::spawn(schedule(config, on_tool, receiver));
         Self {
-            next_order: 0,
             input,
             driver: AbortOnDropHandle::new(driver),
         }
     }
 
-    /// 等到队列可接收才占用序号，提交和计数之间没有让出执行权的步骤。
-    pub async fn add(&mut self, tool_use: ToolUse) -> Result<usize, AddError> {
-        let permit = match self.input.reserve().await {
-            Ok(permit) => permit,
-            Err(_closed) => return Err(AddError { tool_use }),
-        };
-        let order = self.next_order;
-        permit.send(Submission {
-            order,
-            call: tool_use,
-        });
-        self.next_order += 1;
-        Ok(order)
+    /// 序号由调用方指定，可以跳号。队列满时等待，提交失败时交还原调用和序号。
+    pub async fn add(&self, order: usize, tool_use: ToolUse) -> Result<(), AddError> {
+        self.input
+            .send(Submission {
+                order,
+                call: tool_use,
+            })
+            .await
+            .map_err(|error| AddError {
+                order,
+                tool_use: error.0.call,
+            })
     }
 
-    /// 关闭唯一的提交端，排空等待队列和在途任务，移交所有结果。
+    /// 等待全部已接收的工具完成。拒绝项等未提交的序号不占用返回位置。
     pub async fn wait_all(self) -> Result<Vec<ToolExecutionResult>, WaitError> {
         drop(self.input);
-        match self.driver.await {
-            Ok(results) => results.finish(self.next_order),
-            Err(error) => Err(WaitError {
-                completed: Vec::new(),
-                missing: (0..self.next_order).collect(),
-                reasons: vec![error.to_string()],
-            }),
-        }
+        self.driver.await.map_err(|error| WaitError {
+            completed: Vec::new(),
+            reasons: vec![error.to_string()],
+        })?
     }
 }
 
 /// 只在有空闲执行名额时取出队首。独占调用在本任务内直接运行，后继不能越过它。
-async fn schedule<C, F>(
+async fn schedule<C, F, Fut>(
     config: ExecutionConfig<C>,
     on_tool: F,
     mut input: mpsc::Receiver<Submission>,
-) -> Results
+) -> Result<Vec<ToolExecutionResult>, WaitError>
 where
     C: Send + 'static,
-    F: for<'a> Fn(ToolExecutionInfo<'a>) + Send + Sync + 'static,
+    F: Fn(ToolExecutionInfo<'_>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
 {
     let mut exclusive = config.exclusive;
     let runner = Arc::new(Runner {
@@ -195,16 +145,14 @@ where
         timeout: config.timeout,
         limits: config.output,
     });
-    let mut results = Results {
-        slots: Vec::new(),
-        errors: Vec::new(),
-    };
+    let mut completed = Vec::new();
+    let mut reasons = Vec::new();
     let mut running = JoinSet::new();
     loop {
         let submission = tokio::select! {
             biased;
             Some(done) = running.join_next(), if !running.is_empty() => {
-                results.complete(done);
+                collect(done, &mut completed, &mut reasons);
                 continue;
             }
             next = input.recv(), if running.len() < config.max_concurrency.get() => next,
@@ -223,26 +171,41 @@ where
             .flatten()
         };
         match prepared {
-            Err(error) => results.slots.push(Some(
-                ToolExecutionResult::failed(order, call, error, &runner.limits).await,
-            )),
+            Err(error) => completed
+                .push(ToolExecutionResult::failed(order, call, error, &runner.limits).await),
             Ok(Job::Concurrent(operation)) => {
-                results.slots.push(None);
                 let worker = Arc::clone(&runner);
                 running.spawn(async move { worker.execute(order, call, operation).await });
             }
             Ok(Job::Exclusive(operation)) => {
                 while let Some(done) = running.join_next().await {
-                    results.complete(done);
+                    collect(done, &mut completed, &mut reasons);
                 }
-                results.slots.push(None);
                 let done = runner.execute(order, call, operation(&mut exclusive)).await;
-                results.complete(Ok(done));
+                completed.push(done);
             }
         }
     }
     while let Some(done) = running.join_next().await {
-        results.complete(done);
+        collect(done, &mut completed, &mut reasons);
     }
-    results
+    // 执行时不预留槽位，序号有空缺时内存只随实际提交数增长。
+    completed.sort_unstable_by_key(|entry| entry.order);
+    if reasons.is_empty() {
+        Ok(completed)
+    } else {
+        Err(WaitError { completed, reasons })
+    }
+}
+
+/// 单个并行任务回收失败时继续接收其他任务的结果。
+fn collect(
+    item: Result<ToolExecutionResult, JoinError>,
+    completed: &mut Vec<ToolExecutionResult>,
+    reasons: &mut Vec<String>,
+) {
+    match item {
+        Ok(result) => completed.push(result),
+        Err(error) => reasons.push(format!("任务 {} 回收失败，{error}", error.id())),
+    }
 }

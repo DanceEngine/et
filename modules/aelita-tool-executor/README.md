@@ -5,8 +5,8 @@
 ```text
 Agent Loop    ToolUse → PermissionCheck → Hook
                                            ↓
-Executor                     add(tool_use) → 开始执行
-                             wait_all()    → 按添加顺序交付
+Executor              add(order, tool_use) → 开始执行
+                             wait_all()    → 按调用方序号交付
 ```
 
 ## 装配与调用
@@ -17,16 +17,23 @@ Executor                     add(tool_use) → 开始执行
 4. 在 Tokio 运行时内通过 `ExecutionConfig` 传入工具集、本批独占资源、并发上限、提交队列容量、单次执行时限、取消令牌和输出限制。无需独占资源时传入 `()`。
 
 ```rust
-// bind_ui 由宿主实现，绑定会话、轮次和发送端。
-let on_tool = bind_ui(session_id, turn, sender);
-let mut executor = ToolExecutor::new(config, on_tool);
+// 宿主将回调借出的数据转换成自己的事件，直接等待有界通道发送。
+let executor = ToolExecutor::new(config, move |info| {
+    let event = tool_event(session_id, turn, info);
+    let sender = sender.clone();
+    async move {
+        if sender.send(event).await.is_err() {
+            handle_closed();
+        }
+    }
+});
 
 // 上层每处理完一条完整调用就提交一次。
-while let Some(tool_use) = ready_calls.next().await {
-    match executor.add(tool_use).await {
-        Ok(_) => continue,
+while let Some((order, tool_use)) = ready_calls.next().await {
+    match executor.add(order, tool_use).await {
+        Ok(()) => continue,
         Err(error) => {
-            handle_unsubmitted(error.tool_use);
+            handle_unsubmitted(error.order, error.tool_use);
             break;
         }
     }
@@ -34,20 +41,20 @@ while let Some(tool_use) = ready_calls.next().await {
 let results = executor.wait_all().await?;
 ```
 
-`add` 在提交成功时分配从 0 开始的 `order`。队列满时等待可用位置，提交失败时 `AddError` 交还未接收的调用。并行工具可以乱序完成。独占工具在前序调用全部结束后借用本批可变资源，后继调用等它结束才启动。
+调用方传入原始 `order`，可跳过未获批准的调用。队列满时等待可用位置，提交失败时 `AddError` 交还原始序号与调用。并行工具可以乱序完成。独占工具在前序调用全部结束后借用本批可变资源，后继调用等它结束才启动。
 
-`wait_all(self)` 消费执行器。每次成功提交对应一条 `ToolExecutionResult { order, tool_use, tool_result }`，结果 ID 取自原调用。结果随批量增长，完成记录不占用队列或并发名额。需要回收结果时应等待本批结束，直接释放执行器会中止调度及其持有的异步任务。
+`wait_all(self)` 消费执行器，按传入的 `order` 升序交付每次成功提交对应的 `ToolExecutionResult { order, tool_use, tool_result, duration_ms }`。结果 ID 取自原调用。`duration_ms` 与 `After` 使用同一次计时，未启动时为 `None`。完成记录不占用队列或并发名额。直接释放执行器会中止调度及其持有的异步任务。
 
 ## 通知与失败处理
 
 | 情况 | 可观察行为 |
 | --- | --- |
-| 实际开始和结束 | 同一个回调收到 `Before(&ToolInput)` 和 `After(ExecutionEnd)`，都带调用 ID、工具名和序号。结束阶段借出最终结果和业务耗时，单位为毫秒。不同调用的通知可交错发生 |
+| 实际开始和结束 | 异步回调依次接收 `Before(&ToolInput)` 和 `After(ExecutionEnd)`，都带调用 ID、工具名和序号。执行器等待开始通知后再调用工具，等待结束通知后再交付结果。两次等待均不计入业务耗时。不同调用的通知可交错发生 |
 | 未找到实现、参数错误、准备失败、启动前取消 | 返回该序号的错误结果，两个阶段均不通知 |
 | 业务失败、执行中取消、超时或可捕获的异常 | 返回错误结果并通知结束。停止执行会释放业务 Future。工具提供方负责外部资源清理，例如子进程启用 `kill_on_drop`。已发生的外部写入无法由执行器撤销 |
 | 输出超限 | 每次调用的正文共享字节和块数限额。文本按 UTF-8 边界截断，图片和文件保持完整。额外的状态块说明保留范围。指定存储目录时，完整内容按块写入 JSON Lines，保存成功才提供路径。落盘失败保留预览并标记错误 |
 | 回调发送失败 | 回调提供方自行处理。执行器不持有监听器、事件总线或 UI 状态，回调无法改写工具结果 |
-| 批次无法完整交付 | `WaitError` 交还已回收的记录、缺失序号和原因。单条失败通过 `tool_result.is_error` 表示 |
+| 批次无法完整交付 | `WaitError` 交还已回收的记录和失败原因。单条失败通过 `tool_result.is_error` 表示 |
 
 生产代码的项目内直接依赖为 `aelita-tools` 和 `aelita-types`。模型流、审批、事件收发和历史写入由上层处理。详见[执行器设计](../../Doc/Design/aelita-tool-executor设计_2026-12-12.md)和[工具目录设计](../../Doc/Design/aelita-tools重写设计_2026-12-12.md)。
 
