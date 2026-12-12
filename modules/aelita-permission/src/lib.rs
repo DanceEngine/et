@@ -1,180 +1,99 @@
-//! Aelita 单所有权零锁工具权限裁决内核。
-
+//! 在执行前检查一条完整的工具调用。权限会话持有规则和授权，单次检查只借用本轮上下文。
+#![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
-pub mod analyzer;
-pub mod engine;
-pub mod error;
+mod analyzer;
+mod engine;
+mod error;
 #[cfg(feature = "llm-reviewer")]
-pub mod llm_reviewer;
-pub mod mode;
-pub mod review;
-pub mod rule;
-pub mod store;
-pub mod subagent;
+mod llm_reviewer;
+mod mode;
+mod review;
+mod rule;
+mod store;
+mod subagent;
 
-use aelita_events::{Observation, PermissionActor};
-use aelita_tools::{ServiceMap, ToolDescriptor};
-use aelita_types::{
-    basic_types::ToolUse,
-    context::Context,
-    id::{ToolCallId, ToolName, TurnIndex},
-};
-use serde::{Deserialize, Serialize};
-use std::{future::Future, sync::Arc};
-use tokio::sync::{mpsc, oneshot};
-use tokio_util::sync::CancellationToken;
+use std::sync::Arc;
+
+use aelita_tools::ToolSource;
+use aelita_types::basic_types::{ToolDenialSource, ToolUse};
+use tokio::sync::oneshot;
 
 pub use analyzer::{
-    AnalyzerRegistry, GrantOffer, GrantScope, MatchTarget, ToolAnalysis, ToolAnalyzer,
-    default_analysis, is_descriptor_read_only,
+    Access, AnalyzerRegistry, InputAnalyzer, MatchTarget, TargetField, ToolAnalysis, ToolAnalyzer,
 };
-pub use engine::{
-    DEFAULT_AUTO_ALLOW_READ_ONLY, DEFAULT_CANCEL_REASON, DEFAULT_USER_DENY_FEEDBACK,
-    PermissionConfig, PermissionEngine, format_factual_denial,
-};
+pub use engine::{PermissionConfig, PermissionEngine, PermissionSession};
 pub use error::{AutoReviewError, RuleCompileError, StoreError, ToolPermissionError};
 #[cfg(feature = "llm-reviewer")]
-pub use llm_reviewer::{
-    DEFAULT_LLM_REVIEW_CONNECT_TIMEOUT, DEFAULT_LLM_REVIEW_MAX_OUTPUT_TOKENS,
-    DEFAULT_LLM_REVIEW_TIMEOUT, LlmReviewerConfig, SamplerAutoReviewer, parse_assessment_json,
-};
-pub use mode::{PermissionMode, PolicyLock, narrow_mode};
+pub use llm_reviewer::{LlmReviewerConfig, SamplerAutoReviewer};
+pub use mode::{PermissionMode, PolicyLock};
 pub use review::{
-    ApprovalAssessment, AutoReviewBreaker, AutoReviewer,
-    DEFAULT_AUTO_REVIEW_MAX_CONSECUTIVE_DENIALS, DEFAULT_AUTO_REVIEW_MAX_TOTAL_DENIALS,
-    DEFAULT_REVIEW_CONTEXT_MAX_CHARS, ReviewOutcome, ReviewRequest, RiskLevel, TrustedRole,
-    TrustedTranscriptTurn, UserAuthorization, neutralize_boundary_tags, project_review_context,
-    truncate_utf8_bytes, truncate_utf8_chars,
+    ApprovalAssessment, AutoReviewer, ReviewOutcome, ReviewRequest, RiskLevel, TranscriptTurn,
+    UserAuthorization,
 };
-pub use rule::{
-    CompiledPolicy, PermissionRule, RuleAction, RuleLayer, RuleMatchSummary, TargetMatcher,
-    ToolSelector, ToolSourceKind, matches_boundary_prefix,
-};
-pub use store::{PermissionStore, PersistedGrant, contains_secret_material, is_offer_persistable};
-pub use subagent::{
-    SubagentInteraction, SubagentPermissionSpec, narrow_tool_sets, resolve_subagent_mode,
-    sanitize_subagent_rule,
-};
+pub use rule::{PermissionRule, RuleAction, RuleLayer, TargetMatcher, TargetPattern, ToolSelector};
+pub use store::{PermissionStore, PersistedGrant};
+pub use subagent::{SubagentInteraction, SubagentPermissionSpec};
 
-pub const MAX_DENIAL_MESSAGE_BYTES: usize = 1_024;
-
-pub struct PermissionCheckRequest<'a> {
-    pub turn: TurnIndex,
-    pub ordinal: u32,
-    pub tool_use: &'a ToolUse,
-    pub descriptor: Option<&'a ToolDescriptor>,
-    pub context: &'a Context,
-    pub services: &'a ServiceMap,
-    pub hook_ask: Option<&'a str>,
-    pub cancel: &'a CancellationToken,
+/// 只有 Execute 可以向执行器提交原调用。调用方用拒绝信息生成与原 ID 配对的工具结果。
+#[derive(Debug, PartialEq, Eq)]
+#[must_use]
+pub enum Decision {
+    Execute(ApprovedBy),
+    DoNotExecute(Denial),
 }
 
-#[derive(Debug)]
-pub enum AdmissionDecision {
-    Allow {
-        actor: PermissionActor,
-    },
-    Ask {
-        pending: PendingAsk,
-        prompt: Box<PermissionPrompt>,
-    },
-    Deny {
-        why: String,
-        ends_turn: bool,
-    },
-    Failed {
-        source: ToolPermissionError,
-    },
+/// 保留本次放行依据，供 Agent Loop 发布观测事件。
+#[derive(Debug, PartialEq, Eq)]
+pub enum ApprovedBy {
+    Mode(PermissionMode),
+    Rule(RuleLayer),
+    Reviewer(ApprovalAssessment),
+    UserOnce,
+    UserSession,
+    UserAlways,
 }
 
-#[derive(Debug)]
-pub struct PendingAsk {
-    pub turn: TurnIndex,
-    pub ordinal: u32,
-    pub tool_call_id: ToolCallId,
-    pub tool_name: ToolName,
-    pub(crate) grant_offers: Vec<(GrantOffer, bool)>,
-    pub(crate) hook_allow_forbidden: bool,
+#[derive(Debug, PartialEq, Eq)]
+pub struct Denial {
+    pub source: ToolDenialSource,
+    pub reason: String,
+    pub ends_turn: bool,
 }
 
-impl PendingAsk {
-    #[must_use]
-    pub const fn forbids_hook_allow(&self) -> bool {
-        self.hook_allow_forbidden
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GrantOfferView {
-    pub index: usize,
-    pub label: Arc<str>,
-    pub scope: GrantScope,
-    pub persistable: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PermissionPrompt {
-    pub title: Arc<str>,
-    pub detail: Arc<str>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub purpose: Option<Arc<str>>,
-    #[serde(default)]
-    pub reasons: Vec<(Arc<str>, Arc<str>)>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command: Option<Arc<str>>,
-    #[serde(default)]
-    pub grant_offers: Vec<GrantOfferView>,
-}
-
+/// 审批界面只接收最终输入和可选择的范围。规则由权限库生成并持有。
 #[derive(Debug)]
 pub struct PermissionRequest {
-    pub turn: TurnIndex,
-    pub tool_call_id: ToolCallId,
-    pub tool_name: ToolName,
-    pub ordinal: u32,
-    pub prompt: PermissionPrompt,
+    /// 规范名和最终参数，原始参数串不参与授权。
+    pub call: ToolUse,
+    pub source: ToolSource,
+    pub access: Access,
+    pub reason: Arc<str>,
+    pub purpose: Option<Arc<str>>,
+    pub preview: Option<Arc<str>>,
+    pub offers: Arc<[GrantOffer]>,
     pub respond_to: oneshot::Sender<PermissionAnswer>,
 }
 
-pub type PermissionRequestSender = mpsc::Sender<PermissionRequest>;
-pub type PermissionRequestReceiver = mpsc::Receiver<PermissionRequest>;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 序号对应本次请求的 offers。空列表只允许一次性答复。
+#[derive(Debug, PartialEq, Eq)]
 pub enum PermissionAnswer {
     AllowOnce,
-    AllowSession {
-        offer_index: Option<usize>,
-    },
-    AllowAlways {
-        offer_index: usize,
-    },
-    Deny {
-        feedback: Option<String>,
-        ends_turn: bool,
-    },
+    AllowSession(usize),
+    AllowAlways(usize),
+    Deny(UserDenial),
     Cancel,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AnswerResolution {
-    Allowed,
-    Denied { why: String, ends_turn: bool },
-    Cancelled { why: String },
+#[derive(Debug, PartialEq, Eq)]
+pub struct UserDenial {
+    pub feedback: Option<String>,
+    pub ends_turn: bool,
 }
 
-pub trait ToolPermission {
-    fn request_tool_call(
-        &mut self,
-        req: PermissionCheckRequest<'_>,
-    ) -> impl Future<Output = AdmissionDecision> + Send;
-    fn record_answer(
-        &mut self,
-        pending: PendingAsk,
-        answer: PermissionAnswer,
-        cancel: &CancellationToken,
-    ) -> impl Future<Output = Result<AnswerResolution, ToolPermissionError>> + Send;
-    fn emits_observation_to(&self, _obs: &Observation) -> bool {
-        false
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantOffer {
+    /// None 表示整个工具。带目标时只授权列明的范围。
+    pub target: Option<TargetMatcher>,
+    pub persistable: bool,
 }

@@ -2,19 +2,17 @@
 
 use crate::error::ToolPermissionError;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 
-#[repr(u8)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionMode {
     #[default]
-    Default = 0,
-    AcceptEdits = 1,
-    ReadOnly = 2,
-    DontAsk = 3,
-    Auto = 4,
-    Bypass = 5,
+    Default,
+    AcceptEdits,
+    ReadOnly,
+    DontAsk,
+    Auto,
+    Bypass,
 }
 
 impl PermissionMode {
@@ -32,20 +30,15 @@ impl PermissionMode {
         }
     }
     #[must_use]
-    pub const fn is_within_bound(self, bound: Self) -> bool {
-        self.meet(bound) as u8 == self as u8
-    }
-    #[must_use]
-    pub const fn tag_byte(self) -> u8 {
-        self as u8
+    pub fn is_within_bound(self, bound: Self) -> bool {
+        self.meet(bound) == self
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyLock {
     pub forbid_bypass: bool,
     pub forbid_auto: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_mode: Option<PermissionMode>,
     pub forbid_persistence: bool,
 }
@@ -53,39 +46,30 @@ pub struct PolicyLock {
 impl PolicyLock {
     pub fn check_mode(&self, mode: PermissionMode) -> Result<(), ToolPermissionError> {
         if self.forbid_bypass && mode == PermissionMode::Bypass {
-            return Err(ToolPermissionError::PolicyLocked {
-                reason: Arc::from("bypass mode is forbidden by policy lock"),
-            });
+            return Err(ToolPermissionError::PolicyLocked("禁止绕过模式"));
         }
         if self.forbid_auto && mode == PermissionMode::Auto {
-            return Err(ToolPermissionError::PolicyLocked {
-                reason: Arc::from("auto mode is forbidden by policy lock"),
-            });
+            return Err(ToolPermissionError::PolicyLocked("禁止自动审批"));
         }
-        if let Some(bound) = self.max_mode
-            && !mode.is_within_bound(bound)
+        if self
+            .max_mode
+            .is_some_and(|bound| !mode.is_within_bound(bound))
         {
-            return Err(ToolPermissionError::PolicyLocked {
-                reason: Arc::from(format!(
-                    "mode {mode:?} exceeds policy lock upper bound {bound:?}"
-                )),
-            });
+            return Err(ToolPermissionError::PolicyLocked("超出允许的模式上限"));
         }
         Ok(())
     }
 
+    /// 先取上限的交集，再检查结果，防止交集重新引入被禁止的 Auto。
     #[must_use]
-    pub const fn clamp_mode(&self, mut mode: PermissionMode) -> PermissionMode {
-        if self.forbid_bypass && matches!(mode, PermissionMode::Bypass) {
-            mode = PermissionMode::Default;
+    pub fn clamp_mode(&self, mode: PermissionMode) -> PermissionMode {
+        let bounded = self.max_mode.map_or(mode, |bound| mode.meet(bound));
+        if (self.forbid_auto && bounded == PermissionMode::Auto)
+            || (self.forbid_bypass && bounded == PermissionMode::Bypass)
+        {
+            return bounded.meet(PermissionMode::Default);
         }
-        if self.forbid_auto && matches!(mode, PermissionMode::Auto) {
-            mode = PermissionMode::Default;
-        }
-        match self.max_mode {
-            Some(bound) => mode.meet(bound),
-            None => mode,
-        }
+        bounded
     }
 
     #[must_use]
@@ -103,13 +87,4 @@ impl PolicyLock {
             forbid_persistence: self.forbid_persistence || other.forbid_persistence,
         }
     }
-}
-
-#[must_use]
-pub const fn narrow_mode(
-    parent: PermissionMode,
-    requested: PermissionMode,
-    lock: &PolicyLock,
-) -> PermissionMode {
-    lock.clamp_mode(parent.meet(requested))
 }

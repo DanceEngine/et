@@ -1,19 +1,35 @@
-//! 外部持久化存储契约与落盘安全红线校验。
+//! 持久化由宿主实现，库内生成授权范围并决定何时发布到会话。
 
-use crate::analyzer::GrantOffer;
-use crate::error::StoreError;
-use crate::mode::{PermissionMode, PolicyLock};
-use crate::rule::{PermissionRule, RuleAction, TargetMatcher, ToolSelector};
+use std::path::Path;
+use std::sync::Arc;
+
+use aelita_absolute_path::lexical_normalize_path;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+use url::Url;
+use uuid::Uuid;
+
+use crate::rule::boundary_prefix;
+use crate::{
+    GrantOffer, MatchTarget, PermissionRule, RuleAction, StoreError, TargetMatcher, TargetPattern,
+    ToolAnalysis,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedGrant {
-    pub id: Arc<str>,
+    pub id: Uuid,
     pub rule: PermissionRule,
-    pub created_at_unix_ms: u64,
+}
+
+impl PersistedGrant {
+    pub(crate) fn new(rule: PermissionRule) -> Self {
+        // UUID v7 自带生成时间，存储可用同一个标识定位或撤销授权。
+        Self {
+            id: Uuid::now_v7(),
+            rule,
+        }
+    }
 }
 
 pub trait PermissionStore: Send + Sync {
@@ -28,69 +44,69 @@ pub trait PermissionStore: Send + Sync {
     ) -> BoxFuture<'a, Result<(), StoreError>>;
     fn revoke_grant<'a>(
         &'a self,
-        grant_id: &'a str,
+        grant_id: Uuid,
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<(), StoreError>>;
 }
 
-#[must_use]
-pub fn is_offer_persistable(
-    offer: &GrantOffer,
-    mode: PermissionMode,
-    lock: &PolicyLock,
-    has_store: bool,
-) -> bool {
-    if !has_store
-        || lock.forbid_persistence
-        || mode == PermissionMode::Bypass
-        || !offer.suggest_persistable
-    {
+/// 只保留与本次真实目标相符的精确或边界前缀建议。整工具授权限于无目标的操作。
+pub(crate) fn grant_offers(analysis: &mut ToolAnalysis<'_>, persistence: bool) -> Vec<GrantOffer> {
+    let mut offers = match analysis.offers.take() {
+        Some(suggested) => suggested,
+        None => match analysis.targets.as_slice() {
+            [target] => vec![GrantOffer {
+                target: Some(TargetMatcher {
+                    kind: Some(Arc::from(target.kind)),
+                    pattern: TargetPattern::Exact(Arc::from(target.value.as_ref())),
+                }),
+                persistable: true,
+            }],
+            [] => vec![GrantOffer {
+                target: None,
+                persistable: true,
+            }],
+            // 不自动扩大为能覆盖多个无关目标的整工具授权。
+            [_, _, ..] => return Vec::new(),
+        },
+    };
+    offers.retain_mut(|offer| {
+        offer.persistable &= persistence;
+        let Some(scope) = &offer.target else {
+            return analysis.targets.is_empty();
+        };
+        let text = scope.pattern.value();
+        if text.trim().is_empty() || scope.kind.is_none() || analysis.targets.is_empty() {
+            return false;
+        }
+        offer.persistable &= !contains_secret_material(text);
+        analysis
+            .targets
+            .iter()
+            .all(|target| covers_target(scope, target))
+    });
+    offers
+}
+
+fn covers_target(scope: &TargetMatcher, target: &MatchTarget<'_>) -> bool {
+    if scope.kind.as_deref() != Some(target.kind) {
         return false;
     }
-    !(offer.rule.action == RuleAction::Allow && is_overly_broad_rule(&offer.rule))
-        && !contains_secret_in_offer(offer)
-}
-
-fn is_overly_broad_rule(rule: &PermissionRule) -> bool {
-    let broad_tool = match &rule.tool {
-        ToolSelector::Any => true,
-        ToolSelector::Glob { pattern } => is_degenerate_wildcard(pattern),
-        ToolSelector::Kind { .. } | ToolSelector::SourceKind { .. } => rule.target.is_none(),
-        ToolSelector::Exact { .. } | ToolSelector::McpServer { .. } => false,
-    };
-    broad_tool
-        || rule.target.as_ref().is_some_and(|t| match t {
-            TargetMatcher::Glob { pattern, .. } => is_degenerate_wildcard(pattern),
-            TargetMatcher::Exact { .. } | TargetMatcher::BoundaryPrefix { .. } => {
-                t.raw_value().trim().is_empty()
-            }
-        })
-}
-
-fn is_degenerate_wildcard(pattern: &str) -> bool {
-    let trimmed = pattern.trim();
-    trimmed.is_empty()
-        || trimmed
-            .bytes()
-            .all(|b| matches!(b, b'*' | b'?' | b'/' | b'\\' | b' '))
-}
-
-fn contains_secret_in_offer(offer: &GrantOffer) -> bool {
-    contains_secret_material(&offer.label)
-        || offer
-            .rule
-            .reason
-            .as_deref()
-            .is_some_and(contains_secret_material)
-        || offer
-            .rule
-            .target
-            .as_ref()
-            .is_some_and(|t| contains_secret_material(t.raw_value()))
+    match &scope.pattern {
+        TargetPattern::Exact(value) => value.as_ref() == target.value,
+        TargetPattern::BoundaryPrefix(prefix) => {
+            !prefix.trim_matches(['/', '\\', '*', '?', ' ']).is_empty()
+                && (target.kind != "path"
+                    || lexical_normalize_path(Path::new(prefix.as_ref()))
+                        .file_name()
+                        .is_some())
+                && boundary_prefix(target, prefix, RuleAction::Allow)
+        }
+        TargetPattern::Glob(_) => false,
+    }
 }
 
 #[must_use]
-pub fn contains_secret_material(text: &str) -> bool {
+pub(crate) fn contains_secret_material(text: &str) -> bool {
     const LITERAL_MARKERS: &[&str] = &[
         "-----BEGIN ",
         "ghp_",
@@ -108,46 +124,53 @@ pub fn contains_secret_material(text: &str) -> bool {
 }
 
 fn has_prefixed_token(text: &str, ascii_prefix: &str, min_token_len: usize) -> bool {
-    let needle = ascii_prefix.as_bytes();
-    if needle.is_empty() {
-        return false;
-    }
-    let (bytes, mut pos) = (text.as_bytes(), 0);
-    while let Some(slice) = bytes.get(pos..) {
-        let Some(rel) = slice
-            .windows(needle.len())
-            .position(|w| w.eq_ignore_ascii_case(needle))
-        else {
-            return false;
-        };
-        let after_start = pos + rel + needle.len();
-        let Some(after) = bytes.get(after_start..) else {
-            return false;
-        };
-        let token_len = after
-            .iter()
-            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-            .count();
-        if token_len >= min_token_len {
-            return true;
-        }
-        pos = after_start;
-    }
-    false
+    // 只需检查前缀和最短令牌长度，不分配或复制可能含有凭据的字符串。
+    text.as_bytes()
+        .windows(ascii_prefix.len() + min_token_len)
+        .any(|window| {
+            let (prefix, token) = window.split_at(ascii_prefix.len());
+            prefix.eq_ignore_ascii_case(ascii_prefix.as_bytes())
+                && token
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(b))
+        })
+}
+
+pub(crate) fn sensitive_key(key: &str) -> bool {
+    const KEY_SUFFIXES: &[&str] = &[
+        "password",
+        "passwd",
+        "api_key",
+        "api-key",
+        "apikey",
+        "secret",
+        "token",
+        "authorization",
+    ];
+    KEY_SUFFIXES
+        .iter()
+        .any(|suffix| ends_with_ascii_ignore_case(key, suffix))
 }
 
 fn has_sensitive_assignment(text: &str) -> bool {
-    const KEY_SUFFIXES: &[&str] = &["password", "passwd", "api_key", "apikey", "secret", "token"];
+    let sensitive =
+        |key: &str, value: &str| sensitive_key(key) && !value.is_empty() && !value.starts_with('$');
     text.split_whitespace().any(|token| {
-        let Some((lhs, rhs)) = token.split_once('=') else {
-            return false;
-        };
-        let key = lhs.trim_start_matches('-');
-        let sensitive = KEY_SUFFIXES
-            .iter()
-            .any(|s| ends_with_ascii_ignore_case(key, s));
-        let val = rhs.trim_matches(|ch: char| matches!(ch, '"' | '\'' | ';' | ','));
-        sensitive && !val.is_empty() && !val.starts_with('$')
+        let token = token.trim_matches(['"', '\'', ';', ',']);
+        if token.contains("://")
+            && Url::parse(token).is_ok_and(|url| {
+                url.password().is_some()
+                    || url
+                        .query_pairs()
+                        .any(|(key, value)| sensitive(&key, &value))
+            })
+        {
+            return true;
+        }
+        token.split(['?', '&', ';']).any(|pair| {
+            pair.split_once('=')
+                .is_some_and(|(key, value)| sensitive(key, value.trim_matches(['"', '\''])))
+        })
     })
 }
 

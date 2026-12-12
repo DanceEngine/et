@@ -1,18 +1,38 @@
 # aelita-permission
 
-单所有权零锁工具权限裁决引擎、分层规则匹配器、可插拔分析器/持久化授权存储/自动审查器契约与子代理权限单调收紧。
+在 Agent Loop 收到完整工具调用后、提交执行器前，调用 `engine.check(&call).await`。参数是 `aelita_types::basic_types::ToolUse`。如果 Hook 改写了参数，先完成改写，再检查最终的 `input`。执行时使用同一份调用和同一份工具目录。参数或工具来源改变后必须重新检查。
 
-## 内部依赖
+## 调用结果
 
-- `aelita-events`
-- `aelita-tools`
-- `aelita-types`
-- 可选（feature `llm-reviewer`）：`aelita-protocol-serialization`、`aelita-sampler`
+`PermissionEngine::check` 返回 `Result<Decision, ToolPermissionError>`。只有 `Ok(Decision::Execute(_))` 可以提交执行器。
 
-## 职责与模块
+| 返回值 | 调用方处理 |
+| --- | --- |
+| `Execute(ApprovedBy)` | 执行本次调用。放行依据可用于记录事件。 |
+| `DoNotExecute(Denial)` | 跳过执行。用原调用 ID、`source` 和 `reason` 生成配对的工具结果，按 `ends_turn` 处理当前轮。 |
+| `Err(ToolPermissionError)` | 停止提交并传播错误。可区分参数检测、存储、审批通道和无效授权选项等故障。 |
 
-- **裁决引擎与核心契约（`engine` / `lib` / `mode` / `error`）**：定义 `ToolPermission` trait、`PermissionEngine`、`PermissionConfig`、`PermissionMode`、`PolicyLock` 及 `AdmissionDecision`（`Allow` / `Ask` / `Deny` / `Failed`）与交互审批回执（`PermissionRequest` / `PermissionAnswer` / `AnswerResolution`）。
-- **分层规则编译与匹配（`rule`）**：支持多层规则（`RuleLayer`、`PermissionRule`、`CompiledPolicy`），按工具选择器（`ToolSelector` / `ToolSourceKind`）与边界前缀目标匹配器（`TargetMatcher`、`matches_boundary_prefix`）执行确定性裁决。
-- **工具分析与授权持久化（`analyzer` / `store`）**：通过 `ToolAnalyzer` / `AnalyzerRegistry` 提取工具风险目标与授权候选（`GrantOffer` / `GrantScope`）；`PermissionStore` 管理跨会话持久化授权（`PersistedGrant`），内置敏感凭据拦截（`contains_secret_material` / `is_offer_persistable`）。
-- **自动审查与 LLM 审查器（`review` / `llm_reviewer`）**：定义 `AutoReviewer`、`AutoReviewBreaker` 熔断器与受控转录投影（`project_review_context`、`neutralize_boundary_tags`）；启用 `llm-reviewer` feature 时提供基于 `aelita-sampler` 的 `SamplerAutoReviewer`。
-- **子代理单调权限收紧（`subagent`）**：提供 `SubagentPermissionSpec`、`resolve_subagent_mode`、`narrow_tool_sets` 与 `sanitize_subagent_rule`，确保子代理权限只收缩不扩张。
+调用方无需计算风险类别、解析目标、保存待审批对象或回写授权。需要人工确认时，检查会等待独立的审批端答复。未连接审批端时返回不执行。通道关闭和答复端意外退出保留各自的错误。取消排队、审查或等待答复都会返回取消结果。
+
+## 装配和状态
+
+- 会话开始时用 `PermissionSession::try_new` 传入配置、静态规则、分析器注册表和可选的 `PermissionStore`。会话独占规则快照和自动审查计数。
+- 每轮用 `PermissionEngine` 借用该会话、`ToolRegistry`、`Context`、取消令牌以及可选的审批通道与审查器。审批端消费 `PermissionRequest` 并通过其中的 `respond_to` 答复。审批端应独立运行，以便检查等待时仍能处理请求。
+- 检查时由权限库解析别名，按目录的可信来源和规范名选择分析器，随后才会使用同来源的通用分析器。目录中不存在的工具直接拒绝。没有分析契约的工具归入 `Access::Other`，不享受只读或编辑豁免，也不签发可复用的授权。
+- 固定操作通过 `InputAnalyzer` 声明操作类型和参数位置。每次检查从实际 JSON 中读取字符串或字符串数组。字段不存在、为空或类型不符时返回 `InvalidTarget`。复杂语法在装配期注册 `ToolAnalyzer`，由它在权限检查内拆分所有子操作和实际目标。工具描述和模型提供的原始参数串不能作为授权依据。
+
+## 裁决与授权
+
+每个目标独立匹配，按 `Deny > HumanOnly > Ask > Allow` 取最严结果。只有所有目标都获准时才能按规则放行。分析器硬拒绝、工具范围限制和拒绝规则在所有模式下有效。路径目标使用 `path` 标识，按平台做词法规范化。符号链接和真实文件系统边界由执行环境约束。命令前缀只对已拆分的单条命令生效。
+
+`Default` 默认允许只读，其他操作请求确认。`ReadOnly` 拒绝非只读操作。`DontAsk` 和 `ReadOnly` 均不发起交互。`AcceptEdits` 增加普通编辑豁免。`Auto` 对待审操作调用自动审查器，破坏性操作直接转人工。`Bypass` 仍受拒绝和强制确认约束。显式 `Ask`、`HumanOnly` 及自动审查回退均只接受当次确认。
+
+普通审批可选择当次、会话或永久授权。权限库校验本次签发的选项序号，将授权绑定到来源、规范名、操作类别和目标。永久允许写入成功后才生效，永久拒绝在写入失败时仍保留在本会话。存储重载不会清除静态用户规则。存储使用 UUID v7 标识授权，旧版选择器与授权记录需要由存储方迁移后再加载。
+
+子会话取父子白名单交集和黑名单并集，继承限制并禁止持久化。默认不交互。`BubbleAsk` 允许在父级模式上限内请求确认。子会话的局部允许不会写回父会话。
+
+## 自动审查
+
+启用 `llm-reviewer` 后可装配 `SamplerAutoReviewer`。它复用项目的协议序列化和采样 Actor，发送工具来源、最终输入、目标、预览以及预算内的对话文本。优先保留完整的真实用户指令，排除工具结果、合成提醒和附件。发现明显凭据、缺少用户指令、采样失败或结果不完整时转人工。只有正常结束、结构化结果有效、授权充分且风险不高于中等的审查才能放行。
+
+默认连续 3 次或累计 20 次未获自动批准后停止自动审查。审查故障不计入拒绝次数。默认测试使用仓库录制的调用、实际执行器、文件存储和审批通道。需要访问外部模型服务的测试单独标记为忽略。

@@ -1,23 +1,24 @@
-//! AI 自动审批契约、防提示词注入上下文投影与拒绝熔断状态机。
+//! 自动审查只采用真实用户文本作为意图依据。助手文本单独标记，工具结果不进入审查请求。
 
-use crate::error::AutoReviewError;
-use aelita_tools::ToolKind;
-use aelita_types::{
-    basic_types::ContentBlock,
-    context::{Context, ConversationItem},
-    id::{ToolName, TurnIndex},
-    prompt::{PromptContent, TrustLevel},
-};
+use std::sync::Arc;
+
+use aelita_tools::ToolSource;
+use aelita_types::basic_types::ToolInput;
+use aelita_types::context::{Context, ConversationItem, ConversationRole, InputSource};
+use aelita_types::id::ToolName;
+use aelita_types::prompt::{PromptContent, PromptSource, TrustLevel};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
-use std::{borrow::Cow, sync::Arc};
+use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-pub const DEFAULT_AUTO_REVIEW_MAX_CONSECUTIVE_DENIALS: u32 = 3;
-pub const DEFAULT_AUTO_REVIEW_MAX_TOTAL_DENIALS: u32 = 20;
-pub const DEFAULT_REVIEW_CONTEXT_MAX_CHARS: usize = 16_000;
+use crate::store::{contains_secret_material, sensitive_key};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+use crate::rule::SourceWire;
+use crate::{Access, AutoReviewError, MatchTarget, PermissionConfig};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "llm-reviewer", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RiskLevel {
     Low,
@@ -26,7 +27,8 @@ pub enum RiskLevel {
     Critical,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "llm-reviewer", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum UserAuthorization {
     Explicit,
@@ -35,7 +37,8 @@ pub enum UserAuthorization {
     NotAuthorized,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "llm-reviewer", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewOutcome {
     Allow,
@@ -43,6 +46,8 @@ pub enum ReviewOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "llm-reviewer", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
 pub struct ApprovalAssessment {
     pub risk_level: RiskLevel,
     pub user_authorization: UserAuthorization,
@@ -50,185 +55,172 @@ pub struct ApprovalAssessment {
     pub rationale: Arc<str>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TrustedRole {
-    User,
-    Assistant,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TrustedTranscriptTurn {
-    pub role: TrustedRole,
-    pub text: Arc<str>,
+impl ApprovalAssessment {
+    pub(crate) fn permits(&self) -> bool {
+        self.outcome == ReviewOutcome::Allow
+            && self.risk_level <= RiskLevel::Medium
+            && [UserAuthorization::Explicit, UserAuthorization::Implied]
+                .contains(&self.user_authorization)
+            && !self.rationale.trim().is_empty()
+    }
 }
 
 #[derive(Debug, Serialize)]
-pub struct ReviewRequest {
-    pub turn: TurnIndex,
-    pub tool_name: ToolName,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool_kind: Option<ToolKind>,
-    pub is_destructive: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub purpose: Option<Arc<str>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub command_preview: Option<Arc<str>>,
-    pub analyzer_reasons: Vec<(Arc<str>, Arc<str>)>,
-    pub trusted_transcript: Vec<TrustedTranscriptTurn>,
+pub struct TranscriptTurn {
+    pub role: ConversationRole,
+    pub text: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReviewRequest<'a> {
+    pub tool_name: &'a ToolName,
+    #[serde(with = "SourceWire")]
+    pub source: &'a ToolSource,
+    pub access: Access,
+    pub input: &'a ToolInput,
+    pub targets: &'a [MatchTarget<'a>],
+    pub purpose: Option<&'a str>,
+    pub preview: Option<&'a str>,
+    pub transcript: Vec<TranscriptTurn>,
+}
+
+impl ReviewRequest<'_> {
+    /// 参数、预览与对话都会交给审查器。发现凭据后整次转人工，不裁剪参数改变含义。
+    pub(crate) fn contains_credentials(&self) -> bool {
+        fn sensitive_input(value: &Value) -> bool {
+            match value {
+                Value::Object(fields) => fields
+                    .iter()
+                    .any(|(key, value)| sensitive_key(key) || sensitive_input(value)),
+                Value::Array(items) => items.iter().any(sensitive_input),
+                Value::String(text) => contains_secret_material(text),
+                Value::Null | Value::Bool(_) | Value::Number(_) => false,
+            }
+        }
+        sensitive_input(self.input.as_value())
+            || self.purpose.is_some_and(contains_secret_material)
+            || self.preview.is_some_and(contains_secret_material)
+            || self
+                .targets
+                .iter()
+                .any(|target| contains_secret_material(&target.value))
+            || self
+                .transcript
+                .iter()
+                .any(|turn| contains_secret_material(&turn.text))
+    }
 }
 
 pub trait AutoReviewer: Send + Sync {
     fn review<'a>(
         &'a self,
-        req: &'a ReviewRequest,
+        request: &'a ReviewRequest<'_>,
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<ApprovalAssessment, AutoReviewError>>;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AutoReviewBreaker {
-    pub max_consecutive_denials: u32,
-    pub max_total_denials: u32,
-    pub consecutive_denials: u32,
-    pub total_denials: u32,
-    pub tripped: bool,
+#[derive(Default, Clone)]
+pub(crate) struct ReviewState {
+    consecutive_denials: u32,
+    total_denials: u32,
 }
 
-impl Default for AutoReviewBreaker {
-    fn default() -> Self {
-        Self::new(
-            DEFAULT_AUTO_REVIEW_MAX_CONSECUTIVE_DENIALS,
-            DEFAULT_AUTO_REVIEW_MAX_TOTAL_DENIALS,
-        )
+impl ReviewState {
+    pub fn tripped(&self, config: &PermissionConfig) -> bool {
+        (config.max_consecutive_auto_denials > 0
+            && self.consecutive_denials >= config.max_consecutive_auto_denials)
+            || (config.max_total_auto_denials > 0
+                && self.total_denials >= config.max_total_auto_denials)
     }
-}
 
-impl AutoReviewBreaker {
-    #[must_use]
-    pub const fn new(max_consecutive_denials: u32, max_total_denials: u32) -> Self {
-        Self {
-            max_consecutive_denials,
-            max_total_denials,
-            consecutive_denials: 0,
-            total_denials: 0,
-            tripped: false,
+    pub fn record(&mut self, approved: bool) {
+        if approved {
+            self.consecutive_denials = 0;
+        } else {
+            self.consecutive_denials = self.consecutive_denials.saturating_add(1);
+            self.total_denials = self.total_denials.saturating_add(1);
         }
     }
-    pub const fn record_allow(&mut self) {
-        self.consecutive_denials = 0;
-    }
-    pub const fn record_denial(&mut self) -> bool {
-        self.consecutive_denials = self.consecutive_denials.saturating_add(1);
-        self.total_denials = self.total_denials.saturating_add(1);
-        if (self.max_consecutive_denials > 0
-            && self.consecutive_denials >= self.max_consecutive_denials)
-            || (self.max_total_denials > 0 && self.total_denials >= self.max_total_denials)
+}
+
+/// 先为真实用户指令留出预算，再用剩余空间补全同期助手文本，最后恢复时间顺序。
+/// 一条指令放不下时停止向前取，避免只保留授权却丢失同一条消息末尾的限制。
+pub(crate) fn transcript(context: &Context, mut remaining: usize) -> Vec<TranscriptTurn> {
+    let items = context.conversations();
+    let mut turns = Vec::new();
+    for (index, item) in items.iter().enumerate().rev() {
+        let ConversationItem::User(user) = item else {
+            continue;
+        };
+        if !user.synthetic_reason.is_human()
+            || user.input_source != InputSource::User
+            || user.prompt.source != PromptSource::User
+            || user.prompt.trust != TrustLevel::Human
         {
-            self.tripped = true;
+            continue;
         }
-        self.tripped
-    }
-    pub const fn reset(&mut self) {
-        self.consecutive_denials = 0;
-        self.total_denials = 0;
-        self.tripped = false;
-    }
-}
-
-#[must_use]
-pub fn project_review_context(ctx: &Context, max_chars: usize) -> Vec<TrustedTranscriptTurn> {
-    if max_chars == 0 {
-        return Vec::new();
-    }
-    let (mut remaining, mut reversed) = (max_chars, Vec::new());
-    for item in ctx.conversations().iter().rev() {
+        let parts = user.prompt.content.iter().filter_map(|part| match part {
+            PromptContent::Text(text) => Some(text.as_str()),
+            PromptContent::Image(_)
+            | PromptContent::File(_)
+            | PromptContent::Audio(_)
+            | PromptContent::Video(_) => None,
+        });
+        let Some(text) = bounded_text(parts, &mut remaining) else {
+            break;
+        };
+        turns.push((
+            index,
+            TranscriptTurn {
+                role: ConversationRole::User,
+                text,
+            },
+        ));
         if remaining == 0 {
             break;
         }
-        let extracted = match item {
-            ConversationItem::User(u)
-                if u.synthetic_reason.is_human() && u.prompt.trust == TrustLevel::Human =>
-            {
-                collect_non_empty_text(u.prompt.content.iter().filter_map(|p| match p {
-                    PromptContent::Text(t) => Some(t.as_str().trim()),
-                    _ => None,
-                }))
-                .map(|raw| (TrustedRole::User, raw))
-            }
-            ConversationItem::Assistant(a) => {
-                collect_non_empty_text(a.content.iter().filter_map(|b| match b {
-                    ContentBlock::Text(t) => Some(t.as_str().trim()),
-                    _ => None,
-                }))
-                .map(|raw| (TrustedRole::Assistant, raw))
-            }
-            _ => None,
+    }
+    let Some(&(oldest, _)) = turns.last() else {
+        return Vec::new();
+    };
+    for (index, item) in items.iter().enumerate().skip(oldest).rev() {
+        if remaining == 0 {
+            break;
+        }
+        let ConversationItem::Assistant(assistant) = item else {
+            continue;
         };
-        if let Some((role, raw)) = extracted {
-            let neutralized = neutralize_boundary_tags(raw.as_ref());
-            let truncated = truncate_utf8_chars(neutralized.as_ref(), remaining);
-            let used = truncated.chars().count();
-            if used > 0 {
-                remaining = remaining.saturating_sub(used);
-                reversed.push(TrustedTranscriptTurn {
-                    role,
-                    text: Arc::<str>::from(truncated),
-                });
-            }
+        let parts = assistant.content.iter().filter_map(|block| block.as_text());
+        let Some(text) = bounded_text(parts, &mut remaining) else {
+            continue;
+        };
+        turns.push((
+            index,
+            TranscriptTurn {
+                role: ConversationRole::Assistant,
+                text,
+            },
+        ));
+    }
+    turns.sort_unstable_by_key(|(index, _)| *index);
+    turns.into_iter().map(|(_, turn)| turn).collect()
+}
+
+/// 仅在整条消息能容纳时扣减预算，字符数按 Unicode 标量计算。
+fn bounded_text<'a>(parts: impl Iterator<Item = &'a str>, remaining: &mut usize) -> Option<String> {
+    let mut left = *remaining;
+    let mut result = String::new();
+    for part in parts.map(str::trim).filter(|part| !part.is_empty()) {
+        if !result.is_empty() {
+            left = left.checked_sub(1)?;
+            result.push('\n');
         }
+        left = left.checked_sub(part.chars().take(left.saturating_add(1)).count())?;
+        result.push_str(part);
     }
-    reversed.reverse();
-    reversed
-}
-
-fn collect_non_empty_text<'a>(iter: impl Iterator<Item = &'a str>) -> Option<Cow<'a, str>> {
-    let mut acc: Option<Cow<'a, str>> = None;
-    for piece in iter.filter(|s| !s.is_empty()) {
-        match &mut acc {
-            None => acc = Some(Cow::Borrowed(piece)),
-            Some(existing) => {
-                let buf = existing.to_mut();
-                buf.reserve(1 + piece.len());
-                buf.push('\n');
-                buf.push_str(piece);
-            }
-        }
+    if result.is_empty() {
+        return None;
     }
-    acc
-}
-
-#[must_use]
-pub fn neutralize_boundary_tags(input: &str) -> Cow<'_, str> {
-    if !input.contains(['<', '>']) {
-        return Cow::Borrowed(input);
-    }
-    let mut out = String::with_capacity(input.len() + 16);
-    for ch in input.chars() {
-        match ch {
-            '<' => out.push_str("<\u{200b}"),
-            '>' => out.push_str("\u{200b}>"),
-            other => out.push(other),
-        }
-    }
-    Cow::Owned(out)
-}
-
-#[must_use]
-pub fn truncate_utf8_chars(input: &str, max_chars: usize) -> &str {
-    input
-        .char_indices()
-        .nth(max_chars)
-        .and_then(|(idx, _)| input.split_at_checked(idx))
-        .map_or(input, |(head, _)| head)
-}
-
-#[must_use]
-pub fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> &str {
-    if input.len() <= max_bytes {
-        return input;
-    }
-    input
-        .split_at_checked(input.floor_char_boundary(max_bytes))
-        .map_or("", |(head, _)| head)
+    *remaining = left;
+    Some(result)
 }

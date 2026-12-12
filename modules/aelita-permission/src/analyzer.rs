@@ -1,210 +1,173 @@
-//! 工具无关的参数分析扩展契约与默认 `ToolDescriptor` 兜底。
+//! 从目录规范名、受信任的工具配置和本次结构化输入中提取权限事实。
 
-use crate::error::ToolPermissionError;
-use crate::rule::{PermissionRule, RuleAction, RuleLayer, ToolSelector, ToolSourceKind};
-use aelita_tools::{ServiceMap, ToolDescriptor, ToolKind, ToolSource};
-use aelita_types::{basic_types::ToolUse, id::ToolName};
-use ahash::AHashMap;
-use serde::{Deserialize, Serialize};
-use smallvec::SmallVec;
-use std::fmt::{self, Debug, Formatter};
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::slice;
 use std::sync::Arc;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MatchTarget {
-    pub kind: Arc<str>,
-    pub value: Arc<str>,
-    pub is_read_only: Option<bool>,
-}
-impl MatchTarget {
-    #[must_use]
-    pub fn new(kind: impl Into<Arc<str>>, value: impl Into<Arc<str>>) -> Self {
-        Self {
-            kind: kind.into(),
-            value: value.into(),
-            is_read_only: None,
-        }
-    }
-    #[must_use]
-    pub fn with_read_only(mut self, is_read_only: bool) -> Self {
-        self.is_read_only = Some(is_read_only);
-        self
-    }
-}
+use aelita_tools::{ToolDescriptor, ToolSource};
+use aelita_types::basic_types::ToolInput;
+use aelita_types::id::ToolName;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use smallvec::SmallVec;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+use crate::{GrantOffer, ToolPermissionError};
+
+/// 本次操作的权限类别。其他操作需要显式授权，不能享受只读或编辑豁免。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum GrantScope {
-    Exact,
-    Prefix,
-    Tool,
+pub enum Access {
+    ReadOnly,
+    Edit,
+    Destructive,
+    Other,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GrantOffer {
-    pub label: Arc<str>,
-    pub scope: GrantScope,
-    pub rule: PermissionRule,
-    pub suggest_persistable: bool,
+/// 复合调用逐目标匹配。普通字段直接借用输入，分析器负责其工具的语义和规范化。
+#[derive(Debug, Serialize)]
+pub struct MatchTarget<'a> {
+    pub kind: &'a str,
+    pub value: Cow<'a, str>,
 }
 
-#[derive(Debug, Default)]
-pub struct ToolAnalysis {
-    pub is_read_only: Option<bool>,
-    pub is_destructive: bool,
-    pub force_human_only: bool,
-    pub hard_deny_reason: Option<Arc<str>>,
-    pub targets: SmallVec<[MatchTarget; 2]>,
+#[derive(Debug)]
+pub struct ToolAnalysis<'a> {
+    pub access: Access,
+    pub targets: SmallVec<[MatchTarget<'a>; 2]>,
+    pub hard_deny: Option<Arc<str>>,
+    pub human_only: Option<Arc<str>>,
     pub purpose: Option<Arc<str>>,
-    pub reasons: Vec<(Arc<str>, Arc<str>)>,
-    pub command_preview: Option<Arc<str>>,
-    pub grant_offers: Option<SmallVec<[GrantOffer; 2]>>,
+    pub preview: Option<Arc<str>>,
+    /// None 由内核按本次目标生成范围，显式空列表只允许本次确认。
+    pub offers: Option<Vec<GrantOffer>>,
 }
 
-impl ToolAnalysis {
+impl ToolAnalysis<'_> {
     #[must_use]
-    pub fn effective_is_read_only(&self, descriptor: Option<&ToolDescriptor>) -> bool {
-        if self.is_destructive {
-            return false;
-        }
-        if !self.targets.is_empty() {
-            if self.targets.iter().any(|t| t.is_read_only == Some(false)) {
-                return false;
-            }
-            if self.targets.iter().all(|t| t.is_read_only == Some(true)) {
-                return true;
-            }
-        }
-        match self.is_read_only {
-            Some(flag) => flag,
-            None => descriptor.is_some_and(is_descriptor_read_only),
+    pub fn new(access: Access) -> Self {
+        Self {
+            access,
+            targets: SmallVec::new(),
+            hard_deny: None,
+            human_only: None,
+            purpose: None,
+            preview: None,
+            offers: None,
         }
     }
 }
 
+/// 有专用语法的工具可在装配时注册解析器。权限检查只传递最终有效输入。
 pub trait ToolAnalyzer: Send + Sync {
-    fn analyze(
-        &self,
-        tool_use: &ToolUse,
-        descriptor: Option<&ToolDescriptor>,
-        services: &ServiceMap,
-    ) -> Result<ToolAnalysis, ToolPermissionError>;
+    fn analyze<'a>(
+        &'a self,
+        tool: &'a ToolDescriptor,
+        input: &'a ToolInput,
+    ) -> Result<ToolAnalysis<'a>, ToolPermissionError>;
 }
 
+/// 字段指向单个字符串或字符串数组，使用 JSON Pointer 定位嵌套参数。
+#[derive(Debug)]
+pub struct TargetField {
+    pub kind: Arc<str>,
+    pub pointer: Arc<str>,
+}
+
+/// 操作类型固定的工具由配置声明参数位置，权限库逐次提取实际目标。
+#[derive(Debug)]
+pub struct InputAnalyzer {
+    pub access: Access,
+    pub fields: Box<[TargetField]>,
+}
+
+impl ToolAnalyzer for InputAnalyzer {
+    fn analyze<'a>(
+        &'a self,
+        tool: &'a ToolDescriptor,
+        input: &'a ToolInput,
+    ) -> Result<ToolAnalysis<'a>, ToolPermissionError> {
+        let mut analysis = ToolAnalysis::new(self.access);
+        for field in &self.fields {
+            let invalid = || {
+                ToolPermissionError::InvalidTarget(
+                    tool.spec().name.clone(),
+                    Arc::clone(&field.pointer),
+                )
+            };
+            // 普通顶层字段借用键名，嵌套路径、数组和转义键交给 JSON Pointer 解码。
+            let json = input.as_value();
+            let value = match field.pointer.strip_prefix('/') {
+                Some(key) if json.is_object() && !key.contains(['/', '~']) => json.get(key),
+                Some(_) | None => json.pointer(&field.pointer),
+            }
+            .ok_or_else(invalid)?;
+            let targets = match value {
+                Value::Array(items) if !items.is_empty() => items.as_slice(),
+                Value::String(_) => slice::from_ref(value),
+                Value::Array(_)
+                | Value::Object(_)
+                | Value::Bool(_)
+                | Value::Null
+                | Value::Number(_) => {
+                    return Err(invalid());
+                }
+            };
+            for target in targets {
+                let value = target
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(invalid)?;
+                analysis.targets.push(MatchTarget {
+                    kind: &field.kind,
+                    value: Cow::Borrowed(value),
+                });
+            }
+        }
+        Ok(analysis)
+    }
+}
+
+/// 工具名只在同一来源内生效。目录刷新后，同名的另一提供方不会继承原工具的只读权限。
 #[derive(Default, Clone)]
 pub struct AnalyzerRegistry {
-    by_name: AHashMap<Arc<str>, Arc<dyn ToolAnalyzer>>,
-    by_mcp_server: AHashMap<Arc<str>, Arc<dyn ToolAnalyzer>>,
-    by_source_kind: AHashMap<ToolSourceKind, Arc<dyn ToolAnalyzer>>,
-    by_kind: AHashMap<ToolKind, Arc<dyn ToolAnalyzer>>,
-}
-
-impl Debug for AnalyzerRegistry {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AnalyzerRegistry")
-            .field("by_name_count", &self.by_name.len())
-            .field("by_mcp_server_count", &self.by_mcp_server.len())
-            .field("by_source_kind_count", &self.by_source_kind.len())
-            .field("by_kind_count", &self.by_kind.len())
-            .finish()
-    }
+    named: HashMap<ToolSource, HashMap<ToolName, Arc<dyn ToolAnalyzer>>>,
+    sources: HashMap<ToolSource, Arc<dyn ToolAnalyzer>>,
 }
 
 impl AnalyzerRegistry {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-    pub fn register_by_name(&mut self, name: ToolName, analyzer: Arc<dyn ToolAnalyzer>) {
-        self.by_name
-            .insert(Arc::<str>::from(name.as_str()), analyzer);
-    }
-    pub fn register_by_mcp_server(
+    pub fn register(
         &mut self,
-        server: impl Into<Arc<str>>,
+        source: ToolSource,
+        name: ToolName,
         analyzer: Arc<dyn ToolAnalyzer>,
     ) {
-        self.by_mcp_server.insert(server.into(), analyzer);
-    }
-    pub fn register_by_source_kind(
-        &mut self,
-        source_kind: ToolSourceKind,
-        analyzer: Arc<dyn ToolAnalyzer>,
-    ) {
-        self.by_source_kind.insert(source_kind, analyzer);
-    }
-    pub fn register_by_kind(&mut self, kind: ToolKind, analyzer: Arc<dyn ToolAnalyzer>) {
-        self.by_kind.insert(kind, analyzer);
+        self.named.entry(source).or_default().insert(name, analyzer);
     }
 
-    #[must_use]
-    pub fn resolve(
-        &self,
-        tool_name: &str,
-        descriptor: Option<&ToolDescriptor>,
-    ) -> Option<&dyn ToolAnalyzer> {
-        if let Some(a) = self.by_name.get(tool_name) {
-            return Some(a.as_ref());
-        }
-        let desc = descriptor?;
-        if let ToolSource::Mcp { server } = &desc.source
-            && let Some(a) = self.by_mcp_server.get(server.as_ref())
-        {
-            return Some(a.as_ref());
-        }
-        if let Some(a) = self
-            .by_source_kind
-            .get(&ToolSourceKind::from_tool_source(&desc.source))
-        {
-            return Some(a.as_ref());
-        }
-        self.by_kind.get(&desc.kind).map(Arc::as_ref)
+    pub fn register_source(&mut self, source: ToolSource, analyzer: Arc<dyn ToolAnalyzer>) {
+        self.sources.insert(source, analyzer);
     }
 
-    pub fn analyze(
-        &self,
-        tool_use: &ToolUse,
-        descriptor: Option<&ToolDescriptor>,
-        services: &ServiceMap,
-    ) -> Result<ToolAnalysis, ToolPermissionError> {
-        match self.resolve(tool_use.name.as_str(), descriptor) {
-            Some(analyzer) => analyzer.analyze(tool_use, descriptor, services),
-            None => Ok(default_analysis(tool_use, descriptor)),
+    pub(crate) fn analyze<'a>(
+        &'a self,
+        tool: &'a ToolDescriptor,
+        input: &'a ToolInput,
+    ) -> Result<ToolAnalysis<'a>, ToolPermissionError> {
+        let source = &tool.metadata().source;
+        let analyzer = self
+            .named
+            .get(source)
+            .and_then(|tools| tools.get(&tool.spec().name))
+            .or_else(|| self.sources.get(source));
+        match analyzer {
+            Some(analyzer) => analyzer.analyze(tool, input),
+            None => {
+                // 未声明语义时仍可按整工具规则裁决，单次确认不能扩展为任意参数授权。
+                let mut analysis = ToolAnalysis::new(Access::Other);
+                analysis.offers = Some(Vec::new());
+                Ok(analysis)
+            }
         }
     }
-}
-
-#[must_use]
-pub fn default_analysis(_tool_use: &ToolUse, descriptor: Option<&ToolDescriptor>) -> ToolAnalysis {
-    ToolAnalysis {
-        is_read_only: descriptor.map(is_descriptor_read_only),
-        force_human_only: descriptor.is_some_and(|d| d.requires_user_interaction),
-        ..ToolAnalysis::default()
-    }
-}
-
-#[must_use]
-pub fn build_default_tool_offer(tool_name: &ToolName, force_human_only: bool) -> GrantOffer {
-    GrantOffer {
-        label: Arc::<str>::from(format!("Allow tool `{tool_name}`")),
-        scope: GrantScope::Tool,
-        rule: PermissionRule {
-            layer: RuleLayer::Session,
-            action: RuleAction::Allow,
-            tool: ToolSelector::Exact {
-                name: tool_name.clone(),
-            },
-            target: None,
-            reason: None,
-        },
-        suggest_persistable: !force_human_only,
-    }
-}
-
-#[must_use]
-pub const fn is_descriptor_read_only(descriptor: &ToolDescriptor) -> bool {
-    matches!(
-        descriptor.kind,
-        ToolKind::Read | ToolKind::Search | ToolKind::MetaSearch
-    )
 }
