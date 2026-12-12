@@ -3,9 +3,8 @@
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use aelita_json::{
-    SchemaDialect, is_valid_json, validate_raw_strict_schema, validate_value_strict_schema,
-};
+pub use aelita_json::ToolSchemaRef;
+use aelita_json::Value;
 use aelita_protocol::anthropic::types::request::AnthropicRequestOptions;
 use aelita_protocol::anthropic::types::tools::{CacheControlEphemeral, Tool as AnthropicTool};
 use aelita_protocol::openai::completions::request::ChatCompletionRequestOptions;
@@ -19,9 +18,8 @@ use aelita_types::protocol::{ApiProtocol, ReasoningEffort, ReasoningSummary};
 use nutype::nutype;
 use serde::{
     Deserialize, Serialize, Serializer,
-    ser::{Error as SerializeError, SerializeSeq, SerializeStruct},
+    ser::{Error as SerializeError, SerializeSeq},
 };
-use serde_json::Value;
 
 use crate::error::ConfigError;
 
@@ -196,69 +194,6 @@ impl ReasoningConfig {
             Self::Disabled => false,
             Self::Effort(_) | Self::Budget(_) => true,
         }
-    }
-}
-
-pub(crate) const RAW_VALUE_TOKEN: &str = "$serde_json::private::RawValue";
-
-#[derive(Debug, Clone, Copy)]
-pub enum ToolSchemaRef<'a> {
-    Value(&'a Value),
-    RawJson(&'a str),
-}
-
-impl<'a> ToolSchemaRef<'a> {
-    #[must_use]
-    pub const fn as_value(self) -> Option<&'a Value> {
-        match self {
-            Self::Value(v) => Some(v),
-            Self::RawJson(_) => None,
-        }
-    }
-
-    #[must_use]
-    pub const fn raw_len(self) -> Option<usize> {
-        match self {
-            Self::Value(_) => None,
-            Self::RawJson(r) => Some(r.len()),
-        }
-    }
-
-    pub(crate) fn validate_strict<E: SerializeError>(
-        self,
-        dialect: SchemaDialect,
-    ) -> Result<(), E> {
-        match self {
-            Self::Value(v) => validate_value_strict_schema(v, dialect),
-            Self::RawJson(raw) => validate_raw_strict_schema(raw, dialect),
-        }
-        .map_err(E::custom)
-    }
-}
-
-pub(crate) struct CheckedSchemaRef<'a>(pub(crate) ToolSchemaRef<'a>, pub(crate) bool);
-
-impl Serialize for CheckedSchemaRef<'_> {
-    #[inline]
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self.0 {
-            ToolSchemaRef::Value(v) => v.serialize(serializer),
-            ToolSchemaRef::RawJson(raw) => {
-                if !self.1 && !is_valid_json(raw) {
-                    return Err(S::Error::custom("raw tool schema is not valid JSON"));
-                }
-                let mut s = serializer.serialize_struct(RAW_VALUE_TOKEN, 1)?;
-                s.serialize_field(RAW_VALUE_TOKEN, raw)?;
-                s.end()
-            }
-        }
-    }
-}
-
-impl Serialize for ToolSchemaRef<'_> {
-    #[inline]
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        CheckedSchemaRef(*self, false).serialize(serializer)
     }
 }
 

@@ -7,8 +7,7 @@ mod messages;
 mod validate;
 
 use aelita_json::{
-    SchemaDialect, validate_raw_root_object_schema, validate_root_object_schema,
-    validate_value_strict_schema,
+    CheckedSchemaRef, SchemaDialect, Value, schema_matches_map, validate_value_strict_schema,
 };
 use aelita_protocol::anthropic::types::content::ContentBlock as MessagesContentBlock;
 use aelita_protocol::anthropic::types::input::{
@@ -33,25 +32,22 @@ use serde::{
     Serialize, Serializer,
     ser::{Error as SerializeError, SerializeSeq},
 };
-use serde_json::Value;
 
 use crate::common::{
     CompactionResolution, FlatItemIter, native_compaction_matches_endpoint, non_blank,
     resolve_compaction,
 };
 use crate::config::{
-    AllowedCallersView, BudgetReasoning, CheckedSchemaRef, EffortReasoning, HostedTool,
-    JsonSchemaFormat, OutputFormat, ReasoningConfig, ReasoningLevel, RequestMode,
-    SerializationRequest, ServiceTier, StopSequences, ToolDefinition, ToolSchemaRef, ToolsConfig,
-    has_function_named,
+    AllowedCallersView, BudgetReasoning, EffortReasoning, HostedTool, JsonSchemaFormat,
+    OutputFormat, ReasoningConfig, ReasoningLevel, RequestMode, SerializationRequest, ServiceTier,
+    StopSequences, ToolDefinition, ToolsConfig, has_function_named,
 };
 
 use messages::{AnthropicMessagesView, item_anthropic_role, messages_block_is_sendable};
 use validate::{
     has_inline_tools, is_continuation, tool_provides_name, validate_create_request,
-    validate_json_object, validate_native_compaction_block, validate_native_messages_block,
-    validate_request_options, validate_thinking_options, validate_thread, validate_tool,
-    validate_tool_choice,
+    validate_native_compaction_block, validate_native_messages_block, validate_request_options,
+    validate_thinking_options, validate_thread, validate_tool, validate_tool_choice,
 };
 
 pub(crate) struct AnthropicView<'a> {
@@ -574,14 +570,7 @@ impl Serialize for AnthropicView<'_> {
         )?;
         let format = match (output_schema, native_format) {
             (Some(schema), Some(typed)) => {
-                let equal = schema.as_object().is_some_and(|map| {
-                    map.len() == typed.schema.len()
-                        && typed
-                            .schema
-                            .iter()
-                            .all(|(key, value)| map.get(key) == Some(value))
-                });
-                if !equal {
+                if !schema_matches_map(schema, &typed.schema) {
                     return Err(S::Error::custom(
                         "conflicting output_config.format between OutputFormat and anthropic options",
                     ));
@@ -914,7 +903,11 @@ fn scan_anthropic_context<'a, E: SerializeError>(
                         for block in &a.content {
                             match block {
                                 ContentBlock::ToolUse(tu) => {
-                                    validate_json_object(tu.input.as_value(), "tool_use.input")?;
+                                    if !tu.input.as_value().is_object() {
+                                        return Err(E::custom(
+                                            "Anthropic tool_use.input must be a JSON object",
+                                        ));
+                                    }
                                     pending_tool = true;
                                 }
                                 ContentBlock::Compaction(n) => {
@@ -1268,25 +1261,19 @@ struct AnthropicToolDefPayload<'a> {
 
 impl Serialize for AnthropicToolDefView<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        // async 和 output_schema 只参与 Responses 工具定义。
-        if self.0.strict == Some(true) {
+        // Messages 的非严格工具也必须显式声明根节点为 object。
+        let input_schema = if self.0.strict == Some(true) {
             self.0
                 .parameters
-                .validate_strict::<S::Error>(SchemaDialect::AnthropicStrict)?;
+                .validate_strict(SchemaDialect::AnthropicStrict)
         } else {
-            match self.0.parameters {
-                ToolSchemaRef::Value(v) => {
-                    validate_root_object_schema(v).map_err(S::Error::custom)?
-                }
-                ToolSchemaRef::RawJson(raw) => {
-                    validate_raw_root_object_schema(raw).map_err(S::Error::custom)?
-                }
-            }
+            self.0.parameters.validate_root_object()
         }
+        .map_err(S::Error::custom)?;
         AnthropicToolDefPayload {
             name: self.0.name.as_str(),
             description: self.0.description,
-            input_schema: CheckedSchemaRef(self.0.parameters, true),
+            input_schema,
             strict: self.0.strict,
             defer_loading: self.0.defer_loading,
             cache_control: self.0.cache_control,

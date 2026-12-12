@@ -1,5 +1,6 @@
 //! Anthropic Messages 内容块与媒体源零拷贝视图。
 
+use aelita_json::Value;
 use aelita_protocol::anthropic::types::content::CompactionBlock as AnthropicCompactionBlock;
 use aelita_protocol::anthropic::types::tools::CacheControlEphemeral;
 use aelita_types::basic_types::{ContentBlock, File, ImageMediaType, ImageSource, ToolExecOutput};
@@ -7,7 +8,6 @@ use aelita_types::context::{CompactionPayload, ToolResultItem};
 use aelita_types::id::EndpointUrl;
 use aelita_types::protocol::ApiProtocol;
 use serde::{Serialize, Serializer, ser::SerializeSeq};
-use serde_json::Value;
 
 use super::document::DocumentData;
 use crate::common::{BackendToolSummaryView, native_compaction_matches_endpoint, non_blank};

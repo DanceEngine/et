@@ -1,13 +1,11 @@
-//! 跨协议共享的零拷贝文本拼接、Data URL、参数双转义、摘要格式化与压缩校验原语。
+//! 跨协议共享的零拷贝文本拼接、Data URL、摘要格式化与压缩校验原语。
 
-use std::collections::BTreeMap;
 use std::fmt::{self, Display, Formatter};
 
-use aelita_json::{fmt_json_map, fmt_json_value, is_valid_json};
+use aelita_json::is_json_whitespace;
 use aelita_protocol::anthropic::types::content::CompactionBlock as AnthropicCompactionBlock;
 use aelita_protocol::openai::responses::compaction::CompactItem as ResponsesCompactItem;
 use aelita_protocol::openai::responses::items::WebSearchAction;
-use aelita_types::basic_types::ToolUse;
 use aelita_types::context::{
     BackendToolCallItem, BackendToolKind, CompactionItem, CompactionPayload, ConversationItem,
     NativeCompaction,
@@ -16,11 +14,6 @@ use aelita_types::id::{CompactionSummaryText, EndpointUrl};
 use aelita_types::protocol::ApiProtocol;
 use aelita_types::truncate_bytes;
 use serde::{Serialize, Serializer};
-use serde_json::Value;
-
-pub(crate) const fn is_json_ws(byte: u8) -> bool {
-    byte == b' ' || byte == b'\t' || byte == b'\n' || byte == b'\r'
-}
 
 #[inline]
 pub(crate) fn non_blank(text: &str) -> Option<&str> {
@@ -34,7 +27,7 @@ pub(crate) fn non_blank(text: &str) -> Option<&str> {
 #[cold]
 fn non_blank_slow(text: &str) -> Option<&str> {
     for &b in text.as_bytes() {
-        if is_json_ws(b) {
+        if is_json_whitespace(b) {
             continue;
         }
         return if b < 0x80 {
@@ -106,36 +99,6 @@ impl Display for Base64DataUrlView<'_> {
     }
 }
 
-pub(crate) struct JsonArgumentsView<'a>(pub(crate) &'a Value);
-
-impl Display for JsonArgumentsView<'_> {
-    #[inline]
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        fmt_json_value(self.0, f)
-    }
-}
-
-pub(crate) struct JsonMapArgumentsView<'a>(pub(crate) &'a BTreeMap<String, Value>);
-
-impl Display for JsonMapArgumentsView<'_> {
-    #[inline]
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        fmt_json_map(self.0, f)
-    }
-}
-
-pub(crate) struct ToolArgumentsView<'a>(pub(crate) &'a ToolUse);
-
-impl Serialize for ToolArgumentsView<'_> {
-    #[inline]
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self.0.raw_arguments.as_deref() {
-            Some(raw) if is_valid_json(raw) => serializer.serialize_str(raw),
-            Some(_) | None => serializer.collect_str(&JsonArgumentsView(self.0.input.as_value())),
-        }
-    }
-}
-
 pub(crate) struct BackendToolSummaryView<'a>(pub(crate) &'a BackendToolCallItem);
 
 impl Display for BackendToolSummaryView<'_> {
@@ -180,12 +143,7 @@ impl Display for BackendToolSummaryView<'_> {
     }
 }
 
-impl_display_serialize!(
-    Base64DataUrlView<'_>,
-    JsonArgumentsView<'_>,
-    JsonMapArgumentsView<'_>,
-    BackendToolSummaryView<'_>
-);
+impl_display_serialize!(Base64DataUrlView<'_>, BackendToolSummaryView<'_>);
 
 pub(crate) enum CompactionResolution<'a> {
     NativeResponses(&'a [ResponsesCompactItem]),

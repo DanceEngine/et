@@ -6,7 +6,7 @@ mod validate;
 
 use std::collections::BTreeMap;
 
-use aelita_json::{SchemaDialect, validate_raw_json_object};
+use aelita_json::{CheckedSchemaRef, ToolSchemaRef};
 use aelita_protocol::openai::responses::request::{
     BackgroundOptions, ContextManagementEntry, ConversationParam, CreateResponseRequest,
     MAX_METADATA_ENTRIES, MAX_METADATA_VALUE_LEN, MAX_SAFETY_IDENTIFIER_LEN, RequestAccessPrograms,
@@ -31,13 +31,13 @@ use serde::{
 
 use crate::common::{join_text, non_blank};
 use crate::config::{
-    AllowedCallersView, BudgetReasoning, CheckedSchemaRef, EffortReasoning, HostedTool,
-    JsonSchemaFormat, OutputFormat, ReasoningConfig, RequestMode, SerializationRequest,
-    ServiceTier, Temperature, TextVerbosity, ToolDefinition, ToolSchemaRef, ToolsConfig, TopP,
-    WebSocketFrame, WebSocketMetadata, has_function_named,
+    AllowedCallersView, BudgetReasoning, EffortReasoning, HostedTool, JsonSchemaFormat,
+    OutputFormat, ReasoningConfig, RequestMode, SerializationRequest, ServiceTier, Temperature,
+    TextVerbosity, ToolDefinition, ToolsConfig, TopP, WebSocketFrame, WebSocketMetadata,
+    has_function_named,
 };
 use crate::openai_common::{
-    OpenAiJsonSchemaPayload, OpenAiTextPart, openai_service_tier_wire,
+    OpenAiJsonSchemaPayload, OpenAiTextPart, check_openai_schema, openai_service_tier_wire,
     validate_openai_output_format, validate_prompt_cache_key,
 };
 
@@ -988,19 +988,6 @@ enum ResponsesHostedBuiltin<'a> {
     CodeInterpreter(CodeInterpreterBuiltin<'a>),
 }
 
-fn validate_schema_ref_is_object<E: SerializeError>(
-    schema: ToolSchemaRef<'_>,
-    field: &str,
-) -> Result<(), E> {
-    match schema {
-        ToolSchemaRef::Value(v) if !v.is_object() => Err(E::custom(format!(
-            "OpenAI Responses function tool {field} must be a JSON object"
-        ))),
-        ToolSchemaRef::Value(_) => Ok(()),
-        ToolSchemaRef::RawJson(raw) => validate_raw_json_object(raw).map_err(E::custom),
-    }
-}
-
 struct ResponsesToolDefView<'a>(ToolDefinition<'a>);
 
 #[derive(Serialize)]
@@ -1025,24 +1012,27 @@ struct ResponsesToolDefPayload<'a> {
 impl Serialize for ResponsesToolDefView<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let strict = self.0.strict == Some(true);
-        if strict {
-            self.0
-                .parameters
-                .validate_strict::<S::Error>(SchemaDialect::OpenAiStrict)?;
-        } else {
-            validate_schema_ref_is_object::<S::Error>(self.0.parameters, "parameters")?;
-        }
-        match self.0.output_schema {
-            Some(schema) => validate_schema_ref_is_object::<S::Error>(schema, "output_schema")?,
-            None => {
-                // 未声明输出 Schema。
-            }
-        }
+        let parameters = check_openai_schema::<S::Error>(
+            self.0.parameters,
+            strict,
+            "Responses function tool parameters",
+        )?;
+        // strict 仅约束输入参数，output_schema 始终只要求是对象。
+        let output_schema = self
+            .0
+            .output_schema
+            .map(ToolSchemaRef::validate_object)
+            .transpose()
+            .map_err(|error| {
+                S::Error::custom(format_args!(
+                    "OpenAI Responses function tool output_schema: {error}"
+                ))
+            })?;
         ResponsesToolDefPayload {
             kind: "function",
             name: self.0.name.as_str(),
             description: self.0.description,
-            parameters: CheckedSchemaRef(self.0.parameters, true),
+            parameters,
             strict,
             allowed_callers: AllowedCallersView::project(
                 self.0.allowed_callers,
@@ -1050,10 +1040,7 @@ impl Serialize for ResponsesToolDefView<'_> {
             )?,
             is_async: self.0.is_async,
             defer_loading: self.0.defer_loading,
-            output_schema: self
-                .0
-                .output_schema
-                .map(|schema| CheckedSchemaRef(schema, true)),
+            output_schema,
         }
         .serialize(serializer)
     }

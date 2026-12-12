@@ -1761,8 +1761,30 @@ fn shared_settings_only_affect_protocols_that_support_them() {
     assert_eq!(&tool["output_schema"], result);
     assert_eq!(resp_body["service_tier"], "ultrafast");
 
-    // 过滤后没有适用值时，整个字段省略，避免空列表或额外开启推理。
     let plain_anth = encode(anth, basic, base);
+    // 旧版录制的 Schema 没有关闭额外属性，作为输出定义时不继承输入的 strict。
+    let legacy = recorded_chat(&recordings, "deprecated_functions_and_function_call");
+    let output = &legacy["request"]["functions"][0]["parameters"];
+    let raw = serde_json::to_string(output).unwrap();
+    let raw_tool = basic.with_output_schema(ToolSchemaRef::RawJson(&raw));
+    let value_tool = basic.with_output_schema(ToolSchemaRef::Value(output));
+    let bytes = encode(responses, raw_tool, base);
+    assert_eq!(bytes, encode(responses, value_tool, base));
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["tools"][0]["strict"], true);
+    assert_eq!(&body["tools"][0]["output_schema"], output);
+
+    // 同一份不完整的原文只影响声明该字段的 Responses 请求。
+    let truncated = raw.strip_suffix('}').unwrap();
+    let invalid = basic.with_output_schema(ToolSchemaRef::RawJson(truncated));
+    assert_eq!(encode(chat, invalid, base), plain_chat);
+    assert_eq!(encode(anth, invalid, base), plain_anth);
+    let definitions = [invalid];
+    let cfg = base.with_tools(ToolsConfig::from_custom(&definitions));
+    let request = SerializationRequest::from_items(&items, &cfg);
+    assert!(serialize_request(responses, &request).is_err());
+
+    // 过滤后没有适用值时，整个字段省略，避免空列表或额外开启推理。
     let plain_resp = encode(responses, basic, base);
     assert_eq!(
         encode(anth, basic.with_allowed_callers(&callers[..1]), base),

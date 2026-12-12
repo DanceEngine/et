@@ -1,5 +1,6 @@
 //! `OpenAI` Responses `input` 序列、前置校验、消息与多模态内容块零拷贝视图。
 
+use aelita_json::JsonText;
 use aelita_protocol::anthropic::types::content::ContentBlock as MessagesContentBlock;
 use aelita_protocol::openai::responses::input::InputItem;
 use aelita_protocol::openai::responses::items::{
@@ -23,10 +24,10 @@ use serde::{
 };
 
 use crate::common::{
-    Base64DataUrlView, CompactionResolution, JsonMapArgumentsView, ToolArgumentsView, join_text,
-    native_compaction_matches_endpoint, non_blank, resolve_compaction,
+    Base64DataUrlView, CompactionResolution, join_text, native_compaction_matches_endpoint,
+    non_blank, resolve_compaction,
 };
-use crate::openai_common::{OpenAiTextPart, PromptCacheBreakpoint};
+use crate::openai_common::{OpenAiTextPart, PromptCacheBreakpoint, function_arguments};
 
 use super::replay::{
     ReasoningReplay, responses_wire_phase, serialize_backend_tool_call,
@@ -397,7 +398,7 @@ fn serialize_assistant_item<S: SerializeSeq>(
                     kind: "function_call",
                     call_id: tool.id.as_str(),
                     name: tool.name.as_str(),
-                    arguments: ToolArgumentsView(tool),
+                    arguments: function_arguments(tool),
                 })?;
             }
             ContentBlock::Text(_)
@@ -515,7 +516,7 @@ fn serialize_anthropic_blocks_as_responses<S: SerializeSeq>(
             kind: "function_call",
             call_id: &tool.id,
             name: &tool.name,
-            arguments: JsonMapArgumentsView(&tool.input),
+            arguments: JsonText::Map(&tool.input),
         })?;
         start = index + 1;
     }
@@ -638,12 +639,12 @@ enum OutputPartView<'a> {
 }
 
 #[derive(Serialize)]
-struct FunctionCallItemView<'a, A: Serialize> {
+struct FunctionCallItemView<'a> {
     #[serde(rename = "type")]
     kind: &'static str,
     call_id: &'a str,
     name: &'a str,
-    arguments: A,
+    arguments: JsonText<'a>,
 }
 
 #[derive(Serialize)]

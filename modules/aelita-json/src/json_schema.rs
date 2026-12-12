@@ -3,12 +3,14 @@
 use std::collections::BTreeMap;
 
 use aelita_protocol::anthropic::types::tools::InputSchema;
+use serde::{Serialize, Serializer, ser::Error as SerializeError};
 use serde_json::Value;
 use smallvec::SmallVec;
 use thiserror::Error;
 
-use crate::fast_json::{Cursor, JsonError, JsonString};
+use crate::fast_json::{Cursor, JsonError, JsonString, validate_json, validate_raw_json_object};
 use crate::schema_input::{Elements, Fields, Node};
+use crate::serialize::serialize_validated_raw;
 
 /// 根 Schema 占一层；properties 等容器本身不计入 Schema 层数。
 pub const MAX_SCHEMA_DEPTH: usize = 64;
@@ -136,6 +138,99 @@ impl SchemaError {
             kind,
         }
     }
+}
+
+/// 工具定义可以借用结构化值，也可以直接借用预编码的 Schema 原文。
+#[derive(Debug, Clone, Copy)]
+pub enum ToolSchemaRef<'a> {
+    Value(&'a Value),
+    RawJson(&'a str),
+}
+
+impl<'a> ToolSchemaRef<'a> {
+    #[must_use]
+    pub const fn as_value(self) -> Option<&'a Value> {
+        match self {
+            Self::Value(v) => Some(v),
+            Self::RawJson(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn raw_len(self) -> Option<usize> {
+        match self {
+            Self::Value(_) => None,
+            Self::RawJson(r) => Some(r.len()),
+        }
+    }
+
+    /// 仅要求根节点是 JSON 对象，不要求声明对象类型。
+    pub fn validate_object(self) -> Result<CheckedSchemaRef<'a>, SchemaError> {
+        match self {
+            Self::Value(value) => {
+                value.as_object().ok_or(SchemaErrorKind::ExpectedObject)?;
+            }
+            Self::RawJson(raw) => validate_raw_json_object(raw)?,
+        }
+        Ok(CheckedSchemaRef(self))
+    }
+
+    /// 根节点必须明确声明对象类型，子节点不套用严格模式规则。
+    pub fn validate_root_object(self) -> Result<CheckedSchemaRef<'a>, SchemaError> {
+        match self {
+            Self::Value(value) => validate_root_object_schema(value)?,
+            Self::RawJson(raw) => validate_raw_root_object_schema(raw)?,
+        }
+        Ok(CheckedSchemaRef(self))
+    }
+
+    /// 只读检查整个 Schema，保留调用方提供的字段和原文。
+    pub fn validate_strict(
+        self,
+        dialect: SchemaDialect,
+    ) -> Result<CheckedSchemaRef<'a>, SchemaError> {
+        match self {
+            Self::Value(value) => validate_value_strict_schema(value, dialect)?,
+            Self::RawJson(raw) => validate_raw_strict_schema(raw, dialect)?,
+        }
+        Ok(CheckedSchemaRef(self))
+    }
+}
+
+/// 只允许通过校验得到此视图。序列化时不再选择方言或重建对象。
+pub struct CheckedSchemaRef<'a>(ToolSchemaRef<'a>);
+
+impl Serialize for CheckedSchemaRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            ToolSchemaRef::Value(value) => value.serialize(serializer),
+            ToolSchemaRef::RawJson(raw) => serialize_validated_raw(raw, serializer),
+        }
+    }
+}
+
+impl Serialize for ToolSchemaRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // 直接序列化时没有协议指定的方言，仍需阻止无效原文进入外部序列化器。
+        match self {
+            Self::Value(value) => value.serialize(serializer),
+            Self::RawJson(raw) => {
+                validate_json(raw).map_err(S::Error::custom)?;
+                serialize_validated_raw(raw, serializer)
+            }
+        }
+    }
+}
+
+/// 比较两种 Schema 表示，不分配临时对象，也不依赖字段的迭代顺序。
+#[must_use]
+pub fn schema_matches_map(schema: &Value, fields: &BTreeMap<String, Value>) -> bool {
+    schema.as_object().is_some_and(|object| {
+        object.len() == fields.len()
+            && fields
+                .iter()
+                .all(|(key, value)| object.get(key) == Some(value))
+    })
 }
 
 /// 仅验证根节点及其显式 object 类型，允许非严格工具定义。

@@ -25,7 +25,6 @@ use aelita_protocol::anthropic::types::tools::{
     WebFetchUrlSourceRule, WebFetchUrlSources,
 };
 use serde::ser::Error as SerializeError;
-use serde_json::Value;
 
 fn require_non_empty<E: SerializeError>(value: &str, field: &str) -> Result<(), E> {
     if value.is_empty() {
@@ -1243,16 +1242,6 @@ pub(super) fn validate_thinking_options<E: SerializeError>(
     };
     for spec in list {
         validate_fallback_spec(spec, base_max_tokens, interleaved)?;
-    }
-    Ok(())
-}
-
-#[inline]
-pub(super) fn validate_json_object<E: SerializeError>(value: &Value, field: &str) -> Result<(), E> {
-    if !value.is_object() {
-        return Err(E::custom(format!(
-            "Anthropic {field} must be a JSON object"
-        )));
     }
     Ok(())
 }

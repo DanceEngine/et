@@ -19,6 +19,16 @@ use crate::scan::Scanner;
 // serde_json 的 RawValue 以同名的单字段结构传递原文。
 const RAW_VALUE_TOKEN: &str = "$serde_json::private::RawValue";
 
+// 仅供已校验的原文使用。外部 Serde 写入器收到此标记后会直接输出原文。
+pub(super) fn serialize_validated_raw<S: Serializer>(
+    raw: &str,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut fields = serializer.serialize_struct(RAW_VALUE_TOKEN, 1)?;
+    fields.serialize_field(RAW_VALUE_TOKEN, raw)?;
+    fields.end()
+}
+
 /// 将一个可序列化的值写入新缓冲区。
 pub fn to_vec<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, Error> {
     let mut out = Vec::new();

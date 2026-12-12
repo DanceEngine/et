@@ -1,5 +1,6 @@
 //! Anthropic Messages 同角色合并分组与三趟零拷贝消息序列化。
 
+use aelita_json::Value;
 use aelita_protocol::anthropic::types::content::{
     Citation, CitationCharLocation, CitationContentBlockLocation, CitationPageLocation,
     CitationSearchResultLocation, CitationWebSearchResultLocation,
@@ -15,7 +16,6 @@ use serde::{
     Serialize, Serializer,
     ser::{SerializeMap, SerializeSeq},
 };
-use serde_json::Value;
 use std::collections::BTreeMap;
 
 use crate::common::{

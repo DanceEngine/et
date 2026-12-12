@@ -6,7 +6,7 @@ mod validate;
 
 use std::collections::BTreeMap;
 
-use aelita_json::{SchemaDialect, validate_raw_json_object};
+use aelita_json::{CheckedSchemaRef, schema_matches_map};
 use aelita_protocol::openai::completions::request::{
     ChatCompletionAudioParam, ChatCompletionPredictionContent, ChatCompletionStreamOptions,
     ChatModality, ChatModerationConfig, ChatPromptCacheOptions, ChatPromptCacheRetention,
@@ -27,12 +27,13 @@ use serde::{
 
 use crate::common::non_blank;
 use crate::config::{
-    CheckedSchemaRef, EffortReasoning, HostedTool, JsonSchemaFormat, OutputFormat, ReasoningConfig,
-    ReasoningLevel, RequestMode, SerializationRequest, ServiceTier, StopSequences, TextVerbosity,
-    ToolDefSource, ToolDefinition, ToolSchemaRef, ToolsConfig, has_function_named,
+    EffortReasoning, HostedTool, JsonSchemaFormat, OutputFormat, ReasoningConfig, ReasoningLevel,
+    RequestMode, SerializationRequest, ServiceTier, StopSequences, TextVerbosity, ToolDefSource,
+    ToolDefinition, ToolsConfig, has_function_named,
 };
 use crate::openai_common::{
-    OpenAiJsonSchemaPayload, validate_openai_output_format, validate_prompt_cache_key,
+    OpenAiJsonSchemaPayload, check_openai_schema, validate_openai_output_format,
+    validate_prompt_cache_key,
 };
 
 use messages::{ChatMessagesBody, OpenAIMessagesView, validate_and_check_chat_items};
@@ -269,17 +270,13 @@ fn same_format(format: &OutputFormat<'_>, typed: &ChatResponseFormat) -> bool {
                 return false;
             };
             let native = &wrapper.json_schema;
-            let (Some(schema), Some(map)) = (format.schema.as_object(), native.schema.as_ref())
-            else {
+            let Some(map) = native.schema.as_ref() else {
                 return false;
             };
             format.name.as_str() == native.name
                 && format.description == native.description.as_deref()
                 && format.strict == (native.strict == Some(true))
-                && schema.len() == map.len()
-                && map
-                    .iter()
-                    .all(|(key, value)| schema.get(key) == Some(value))
+                && schema_matches_map(format.schema, map)
         }
     }
 }
@@ -649,30 +646,14 @@ impl Serialize for OpenAIToolFunctionView<'_> {
                 "OpenAI Chat Completions function tool name must be 1..=64 ASCII characters matching [a-zA-Z0-9_-]",
             ));
         }
-        // Chat 函数只接受名称、描述、参数和 strict，其他协议的扩展属性不参与校验。
-        if self.0.strict == Some(true) {
-            self.0
-                .parameters
-                .validate_strict::<S::Error>(SchemaDialect::OpenAiStrict)?;
-        } else {
-            match self.0.parameters {
-                ToolSchemaRef::Value(v) if !v.is_object() => {
-                    return Err(S::Error::custom(
-                        "OpenAI Chat Completions function tool parameters must be a JSON object",
-                    ));
-                }
-                ToolSchemaRef::Value(_) => {
-                    // 非 strict 模式仅要求参数 Schema 为 JSON 对象。
-                }
-                ToolSchemaRef::RawJson(raw) => {
-                    validate_raw_json_object(raw).map_err(S::Error::custom)?
-                }
-            }
-        }
         OpenAIToolFunctionPayload {
             name: self.0.name.as_str(),
             description: self.0.description,
-            parameters: CheckedSchemaRef(self.0.parameters, true),
+            parameters: check_openai_schema::<S::Error>(
+                self.0.parameters,
+                self.0.strict == Some(true),
+                "Chat Completions function tool parameters",
+            )?,
             strict: self.0.strict,
         }
         .serialize(serializer)

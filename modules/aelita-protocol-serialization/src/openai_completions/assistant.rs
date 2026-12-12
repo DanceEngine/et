@@ -3,18 +3,15 @@
 use std::collections::BTreeMap;
 use std::fmt::{self, Display, Formatter};
 
+use aelita_json::{JsonText, Value};
 use aelita_protocol::anthropic::types::content::ContentBlock as MessagesContentBlock;
 use aelita_protocol::openai::completions::input::AssistantAudioRef;
 use aelita_types::basic_types::{ContentBlock, ToolUse};
 use aelita_types::context::{AssistantItem, BackendToolCallItem, ConversationItem};
 use serde::{Serialize, Serializer, ser::SerializeSeq};
-use serde_json::Value;
 
-use crate::common::{
-    BackendToolSummaryView, FlatItemIter, JsonMapArgumentsView, ToolArgumentsView, join_text,
-    non_blank,
-};
-use crate::openai_common::OpenAiTextPart;
+use crate::common::{BackendToolSummaryView, FlatItemIter, join_text, non_blank};
+use crate::openai_common::{OpenAiTextPart, function_arguments};
 
 #[derive(Clone, Copy)]
 pub(super) struct TurnSummary<'a> {
@@ -416,7 +413,7 @@ impl Serialize for OpenAIToolCallsSeqView<'_> {
                         kind: "function",
                         function: ToolFnView {
                             name: tu.name.as_str(),
-                            arguments: ToolArgumentsView(tu),
+                            arguments: function_arguments(tu),
                         },
                     })?;
                 }
@@ -426,7 +423,7 @@ impl Serialize for OpenAIToolCallsSeqView<'_> {
                         kind: "function",
                         function: ToolFnView {
                             name: native.name,
-                            arguments: JsonMapArgumentsView(native.input),
+                            arguments: JsonText::Map(native.input),
                         },
                     })?;
                 }
@@ -443,15 +440,15 @@ impl Serialize for OpenAIToolCallsSeqView<'_> {
 }
 
 #[derive(Serialize)]
-struct OpenAIToolCallView<'a, A: Serialize> {
+struct OpenAIToolCallView<'a> {
     id: &'a str,
     #[serde(rename = "type")]
     kind: &'static str,
-    function: ToolFnView<'a, A>,
+    function: ToolFnView<'a>,
 }
 
 #[derive(Serialize)]
-struct ToolFnView<'a, A: Serialize> {
+struct ToolFnView<'a> {
     name: &'a str,
-    arguments: A,
+    arguments: JsonText<'a>,
 }

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use aelita_json::Value;
 use aelita_protocol::openai::responses::items::{
     AdditionalToolsItem, AdditionalToolsOutputRole, Annotation, ApplyPatchOperation,
     ApplyPatchToolCall, ApplyPatchToolCallOutput, AssistantPhase, AssistantRole,
@@ -26,7 +27,6 @@ use serde::{
     Serialize, Serializer,
     ser::{Error as SerializeError, SerializeSeq},
 };
-use serde_json::Value;
 
 use super::validate::{
     is_unknown_annotation, validate_file_search_attribute_value, validate_patch_operation,

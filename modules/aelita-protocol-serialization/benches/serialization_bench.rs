@@ -175,7 +175,7 @@ fn build_agent_100_turns_context(model: &ModelId) -> Context {
                 ContentBlock::ToolUse(ToolUse::new(
                     call_e.clone(),
                     tool_edit.clone(),
-                    // No raw_arguments -> exercises JsonArgumentsView!
+                    // 未保留参数原文，测量结构化值写入 JSON 字符串的开销。
                     ToolInput::new(json!({
                         "path": format!("src/mod_{turn}.rs"),
                         "content": format!("// patch {turn}\nfn fast_{turn}(x: u64) -> u64 {{ x.wrapping_mul(31) }}\n"),

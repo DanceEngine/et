@@ -162,7 +162,7 @@ fn zero_heap_allocations_across_all_three_protocols_and_variants() {
                 ContentBlock::ToolUse(ToolUse::new(
                     call_2.clone(),
                     tool_write,
-                    // No raw_arguments: must serialize via JsonArgumentsView with 0 allocs!
+                    // 没有参数原文时，直接从结构化值写出 JSON 字符串，全程零分配。
                     ToolInput::new(json!({"path": "out.txt", "body": "line1\n\"line2\""})),
                 )),
             ],

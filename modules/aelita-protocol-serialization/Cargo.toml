@@ -11,12 +11,12 @@ aelita-types = { workspace = true }
 bytes = { workspace = true }
 nutype = { workspace = true, features = ["serde"] }
 serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true, features = ["raw_value"] }
 thiserror = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
 jsonschema = { workspace = true }
+serde_json = { workspace = true }
 
 [[bench]]
 name = "serialization_bench"

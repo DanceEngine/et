@@ -54,6 +54,12 @@ impl JsonErrorKind {
     }
 }
 
+/// JSON 语法只允许空格、制表符、回车和换行作为分隔空白。
+#[must_use]
+pub const fn is_json_whitespace(byte: u8) -> bool {
+    byte == b' ' || byte == b'\t' || byte == b'\r' || byte == b'\n'
+}
+
 /// 检查一个完整的 JSON 值，接受两端的 JSON 空白，拒绝孤立的 UTF-16 代理项。
 pub fn validate_json(raw: &str) -> Result<(), JsonError> {
     let mut cursor = Cursor::new(raw);
@@ -107,7 +113,7 @@ impl<'a> Cursor<'a> {
 
     #[inline]
     fn whitespace(&mut self) {
-        while let Some(b' ' | b'\t' | b'\r' | b'\n') = self.peek() {
+        while self.peek().is_some_and(is_json_whitespace) {
             self.pos += 1;
         }
     }

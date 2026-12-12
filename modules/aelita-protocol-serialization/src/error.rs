@@ -15,5 +15,5 @@ pub enum ConfigError {
 #[derive(Debug, Error)]
 pub enum SerializationError {
     #[error(transparent)]
-    Json(#[from] serde_json::Error),
+    Json(#[from] aelita_json::Error),
 }

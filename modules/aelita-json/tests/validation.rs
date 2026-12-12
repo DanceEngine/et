@@ -5,10 +5,10 @@ use std::error::Error;
 use std::fmt::Write;
 
 use aelita_json::{
-    JsonErrorKind, SchemaDialect, SchemaErrorKind, is_valid_json, validate_anthropic_input_schema,
-    validate_json, validate_map_strict_schema, validate_raw_json_object,
-    validate_raw_root_object_schema, validate_raw_strict_schema, validate_root_object_schema,
-    validate_value_strict_schema,
+    JsonErrorKind, JsonText, SchemaDialect, SchemaErrorKind, ToolSchemaRef, is_valid_json,
+    validate_anthropic_input_schema, validate_json, validate_map_strict_schema,
+    validate_raw_json_object, validate_raw_root_object_schema, validate_raw_strict_schema,
+    validate_root_object_schema, validate_value_strict_schema,
 };
 use aelita_protocol::anthropic::types::tools::InputSchema;
 use serde_json::Value;
@@ -44,6 +44,16 @@ fn recorded_arguments_require_a_complete_object() -> Result<(), Box<dyn Error>> 
             .as_str()
             .ok_or("录制中缺少工具参数原文")?;
     validate_raw_json_object(arguments)?;
+    let value: Value = serde_json::from_str(arguments)?;
+    let original = JsonText::Value {
+        value: &value,
+        raw: Some(arguments),
+    };
+    assert_eq!(
+        aelita_json::to_vec(&original)?,
+        serde_json::to_vec(arguments)?
+    );
+    let fallback = serde_json::to_vec(&serde_json::to_string(&value)?)?;
     // 在每个 UTF-8 字符边界模拟接收中断，包含多字节字符之后的截断。
     for (end, _) in arguments.char_indices() {
         let prefix = arguments.get(..end).ok_or("无效的参数切分位置")?;
@@ -52,6 +62,12 @@ fn recorded_arguments_require_a_complete_object() -> Result<(), Box<dyn Error>> 
             Err(end)
         );
         assert!(!is_valid_json(prefix));
+        // 录制参数截断后，从完整的结构化输入写出同一个字符串字段。
+        let partial = JsonText::Value {
+            value: &value,
+            raw: Some(prefix),
+        };
+        assert_eq!(aelita_json::to_vec(&partial)?, fallback);
     }
     Ok(())
 }
@@ -76,6 +92,9 @@ fn recorded_non_json_text_reports_the_first_invalid_byte() -> Result<(), Box<dyn
         let syntax = validate_json(text).err().ok_or("录制文本包含无效 JSON")?;
         assert_eq!(syntax.kind, kind);
         assert_eq!(syntax.offset, 2);
+        let raw = ToolSchemaRef::RawJson(text);
+        assert!(serde_json::to_vec(&raw).is_err());
+        assert!(aelita_json::to_vec(&raw).is_err());
         let expected = SchemaErrorKind::Json(syntax);
         for result in [
             validate_raw_root_object_schema(text),
@@ -238,7 +257,10 @@ fn official_definitions_agree_across_schema_inputs() -> Result<(), Box<dyn Error
 }
 
 mod serialization {
-    use super::{BTreeMap, CHAT_SCHEMA, Error, RECORDINGS, RawValue, Value, recording};
+    use super::{
+        BTreeMap, CHAT_SCHEMA, Error, JsonText, RECORDINGS, RawValue, ToolSchemaRef, Value,
+        recording,
+    };
     use aelita_json::{
         FastJsonSerializer, fmt_json_map, fmt_json_value, serialize_into, to_vec, to_writer,
     };
@@ -248,7 +270,6 @@ mod serialization {
     };
     use aelita_protocol::openai::responses::input::InputItem;
     use serde::{Deserialize, Serialize, Serializer};
-    use std::fmt;
 
     fn check_bytes(message: &impl Serialize, name: &Value) -> Result<(), serde_json::Error> {
         let expected = serde_json::to_vec(message)?;
@@ -328,6 +349,29 @@ mod serialization {
     }
 
     #[test]
+    fn schema_and_argument_text_preserve_distinct_wire_types() -> Result<(), Box<dyn Error>> {
+        // 同一份官方原文作为 Schema 时直接嵌入，作为字符串字段时只转义一层。
+        let schema = ToolSchemaRef::RawJson(CHAT_SCHEMA);
+        let value: Value = serde_json::from_str(CHAT_SCHEMA)?;
+        let text = JsonText::Value {
+            value: &value,
+            raw: Some(CHAT_SCHEMA),
+        };
+        let checked = schema.validate_object()?;
+        assert!(schema.validate_root_object().is_err());
+        assert_eq!(serde_json::to_vec(&schema)?, CHAT_SCHEMA.as_bytes());
+        assert_eq!(to_vec(&checked)?, CHAT_SCHEMA.as_bytes());
+        assert_eq!(serde_json::to_value(&checked)?, value);
+        let expected = serde_json::to_vec(CHAT_SCHEMA)?;
+        assert_eq!(to_vec(&text)?, expected);
+        assert_eq!(serde_json::to_vec(&text)?, expected);
+        let mut bytes = Vec::new();
+        to_writer(&mut bytes, &text)?;
+        assert_eq!(bytes, expected);
+        Ok(())
+    }
+
+    #[test]
     fn append_preserves_raw_schema_and_rolls_back_on_protocol_error() -> Result<(), Box<dyn Error>>
     {
         let entries: Vec<Value> = serde_json::from_str(RECORDINGS)?;
@@ -355,19 +399,18 @@ mod serialization {
         let mut text = String::new();
         fmt_json_value(&value, &mut text)?;
         assert_eq!(text, serde_json::to_string(&value)?);
-        let mut bytes = Vec::new();
-        let arguments = fmt::from_fn(|out| fmt_json_value(&value, out));
-        FastJsonSerializer::new(&mut bytes).collect_str(&arguments)?;
-        assert_eq!(bytes, serde_json::to_vec(&text)?);
+        let arguments = JsonText::Value {
+            value: &value,
+            raw: None,
+        };
+        assert_eq!(to_vec(&arguments)?, serde_json::to_vec(&text)?);
 
         let schema: BTreeMap<String, Value> = serde_json::from_str(CHAT_SCHEMA)?;
         text.clear();
         fmt_json_map(&schema, &mut text)?;
         assert_eq!(text, serde_json::to_string(&schema)?);
-        bytes.clear();
-        let arguments = fmt::from_fn(|out| fmt_json_map(&schema, out));
-        FastJsonSerializer::new(&mut bytes).collect_str(&arguments)?;
-        assert_eq!(bytes, serde_json::to_vec(&text)?);
+        let arguments = JsonText::Map(&schema);
+        assert_eq!(to_vec(&arguments)?, serde_json::to_vec(&text)?);
         Ok(())
     }
 }

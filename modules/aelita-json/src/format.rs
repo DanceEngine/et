@@ -3,8 +3,10 @@
 use std::collections::BTreeMap;
 use std::fmt::{self, Write};
 
+use serde::{Serialize, Serializer};
 use serde_json::Value;
 
+use crate::fast_json::is_valid_json;
 use crate::scan::{Scanner, short_escape};
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -144,4 +146,27 @@ pub fn fmt_json_map(map: &BTreeMap<String, Value>, out: &mut impl Write) -> fmt:
     let mut text = StackText::new(out);
     text.object(map.iter())?;
     text.flush()
+}
+
+/// 将借用的 JSON 编码成一个字符串字段。原文有效时保留空白、键顺序和数字拼写。
+pub enum JsonText<'a> {
+    Value {
+        value: &'a Value,
+        raw: Option<&'a str>,
+    },
+    Map(&'a BTreeMap<String, Value>),
+}
+
+impl Serialize for JsonText<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Value { raw: Some(raw), .. } if is_valid_json(raw) => {
+                serializer.serialize_str(raw)
+            }
+            Self::Value { value, .. } => {
+                serializer.collect_str(&fmt::from_fn(|out| fmt_json_value(value, out)))
+            }
+            Self::Map(map) => serializer.collect_str(&fmt::from_fn(|out| fmt_json_map(map, out))),
+        }
+    }
 }

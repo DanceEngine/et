@@ -1,10 +1,10 @@
 //! `OpenAI` Chat Completions 与 Responses 共享的线协议映射与结构化输出视图。
 
-use aelita_json::{SchemaDialect, validate_value_strict_schema};
+use aelita_json::{CheckedSchemaRef, JsonText, SchemaDialect, ToolSchemaRef, Value};
+use aelita_types::basic_types::ToolUse;
 use serde::{Serialize, ser::Error as SerializeError};
-use serde_json::Value;
 
-use crate::config::{JsonSchemaFormat, OutputFormat, SchemaName, ServiceTier};
+use crate::config::{OutputFormat, SchemaName, ServiceTier};
 
 // 原生请求可在流式与普通 HTTP 之间复用。只在需要去掉 stream_options 时
 // 借用各字段直接写出，完整解构使新增的协议字段在编译时得到检查。
@@ -96,26 +96,39 @@ pub(crate) fn validate_prompt_cache_key<E: SerializeError>(key: Option<&str>) ->
     Ok(())
 }
 
+// Chat 和 Responses 的 function.arguments 都是 JSON 字符串。
+pub(crate) fn function_arguments(tool: &ToolUse) -> JsonText<'_> {
+    JsonText::Value {
+        value: tool.input.as_value(),
+        raw: tool.raw_arguments.as_deref(),
+    }
+}
+
+// 两个 OpenAI 接口共用严格模式规则，非严格模式只要求 Schema 为对象。
+pub(crate) fn check_openai_schema<'a, E: SerializeError>(
+    schema: ToolSchemaRef<'a>,
+    strict: bool,
+    field: &str,
+) -> Result<CheckedSchemaRef<'a>, E> {
+    if strict {
+        schema.validate_strict(SchemaDialect::OpenAiStrict)
+    } else {
+        schema.validate_object()
+    }
+    .map_err(|error| E::custom(format_args!("OpenAI {field}: {error}")))
+}
+
 pub(crate) fn validate_openai_output_format<E: SerializeError>(
     format: &OutputFormat<'_>,
 ) -> Result<(), E> {
     match format {
         OutputFormat::Text | OutputFormat::JsonObject => Ok(()),
-        OutputFormat::JsonSchema(JsonSchemaFormat {
-            schema,
-            strict: true,
-            ..
-        }) => validate_value_strict_schema(schema, SchemaDialect::OpenAiStrict).map_err(E::custom),
-        OutputFormat::JsonSchema(JsonSchemaFormat {
-            schema,
-            strict: false,
-            ..
-        }) => {
-            if !schema.is_object() {
-                return Err(E::custom(
-                    "structured output json_schema root must be a JSON object",
-                ));
-            }
+        OutputFormat::JsonSchema(format) => {
+            check_openai_schema::<E>(
+                ToolSchemaRef::Value(format.schema),
+                format.strict,
+                "structured output json_schema",
+            )?;
             Ok(())
         }
     }
