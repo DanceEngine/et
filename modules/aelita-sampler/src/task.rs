@@ -1,11 +1,13 @@
-//! 单请求异步执行管道（`TaskRunner`）：凭据刷新、单次 Zstd 压缩、重试、有界 Unary / 复用定时器 SSE 与三协议解码。
+//! 单请求异步执行管道（`TaskRunner`）：凭据刷新、单次 Zstd 压缩、重试与 HTTP/1.1 回退、有界 Unary / 复用定时器 SSE、Doom-Loop 检测与三协议实时解码。
 
+use std::collections::VecDeque;
 use std::future::pending;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aelita_types::id::Timestamp;
+use aelita_types::protocol::{ApiProtocol, Usage};
 use bytes::{Bytes, BytesMut};
 use futures::{Stream, StreamExt};
 use reqwest::Response;
@@ -16,14 +18,25 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant as TokioInstant, sleep, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 
+use crate::anthropic::{self, AnthropicStreamDecoder, FrameStepOutcome, UnaryDecodeError};
+use crate::client::{DecodeContext, StreamOptions};
 use crate::compression;
 use crate::doom_loop::{DoomLoopDetector, DoomLoopSignal};
 use crate::endpoint::{AuthScheme, Endpoint, error_detail};
-use crate::error::{ApiErrorCode, CredentialError, SentCredentialState, TransportError};
-use crate::event::{SamplerEvent, Usage};
+use crate::error::{
+    ApiErrorCode, CredentialError, SentCredentialState, TransportError, parse_error_code,
+};
+use crate::event::{
+    CompletedMessage, DeltaEvent, DoomLoopSignalsEvent, ModelMetadata, RawBodyEvent, RawSseEvent,
+    RequestFailure, RetryEvent, SamplerEnvelope, StreamEnded, StreamEvent, StreamStarted,
+};
+use crate::metadata::{extract_model_metadata, now_timestamp};
 use crate::metrics::{InferenceLatencyStats, LatencyTracker, TtftOutcome, duration_ms_between};
+use crate::openai_chat::{self, OpenAiChatStreamDecoder};
+use crate::openai_responses::{self, OpenAiResponsesStreamDecoder};
 use crate::request::{
-    FrameClassifier, FrameMetricClass, ResponseDecode, ResponseMode, SamplerRequest,
+    FrameClassifier, FrameMetricClass, ProtocolDecodeContext, ResponseDecode, ResponseMode,
+    SamplerRequest,
 };
 use crate::retry::{
     RetryDecision, RetryPolicy, classify_header_timeout_retry, classify_http_status_retry,
@@ -31,8 +44,6 @@ use crate::retry::{
 };
 use crate::ring_buffer::QueuedRequest;
 use crate::sse::{SseError, SseEvent, SseStream};
-use crate::stream::metadata::{extract_model_metadata, now_timestamp, parse_error_code};
-use crate::stream::{ProtocolStreamDecoder, StreamStep, StreamTerminal};
 use crate::transport::ResolvedClients;
 use crate::types::{
     AttemptNumber, DurationMs, HttpStatusCode, RequestId, SecretToken, is_http_rate_limited,
@@ -53,6 +64,7 @@ enum CancellationCause {
     Explicit,
     ReceiverClosed,
 }
+
 enum OpenOutcome {
     Opened {
         response: Response,
@@ -64,6 +76,7 @@ enum OpenOutcome {
     Failed(TransportError),
     Cancelled(CancellationCause),
 }
+
 enum BodyOutcome {
     Body(Bytes),
     Overflow,
@@ -71,21 +84,138 @@ enum BodyOutcome {
     Timeout,
     Cancelled(CancellationCause),
 }
+
 enum SsePoll {
     Event(Option<Result<SseEvent, SseError>>),
     IdleTimeout,
     Cancelled(CancellationCause),
 }
+
+enum ProtocolDecoder {
+    Anthropic(AnthropicStreamDecoder),
+    OpenAiChat(OpenAiChatStreamDecoder),
+    OpenAiResponses(OpenAiResponsesStreamDecoder),
+}
+
+impl ProtocolDecoder {
+    fn new(
+        ctx: ProtocolDecodeContext,
+        stream_options: StreamOptions,
+        received_at: Timestamp,
+    ) -> Self {
+        let decode = DecodeContext {
+            model_id: ctx.model_id,
+            reasoning_effort: ctx.reasoning_effort,
+        };
+        match ctx.protocol {
+            ApiProtocol::AnthropicMessages => Self::Anthropic(AnthropicStreamDecoder::new(
+                decode,
+                stream_options.emit_deltas,
+                received_at,
+            )),
+            ApiProtocol::OpenAiChatCompletions => Self::OpenAiChat(OpenAiChatStreamDecoder::new(
+                decode,
+                stream_options.emit_deltas,
+                ctx.reasoning_deltas_cumulative,
+                received_at,
+            )),
+            ApiProtocol::OpenAiResponses => Self::OpenAiResponses(
+                OpenAiResponsesStreamDecoder::new(decode, stream_options.emit_deltas, received_at),
+            ),
+        }
+    }
+
+    fn received_usage(&self) -> Option<Usage> {
+        match self {
+            Self::Anthropic(dec) => dec.received_usage(),
+            Self::OpenAiChat(dec) => dec.received_usage(),
+            Self::OpenAiResponses(dec) => dec.received_usage(),
+        }
+    }
+
+    fn push_sse_frame(
+        &mut self,
+        event: Option<&str>,
+        data: &[u8],
+        received_at: Instant,
+        latency: &mut LatencyTracker,
+        pending: &mut VecDeque<StreamEvent>,
+    ) -> Result<FrameStepOutcome, TransportError> {
+        match self {
+            Self::Anthropic(dec) => dec.push_sse_frame(event, data, received_at, latency, pending),
+            Self::OpenAiChat(dec) => dec.push_sse_frame(data, received_at, latency, pending),
+            Self::OpenAiResponses(dec) => {
+                dec.push_sse_frame(event, data, received_at, latency, pending)
+            }
+        }
+    }
+
+    fn finish_terminal(
+        self,
+        ended_at: Instant,
+        latency: &mut LatencyTracker,
+        pending: &mut VecDeque<StreamEvent>,
+    ) -> Result<(), TransportError> {
+        match self {
+            Self::Anthropic(dec) => dec.finish_terminal(ended_at, latency, pending, Vec::new()),
+            Self::OpenAiChat(dec) => dec.finish_terminal(ended_at, latency, pending, Vec::new()),
+            Self::OpenAiResponses(dec) => {
+                dec.finish_terminal(ended_at, latency, pending, Vec::new())
+            }
+        }
+    }
+
+    fn finish_eof(
+        self,
+        frames_delivered: u64,
+        ended_at: Instant,
+        latency: &mut LatencyTracker,
+        pending: &mut VecDeque<StreamEvent>,
+    ) -> Result<(), TransportError> {
+        match self {
+            Self::Anthropic(dec) => {
+                dec.finish_eof(frames_delivered, ended_at, latency, pending, Vec::new())
+            }
+            Self::OpenAiChat(dec) => {
+                dec.finish_eof(frames_delivered, ended_at, latency, pending, Vec::new())
+            }
+            Self::OpenAiResponses(dec) => dec.finish_eof(frames_delivered),
+        }
+    }
+
+    fn decode_unary(
+        ctx: &ProtocolDecodeContext,
+        received_at: Timestamp,
+        raw_bytes: &[u8],
+    ) -> Result<(Option<ModelMetadata>, CompletedMessage), Box<UnaryDecodeError>> {
+        let decode = DecodeContext {
+            model_id: ctx.model_id.clone(),
+            reasoning_effort: ctx.reasoning_effort,
+        };
+        match ctx.protocol {
+            ApiProtocol::AnthropicMessages => {
+                anthropic::decode_unary_bytes(raw_bytes, &decode, received_at)
+            }
+            ApiProtocol::OpenAiChatCompletions => {
+                openai_chat::decode_unary_bytes(raw_bytes, &decode, received_at)
+            }
+            ApiProtocol::OpenAiResponses => {
+                openai_responses::decode_unary_bytes(raw_bytes, &decode, received_at)
+            }
+        }
+    }
+}
+
 enum SseMode {
     Raw(Option<FrameClassifier>),
-    Protocol(ProtocolStreamDecoder),
+    Protocol(Box<ProtocolDecoder>),
 }
 
 impl SseMode {
     fn usage(&self) -> Option<Usage> {
         match self {
             Self::Raw(_) => None,
-            Self::Protocol(d) => d.received_usage(),
+            Self::Protocol(dec) => dec.received_usage(),
         }
     }
 }
@@ -99,24 +229,11 @@ async fn next_sse<S: Stream<Item = reqwest::Result<Bytes>>>(
     }
 }
 
-fn sse_err_to_transport(err: SseError, frames_delivered: u64) -> TransportError {
-    match err {
-        SseError::Transport(e) => TransportError::StreamBroken {
-            frames_delivered,
-            detail: error_detail(&e),
-        },
-        SseError::BufferOverflow { limit } => TransportError::BufferOverflow { limit },
-        SseError::Utf8(e) => TransportError::ProtocolDecode {
-            detail: format!("invalid UTF-8 in SSE stream: {e}"),
-        },
-    }
-}
-
 struct TaskRunner {
     request_id: RequestId,
     endpoint: Arc<Endpoint>,
     clients: ResolvedClients,
-    response_tx: mpsc::Sender<SamplerEvent>,
+    response_tx: mpsc::Sender<SamplerEnvelope>,
     actor_cancel: CancellationToken,
     req_cancel: Option<CancellationToken>,
     idle_timeout: Duration,
@@ -124,6 +241,7 @@ struct TaskRunner {
     retry_policy: RetryPolicy,
     latency: LatencyTracker,
     detector: Option<DoomLoopDetector>,
+    stream_options: StreamOptions,
     emit_raw_frames: bool,
 }
 
@@ -148,6 +266,7 @@ pub(crate) async fn run_request_task(ctx: TaskContext) {
         retry_policy: options.retry_policy.unwrap_or(ctx.default_retry_policy),
         latency: LatencyTracker::new(queue_wait_ms),
         detector: options.doom_loop.map(DoomLoopDetector::new),
+        stream_options: options.stream_options,
         emit_raw_frames: options.emit_raw_frames,
     };
     if let Some(cause) = runner.check_cancelled() {
@@ -219,21 +338,18 @@ pub(crate) async fn run_request_task(ctx: TaskContext) {
     };
 
     let started_at = now_timestamp();
-    let model_metadata = extract_model_metadata(&resp_headers);
-    let mut init_events = vec![SamplerEvent::StreamStarted {
-        request_id,
+    let header_metadata =
+        extract_model_metadata(&resp_headers).map(ModelMetadata::from_response_headers);
+    let mut init_events = vec![StreamEvent::StreamStarted(StreamStarted {
         status,
         headers: resp_headers,
+        started_at,
         queue_wait_ms,
         response_headers_ms,
         attempt,
-        timestamp_ms: started_at,
-    }];
-    if let Some(metadata) = model_metadata {
-        init_events.push(SamplerEvent::ModelMetadata {
-            request_id,
-            metadata,
-        });
+    })];
+    if let Some(metadata) = header_metadata {
+        init_events.push(StreamEvent::ModelMetadata(metadata))
     }
     if !runner.send_events(init_events, None).await {
         drop(response);
@@ -261,6 +377,13 @@ pub(crate) async fn run_request_task(ctx: TaskContext) {
 }
 
 impl TaskRunner {
+    fn envelope_ok(&self, event: StreamEvent) -> SamplerEnvelope {
+        SamplerEnvelope {
+            request_id: self.request_id,
+            outcome: Ok(event),
+        }
+    }
+
     fn take_signals(&mut self) -> Vec<DoomLoopSignal> {
         self.detector
             .take()
@@ -298,7 +421,7 @@ impl TaskRunner {
 
     async fn reserve_with_cancel(
         &self,
-    ) -> Result<mpsc::Permit<'_, SamplerEvent>, CancellationCause> {
+    ) -> Result<mpsc::Permit<'_, SamplerEnvelope>, CancellationCause> {
         tokio::select! {
             biased;
             () = self.actor_cancel.cancelled() => Err(CancellationCause::Explicit),
@@ -310,10 +433,10 @@ impl TaskRunner {
         }
     }
 
-    async fn send_event(&self, event: SamplerEvent) -> Option<CancellationCause> {
+    async fn send_event(&self, event: StreamEvent) -> Option<CancellationCause> {
         match self.reserve_with_cancel().await {
             Ok(p) => {
-                p.send(event);
+                p.send(self.envelope_ok(event));
                 None
             }
             Err(c) => Some(c),
@@ -322,7 +445,7 @@ impl TaskRunner {
 
     async fn send_events(
         &mut self,
-        events: impl IntoIterator<Item = SamplerEvent>,
+        events: impl IntoIterator<Item = StreamEvent>,
         usage: Option<Usage>,
     ) -> bool {
         for ev in events {
@@ -338,7 +461,11 @@ impl TaskRunner {
         if duration.is_zero() {
             return self.check_cancelled();
         }
-        tokio::select! { biased; cause = self.wait_cancelled() => Some(cause), () = sleep(duration) => None }
+        tokio::select! {
+            biased;
+            cause = self.wait_cancelled() => Some(cause),
+            () = sleep(duration) => None,
+        }
     }
 
     fn try_send_cancelled(
@@ -347,14 +474,20 @@ impl TaskRunner {
         metrics: Option<InferenceLatencyStats>,
         signals: Vec<DoomLoopSignal>,
     ) {
-        if let Err(err) = self.response_tx.try_send(SamplerEvent::Failed {
+        let envelope = SamplerEnvelope {
             request_id: self.request_id,
-            error: Box::new(TransportError::Cancelled),
-            received_usage: usage,
-            metrics: metrics.map(Box::new),
-            doom_loop_signals: signals,
-        }) {
-            tracing::debug!(request_id = %self.request_id, %err, "response channel unavailable for Cancelled");
+            outcome: Err(Box::new(RequestFailure {
+                error: TransportError::Cancelled,
+                received_usage: usage,
+                metrics: metrics.map(Box::new),
+                doom_loop_signals: signals,
+            })),
+        };
+        match self.response_tx.try_send(envelope) {
+            Ok(()) => {}
+            Err(err) => {
+                tracing::debug!(request_id = %self.request_id, %err, "response channel unavailable for Cancelled");
+            }
         }
     }
 
@@ -377,33 +510,75 @@ impl TaskRunner {
         self.emit_cancelled(cause, usage, Some(stats));
     }
 
-    async fn emit_terminal(&self, event: SamplerEvent) {
+    async fn emit_terminal_envelope(&self, envelope: SamplerEnvelope, usage_hint: Option<Usage>) {
         match self.reserve_with_cancel().await {
-            Ok(permit) => permit.send(event),
-            Err(CancellationCause::Explicit) => match event {
-                SamplerEvent::Completed { response, .. } => self.try_send_cancelled(
-                    response.usage,
-                    Some(response.metrics),
-                    response.doom_loop_signals,
-                ),
-                SamplerEvent::RawEnded {
-                    metrics,
-                    doom_loop_signals,
-                    ..
-                } => self.try_send_cancelled(None, Some(*metrics), doom_loop_signals),
-                SamplerEvent::Failed {
-                    received_usage,
-                    metrics,
-                    doom_loop_signals,
-                    ..
-                } => {
-                    self.try_send_cancelled(received_usage, metrics.map(|b| *b), doom_loop_signals)
+            Ok(permit) => permit.send(envelope),
+            Err(CancellationCause::Explicit) => match envelope.outcome {
+                Ok(StreamEvent::StreamEnded(ended)) => {
+                    self.try_send_cancelled(
+                        usage_hint,
+                        Some(*ended.metrics),
+                        ended.doom_loop_signals,
+                    );
                 }
-                _ => {}
+                Err(fail) => {
+                    self.try_send_cancelled(
+                        fail.received_usage,
+                        fail.metrics.map(|b| *b),
+                        fail.doom_loop_signals,
+                    );
+                }
+                Ok(_) => {}
             },
             Err(CancellationCause::ReceiverClosed) => {
-                tracing::debug!(request_id = %self.request_id, "channel closed before terminal event")
+                tracing::debug!(request_id = %self.request_id, "channel closed before terminal event");
             }
+        }
+    }
+
+    async fn emit_pending_with_terminal(
+        &mut self,
+        mut pending: VecDeque<StreamEvent>,
+        usage_hint: Option<Usage>,
+    ) {
+        let signals = self.take_signals();
+        let terminal = match pending.pop_back() {
+            Some(StreamEvent::StreamEnded(mut ended)) => {
+                ended.doom_loop_signals = signals;
+                Some(StreamEvent::StreamEnded(ended))
+            }
+            Some(other) => {
+                pending.push_back(other);
+                None
+            }
+            None => None,
+        };
+        let mut final_usage = usage_hint;
+        for event in pending {
+            if let StreamEvent::Message(msg) = &event
+                && msg.usage.is_some()
+            {
+                final_usage = msg.usage;
+            }
+            if let Some(cause) = self.send_event(event).await {
+                match terminal {
+                    Some(StreamEvent::StreamEnded(ended)) => {
+                        if matches!(cause, CancellationCause::Explicit) {
+                            self.try_send_cancelled(
+                                final_usage,
+                                Some(*ended.metrics),
+                                ended.doom_loop_signals,
+                            );
+                        }
+                    }
+                    _ => self.cancel_stream(cause, final_usage),
+                }
+                return;
+            }
+        }
+        if let Some(ended_event) = terminal {
+            self.emit_terminal_envelope(self.envelope_ok(ended_event), final_usage)
+                .await;
         }
     }
 
@@ -414,14 +589,16 @@ impl TaskRunner {
         metrics: Option<InferenceLatencyStats>,
     ) {
         let signals = self.take_signals();
-        self.emit_terminal(SamplerEvent::Failed {
+        let envelope = SamplerEnvelope {
             request_id: self.request_id,
-            error: Box::new(error),
-            received_usage: usage,
-            metrics: metrics.map(Box::new),
-            doom_loop_signals: signals,
-        })
-        .await;
+            outcome: Err(Box::new(RequestFailure {
+                error,
+                received_usage: usage,
+                metrics: metrics.map(Box::new),
+                doom_loop_signals: signals,
+            })),
+        };
+        self.emit_terminal_envelope(envelope, usage).await;
     }
 
     async fn fail_stream(&mut self, error: TransportError, usage: Option<Usage>) {
@@ -447,43 +624,15 @@ impl TaskRunner {
         let metrics = self.latency.finish(Instant::now());
         if !new_signals.is_empty()
             && let Some(cause) = self
-                .send_event(SamplerEvent::DoomLoopSignals {
-                    request_id: self.request_id,
+                .send_event(StreamEvent::DoomLoopSignals(DoomLoopSignalsEvent {
                     signals: new_signals,
-                })
+                }))
                 .await
         {
             self.emit_cancelled(cause, usage, Some(metrics));
             return;
         }
         self.emit_failed(err, usage, Some(metrics)).await;
-    }
-
-    async fn emit_protocol_terminal(
-        &mut self,
-        terminal: StreamTerminal,
-        metrics: InferenceLatencyStats,
-    ) {
-        match terminal {
-            StreamTerminal::Completed(parts) => {
-                self.latency
-                    .finish_span_without_content(TtftOutcome::EndOfStream);
-                let signals = self.take_signals();
-                self.emit_terminal(SamplerEvent::Completed {
-                    request_id: self.request_id,
-                    response: Box::new(parts.into_completed(metrics, signals)),
-                })
-                .await;
-            }
-            StreamTerminal::Failed {
-                error,
-                received_usage,
-            } => {
-                self.latency.record_span_failure(&error.to_string());
-                self.latency.finish_span_without_content(TtftOutcome::Error);
-                self.emit_failed(error, received_usage, Some(metrics)).await;
-            }
-        }
     }
 
     async fn read_bounded_body(
@@ -504,15 +653,17 @@ impl TaskRunner {
             (None, None, 0);
         let push =
             |first: &mut Option<Bytes>, buf: &mut Option<BytesMut>, chunk: Bytes, cap: usize| {
-                if let Some(m) = buf.as_mut() {
-                    m.extend_from_slice(&chunk);
-                } else if let Some(prev) = first.take() {
-                    let mut combined = BytesMut::with_capacity(cap);
-                    combined.extend_from_slice(&prev);
-                    combined.extend_from_slice(&chunk);
-                    *buf = Some(combined);
-                } else {
-                    *first = Some(chunk);
+                match buf.as_mut() {
+                    Some(m) => m.extend_from_slice(&chunk),
+                    None => match first.take() {
+                        Some(prev) => {
+                            let mut combined = BytesMut::with_capacity(cap);
+                            combined.extend_from_slice(&prev);
+                            combined.extend_from_slice(&chunk);
+                            *buf = Some(combined);
+                        }
+                        None => *first = Some(chunk),
+                    },
                 }
             };
         loop {
@@ -520,7 +671,11 @@ impl TaskRunner {
                 biased;
                 cause = self.wait_cancelled() => return BodyOutcome::Cancelled(cause),
                 () = deadline.as_mut() => return BodyOutcome::Timeout,
-                res = resp.chunk() => match res { Ok(Some(c)) => c, Ok(None) => break, Err(e) => return BodyOutcome::StreamErr(e) },
+                res = resp.chunk() => match res {
+                    Ok(Some(c)) => c,
+                    Ok(None) => break,
+                    Err(e) => return BodyOutcome::StreamErr(e),
+                },
             };
             if chunk.is_empty() {
                 continue;
@@ -689,15 +844,16 @@ impl TaskRunner {
                                 Ok(e) => e,
                                 Err(c) => return OpenOutcome::Cancelled(c),
                             };
-                            if let TransportError::HttpStatus {
-                                ref body,
-                                ref error_code,
-                                ..
-                            } = err
-                                && is_hard_quota_or_spend_limit(body, error_code.as_deref())
-                            {
-                                self.latency.record_span_failure(&err.to_string());
-                                return OpenOutcome::Failed(err);
+                            match err {
+                                TransportError::HttpStatus {
+                                    ref body,
+                                    ref error_code,
+                                    ..
+                                } if is_hard_quota_or_spend_limit(body, error_code.as_deref()) => {
+                                    self.latency.record_span_failure(&err.to_string());
+                                    return OpenOutcome::Failed(err);
+                                }
+                                _ => {}
                             }
                         } else {
                             drop(resp);
@@ -761,13 +917,12 @@ impl TaskRunner {
                     reason,
                     switch_http1,
                 }) => {
-                    let ev = SamplerEvent::Retrying {
-                        request_id: self.request_id,
+                    let ev = StreamEvent::Retrying(RetryEvent {
                         attempt,
                         max_attempts: self.retry_policy.max_attempts,
                         delay_ms: DurationMs::from(backoff),
                         reason,
-                    };
+                    });
                     if let Some(c) = self.send_event(ev).await {
                         return OpenOutcome::Cancelled(c);
                     }
@@ -778,12 +933,14 @@ impl TaskRunner {
                         using_http1 = true;
                         tracing::info!(request_id = %self.request_id, attempt = attempt.into_inner(), "switching retry to HTTP/1.1");
                     }
-                    let Some(next) = attempt.checked_next() else {
-                        return OpenOutcome::Failed(TransportError::Connect {
-                            detail: "retry attempt counter overflow".to_owned(),
-                        });
-                    };
-                    attempt = next;
+                    match attempt.checked_next() {
+                        Some(next) => attempt = next,
+                        None => {
+                            return OpenOutcome::Failed(TransportError::Connect {
+                                detail: "retry attempt counter overflow".to_owned(),
+                            });
+                        }
+                    }
                 }
                 Ok(RetryDecision::Stop) => {
                     return OpenOutcome::Failed(TransportError::Connect {
@@ -849,59 +1006,56 @@ impl TaskRunner {
         match decode {
             ResponseDecode::Raw => {
                 if let Some(c) = self
-                    .send_event(SamplerEvent::RawBody {
-                        request_id: self.request_id,
-                        data: bytes,
-                    })
+                    .send_event(StreamEvent::RawBody(RawBodyEvent { data: bytes }))
                     .await
                 {
                     self.emit_cancelled(c, None, Some(metrics));
                     return;
                 }
                 let signals = self.take_signals();
-                self.emit_terminal(SamplerEvent::RawEnded {
-                    request_id: self.request_id,
+                let ended = StreamEvent::StreamEnded(StreamEnded {
+                    ended_at: now_timestamp(),
                     metrics: Box::new(metrics),
                     doom_loop_signals: signals,
-                })
-                .await;
+                });
+                self.emit_terminal_envelope(self.envelope_ok(ended), None)
+                    .await;
             }
             ResponseDecode::Protocol(ctx) => {
                 if self.emit_raw_frames
                     && let Some(c) = self
-                        .send_event(SamplerEvent::RawBody {
-                            request_id: self.request_id,
+                        .send_event(StreamEvent::RawBody(RawBodyEvent {
                             data: bytes.clone(),
-                        })
+                        }))
                         .await
                 {
                     self.emit_cancelled(c, None, Some(metrics));
                     return;
                 }
-                match ProtocolStreamDecoder::decode_unary(&ctx, started_at, &bytes) {
-                    Ok(parts) => {
-                        if let Some(usage) = parts.usage
-                            && let Some(c) = self
-                                .send_event(SamplerEvent::UsageReported {
-                                    request_id: self.request_id,
-                                    usage,
-                                })
-                                .await
-                        {
-                            self.emit_cancelled(c, Some(usage), Some(metrics));
-                            return;
+                match ProtocolDecoder::decode_unary(&ctx, started_at, &bytes) {
+                    Ok((wire_meta, message)) => {
+                        let usage = message.usage;
+                        let mut pending = VecDeque::with_capacity(4);
+                        if let Some(meta) = wire_meta {
+                            pending.push_back(StreamEvent::ModelMetadata(meta))
                         }
-                        let signals = self.take_signals();
-                        self.emit_terminal(SamplerEvent::Completed {
-                            request_id: self.request_id,
-                            response: Box::new(parts.into_completed(metrics, signals)),
-                        })
-                        .await;
+                        if self.stream_options.emit_deltas
+                            && let Some(u) = usage
+                        {
+                            pending.push_back(StreamEvent::Delta(DeltaEvent::Usage(u)))
+                        }
+                        pending.push_back(StreamEvent::Message(message));
+                        pending.push_back(StreamEvent::StreamEnded(StreamEnded {
+                            ended_at: now_timestamp(),
+                            metrics: Box::new(metrics),
+                            doom_loop_signals: Vec::new(),
+                        }));
+                        self.emit_pending_with_terminal(pending, usage).await;
                     }
                     Err(fail) => {
                         self.latency.record_span_failure(&fail.error.to_string());
-                        self.emit_failed(fail.error, fail.received_usage, Some(metrics))
-                            .await;
+                        let usage = fail.error.received_usage().or(fail.received_usage);
+                        self.emit_failed(fail.error, usage, Some(metrics)).await;
                     }
                 }
             }
@@ -919,11 +1073,14 @@ impl TaskRunner {
         let mut idle = pin!(sleep_until(TokioInstant::now() + self.idle_timeout));
         let mut frames: u64 = 0;
         let mut raw_frame_index: u64 = 0;
+        let mut pending: VecDeque<StreamEvent> = VecDeque::with_capacity(8);
         let mut mode = match decode {
             ResponseDecode::Raw => SseMode::Raw(classifier),
-            ResponseDecode::Protocol(ctx) => {
-                SseMode::Protocol(ProtocolStreamDecoder::new(self.request_id, ctx, started_at))
-            }
+            ResponseDecode::Protocol(ctx) => SseMode::Protocol(Box::new(ProtocolDecoder::new(
+                ctx,
+                self.stream_options,
+                started_at,
+            ))),
         };
 
         loop {
@@ -953,7 +1110,7 @@ impl TaskRunner {
                 }
                 SsePoll::Event(Some(Err(err))) => {
                     sse.set(None);
-                    self.fail_stream(sse_err_to_transport(err, frames), mode.usage())
+                    self.fail_stream(err.into_transport_error(frames), mode.usage())
                         .await;
                     return;
                 }
@@ -966,20 +1123,25 @@ impl TaskRunner {
                                 .finish_span_without_content(TtftOutcome::EndOfStream);
                             let metrics = self.latency.finish(eof_at);
                             let signals = self.take_signals();
-                            self.emit_terminal(SamplerEvent::RawEnded {
-                                request_id: self.request_id,
+                            let ended = StreamEvent::StreamEnded(StreamEnded {
+                                ended_at: now_timestamp(),
                                 metrics: Box::new(metrics),
                                 doom_loop_signals: signals,
-                            })
-                            .await;
+                            });
+                            self.emit_terminal_envelope(self.envelope_ok(ended), None)
+                                .await;
                         }
                         SseMode::Protocol(dec) => {
-                            let term = dec.finish_eof();
-                            let metrics = self.latency.finish(eof_at);
-                            if !self.send_events(term.events, term.received_usage).await {
-                                return;
+                            let usage = dec.received_usage();
+                            match dec.finish_eof(frames, eof_at, &mut self.latency, &mut pending) {
+                                Ok(()) => {
+                                    self.emit_pending_with_terminal(pending, usage).await;
+                                }
+                                Err(err) => {
+                                    let final_usage = err.received_usage().or(usage);
+                                    self.fail_stream(err, final_usage).await;
+                                }
                             }
-                            self.emit_protocol_terminal(term.terminal, metrics).await;
                         }
                     }
                     return;
@@ -990,36 +1152,38 @@ impl TaskRunner {
                         None;
                     if let Some(det) = self.detector.as_mut() {
                         let insp = det.inspect_bytes(frame.event_name(), &frame.data);
-                        if let Some(triggers) = insp.abort_triggers {
-                            if matches!(mode, SseMode::Raw(_)) || insp.swallow_frame {
-                                sse.set(None);
-                                self.abort_doom_loop(
-                                    triggers,
-                                    insp.new_signals,
-                                    frames,
-                                    mode.usage(),
-                                )
-                                .await;
-                                return;
-                            }
-                            deferred_abort = Some((triggers, insp.new_signals));
-                        } else {
-                            if !insp.new_signals.is_empty()
-                                && !self
-                                    .send_events(
-                                        [SamplerEvent::DoomLoopSignals {
-                                            request_id: self.request_id,
-                                            signals: insp.new_signals,
-                                        }],
+                        match insp.abort_triggers {
+                            Some(triggers) => {
+                                if matches!(mode, SseMode::Raw(_)) || insp.swallow_frame {
+                                    sse.set(None);
+                                    self.abort_doom_loop(
+                                        triggers,
+                                        insp.new_signals,
+                                        frames,
                                         mode.usage(),
                                     )
-                                    .await
-                            {
-                                sse.set(None);
-                                return;
+                                    .await;
+                                    return;
+                                }
+                                deferred_abort = Some((triggers, insp.new_signals));
                             }
-                            if insp.swallow_frame {
-                                continue;
+                            None => {
+                                if !insp.new_signals.is_empty()
+                                    && !self
+                                        .send_events(
+                                            [StreamEvent::DoomLoopSignals(DoomLoopSignalsEvent {
+                                                signals: insp.new_signals,
+                                            })],
+                                            mode.usage(),
+                                        )
+                                        .await
+                                {
+                                    sse.set(None);
+                                    return;
+                                }
+                                if insp.swallow_frame {
+                                    continue;
+                                }
                             }
                         }
                     }
@@ -1040,111 +1204,158 @@ impl TaskRunner {
                                 self.latency.record_content_frame_at(received_at);
                             }
                             frames = frames.saturating_add(1);
-                            let ev = SamplerEvent::RawSse {
-                                request_id: self.request_id,
+                            let ev = StreamEvent::RawSse(RawSseEvent {
                                 event: frame.event,
                                 data: frame.data,
                                 frame_index: frames,
-                            };
+                            });
                             if !self.send_events([ev], None).await {
                                 sse.set(None);
                                 return;
                             }
                             idle.as_mut().reset(TokioInstant::now() + self.idle_timeout);
                         }
-                        SseMode::Protocol(dec) => match dec
-                            .push_sse_frame(frame.event.as_deref(), &frame.data)
-                        {
-                            StreamStep::Continue {
-                                decoder: next,
-                                events,
-                                meaningful_progress,
-                                content_frame,
-                            } => {
-                                if let Some((triggers, new_signals)) = deferred_abort {
-                                    sse.set(None);
-                                    self.abort_doom_loop(
-                                        triggers,
-                                        new_signals,
-                                        frames,
-                                        next.received_usage(),
-                                    )
-                                    .await;
-                                    return;
-                                }
-                                if content_frame {
-                                    self.latency.record_content_frame_at(received_at);
-                                }
-                                if meaningful_progress {
-                                    frames = frames.saturating_add(1);
-                                    idle.as_mut().reset(TokioInstant::now() + self.idle_timeout);
-                                }
-                                let usage = next.received_usage();
-                                mode = SseMode::Protocol(next);
-                                if self.emit_raw_frames {
-                                    raw_frame_index = raw_frame_index.saturating_add(1);
-                                    if !self
-                                        .send_events(
-                                            [SamplerEvent::RawSse {
-                                                request_id: self.request_id,
-                                                event: frame.event,
-                                                data: frame.data,
-                                                frame_index: raw_frame_index,
-                                            }],
-                                            usage,
+                        SseMode::Protocol(mut dec) => {
+                            let step_res = dec.push_sse_frame(
+                                frame.event.as_deref(),
+                                &frame.data,
+                                received_at,
+                                &mut self.latency,
+                                &mut pending,
+                            );
+                            match step_res {
+                                Ok(step) if !step.finished => {
+                                    if let Some((triggers, new_signals)) = deferred_abort {
+                                        sse.set(None);
+                                        self.abort_doom_loop(
+                                            triggers,
+                                            new_signals,
+                                            frames,
+                                            dec.received_usage(),
                                         )
-                                        .await
-                                    {
+                                        .await;
+                                        return;
+                                    }
+                                    if step.meaningful_progress {
+                                        frames = frames.saturating_add(1);
+                                        idle.as_mut()
+                                            .reset(TokioInstant::now() + self.idle_timeout);
+                                    }
+                                    let usage = dec.received_usage();
+                                    mode = SseMode::Protocol(dec);
+                                    if self.emit_raw_frames {
+                                        raw_frame_index = raw_frame_index.saturating_add(1);
+                                        if !self
+                                            .send_events(
+                                                [StreamEvent::RawSse(RawSseEvent {
+                                                    event: frame.event,
+                                                    data: frame.data,
+                                                    frame_index: raw_frame_index,
+                                                })],
+                                                usage,
+                                            )
+                                            .await
+                                        {
+                                            sse.set(None);
+                                            return;
+                                        }
+                                    }
+                                    if !self.send_events(pending.drain(..), usage).await {
                                         sse.set(None);
                                         return;
                                     }
                                 }
-                                if !self.send_events(events, usage).await {
+                                Ok(_finished_step) => {
                                     sse.set(None);
-                                    return;
-                                }
-                            }
-                            StreamStep::Terminal(term) => {
-                                sse.set(None);
-                                if self.emit_raw_frames {
-                                    raw_frame_index = raw_frame_index.saturating_add(1);
-                                    if !self
-                                        .send_events(
-                                            [SamplerEvent::RawSse {
-                                                request_id: self.request_id,
-                                                event: frame.event,
-                                                data: frame.data,
-                                                frame_index: raw_frame_index,
-                                            }],
-                                            term.received_usage,
-                                        )
-                                        .await
-                                    {
-                                        return;
+                                    let usage = dec.received_usage();
+                                    if self.emit_raw_frames {
+                                        raw_frame_index = raw_frame_index.saturating_add(1);
+                                        if !self
+                                            .send_events(
+                                                [StreamEvent::RawSse(RawSseEvent {
+                                                    event: frame.event,
+                                                    data: frame.data,
+                                                    frame_index: raw_frame_index,
+                                                })],
+                                                usage,
+                                            )
+                                            .await
+                                        {
+                                            return;
+                                        }
                                     }
-                                }
-                                if let Some((_, sigs)) = deferred_abort
-                                    && !sigs.is_empty()
-                                    && !self
-                                        .send_events(
-                                            [SamplerEvent::DoomLoopSignals {
-                                                request_id: self.request_id,
-                                                signals: sigs,
-                                            }],
-                                            term.received_usage,
-                                        )
-                                        .await
-                                {
+                                    match deferred_abort {
+                                        Some((_, sigs)) if !sigs.is_empty() => {
+                                            if !self
+                                                .send_events(
+                                                    [StreamEvent::DoomLoopSignals(
+                                                        DoomLoopSignalsEvent { signals: sigs },
+                                                    )],
+                                                    usage,
+                                                )
+                                                .await
+                                            {
+                                                return;
+                                            }
+                                        }
+                                        Some(_) | None => {}
+                                    }
+                                    match dec.finish_terminal(
+                                        received_at,
+                                        &mut self.latency,
+                                        &mut pending,
+                                    ) {
+                                        Ok(()) => {
+                                            self.emit_pending_with_terminal(pending, usage).await;
+                                        }
+                                        Err(err) => {
+                                            let final_usage = err.received_usage().or(usage);
+                                            self.fail_stream(err, final_usage).await;
+                                        }
+                                    }
                                     return;
                                 }
-                                if !self.send_events(term.events, term.received_usage).await {
+                                Err(err) => {
+                                    sse.set(None);
+                                    let usage =
+                                        err.received_usage().or_else(|| dec.received_usage());
+                                    if self.emit_raw_frames {
+                                        raw_frame_index = raw_frame_index.saturating_add(1);
+                                        if !self
+                                            .send_events(
+                                                [StreamEvent::RawSse(RawSseEvent {
+                                                    event: frame.event,
+                                                    data: frame.data,
+                                                    frame_index: raw_frame_index,
+                                                })],
+                                                usage,
+                                            )
+                                            .await
+                                        {
+                                            return;
+                                        }
+                                    }
+                                    match deferred_abort {
+                                        Some((_, sigs)) if !sigs.is_empty() => {
+                                            if !self
+                                                .send_events(
+                                                    [StreamEvent::DoomLoopSignals(
+                                                        DoomLoopSignalsEvent { signals: sigs },
+                                                    )],
+                                                    usage,
+                                                )
+                                                .await
+                                            {
+                                                return;
+                                            }
+                                        }
+                                        Some(_) | None => {}
+                                    }
+                                    self.fail_stream(err, usage).await;
                                     return;
                                 }
-                                let metrics = self.latency.finish(received_at);
-                                self.emit_protocol_terminal(term.terminal, metrics).await;
-                                return;
                             }
-                        },
+                        }
                     }
                 }
             }
@@ -1153,16 +1364,19 @@ impl TaskRunner {
 }
 
 fn is_hard_quota_or_spend_limit(body: &[u8], error_code: Option<&ApiErrorCode>) -> bool {
-    if let Some(code) = error_code
-        && matches!(
-            code.as_str().to_ascii_lowercase().as_str(),
-            "insufficient_quota"
-                | "enforced_spend_limit_reached"
-                | "spend_limit_reached"
-                | "billing_hard_limit_reached"
-        )
-    {
-        return true;
+    match error_code {
+        Some(code)
+            if matches!(
+                code.as_str().to_ascii_lowercase().as_str(),
+                "insufficient_quota"
+                    | "enforced_spend_limit_reached"
+                    | "spend_limit_reached"
+                    | "billing_hard_limit_reached"
+            ) =>
+        {
+            return true;
+        }
+        Some(_) | None => {}
     }
     let lower = String::from_utf8_lossy(body).to_ascii_lowercase();
     [

@@ -11,7 +11,7 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::TransportError;
-use crate::event::SamplerEvent;
+use crate::event::{RequestFailure, SamplerEnvelope};
 use crate::request::SamplerRequest;
 use crate::retry::RetryPolicy;
 use crate::ring_buffer::{OverflowPolicy, PushOutcome, QueuedRequest, RequestRingBuffer};
@@ -400,14 +400,16 @@ impl SamplerActor {
 
 fn notify_failed_immediate(request: SamplerRequest, error: TransportError) {
     let request_id = request.request_id;
-    let ev = SamplerEvent::Failed {
+    let envelope = SamplerEnvelope {
         request_id,
-        error: Box::new(error),
-        received_usage: None,
-        metrics: None,
-        doom_loop_signals: Vec::new(),
+        outcome: Err(Box::new(RequestFailure {
+            error,
+            received_usage: None,
+            metrics: None,
+            doom_loop_signals: Vec::new(),
+        })),
     };
-    if let Err(err) = request.response_tx.try_send(ev) {
+    if let Err(err) = request.response_tx.try_send(envelope) {
         tracing::debug!(%request_id, %err, "failed to deliver immediate terminal event");
     }
 }

@@ -10,9 +10,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::client::StreamOptions;
 use crate::doom_loop::DoomLoopConfig;
 use crate::endpoint::Endpoint;
-use crate::event::SamplerEvent;
+use crate::event::SamplerEnvelope;
 use crate::retry::RetryPolicy;
 use crate::types::{HttpRequestSpec, MaxRequestBytes, RequestId};
 
@@ -40,6 +41,24 @@ pub struct ProtocolDecodeContext {
     pub protocol: ApiProtocol,
     pub model_id: ModelId,
     pub reasoning_effort: ReasoningEffort,
+    #[serde(default)]
+    pub reasoning_deltas_cumulative: bool,
+}
+
+impl ProtocolDecodeContext {
+    #[must_use]
+    pub const fn new(
+        protocol: ApiProtocol,
+        model_id: ModelId,
+        reasoning_effort: ReasoningEffort,
+    ) -> Self {
+        Self {
+            protocol,
+            model_id,
+            reasoning_effort,
+            reasoning_deltas_cumulative: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +96,7 @@ impl Default for TimeoutConfig {
 pub struct RequestOptions {
     pub response_mode: ResponseMode,
     pub decode: ResponseDecode,
+    pub stream_options: StreamOptions,
     pub compression: RequestCompression,
     pub max_request_bytes: Option<MaxRequestBytes>,
     pub retry_policy: Option<RetryPolicy>,
@@ -102,6 +122,7 @@ impl Debug for RequestOptions {
         f.debug_struct("RequestOptions")
             .field("response_mode", &self.response_mode)
             .field("decode", &self.decode)
+            .field("stream_options", &self.stream_options)
             .field("compression", &self.compression)
             .field("max_request_bytes", &self.max_request_bytes)
             .field("retry_policy", &self.retry_policy)
@@ -122,7 +143,7 @@ pub struct SamplerRequest {
     pub request_id: RequestId,
     pub endpoint: Arc<Endpoint>,
     pub payload: HttpRequestSpec,
-    pub response_tx: mpsc::Sender<SamplerEvent>,
+    pub response_tx: mpsc::Sender<SamplerEnvelope>,
     pub options: RequestOptions,
 }
 
@@ -131,7 +152,7 @@ impl SamplerRequest {
     pub fn new(
         endpoint: Arc<Endpoint>,
         payload: HttpRequestSpec,
-        response_tx: mpsc::Sender<SamplerEvent>,
+        response_tx: mpsc::Sender<SamplerEnvelope>,
     ) -> Self {
         Self::with_options(
             RequestId::now_v7(),
@@ -147,7 +168,7 @@ impl SamplerRequest {
         request_id: RequestId,
         endpoint: Arc<Endpoint>,
         payload: HttpRequestSpec,
-        response_tx: mpsc::Sender<SamplerEvent>,
+        response_tx: mpsc::Sender<SamplerEnvelope>,
         options: RequestOptions,
     ) -> Self {
         Self {

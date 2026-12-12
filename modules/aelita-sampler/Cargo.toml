@@ -2,7 +2,7 @@
 name = "aelita-sampler"
 version = "0.1.0"
 edition.workspace = true
-description = "Protocol-agnostic Actor-based HTTP streaming and transport layer with ring-buffer queuing, doom-loop detection, and inference latency metrics"
+description = "Protocol-agnostic Actor and pure-functional HTTP streaming sampler for Anthropic Messages, OpenAI Chat Completions, and OpenAI Responses with ring-buffer queuing, doom-loop detection, and inference latency metrics"
 
 [dependencies]
 aelita-protocol = { workspace = true }

@@ -1,25 +1,41 @@
-//! 网络采样 Actor 层（`SamplerActor`）。
+//! 高性能 LLM 采样层：同时提供无状态三协议单函数 / 统一拉取流入口，以及完整的 `SamplerActor` 调度、Doom-Loop 检测、四阶段延迟观测与 HTTP/2-HTTP/1.1 重试传输管道。
 
 #![deny(clippy::indexing_slicing)]
 
 pub mod actor;
+pub mod anthropic;
+pub mod client;
 pub mod compression;
 pub mod doom_loop;
 pub mod endpoint;
 pub mod error;
 pub mod event;
+mod metadata;
 pub mod metrics;
+pub mod openai_chat;
+pub mod openai_responses;
 pub mod request;
 pub mod retry;
 pub mod ring_buffer;
 pub mod sse;
-pub mod stream;
 mod task;
 pub mod transport;
 pub mod types;
 
+use std::pin::Pin;
+
+use futures::Stream;
+use serde::Serialize;
+
 pub use actor::{SamplerActor, SamplerActorConfig, SamplerCommand, SamplerMailAddr, SamplerStatus};
-pub use aelita_types::protocol::ApiProtocol;
+pub use anthropic::AnthropicConfig;
+pub use client::{
+    ANTHROPIC_VERSION_2026_10_21, Auth, BearerAndHeaderAuth, ClientConfig,
+    DEFAULT_ANTHROPIC_VERSION, DEFAULT_CLIENT_CONNECT_TIMEOUT, DEFAULT_EMIT_DELTAS,
+    DEFAULT_FOLLOW_REDIRECTS, DEFAULT_HTTP1_ONLY, DEFAULT_POOL_IDLE_PER_HOST,
+    DEFAULT_TCP_KEEPALIVE, DEFAULT_TIMEOUT, DEFAULT_USER_AGENT, DecodeContext, HeaderAuth,
+    ProviderConfig, RequestConfig, StreamOptions, create_client, parse_proxy,
+};
 pub use compression::{MIN_COMPRESS_BYTES, maybe_compress_bytes, should_compress};
 pub use doom_loop::{
     DOOM_LOOP_CHECK_EVENT_TYPE, DOOM_LOOP_CHECK_HEADER, DoomLoopConfig, DoomLoopDetector,
@@ -32,16 +48,26 @@ pub use endpoint::{
     MtlsIdentity,
 };
 pub use error::{
-    ApiErrorCode, CredentialError, INVALID_IMAGE_ERROR_CODE, ResponseModelMetadata, RetryReason,
-    SentCredentialState, TransportError,
+    ApiErrorCode, CanonicalErrorKind, CredentialError, INVALID_IMAGE_ERROR_CODE,
+    InvalidProxyUrlError, InvalidToolArgumentsError, ProxyError, ResponseModelMetadata,
+    RetryReason, SentCredentialState, TransportError, UnsupportedProxySchemeError,
+    parse_error_code,
 };
 pub use event::{
-    CompletedResponse, MalformedToolCall, ModelStreamDelta, SamplerEvent, SamplingChannel,
-    StopReason, Usage,
+    Annotation, ApiProtocol, AssistantItem, BlockCitationRange, CharCitationRange,
+    CompletedMessage, ContentBlock, ContentBlockBoundary, ContentBlockType, DeltaEvent,
+    DocumentCitation, DocumentCitationLocation, DoomLoopSignalsEvent, FileCitation,
+    FilePathAnnotation, FirstToken, ModelMetadata, PageCitationRange, RawBodyEvent, RawSseEvent,
+    RequestFailure, RetryEvent, SamplerEnvelope, SearchResultCitationLocation, StopReason,
+    StreamContentBlock, StreamEnded, StreamEvent, StreamStarted, ToolInputJsonDelta, ToolUse,
+    ToolUseIdentity, UnaryResponse, UrlCitation, Usage,
 };
+pub use metadata::extract_model_metadata;
 pub use metrics::{
     InferenceLatencyStats, LatencyPercentiles, LatencyTracker, TtftOutcome, compute_percentiles,
 };
+pub use openai_chat::OpenAiChatConfig;
+pub use openai_responses::OpenAiResponsesConfig;
 pub use request::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_IDLE_TIMEOUT, FrameClassifier, FrameMetricClass,
     ProtocolDecodeContext, RequestCompression, RequestOptions, ResponseDecode, ResponseMode,
@@ -55,7 +81,6 @@ pub use retry::{
 };
 pub use ring_buffer::{OverflowPolicy, PushOutcome, QueuedRequest, RequestRingBuffer};
 pub use sse::{MAX_BUFFER, MAX_EVENT_DATA, SseError, SseEvent, SseStream};
-pub use stream::{extract_model_metadata, parse_error_code};
 pub use transport::{
     DEFAULT_POOL_IDLE_TIMEOUT, DEFAULT_POOL_MAX_IDLE_PER_HOST, MAX_MTLS_CLIENTS,
     MAX_TRACKED_ORIGINS, PREWARM_DRAIN_CAP_BYTES, PREWARM_TIMEOUT, PrewarmOutcome, PrewarmReport,
@@ -70,3 +95,71 @@ pub use types::{
     HttpRequestSpec, HttpStatusCode, MaxAttempts, MaxConcurrency, MaxRequestBytes, QueueCapacity,
     RATE_LIMIT_RETRY_DISABLED, RateLimitMaxAttempts, RequestId, SecretToken,
 };
+
+/// 协议无关的统一异步流类型别名（仅在统一入口处做类型擦除与装箱）。
+pub type UnifiedStream =
+    Pin<Box<dyn Stream<Item = Result<StreamEvent, TransportError>> + Send + Sync>>;
+
+/// 三协议统一调用目标配置。
+pub enum LlmTarget<'a> {
+    Anthropic(AnthropicConfig<'a>),
+    OpenAiChat(OpenAiChatConfig<'a>),
+    OpenAiResponses(OpenAiResponsesConfig<'a>),
+}
+
+impl<'a> LlmTarget<'a> {
+    /// 从协议枚举与公共请求配置构造面向用户的默认协议目标（默认值仅在外部边界收敛）。
+    #[must_use]
+    pub const fn for_protocol(protocol: ApiProtocol, request: RequestConfig<'a>) -> Self {
+        match protocol {
+            ApiProtocol::AnthropicMessages => Self::Anthropic(AnthropicConfig {
+                request,
+                api_version: DEFAULT_ANTHROPIC_VERSION,
+                beta_features: None,
+                user_agent: DEFAULT_USER_AGENT,
+            }),
+            ApiProtocol::OpenAiChatCompletions => Self::OpenAiChat(OpenAiChatConfig {
+                request,
+                reasoning_deltas_cumulative: false,
+                user_agent: DEFAULT_USER_AGENT,
+            }),
+            ApiProtocol::OpenAiResponses => Self::OpenAiResponses(OpenAiResponsesConfig {
+                request,
+                user_agent: DEFAULT_USER_AGENT,
+            }),
+        }
+    }
+}
+
+/// 协议无关的统一流式采样入口：实时输出 `StreamEvent`（可选打字机增量 + 实时完整内容块 + 终态消息 + 生命周期/性能事件）。
+pub async fn query_stream(
+    target: LlmTarget<'_>,
+    body: &(impl Serialize + Sync),
+) -> Result<UnifiedStream, TransportError> {
+    match target {
+        LlmTarget::Anthropic(config) => {
+            let stream = anthropic::stream(config, body).await?;
+            Ok(Box::pin(stream))
+        }
+        LlmTarget::OpenAiChat(config) => {
+            let stream = openai_chat::stream(config, body).await?;
+            Ok(Box::pin(stream))
+        }
+        LlmTarget::OpenAiResponses(config) => {
+            let stream = openai_responses::stream(config, body).await?;
+            Ok(Box::pin(stream))
+        }
+    }
+}
+
+/// 协议无关的统一非流式采样入口：返回包含耗时、模型元数据与终态消息的 `UnaryResponse`。
+pub async fn query_unary(
+    target: LlmTarget<'_>,
+    body: &(impl Serialize + Sync),
+) -> Result<UnaryResponse, TransportError> {
+    match target {
+        LlmTarget::Anthropic(config) => anthropic::complete(config, body).await,
+        LlmTarget::OpenAiChat(config) => openai_chat::complete(config, body).await,
+        LlmTarget::OpenAiResponses(config) => openai_responses::complete(config, body).await,
+    }
+}

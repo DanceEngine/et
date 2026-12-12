@@ -343,6 +343,14 @@ impl LatencyTracker {
         is_first
     }
 
+    pub fn record_content_frame_with_ttft(&mut self, at: Instant) -> Option<DurationMs> {
+        if self.record_content_frame_at(at) {
+            Some(duration_ms_between(self.attempt_started_at, at))
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn finish_span_without_content(&mut self, outcome: TtftOutcome) {
         if let Some(root) = self.span_root.take() {
             root.record("ttft_outcome", outcome.as_ref());

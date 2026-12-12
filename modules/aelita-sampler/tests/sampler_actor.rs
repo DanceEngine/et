@@ -4,26 +4,25 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use aelita_protocol::anthropic::types::content::ContentBlock as MessagesContentBlock;
 use aelita_sampler::transport::configure_http2_client;
 use aelita_sampler::{
-    ApiErrorCode, ApiProtocol, AttemptNumber, AuthScheme, CredentialFetch, CredentialSource,
-    CredentialSuffix, DEFAULT_CONNECT_TIMEOUT, DEFAULT_POOL_IDLE_TIMEOUT,
-    DOOM_LOOP_CHECK_EVENT_TYPE, DOOM_LOOP_CHECK_HEADER, DoomLoopConfig, DoomLoopDetector,
-    DoomLoopSignalKind, EXACT_REPETITION_CHECK_HEADER, Endpoint, EndpointUrl, FrameMetricClass,
-    HttpRequestSpec, HttpStatusCode, INVALID_IMAGE_ERROR_CODE, MAX_BUFFER, MAX_EVENT_DATA,
-    MAX_RETRY_BACKOFF, MaxAttempts, MaxConcurrency, MaxRequestBytes, ModelStreamDelta,
+    ApiErrorCode, ApiProtocol, AttemptNumber, AuthScheme, CompletedMessage, ContentBlock,
+    CredentialFetch, CredentialSource, CredentialSuffix, DEFAULT_CONNECT_TIMEOUT,
+    DEFAULT_POOL_IDLE_TIMEOUT, DOOM_LOOP_CHECK_EVENT_TYPE, DOOM_LOOP_CHECK_HEADER, DeltaEvent,
+    DoomLoopConfig, DoomLoopDetector, DoomLoopSignalKind, EXACT_REPETITION_CHECK_HEADER, Endpoint,
+    EndpointUrl, FrameMetricClass, HttpRequestSpec, HttpStatusCode, INVALID_IMAGE_ERROR_CODE,
+    MAX_BUFFER, MAX_EVENT_DATA, MAX_RETRY_BACKOFF, MaxAttempts, MaxConcurrency, MaxRequestBytes,
     OverflowPolicy, PrewarmOutcome, ProtocolDecodeContext, PushOutcome, QueueCapacity,
-    QueuedRequest, RateLimitMaxAttempts, RequestCompression, RequestId, RequestOptions,
-    RequestRingBuffer, ResponseMode, RetryDecision, RetryPolicy, RetryReason, SamplerActor,
-    SamplerActorConfig, SamplerEvent, SamplerRequest, SamplingChannel, SecretToken,
-    SentCredentialState, SseError, SseStream, StopReason, TimeoutConfig, TransportError,
-    classify_header_timeout_retry, classify_http_status_retry, compute_percentiles,
-    parse_retry_after_secs, retry_backoff_with_jitter,
+    QueuedRequest, RateLimitMaxAttempts, RequestCompression, RequestFailure, RequestId,
+    RequestOptions, RequestRingBuffer, ResponseMode, RetryDecision, RetryPolicy, RetryReason,
+    SamplerActor, SamplerActorConfig, SamplerEnvelope, SamplerRequest, SecretToken,
+    SentCredentialState, SseError, SseStream, StopReason, StreamEnded, StreamEvent, TimeoutConfig,
+    ToolUse, TransportError, classify_header_timeout_retry, classify_http_status_retry,
+    compute_percentiles, parse_retry_after_secs, retry_backoff_with_jitter,
 };
-use aelita_types::anthropic::MessagesContentBlock;
-use aelita_types::context::{ConversationItem, ReasoningItem};
-use aelita_types::id::{ModelId, ToolCallId, ToolName};
-use aelita_types::openai::responses::OutputItem;
+use aelita_types::context::ConversationItem;
+use aelita_types::id::ModelId;
 use aelita_types::protocol::ReasoningEffort;
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
@@ -92,11 +91,13 @@ fn make_endpoint(url: &str, credential: CredentialSource) -> Arc<Endpoint> {
     Arc::new(ep)
 }
 
+type EnvelopeOutcome = Result<StreamEvent, Box<RequestFailure>>;
+
 fn make_request(
     endpoint: Arc<Endpoint>,
     body: Bytes,
     options: RequestOptions,
-) -> (SamplerRequest, mpsc::Receiver<SamplerEvent>) {
+) -> (SamplerRequest, mpsc::Receiver<SamplerEnvelope>) {
     make_request_with_cap(endpoint, body, options, 32)
 }
 
@@ -105,7 +106,7 @@ fn make_request_with_cap(
     body: Bytes,
     options: RequestOptions,
     channel_cap: usize,
-) -> (SamplerRequest, mpsc::Receiver<SamplerEvent>) {
+) -> (SamplerRequest, mpsc::Receiver<SamplerEnvelope>) {
     let (tx, rx) = mpsc::channel(channel_cap);
     let req = SamplerRequest::with_options(
         RequestId::now_v7(),
@@ -121,21 +122,59 @@ fn make_request_with_cap(
     (req, rx)
 }
 
-async fn collect_events(mut rx: mpsc::Receiver<SamplerEvent>) -> Vec<SamplerEvent> {
+async fn collect_events(mut rx: mpsc::Receiver<SamplerEnvelope>) -> Vec<EnvelopeOutcome> {
     let mut out = Vec::new();
-    while let Some(ev) = rx.recv().await {
-        let terminal = matches!(
-            ev,
-            SamplerEvent::Completed { .. }
-                | SamplerEvent::RawEnded { .. }
-                | SamplerEvent::Failed { .. }
-        );
-        out.push(ev);
+    while let Some(env) = rx.recv().await {
+        let terminal = matches!(env.outcome, Ok(StreamEvent::StreamEnded(_)) | Err(_));
+        out.push(env.outcome);
         if terminal {
             break;
         }
     }
     out
+}
+
+fn extract_completed(events: &[EnvelopeOutcome]) -> (&CompletedMessage, &StreamEnded) {
+    let ended = match events.last() {
+        Some(Ok(StreamEvent::StreamEnded(e))) => e,
+        other => panic!("expected StreamEnded at tail, got {other:?}"),
+    };
+    let msg = events
+        .iter()
+        .find_map(|ev| match ev {
+            Ok(StreamEvent::Message(m)) => Some(m),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected StreamEvent::Message, got {events:?}"));
+    (msg, ended)
+}
+
+fn msg_text(msg: &CompletedMessage) -> String {
+    msg.messages
+        .iter()
+        .map(|a| a.text_content())
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+fn msg_thinking(msg: &CompletedMessage) -> String {
+    msg.messages
+        .iter()
+        .flat_map(|a| a.content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::Thinking(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+fn msg_tool_uses(msg: &CompletedMessage) -> Vec<&ToolUse> {
+    msg.messages.iter().flat_map(|a| a.tool_uses()).collect()
+}
+
+fn msg_refusals(msg: &CompletedMessage) -> Vec<&str> {
+    msg.messages.iter().flat_map(|a| a.refusals()).collect()
 }
 
 #[test]
@@ -301,15 +340,15 @@ async fn actor_sse_stream_parses_bom_crlf_ignores_comments_and_computes_latency_
 
     assert!(matches!(
         events.first(),
-        Some(SamplerEvent::StreamStarted { status, headers, .. })
-            if status.into_inner() == 200
-            && headers.iter().any(|(k, v)| k == "x-model-window" && v == "128000")
+        Some(Ok(StreamEvent::StreamStarted(s)))
+            if s.status.into_inner() == 200
+            && s.headers.iter().any(|(k, v)| k == "x-model-window" && v == "128000")
     ));
 
     let sse_frames: Vec<(Option<&str>, &[u8])> = events
         .iter()
         .filter_map(|e| match e {
-            SamplerEvent::RawSse { event, data, .. } => Some((event.as_deref(), data.as_ref())),
+            Ok(StreamEvent::RawSse(raw)) => Some((raw.event.as_deref(), raw.data.as_ref())),
             _ => None,
         })
         .collect();
@@ -322,9 +361,10 @@ async fn actor_sse_stream_parses_bom_crlf_ignores_comments_and_computes_latency_
     assert_eq!(sse_frames[2], (None, br#"{"delta":"c"}"#.as_slice()));
     assert_eq!(sse_frames[3], (None, b"[DONE]".as_slice()));
 
-    let Some(SamplerEvent::RawEnded { metrics, .. }) = events.last() else {
-        panic!("expected RawEnded event, got {events:?}");
+    let Some(Ok(StreamEvent::StreamEnded(ended))) = events.last() else {
+        panic!("expected StreamEnded event, got {events:?}");
     };
+    let metrics = &ended.metrics;
     assert_eq!(metrics.frame_count, 3);
     assert_eq!(metrics.attempts, 1);
     let ttft = metrics.time_to_first_token_ms.unwrap().into_inner();
@@ -389,9 +429,9 @@ async fn sse_comment_lines_do_not_reset_idle_timeout() {
 
     assert!(matches!(
         events.last(),
-        Some(SamplerEvent::Failed { error, .. })
+        Some(Err(fail))
             if matches!(
-                error.as_ref(),
+                fail.error,
                 TransportError::IdleTimeout {
                     frames_delivered: 0,
                     ..
@@ -441,11 +481,11 @@ async fn actor_unary_bytes_mode_returns_raw_body_and_metrics() {
 
     assert!(events.iter().any(|ev| matches!(
         ev,
-        SamplerEvent::RawBody { data, .. } if data.as_ref() == br#"{"id":"resp_1","ok":true}"#
+        Ok(StreamEvent::RawBody(raw)) if raw.data.as_ref() == br#"{"id":"resp_1","ok":true}"#
     )));
     assert!(matches!(
         events.last(),
-        Some(SamplerEvent::RawEnded { metrics, .. }) if metrics.frame_count == 1
+        Some(Ok(StreamEvent::StreamEnded(ended))) if ended.metrics.frame_count == 1
     ));
 }
 
@@ -506,34 +546,30 @@ async fn actor_doom_loop_injects_headers_swallows_check_frame_and_aborts_on_conf
 
     let sse_count = events
         .iter()
-        .filter(|e| matches!(e, SamplerEvent::RawSse { .. }))
+        .filter(|e| matches!(e, Ok(StreamEvent::RawSse(_))))
         .count();
     assert_eq!(sse_count, 1);
     assert!(!events.iter().any(|e| matches!(
         e,
-        SamplerEvent::RawSse { event: Some(ev), .. } if ev == DOOM_LOOP_CHECK_EVENT_TYPE
+        Ok(StreamEvent::RawSse(raw)) if raw.event.as_deref() == Some(DOOM_LOOP_CHECK_EVENT_TYPE)
     )));
     assert!(events.iter().any(|e| matches!(
         e,
-        SamplerEvent::DoomLoopSignals { signals, .. }
-            if signals.len() == 1
-            && signals[0].kind == DoomLoopSignalKind::TailRepetition(4)
-            && signals[0].channel == "thinking"
+        Ok(StreamEvent::DoomLoopSignals(ev))
+            if ev.signals.len() == 1
+            && ev.signals[0].kind == DoomLoopSignalKind::TailRepetition(4)
+            && ev.signals[0].channel == "thinking"
     )));
     assert!(matches!(
         events.last(),
-        Some(SamplerEvent::Failed {
-            error,
-            metrics: Some(metrics),
-            doom_loop_signals,
-            ..
-        }) if matches!(
-            error.as_ref(),
+        Some(Err(fail)) if matches!(
+            fail.error,
             TransportError::DoomLoopAborted {
-                triggers,
+                ref triggers,
                 aborted_at_frame: 1,
             } if triggers.len() == 1
-        ) && doom_loop_signals.len() == 1 && metrics.frame_count == 1
+        ) && fail.doom_loop_signals.len() == 1
+            && fail.metrics.as_deref().is_some_and(|m| m.frame_count == 1)
     ));
 }
 
@@ -615,12 +651,12 @@ async fn actor_retries_503_and_429_with_dynamic_credential_refresh() {
     assert_eq!(cred_counter.load(Ordering::SeqCst), 3);
     let retrying_count = events
         .iter()
-        .filter(|e| matches!(e, SamplerEvent::Retrying { .. }))
+        .filter(|e| matches!(e, Ok(StreamEvent::Retrying(_))))
         .count();
     assert_eq!(retrying_count, 2);
     assert!(matches!(
         events.last(),
-        Some(SamplerEvent::RawEnded { metrics, .. }) if metrics.attempts == 3 && metrics.frame_count == 1
+        Some(Ok(StreamEvent::StreamEnded(ended))) if ended.metrics.attempts == 3 && ended.metrics.frame_count == 1
     ));
 }
 
@@ -673,21 +709,17 @@ async fn actor_401_reports_redacted_credential_suffix_and_zstd_compresses_large_
 
     assert!(matches!(
         events.last(),
-        Some(SamplerEvent::Failed {
-            error,
-            metrics: Some(metrics),
-            ..
-        }) if matches!(
-            error.as_ref(),
+        Some(Err(fail)) if matches!(
+            fail.error,
             TransportError::HttpStatus {
                 status,
-                sent_credential: SentCredentialState::Present(suffix),
-                body,
+                sent_credential: SentCredentialState::Present(ref suffix),
+                ref body,
                 ..
             } if status.into_inner() == 401
                 && suffix.as_str() == "1234567890ab"
                 && body.as_ref() == b"invalid key!"
-        ) && metrics.attempts == 1
+        ) && fail.metrics.as_deref().is_some_and(|m| m.attempts == 1)
     ));
 }
 
@@ -748,9 +780,9 @@ async fn actor_ring_buffer_queue_full_and_queued_cancellation_work_end_to_end() 
         .unwrap();
     assert!(matches!(
         events3.last(),
-        Some(SamplerEvent::Failed { error, .. })
+        Some(Err(fail))
             if matches!(
-                error.as_ref(),
+                fail.error,
                 TransportError::QueueFull { capacity } if capacity.into_inner() == 1
             )
     ));
@@ -765,7 +797,7 @@ async fn actor_ring_buffer_queue_full_and_queued_cancellation_work_end_to_end() 
         .unwrap();
     assert!(matches!(
         events2.last(),
-        Some(SamplerEvent::Failed { error, .. }) if matches!(error.as_ref(), TransportError::Cancelled)
+        Some(Err(fail)) if matches!(fail.error, TransportError::Cancelled)
     ));
 
     let (req4, rx4) = make_request(
@@ -782,7 +814,7 @@ async fn actor_ring_buffer_queue_full_and_queued_cancellation_work_end_to_end() 
         .unwrap();
     assert!(matches!(
         events1.last(),
-        Some(SamplerEvent::RawEnded { .. })
+        Some(Ok(StreamEvent::StreamEnded(_)))
     ));
 
     mail.submit(req4).await.unwrap();
@@ -791,9 +823,9 @@ async fn actor_ring_buffer_queue_full_and_queued_cancellation_work_end_to_end() 
         .unwrap();
     assert!(matches!(
         events4.last(),
-        Some(SamplerEvent::Failed { error, .. })
+        Some(Err(fail))
             if matches!(
-                error.as_ref(),
+                fail.error,
                 TransportError::RequestTooLarge {
                     actual_bytes: 5,
                     max_bytes: 4
@@ -896,7 +928,7 @@ async fn cancel_with_full_response_channel_closes_connection_and_frees_slot_imme
         .expect("queued request must dispatch and complete immediately after full-channel cancel");
     assert!(matches!(
         events2.last(),
-        Some(SamplerEvent::RawEnded { .. })
+        Some(Ok(StreamEvent::StreamEnded(_)))
     ));
 
     let final_status = mail.status().await.unwrap();
@@ -945,7 +977,7 @@ async fn shutdown_delivers_cancelled_to_in_flight_request_when_channel_writable(
         .await
         .unwrap()
         .unwrap();
-    assert!(matches!(first, SamplerEvent::StreamStarted { .. }));
+    assert!(matches!(first.outcome, Ok(StreamEvent::StreamStarted(_))));
 
     mail.shutdown().await.unwrap();
     timeout(Duration::from_secs(2), actor_handle)
@@ -956,7 +988,7 @@ async fn shutdown_delivers_cancelled_to_in_flight_request_when_channel_writable(
     let terminal = timeout(Duration::from_secs(2), rx.recv()).await.unwrap();
     assert!(matches!(
         terminal,
-        Some(SamplerEvent::Failed { error, .. }) if matches!(error.as_ref(), TransportError::Cancelled)
+        Some(env) if matches!(env.outcome, Err(ref fail) if matches!(fail.error, TransportError::Cancelled))
     ));
     server.await.unwrap();
 }
@@ -983,7 +1015,7 @@ async fn shutdown_drains_buffered_submit_in_mailbox_with_actor_closed() {
     let ev = timeout(Duration::from_secs(2), rx.recv()).await.unwrap();
     assert!(matches!(
         ev,
-        Some(SamplerEvent::Failed { error, .. }) if matches!(error.as_ref(), TransportError::ActorClosed)
+        Some(env) if matches!(env.outcome, Err(ref fail) if matches!(fail.error, TransportError::ActorClosed))
     ));
 }
 
@@ -1043,7 +1075,7 @@ async fn panic_in_request_task_releases_concurrency_slot_for_queued_request() {
         .expect("second request must not be permanently blocked after first task panics");
     assert!(matches!(
         events2.last(),
-        Some(SamplerEvent::RawEnded { .. })
+        Some(Ok(StreamEvent::StreamEnded(_)))
     ));
 
     let status = mail.status().await.unwrap();
@@ -1123,15 +1155,15 @@ async fn http_401_and_400_with_should_retry_true_do_not_retry() {
     assert_eq!(
         events
             .iter()
-            .filter(|e| matches!(e, SamplerEvent::Retrying { .. }))
+            .filter(|e| matches!(e, Ok(StreamEvent::Retrying(_))))
             .count(),
         0
     );
     assert!(matches!(
         events.last(),
-        Some(SamplerEvent::Failed { error, .. })
+        Some(Err(fail))
             if matches!(
-                error.as_ref(),
+                fail.error,
                 TransportError::HttpStatus {
                     status,
                     should_retry: Some(true),
@@ -1188,7 +1220,7 @@ async fn truncated_error_body_on_503_and_429_still_retries_and_400_preserves_htt
     let reasons: Vec<RetryReason> = events1
         .iter()
         .filter_map(|e| match e {
-            SamplerEvent::Retrying { reason, .. } => Some(*reason),
+            Ok(StreamEvent::Retrying(ev)) => Some(ev.reason),
             _ => None,
         })
         .collect();
@@ -1205,7 +1237,7 @@ async fn truncated_error_body_on_503_and_429_still_retries_and_400_preserves_htt
     );
     assert!(matches!(
         events1.last(),
-        Some(SamplerEvent::RawEnded { metrics, .. }) if metrics.attempts == 3
+        Some(Ok(StreamEvent::StreamEnded(ended))) if ended.metrics.attempts == 3
     ));
 
     let (req2, rx2) = make_request(
@@ -1222,9 +1254,9 @@ async fn truncated_error_body_on_503_and_429_still_retries_and_400_preserves_htt
         .unwrap();
     assert!(matches!(
         events2.last(),
-        Some(SamplerEvent::Failed { error, .. })
+        Some(Err(fail))
             if matches!(
-                error.as_ref(),
+                fail.error,
                 TransportError::HttpStatus { status, .. } if status.into_inner() == 400
             )
     ));
@@ -1301,14 +1333,10 @@ async fn http_307_redirect_is_not_followed_automatically() {
     assert_eq!(cred_count.load(Ordering::SeqCst), 1);
     assert!(matches!(
         events.last(),
-        Some(SamplerEvent::Failed {
-            error,
-            metrics: Some(metrics),
-            ..
-        }) if matches!(
-            error.as_ref(),
+        Some(Err(fail)) if matches!(
+            fail.error,
             TransportError::HttpStatus { status, .. } if status.into_inner() == 307
-        ) && metrics.attempts == 1
+        ) && fail.metrics.as_deref().is_some_and(|m| m.attempts == 1)
     ));
 }
 
@@ -1359,14 +1387,14 @@ async fn short_credential_is_fully_redacted_in_error_event() {
     mail.shutdown().await.unwrap();
     actor_handle.await.unwrap();
 
-    let Some(SamplerEvent::Failed { error, .. }) = events.last() else {
+    let Some(Err(fail)) = events.last() else {
         panic!("expected 401 HttpStatus failure, got {events:?}");
     };
     let TransportError::HttpStatus {
         status,
         sent_credential,
         ..
-    } = error.as_ref()
+    } = &fail.error
     else {
         panic!("expected 401 HttpStatus failure, got {events:?}");
     };
@@ -1422,22 +1450,22 @@ async fn doom_loop_named_sse_event_without_json_type_still_extracts_and_aborts()
     assert_eq!(
         events
             .iter()
-            .filter(|e| matches!(e, SamplerEvent::RawSse { .. }))
+            .filter(|e| matches!(e, Ok(StreamEvent::RawSse(_))))
             .count(),
         0
     );
     assert!(events.iter().any(|e| matches!(
         e,
-        SamplerEvent::DoomLoopSignals { signals, .. }
-            if signals.len() == 1 && signals[0].kind == DoomLoopSignalKind::TailRepetition(8)
+        Ok(StreamEvent::DoomLoopSignals(ev))
+            if ev.signals.len() == 1 && ev.signals[0].kind == DoomLoopSignalKind::TailRepetition(8)
     )));
     assert!(matches!(
         events.last(),
-        Some(SamplerEvent::Failed { error, .. })
+        Some(Err(fail))
             if matches!(
-                error.as_ref(),
+                fail.error,
                 TransportError::DoomLoopAborted {
-                    triggers,
+                    ref triggers,
                     aborted_at_frame: 0,
                 } if triggers.len() == 1
             )
@@ -1523,15 +1551,15 @@ async fn swallowed_doom_loop_check_frames_do_not_reset_sse_idle_timeout() {
     assert_eq!(
         events
             .iter()
-            .filter(|e| matches!(e, SamplerEvent::RawSse { .. }))
+            .filter(|e| matches!(e, Ok(StreamEvent::RawSse(_))))
             .count(),
         0
     );
     assert!(matches!(
         events.last(),
-        Some(SamplerEvent::Failed { error, .. })
+        Some(Err(fail))
             if matches!(
-                error.as_ref(),
+                fail.error,
                 TransportError::IdleTimeout {
                     frames_delivered: 0,
                     ..
@@ -1590,9 +1618,10 @@ async fn unary_bytes_ttlb_equals_ttft_under_response_channel_backpressure() {
     mail.shutdown().await.unwrap();
     actor_handle.await.unwrap();
 
-    let Some(SamplerEvent::RawEnded { metrics, .. }) = events.last() else {
-        panic!("expected RawEnded event, got {events:?}");
+    let Some(Ok(StreamEvent::StreamEnded(ended))) = events.last() else {
+        panic!("expected StreamEnded event, got {events:?}");
     };
+    let metrics = &ended.metrics;
     assert_eq!(metrics.frame_count, 1);
     assert_eq!(
         metrics.time_to_first_token_ms,
@@ -1717,15 +1746,15 @@ async fn backoff_respects_30s_cap_first_transport_retry_switches_http1_after_5xx
     server.await.unwrap();
 
     let retry_reason = events.iter().find_map(|e| match e {
-        SamplerEvent::Retrying { reason, .. } => Some(*reason),
+        Ok(StreamEvent::Retrying(ev)) => Some(ev.reason),
         _ => None,
     });
     assert_eq!(retry_reason, Some(RetryReason::IdleTimeout));
     assert!(matches!(
         events.last(),
-        Some(SamplerEvent::Failed { error, .. })
+        Some(Err(fail))
             if matches!(
-                error.as_ref(),
+                fail.error,
                 TransportError::IdleTimeout {
                     frames_delivered: 0,
                     ..
@@ -1779,9 +1808,9 @@ async fn cancel_while_terminal_ended_awaits_channel_delivers_cancelled_instead_o
         .await
         .unwrap()
         .unwrap();
-    assert!(matches!(first, SamplerEvent::StreamStarted { .. }));
+    assert!(matches!(first.outcome, Ok(StreamEvent::StreamStarted(_))));
 
-    // Yield via interval ticks so drive_unary_body fills slot 1 with RawBody and parks inside emit_raw_ended.
+    // Yield via interval ticks so drive_unary fills slot 1 with RawBody and parks inside emit_terminal_envelope.
     let mut ticker = interval(Duration::from_millis(20));
     ticker.tick().await;
     ticker.tick().await;
@@ -1790,20 +1819,23 @@ async fn cancel_while_terminal_ended_awaits_channel_delivers_cancelled_instead_o
         .await
         .unwrap()
         .unwrap();
-    assert!(matches!(second, SamplerEvent::RawBody { ref data, .. } if data.as_ref() == b"{}"));
+    assert!(
+        matches!(second.outcome, Ok(StreamEvent::RawBody(ref raw)) if raw.data.as_ref() == b"{}")
+    );
 
-    // Channel is now empty and writable; cancel before emit_raw_ended is next polled so biased select chooses cancel.
+    // Channel is now empty and writable; cancel before emit_terminal_envelope is next polled so biased select chooses cancel.
     cancel_token.cancel();
 
     let terminal = timeout(Duration::from_secs(2), rx.recv()).await.unwrap();
     assert!(
         matches!(
             terminal,
-            Some(SamplerEvent::Failed {
-                ref error,
-                metrics: Some(ref m),
-                ..
-            }) if matches!(error.as_ref(), TransportError::Cancelled) && m.frame_count == 1
+            Some(ref env) if matches!(
+                env.outcome,
+                Err(ref fail)
+                    if matches!(fail.error, TransportError::Cancelled)
+                    && fail.metrics.as_deref().is_some_and(|m| m.frame_count == 1)
+            )
         ),
         "expected Failed(Cancelled) terminal event on writable channel, got {terminal:?}"
     );
@@ -1945,22 +1977,22 @@ async fn doom_loop_confident_abort_closes_connection_immediately_when_channel_is
     assert_eq!(
         events
             .iter()
-            .filter(|e| matches!(e, SamplerEvent::RawSse { .. }))
+            .filter(|e| matches!(e, Ok(StreamEvent::RawSse(_))))
             .count(),
         31
     );
     assert!(events.iter().any(|e| matches!(
         e,
-        SamplerEvent::DoomLoopSignals { signals, .. }
-            if signals.len() == 1 && signals[0].kind == DoomLoopSignalKind::TailRepetition(8)
+        Ok(StreamEvent::DoomLoopSignals(ev))
+            if ev.signals.len() == 1 && ev.signals[0].kind == DoomLoopSignalKind::TailRepetition(8)
     )));
     assert!(matches!(
         events.last(),
-        Some(SamplerEvent::Failed { error, .. })
+        Some(Err(fail))
             if matches!(
-                error.as_ref(),
+                fail.error,
                 TransportError::DoomLoopAborted {
-                    triggers,
+                    ref triggers,
                     aborted_at_frame: 31,
                 } if triggers.len() == 1
             )
@@ -2048,11 +2080,11 @@ async fn prewarm_rejects_eof_delimited_http1_and_accepts_chunked_keep_alive() {
 }
 
 fn protocol_options(protocol: ApiProtocol, model_id: &str) -> RequestOptions {
-    RequestOptions::for_protocol(ProtocolDecodeContext {
+    RequestOptions::for_protocol(ProtocolDecodeContext::new(
         protocol,
-        model_id: ModelId::try_new(Arc::<str>::from(model_id)).unwrap(),
-        reasoning_effort: ReasoningEffort::Medium,
-    })
+        ModelId::try_new(Arc::<str>::from(model_id)).unwrap(),
+        ReasoningEffort::Medium,
+    ))
 }
 
 #[tokio::test]
@@ -2125,11 +2157,11 @@ async fn protocol_chat_completions_decodes_sse_metadata_unary_and_incomplete_eof
 
     assert!(matches!(
         events1.first(),
-        Some(SamplerEvent::StreamStarted { status, .. }) if status.into_inner() == 200
+        Some(Ok(StreamEvent::StreamStarted(s))) if s.status.into_inner() == 200
     ));
     assert!(events1.iter().any(|ev| matches!(
         ev,
-        SamplerEvent::ModelMetadata { metadata, .. }
+        Ok(StreamEvent::ModelMetadata(metadata))
             if metadata.context_window == Some(262_144)
             && metadata.max_completion_tokens == Some(65_536)
             && metadata.models_etag.as_deref() == Some("etag-v1")
@@ -2137,44 +2169,29 @@ async fn protocol_chat_completions_decodes_sse_metadata_unary_and_incomplete_eof
     assert_eq!(
         events1
             .iter()
-            .filter(|ev| matches!(ev, SamplerEvent::FirstToken { .. }))
+            .filter(|ev| matches!(ev, Ok(StreamEvent::FirstToken(_))))
             .count(),
         1
     );
-    let deltas: Vec<ModelStreamDelta> = events1
+    assert!(events1.iter().any(|ev| matches!(
+        ev,
+        Ok(StreamEvent::Delta(DeltaEvent::ThinkingDelta(t))) if t == "plan "
+    )));
+    assert!(events1.iter().any(|ev| matches!(
+        ev,
+        Ok(StreamEvent::Delta(DeltaEvent::TextDelta(t))) if t == "hi "
+    )));
+    let tool_deltas: Vec<&str> = events1
         .iter()
-        .filter_map(SamplerEvent::to_model_stream_delta)
+        .filter_map(|ev| match ev {
+            Ok(StreamEvent::Delta(DeltaEvent::ToolInputJsonDelta(d))) => Some(d.delta.as_str()),
+            _ => None,
+        })
         .collect();
-    assert_eq!(
-        deltas,
-        vec![
-            ModelStreamDelta::Reasoning {
-                text: Arc::<str>::from("plan "),
-            },
-            ModelStreamDelta::Text {
-                text: Arc::<str>::from("hi "),
-            },
-            ModelStreamDelta::ToolCall {
-                index: 0,
-                id: Some(ToolCallId::try_new(Arc::<str>::from("call_1")).unwrap()),
-                name: Some(ToolName::try_new(Arc::<str>::from("search")).unwrap()),
-                arguments_delta: Arc::<str>::from("{\"q\":"),
-            },
-            ModelStreamDelta::ToolCall {
-                index: 0,
-                id: None,
-                name: None,
-                arguments_delta: Arc::<str>::from("\"rust\"}"),
-            },
-        ]
-    );
+    assert_eq!(tool_deltas, vec!["{\"q\":", "\"rust\"}"]);
 
-    let Some(SamplerEvent::Completed { response, .. }) = events1.last() else {
-        panic!("expected Completed event, got {events1:?}");
-    };
+    let (response, _ended1) = extract_completed(&events1);
     assert_eq!(response.stop_reason, Some(StopReason::ToolUse));
-    assert_eq!(response.cost_usd_ticks, Some(42_000));
-    assert_eq!(response.message_chunks_emitted, 1);
     let usage = response.usage.unwrap();
     assert_eq!(usage.prompt_tokens, 100);
     assert_eq!(usage.completion_tokens, 40);
@@ -2182,22 +2199,20 @@ async fn protocol_chat_completions_decodes_sse_metadata_unary_and_incomplete_eof
     assert_eq!(usage.reasoning_tokens, 12);
     assert_eq!(
         response
-            .assistant()
+            .messages
+            .first()
             .and_then(|a| a.model_fingerprint.as_ref())
             .map(AsRef::as_ref),
         Some("fp-grok-1")
     );
-    assert_eq!(response.text_content(), "hi ");
-    assert_eq!(response.thinking_content(), "plan ");
-    let tool_uses: Vec<_> = response.tool_uses().collect();
+    assert_eq!(msg_text(response), "hi ");
+    assert_eq!(msg_thinking(response), "plan ");
+    let tool_uses = msg_tool_uses(response);
     assert_eq!(tool_uses.len(), 1);
     assert_eq!(tool_uses[0].id.as_str(), "call_1");
     assert_eq!(tool_uses[0].name.as_str(), "search");
     assert_eq!(tool_uses[0].wire_arguments().as_ref(), "{\"q\":\"rust\"}");
-    assert!(matches!(
-        response.items.as_slice(),
-        [ConversationItem::Assistant(_)]
-    ));
+    assert_eq!(response.messages.len(), 1);
 
     // Scenario B: UnaryBytes.
     let mut unary_opts = protocol_options(ApiProtocol::OpenAiChatCompletions, "grok-4");
@@ -2209,19 +2224,14 @@ async fn protocol_chat_completions_decodes_sse_metadata_unary_and_incomplete_eof
         .unwrap();
     assert!(events2.iter().any(|ev| matches!(
         ev,
-        SamplerEvent::UsageReported { usage, .. } if usage.total_tokens == 30
+        Ok(StreamEvent::Delta(DeltaEvent::Usage(usage))) if usage.total_tokens == 30
     )));
-    let Some(SamplerEvent::Completed {
-        response: u_resp, ..
-    }) = events2.last()
-    else {
-        panic!("expected Completed unary response, got {events2:?}");
-    };
+    let (u_resp, u_ended) = extract_completed(&events2);
     assert_eq!(u_resp.stop_reason, Some(StopReason::EndTurn));
-    assert_eq!(u_resp.metrics.frame_count, 1);
-    assert_eq!(u_resp.text_content(), "unary ok");
-    assert_eq!(u_resp.thinking_content(), "why");
-    assert!(!u_resp.has_tool_uses());
+    assert_eq!(u_ended.metrics.frame_count, 1);
+    assert_eq!(msg_text(u_resp), "unary ok");
+    assert_eq!(msg_thinking(u_resp), "why");
+    assert!(msg_tool_uses(u_resp).is_empty());
 
     // Scenario C: Premature EOF before finish_reason.
     let (req3, rx3) = make_request(
@@ -2235,9 +2245,9 @@ async fn protocol_chat_completions_decodes_sse_metadata_unary_and_incomplete_eof
         .unwrap();
     assert!(matches!(
         events3.last(),
-        Some(SamplerEvent::Failed { error, .. })
+        Some(Err(fail))
             if matches!(
-                error.as_ref(),
+                fail.error,
                 TransportError::IncompleteStream {
                     frames_delivered: 1,
                     ..
@@ -2319,80 +2329,58 @@ async fn protocol_messages_decodes_sse_thinking_narration_server_tool_container_
 
     assert!(events1.iter().any(|ev| matches!(
         ev,
-        SamplerEvent::ResponseStarted {
-            message_id: Some(id),
-            input_tokens: 100,
-            cache_read_input_tokens: 20,
-            cache_creation_input_tokens: 10,
-            ..
-        } if id.as_ref() == "msg_01"
+        Ok(StreamEvent::ContentBlock(cb))
+            if matches!(
+                &cb.block,
+                ContentBlock::Thinking(tb)
+                    if tb.as_str() == "working on it" && tb.signature.as_deref() == Some("bmFycmF0aW9u")
+            )
     )));
     assert!(events1.iter().any(|ev| matches!(
         ev,
-        SamplerEvent::ReasoningCompleted {
-            reasoning: ReasoningItem::Anthropic(tb),
-            ..
-        } if tb.thinking == "working on it" && tb.signature.as_deref() == Some("bmFycmF0aW9u")
+        Ok(StreamEvent::Delta(DeltaEvent::ThinkingDelta(text))) if text == "working on it"
     )));
     assert!(events1.iter().any(|ev| matches!(
         ev,
-        SamplerEvent::ChannelToken {
-            channel: SamplingChannel::Narration,
-            text,
-            ..
-        } if text == "working on it"
+        Ok(StreamEvent::Delta(DeltaEvent::ToolInputJsonDelta(d)))
+            if d.call_id.as_deref() == Some("srv_1") && d.name.as_deref() == Some("web_search")
     )));
     assert!(events1.iter().any(|ev| matches!(
         ev,
-        SamplerEvent::BackendToolCallStarted { call_id, name, .. }
-            if call_id.as_str() == "srv_1" && name.as_str() == "web_search"
-    )));
-    assert!(events1.iter().any(|ev| matches!(
-        ev,
-        SamplerEvent::BackendToolCallCompleted { call_id, name, result: Some(_), .. }
-            if call_id.as_str() == "srv_1" && name.as_str() == "web_search"
-    )));
-    assert!(events1.iter().any(|ev| matches!(
-        ev,
-        SamplerEvent::ToolCallDelta {
-            tool_index: 0,
-            id: Some(id),
-            name: Some(name),
-            arguments_delta: None,
-            ..
-        } if id.as_str() == "toolu_1" && name.as_str() == "read_file"
+        Ok(StreamEvent::ContentBlock(cb))
+            if matches!(
+                &cb.block,
+                ContentBlock::ToolUse(tu)
+                    if tu.id.as_str() == "toolu_1" && tu.name.as_str() == "read_file"
+            )
     )));
 
-    let Some(SamplerEvent::Completed { response, .. }) = events1.last() else {
-        panic!("expected Completed Messages response, got {events1:?}");
-    };
+    let (response, _ended1) = extract_completed(&events1);
     assert_eq!(response.stop_reason, Some(StopReason::PauseTurn));
+    assert_eq!(response.id.as_ref().map(|id| id.as_str()), Some("msg_01"));
     let usage = response.usage.unwrap();
     assert_eq!(usage.prompt_tokens, 130);
     assert_eq!(usage.completion_tokens, 55);
     assert_eq!(usage.total_tokens, 185);
-    assert_eq!(response.text_content(), "hello");
-    assert_eq!(response.thinking_content(), "working on it");
-    let Some(ConversationItem::MessagesPause(pause)) = response.items.first() else {
-        panic!("expected ConversationItem::MessagesPause for pause_turn");
-    };
-    assert_eq!(
-        pause.container_id.as_ref().map(AsRef::as_ref),
-        Some("ctr_01")
-    );
-    assert_eq!(pause.content.len(), 4);
+    assert_eq!(msg_text(response), "hello");
+    assert_eq!(msg_thinking(response), "working on it");
+    let native = response.messages[0]
+        .messages_content
+        .as_deref()
+        .expect("native Anthropic messages_content must be preserved");
+    assert_eq!(native.len(), 4);
     assert!(matches!(
-        &pause.content[0],
+        &native[0],
         MessagesContentBlock::Thinking(tb)
             if tb.thinking == "working on it" && tb.signature.as_deref() == Some("bmFycmF0aW9u")
     ));
     assert!(matches!(
-        &pause.content[2],
+        &native[2],
         MessagesContentBlock::ServerToolUse(stu)
             if stu.id == "srv_1" && stu.input.get("query").and_then(|v| v.as_str()) == Some("aelita")
     ));
     assert!(matches!(
-        &pause.content[3],
+        &native[3],
         MessagesContentBlock::ToolUse(tu)
             if tu.id == "toolu_1"
                 && tu.name == "read_file"
@@ -2407,17 +2395,13 @@ async fn protocol_messages_decodes_sse_thinking_narration_server_tool_container_
     let events2 = timeout(Duration::from_secs(5), collect_events(rx2))
         .await
         .unwrap();
-    let Some(SamplerEvent::Completed {
-        response: u_resp, ..
-    }) = events2.last()
-    else {
-        panic!("expected Completed unary Messages response, got {events2:?}");
-    };
+    let (u_resp, _u_ended) = extract_completed(&events2);
     assert_eq!(u_resp.stop_reason, Some(StopReason::EndTurn));
-    assert_eq!(u_resp.text_content(), "unary claude");
+    assert_eq!(msg_text(u_resp), "unary claude");
     assert_eq!(
         u_resp
-            .assistant()
+            .messages
+            .first()
             .and_then(|a| a.messages_content.as_deref())
             .map(<[_]>::len),
         Some(1)
@@ -2513,17 +2497,13 @@ async fn protocol_messages_ping_does_not_reset_idle_timeout_and_errors_preserve_
         .expect("Anthropic ping frames must not keep idle stream alive indefinitely");
     assert!(matches!(
         events1.last(),
-        Some(SamplerEvent::Failed {
-            error,
-            received_usage: Some(usage),
-            ..
-        }) if matches!(
-            error.as_ref(),
+        Some(Err(fail)) if matches!(
+            fail.error,
             TransportError::IdleTimeout {
                 frames_delivered: 1,
                 ..
             }
-        ) && usage.prompt_tokens == 120
+        ) && fail.received_usage.is_some_and(|u| u.prompt_tokens == 120)
     ));
 
     // Scenario B: max_tokens truncation with empty tool_use input.
@@ -2538,13 +2518,8 @@ async fn protocol_messages_ping_does_not_reset_idle_timeout_and_errors_preserve_
         .unwrap();
     assert!(matches!(
         events2.last(),
-        Some(SamplerEvent::Failed {
-            error,
-            received_usage: Some(usage),
-            ..
-        }) if matches!(error.as_ref(), TransportError::MaxTokensTruncation)
-            && usage.prompt_tokens == 80
-            && usage.completion_tokens == 20
+        Some(Err(fail)) if matches!(fail.error, TransportError::MaxTokensTruncation)
+            && fail.received_usage.is_some_and(|u| u.prompt_tokens == 80 && u.completion_tokens == 20)
     ));
 
     // Scenario C: Anthropic stream error preserves received_usage and retryable flag.
@@ -2559,18 +2534,14 @@ async fn protocol_messages_ping_does_not_reset_idle_timeout_and_errors_preserve_
         .unwrap();
     assert!(matches!(
         events3.last(),
-        Some(SamplerEvent::Failed {
-            error,
-            received_usage: Some(usage),
-            ..
-        }) if matches!(
-            error.as_ref(),
+        Some(Err(fail)) if matches!(
+            fail.error,
             TransportError::StreamError {
-                error_type,
+                ref error_type,
                 retryable: true,
                 ..
             } if error_type == "overloaded_error"
-        ) && usage.prompt_tokens == 120
+        ) && fail.received_usage.is_some_and(|u| u.prompt_tokens == 120)
     ));
 
     server.await.unwrap();
@@ -2639,68 +2610,49 @@ async fn protocol_responses_decodes_sse_hosted_tool_reasoning_backfill_context_u
 
     assert!(events1.iter().any(|ev| matches!(
         ev,
-        SamplerEvent::ChannelToken {
-            channel: SamplingChannel::Reasoning,
-            text,
-            ..
-        } if text == "thinking..."
+        Ok(StreamEvent::Delta(DeltaEvent::ThinkingDelta(text))) if text == "thinking..."
     )));
     assert!(events1.iter().any(|ev| matches!(
         ev,
-        SamplerEvent::BackendToolCallStarted { call_id, name, .. }
-            if call_id.as_str() == "ws_1" && name.as_str() == "web_search"
+        Ok(StreamEvent::ContentBlock(cb))
+            if matches!(&cb.block, ContentBlock::Thinking(t) if t.as_str() == "thinking...")
     )));
     assert!(events1.iter().any(|ev| matches!(
         ev,
-        SamplerEvent::BackendToolCallCompleted { call_id, name, result: Some(_), .. }
-            if call_id.as_str() == "ws_1" && name.as_str() == "web_search"
+        Ok(StreamEvent::ContentBlock(cb))
+            if matches!(&cb.block, ContentBlock::ToolResult(tr) if tr.tool_use_id.as_str() == "ws_1")
     )));
     assert!(events1.iter().any(|ev| matches!(
         ev,
-        SamplerEvent::ChannelToken {
-            channel: SamplingChannel::Text,
-            text,
-            ..
-        } if text == "answer"
+        Ok(StreamEvent::Delta(DeltaEvent::TextDelta(text))) if text == "answer"
     )));
     assert!(events1.iter().any(|ev| matches!(
         ev,
-        SamplerEvent::ToolCallDelta {
-            tool_index: 0,
-            id: None,
-            name: None,
-            arguments_delta: Some(args),
-            ..
-        } if args == "{\"id\":1}"
+        Ok(StreamEvent::Delta(DeltaEvent::ToolInputJsonDelta(d))) if d.delta == "{\"id\":1}"
     )));
 
-    let Some(SamplerEvent::Completed { response, .. }) = events1.last() else {
-        panic!("expected Completed Responses event, got {events1:?}");
-    };
+    let (response, _ended1) = extract_completed(&events1);
     assert_eq!(response.stop_reason, Some(StopReason::ToolUse));
-    assert_eq!(response.cost_usd_ticks, Some(77_000));
     let usage = response.usage.unwrap();
-    assert_eq!(usage.total_tokens, 350);
+    assert_eq!(usage.total_tokens, 580);
     assert_eq!(usage.server_tool_calls, 1);
     assert_eq!(usage.cached_prompt_tokens, 100);
     assert_eq!(usage.reasoning_tokens, 25);
-    assert_eq!(response.text_content(), "answer");
-    let tool_uses: Vec<_> = response.tool_uses().collect();
+    assert_eq!(msg_text(response), "answer");
+    assert_eq!(msg_thinking(response), "thinking...");
+    let tool_uses = msg_tool_uses(response);
     assert_eq!(tool_uses.len(), 1);
     assert_eq!(tool_uses[0].id.as_str(), "call_fn_1");
     assert_eq!(tool_uses[0].name.as_str(), "lookup");
-    let Some(ConversationItem::ResponsesOutput(history)) = response.items.first() else {
-        panic!("expected ConversationItem::ResponsesOutput");
-    };
-    assert_eq!(history.output.len(), 4);
-    assert!(matches!(
-        &history.output[0],
-        OutputItem::Reasoning(r) if r.id == "rs_1"
-    ));
-    assert!(history.items.iter().any(|item| matches!(
-        item,
-        ConversationItem::Reasoning(ReasoningItem::Responses(r)) if r.id == "rs_1"
-    )));
+    assert!(response.messages.iter().any(|item| {
+        item.content.iter().any(|b| {
+            matches!(
+                b,
+                ContentBlock::Thinking(t)
+                    if t.responses.as_ref().is_some_and(|r| r.id == "rs_1")
+            )
+        })
+    }));
 
     // Scenario B: UnaryBytes.
     let mut unary_opts = protocol_options(ApiProtocol::OpenAiResponses, "grok-4");
@@ -2710,14 +2662,9 @@ async fn protocol_responses_decodes_sse_hosted_tool_reasoning_backfill_context_u
     let events2 = timeout(Duration::from_secs(5), collect_events(rx2))
         .await
         .unwrap();
-    let Some(SamplerEvent::Completed {
-        response: u_resp, ..
-    }) = events2.last()
-    else {
-        panic!("expected Completed unary Responses event, got {events2:?}");
-    };
+    let (u_resp, u_ended) = extract_completed(&events2);
     assert_eq!(u_resp.stop_reason, Some(StopReason::EndTurn));
-    assert_eq!(u_resp.metrics.frame_count, 1);
+    assert_eq!(u_ended.metrics.frame_count, 1);
 
     server.await.unwrap();
     mail.shutdown().await.unwrap();
@@ -2775,11 +2722,8 @@ async fn protocol_responses_handles_incomplete_duplicate_call_id_and_doom_loop_w
     let events1 = timeout(Duration::from_secs(2), collect_events(rx1))
         .await
         .unwrap();
-    assert!(matches!(
-        events1.last(),
-        Some(SamplerEvent::Completed { response, .. })
-            if response.stop_reason == Some(StopReason::MaxTokens)
-    ));
+    let (resp1, _) = extract_completed(&events1);
+    assert_eq!(resp1.stop_reason, Some(StopReason::MaxTokens));
 
     // 2. max_prompt_tokens -> Failed(StreamError { code: Some(ContextOverflow("context_length_exceeded")) })
     let (req2, rx2) = make_request(
@@ -2793,18 +2737,14 @@ async fn protocol_responses_handles_incomplete_duplicate_call_id_and_doom_loop_w
         .unwrap();
     assert!(matches!(
         events2.last(),
-        Some(SamplerEvent::Failed {
-            error,
-            received_usage: Some(usage),
-            ..
-        }) if matches!(
-            error.as_ref(),
+        Some(Err(fail)) if matches!(
+            fail.error,
             TransportError::StreamError {
-                code: Some(ApiErrorCode::ContextOverflow(code)),
+                code: Some(ApiErrorCode::ContextOverflow(ref code)),
                 retryable: false,
                 ..
             } if code == "context_length_exceeded"
-        ) && usage.total_tokens == 999
+        ) && fail.received_usage.is_some_and(|u| u.total_tokens == 999)
     ));
 
     // 3. duplicate call_id -> Failed(ProtocolDecode) preserving received_usage
@@ -2819,12 +2759,8 @@ async fn protocol_responses_handles_incomplete_duplicate_call_id_and_doom_loop_w
         .unwrap();
     assert!(matches!(
         events3.last(),
-        Some(SamplerEvent::Failed {
-            error,
-            received_usage: Some(usage),
-            ..
-        }) if matches!(error.as_ref(), TransportError::ProtocolDecode { .. })
-            && usage.total_tokens == 50
+        Some(Err(fail)) if matches!(fail.error, TransportError::ProtocolDecode { .. })
+            && fail.received_usage.is_some_and(|u| u.total_tokens == 50)
     ));
 
     // 4. protocol mode DoomLoopAborted preserving received_usage and dropping trailing delta
@@ -2837,23 +2773,19 @@ async fn protocol_responses_handles_incomplete_duplicate_call_id_and_doom_loop_w
         .unwrap();
     assert!(!events4.iter().any(|ev| matches!(
         ev,
-        SamplerEvent::ChannelToken { text, .. } if text == "must_not_deliver"
+        Ok(StreamEvent::Delta(DeltaEvent::TextDelta(text))) if text == "must_not_deliver"
     )));
     assert!(events4.iter().any(|ev| matches!(
         ev,
-        SamplerEvent::DoomLoopSignals { signals, .. }
-            if signals.len() == 1 && signals[0].kind == DoomLoopSignalKind::TailRepetition(4)
+        Ok(StreamEvent::DoomLoopSignals(ev))
+            if ev.signals.len() == 1 && ev.signals[0].kind == DoomLoopSignalKind::TailRepetition(4)
     )));
     assert!(matches!(
         events4.last(),
-        Some(SamplerEvent::Failed {
-            error,
-            received_usage: Some(usage),
-            ..
-        }) if matches!(
-            error.as_ref(),
-            TransportError::DoomLoopAborted { triggers, .. } if triggers.len() == 1
-        ) && usage.total_tokens == 90
+        Some(Err(fail)) if matches!(
+            fail.error,
+            TransportError::DoomLoopAborted { ref triggers, .. } if triggers.len() == 1
+        ) && fail.received_usage.is_some_and(|u| u.total_tokens == 90)
     ));
 
     server.await.unwrap();
@@ -2908,7 +2840,7 @@ async fn http_400_extracts_structured_api_error_code_and_model_metadata() {
     let events1 = timeout(Duration::from_secs(2), collect_events(rx1))
         .await
         .unwrap();
-    let Some(SamplerEvent::Failed { error: err1, .. }) = events1.last() else {
+    let Some(Err(fail1)) = events1.last() else {
         panic!("expected Failed HttpStatus for request 1, got {events1:?}");
     };
     let TransportError::HttpStatus {
@@ -2916,9 +2848,9 @@ async fn http_400_extracts_structured_api_error_code_and_model_metadata() {
         error_code: code1,
         model_metadata: meta1,
         ..
-    } = err1.as_ref()
+    } = &fail1.error
     else {
-        panic!("expected HttpStatus, got {err1:?}");
+        panic!("expected HttpStatus, got {fail1:?}");
     };
     assert_eq!(st1.into_inner(), 400);
     assert_eq!(code1.as_deref(), Some(&ApiErrorCode::InvalidImage));
@@ -2940,16 +2872,16 @@ async fn http_400_extracts_structured_api_error_code_and_model_metadata() {
     let events2 = timeout(Duration::from_secs(2), collect_events(rx2))
         .await
         .unwrap();
-    let Some(SamplerEvent::Failed { error: err2, .. }) = events2.last() else {
+    let Some(Err(fail2)) = events2.last() else {
         panic!("expected Failed HttpStatus for request 2, got {events2:?}");
     };
     let TransportError::HttpStatus {
         status: st2,
         error_code: code2,
         ..
-    } = err2.as_ref()
+    } = &fail2.error
     else {
-        panic!("expected HttpStatus, got {err2:?}");
+        panic!("expected HttpStatus, got {fail2:?}");
     };
     assert_eq!(st2.into_inner(), 400);
     let parsed_code2 = code2.as_deref().expect("expected parsed ApiErrorCode");
@@ -3097,15 +3029,9 @@ async fn tc_sa_035_audit_stream_finalization_retry_and_doom_loop_invariants() {
     let ev1 = timeout(Duration::from_secs(2), collect_events(rx1))
         .await
         .unwrap();
-    assert!(matches!(ev1.last(), Some(SamplerEvent::Completed { .. })));
-    let Some(SamplerEvent::Completed {
-        response: resp1, ..
-    }) = ev1.last()
-    else {
-        panic!("expected Completed for model_context_window_exceeded, got {ev1:?}");
-    };
+    let (resp1, _) = extract_completed(&ev1);
     assert_eq!(resp1.stop_reason, Some(StopReason::MaxTokens));
-    assert_eq!(resp1.text_content(), "partial win");
+    assert_eq!(msg_text(resp1), "partial win");
 
     // 2. Messages max_tokens with explicit {} zero-arg tool -> Completed preserving ping_tool
     let (r2, rx2) = make_request(
@@ -3117,14 +3043,9 @@ async fn tc_sa_035_audit_stream_finalization_retry_and_doom_loop_invariants() {
     let ev2 = timeout(Duration::from_secs(2), collect_events(rx2))
         .await
         .unwrap();
-    let Some(SamplerEvent::Completed {
-        response: resp2, ..
-    }) = ev2.last()
-    else {
-        panic!("expected Completed for zero-arg tool call, got {ev2:?}");
-    };
+    let (resp2, _) = extract_completed(&ev2);
     assert_eq!(resp2.stop_reason, Some(StopReason::MaxTokens));
-    let tool_uses2: Vec<_> = resp2.tool_uses().collect();
+    let tool_uses2 = msg_tool_uses(resp2);
     assert_eq!(tool_uses2.len(), 1);
     assert_eq!(tool_uses2[0].name.as_str(), "ping_tool");
 
@@ -3140,8 +3061,8 @@ async fn tc_sa_035_audit_stream_finalization_retry_and_doom_loop_invariants() {
         .unwrap();
     assert!(matches!(
         ev3.last(),
-        Some(SamplerEvent::Failed { error, .. })
-            if matches!(error.as_ref(), TransportError::IncompleteStream { .. })
+        Some(Err(fail))
+            if matches!(fail.error, TransportError::IncompleteStream { .. })
     ));
 
     // 4. ChatCompletions refusal preserved as unified ContentBlock::Refusal
@@ -3154,15 +3075,9 @@ async fn tc_sa_035_audit_stream_finalization_retry_and_doom_loop_invariants() {
     let ev4 = timeout(Duration::from_secs(2), collect_events(rx4))
         .await
         .unwrap();
-    let Some(SamplerEvent::Completed {
-        response: resp4, ..
-    }) = ev4.last()
-    else {
-        panic!("expected Completed for refusal, got {ev4:?}");
-    };
+    let (resp4, _) = extract_completed(&ev4);
     assert_eq!(resp4.stop_reason, Some(StopReason::Refusal));
-    assert_eq!(resp4.stop_message.as_deref(), Some("cannot comply"));
-    assert_eq!(resp4.refusals().collect::<Vec<_>>(), vec!["cannot comply"]);
+    assert_eq!(msg_refusals(resp4), vec!["cannot comply"]);
 
     // 5. Responses response.cancelled -> StreamError { error_type: "response.cancelled", retryable: false }
     let (r5, rx5) = make_request(
@@ -3176,10 +3091,10 @@ async fn tc_sa_035_audit_stream_finalization_retry_and_doom_loop_invariants() {
         .unwrap();
     assert!(matches!(
         ev5.last(),
-        Some(SamplerEvent::Failed { error, .. })
+        Some(Err(fail))
             if matches!(
-                error.as_ref(),
-                TransportError::StreamError { error_type, retryable: false, .. }
+                fail.error,
+                TransportError::StreamError { ref error_type, retryable: false, .. }
                     if error_type == "response.cancelled"
             )
     ));
@@ -3192,14 +3107,9 @@ async fn tc_sa_035_audit_stream_finalization_retry_and_doom_loop_invariants() {
     let ev6 = timeout(Duration::from_secs(2), collect_events(rx6))
         .await
         .unwrap();
-    let Some(SamplerEvent::Completed {
-        response: resp6, ..
-    }) = ev6.last()
-    else {
-        panic!("expected Completed for response.completed with doom_loop_check, got {ev6:?}");
-    };
+    let (resp6, _) = extract_completed(&ev6);
     assert_eq!(resp6.usage.unwrap().total_tokens, 111);
-    assert_eq!(resp6.text_content(), "finished ok");
+    assert_eq!(msg_text(resp6), "finished ok");
 
     // 7. HTTP 400 /error/details/error_code extraction
     let (r7, rx7) = make_request(
@@ -3213,10 +3123,10 @@ async fn tc_sa_035_audit_stream_finalization_retry_and_doom_loop_invariants() {
         .unwrap();
     assert!(matches!(
         ev7.last(),
-        Some(SamplerEvent::Failed { error, .. })
+        Some(Err(fail))
             if matches!(
-                error.as_ref(),
-                TransportError::HttpStatus { error_code: Some(code), .. }
+                fail.error,
+                TransportError::HttpStatus { error_code: Some(ref code), .. }
                     if code.as_ref() == &ApiErrorCode::Other("enforced_spend_limit_reached".to_owned())
             )
     ));
@@ -3234,8 +3144,8 @@ async fn tc_sa_035_audit_stream_finalization_retry_and_doom_loop_invariants() {
         .unwrap();
     assert!(matches!(
         ev8.last(),
-        Some(SamplerEvent::Failed { error, .. })
-            if matches!(error.as_ref(), TransportError::HttpStatus { status, .. } if status.into_inner() == 429)
+        Some(Err(fail))
+            if matches!(fail.error, TransportError::HttpStatus { status, .. } if status.into_inner() == 429)
     ));
     assert_eq!(total_hits.load(Ordering::SeqCst) - hits_before_429, 1);
 
@@ -3252,8 +3162,8 @@ async fn tc_sa_035_audit_stream_finalization_retry_and_doom_loop_invariants() {
         .unwrap();
     assert!(matches!(
         ev9.last(),
-        Some(SamplerEvent::Failed { error, .. })
-            if matches!(error.as_ref(), TransportError::HttpStatus { status, .. } if status.into_inner() == 501)
+        Some(Err(fail))
+            if matches!(fail.error, TransportError::HttpStatus { status, .. } if status.into_inner() == 501)
     ));
     assert_eq!(total_hits.load(Ordering::SeqCst) - hits_before_501, 1);
 
@@ -3267,29 +3177,20 @@ async fn tc_sa_035_audit_stream_finalization_retry_and_doom_loop_invariants() {
     let ev10 = timeout(Duration::from_secs(2), collect_events(rx10))
         .await
         .unwrap();
-    let Some(SamplerEvent::Completed {
-        response: resp10, ..
-    }) = ev10.last()
-    else {
-        panic!("expected Completed for Responses incomplete, got {ev10:?}");
-    };
+    let (resp10, _) = extract_completed(&ev10);
     assert_eq!(resp10.stop_reason, Some(StopReason::MaxTokens));
-    let Some(ConversationItem::ResponsesOutput(history10)) = resp10.items.first() else {
-        panic!("expected ConversationItem::ResponsesOutput");
-    };
-    assert!(
-        history10
-            .output
-            .iter()
-            .any(|item| matches!(item, OutputItem::Reasoning(r) if r.id == "rs_keep"))
-    );
-    assert!(history10.output.iter().any(|item| matches!(
-        item,
-        OutputItem::FunctionCall(c) if c.call_id.as_deref() == Some("call_keep")
-    )));
+    assert!(resp10.messages.iter().any(|item| {
+        item.content.iter().any(|block| {
+            matches!(
+                block,
+                ContentBlock::Thinking(t)
+                    if t.responses.as_ref().is_some_and(|r| r.id == "rs_keep")
+            )
+        })
+    }));
     assert_eq!(
-        resp10
-            .tool_uses()
+        msg_tool_uses(resp10)
+            .into_iter()
             .map(|tu| tu.id.as_str())
             .collect::<Vec<_>>(),
         vec!["call_keep"]
@@ -3422,12 +3323,12 @@ async fn in_stream_openai_error_envelope_and_retry_after_ms_and_protocol_agnosti
         .unwrap();
     assert!(matches!(
         ev_err.last(),
-        Some(SamplerEvent::Failed { error, .. })
+        Some(Err(fail))
             if matches!(
-                error.as_ref(),
+                fail.error,
                 TransportError::StreamError {
-                    error_type,
-                    message,
+                    ref error_type,
+                    ref message,
                     retryable: true,
                     ..
                 } if error_type == "rate_limit_error" && message.contains("slow down") && message.contains("provider=proxy")
@@ -3451,15 +3352,14 @@ async fn in_stream_openai_error_envelope_and_retry_after_ms_and_protocol_agnosti
             .unwrap();
         assert!(events.iter().any(|ev| matches!(
             ev,
-            SamplerEvent::ReasoningCompleted { reasoning, .. } if reasoning.text_content() == "think"
+            Ok(StreamEvent::ContentBlock(cb))
+                if matches!(&cb.block, ContentBlock::Thinking(t) if t.as_str() == "think")
         )));
-        let Some(SamplerEvent::Completed { response, .. }) = events.last() else {
-            panic!("expected Completed for {protocol:?}, got {events:?}");
-        };
+        let (response, _) = extract_completed(&events);
         assert_eq!(response.stop_reason, Some(StopReason::EndTurn));
-        assert_eq!(response.text_content(), "done");
-        assert_eq!(response.thinking_content(), "think");
-        assert_eq!(response.items.len(), 1);
+        assert_eq!(msg_text(response), "done");
+        assert_eq!(msg_thinking(response), "think");
+        assert!(!response.messages.is_empty());
     }
 
     server.await.unwrap();
@@ -3506,7 +3406,7 @@ async fn chat_completions_event_ordering_and_eof_reasoning_completed() {
     let (mail, actor_handle) = SamplerActor::spawn(config);
     let endpoint = make_endpoint(&format!("http://{addr}"), CredentialSource::None);
 
-    // 1. Canonical event sequence: Reasoning* -> ReasoningCompleted -> Text* -> UsageReported -> Completed.
+    // 1. Canonical event sequence: Thinking* -> ContentBlock(Thinking) -> Text* -> ContentBlock(Text) -> Message -> StreamEnded.
     let (req1, rx1) = make_request(
         Arc::clone(&endpoint),
         Bytes::from_static(b"{}"),
@@ -3518,40 +3418,39 @@ async fn chat_completions_event_ordering_and_eof_reasoning_completed() {
         .unwrap();
     let labels1: Vec<&'static str> = ev1
         .iter()
-        .map(|e| match e {
-            SamplerEvent::StreamStarted { .. } => "StreamStarted",
-            SamplerEvent::ResponseStarted { .. } => "ResponseStarted",
-            SamplerEvent::FirstToken { .. } => "FirstToken",
-            SamplerEvent::ChannelToken {
-                channel: SamplingChannel::Reasoning,
-                ..
-            } => "Reasoning",
-            SamplerEvent::ChannelToken {
-                channel: SamplingChannel::Text,
-                ..
-            } => "Text",
-            SamplerEvent::ReasoningCompleted { .. } => "ReasoningCompleted",
-            SamplerEvent::UsageReported { .. } => "UsageReported",
-            SamplerEvent::Completed { .. } => "Completed",
-            _ => "Other",
+        .filter_map(|e| match e {
+            Ok(StreamEvent::StreamStarted(_)) => Some("StreamStarted"),
+            Ok(StreamEvent::FirstToken(_)) => Some("FirstToken"),
+            Ok(StreamEvent::Delta(DeltaEvent::ThinkingDelta(_))) => Some("ThinkingDelta"),
+            Ok(StreamEvent::Delta(DeltaEvent::TextDelta(_))) => Some("TextDelta"),
+            Ok(StreamEvent::Delta(DeltaEvent::Usage(_))) => Some("Usage"),
+            Ok(StreamEvent::ContentBlock(cb)) => match cb.block {
+                ContentBlock::Thinking(_) => Some("ThinkingBlock"),
+                ContentBlock::Text(_) => Some("TextBlock"),
+                _ => Some("OtherBlock"),
+            },
+            Ok(StreamEvent::Message(_)) => Some("Message"),
+            Ok(StreamEvent::StreamEnded(_)) => Some("StreamEnded"),
+            _ => None,
         })
         .collect();
     assert_eq!(
         labels1,
         vec![
             "StreamStarted",
-            "ResponseStarted",
             "FirstToken",
-            "Reasoning",
-            "Reasoning",
-            "ReasoningCompleted",
-            "Text",
-            "UsageReported",
-            "Completed",
+            "ThinkingDelta",
+            "Usage",
+            "ThinkingDelta",
+            "ThinkingBlock",
+            "TextDelta",
+            "TextBlock",
+            "Message",
+            "StreamEnded",
         ]
     );
 
-    // 2. Clean EOF without [DONE] still delivers ReasoningCompleted before Completed.
+    // 2. Clean EOF without [DONE] still delivers ContentBlock(Thinking) before Message + StreamEnded.
     let (req2, rx2) = make_request(
         endpoint,
         Bytes::from_static(b"{}"),
@@ -3563,9 +3462,11 @@ async fn chat_completions_event_ordering_and_eof_reasoning_completed() {
         .unwrap();
     assert!(ev2.iter().any(|e| matches!(
         e,
-        SamplerEvent::ReasoningCompleted { reasoning, .. } if reasoning.text_content() == "only think"
+        Ok(StreamEvent::ContentBlock(cb))
+            if matches!(&cb.block, ContentBlock::Thinking(t) if t.as_str() == "only think")
     )));
-    assert!(matches!(ev2.last(), Some(SamplerEvent::Completed { .. })));
+    let (resp2, _) = extract_completed(&ev2);
+    assert_eq!(msg_thinking(resp2), "only think");
 
     server.await.unwrap();
     mail.shutdown().await.unwrap();
@@ -3664,14 +3565,6 @@ async fn completed_items_move_zero_copy_into_context_and_roundtrip_all_three_pro
     let item_ptr = |item: &ConversationItem| -> usize {
         match item {
             ConversationItem::Assistant(a) => a.content.as_ptr() as usize,
-            ConversationItem::Reasoning(r) => match r {
-                ReasoningItem::Text { text } => text.as_ptr() as usize,
-                ReasoningItem::Anthropic(b) => b.thinking.as_ptr() as usize,
-                ReasoningItem::AnthropicRedacted(b) => b.data.as_ptr() as usize,
-                ReasoningItem::Responses(resp) => resp.summary.as_ptr() as usize,
-            },
-            ConversationItem::ResponsesOutput(h) => Arc::as_ptr(&h.output).cast::<()>() as usize,
-            ConversationItem::MessagesPause(p) => Arc::as_ptr(&p.content).cast::<()>() as usize,
             other => panic!("unexpected variant: {other:?}"),
         }
     };
@@ -3697,21 +3590,27 @@ async fn completed_items_move_zero_copy_into_context_and_roundtrip_all_three_pro
             let evs = timeout(Duration::from_secs(2), collect_events(rx))
                 .await
                 .unwrap();
-            match evs.into_iter().last().unwrap() {
-                SamplerEvent::Completed { response, .. } => *response,
-                other => panic!("expected Completed, got {other:?}"),
-            }
+            evs.into_iter()
+                .find_map(|ev| match ev {
+                    Ok(StreamEvent::Message(msg)) => Some(msg),
+                    _ => None,
+                })
+                .expect("expected StreamEvent::Message")
         }
     };
 
     // 1. ChatCompletions -> zero-copy into Context + ToolResult.
     let r1 = run(ApiProtocol::OpenAiChatCompletions).await;
-    assert_eq!(r1.text_content(), "reply-a");
-    assert_eq!(r1.thinking_content(), "plan-a");
-    let call_id = r1.tool_uses().next().unwrap().id.clone();
-    let ptrs1: Vec<usize> = r1.items.iter().map(item_ptr).collect();
+    assert_eq!(msg_text(&r1), "reply-a");
+    assert_eq!(msg_thinking(&r1), "plan-a");
+    let call_id = msg_tool_uses(&r1)[0].id.clone();
+    let ptrs1: Vec<usize> = r1
+        .messages
+        .iter()
+        .map(|a| a.content.as_ptr() as usize)
+        .collect();
     let idx1 = ctx.len();
-    ctx.extend(r1.into_items());
+    ctx.extend(r1.messages.into_iter().map(ConversationItem::Assistant));
     assert_eq!(
         ptrs1,
         ctx.conversations()
@@ -3727,11 +3626,15 @@ async fn completed_items_move_zero_copy_into_context_and_roundtrip_all_three_pro
 
     // 2. AnthropicMessages -> zero-copy into Context.
     let r2 = run(ApiProtocol::AnthropicMessages).await;
-    assert_eq!(r2.text_content(), "reply-b");
-    assert_eq!(r2.thinking_content(), "think-b");
-    let ptrs2: Vec<usize> = r2.items.iter().map(item_ptr).collect();
+    assert_eq!(msg_text(&r2), "reply-b");
+    assert_eq!(msg_thinking(&r2), "think-b");
+    let ptrs2: Vec<usize> = r2
+        .messages
+        .iter()
+        .map(|a| a.content.as_ptr() as usize)
+        .collect();
     let idx2 = ctx.len();
-    ctx.extend(r2.into_items());
+    ctx.extend(r2.messages.into_iter().map(ConversationItem::Assistant));
     assert_eq!(
         ptrs2,
         ctx.conversations()
@@ -3751,11 +3654,15 @@ async fn completed_items_move_zero_copy_into_context_and_roundtrip_all_three_pro
         ),
     )));
     let r3 = run(ApiProtocol::OpenAiResponses).await;
-    assert_eq!(r3.text_content(), "reply-c");
-    assert_eq!(r3.thinking_content(), "sum-c");
-    let ptrs3: Vec<usize> = r3.items.iter().map(item_ptr).collect();
+    assert_eq!(msg_text(&r3), "reply-c");
+    assert_eq!(msg_thinking(&r3), "sum-c");
+    let ptrs3: Vec<usize> = r3
+        .messages
+        .iter()
+        .map(|a| a.content.as_ptr() as usize)
+        .collect();
     let idx3 = ctx.len();
-    ctx.extend(r3.into_items());
+    ctx.extend(r3.messages.into_iter().map(ConversationItem::Assistant));
     assert_eq!(
         ptrs3,
         ctx.conversations()
@@ -3768,14 +3675,15 @@ async fn completed_items_move_zero_copy_into_context_and_roundtrip_all_three_pro
 
     // 4. AnthropicMessages pause_turn -> zero-copy into Context.
     let r4 = run(ApiProtocol::AnthropicMessages).await;
-    assert_eq!(r4.text_content(), "paused-d");
-    assert!(matches!(
-        r4.items.as_slice(),
-        [ConversationItem::MessagesPause(_)]
-    ));
-    let ptrs4: Vec<usize> = r4.items.iter().map(item_ptr).collect();
+    assert_eq!(msg_text(&r4), "paused-d");
+    assert_eq!(r4.stop_reason, Some(StopReason::PauseTurn));
+    let ptrs4: Vec<usize> = r4
+        .messages
+        .iter()
+        .map(|a| a.content.as_ptr() as usize)
+        .collect();
     let idx4 = ctx.len();
-    ctx.extend(r4.into_items());
+    ctx.extend(r4.messages.into_iter().map(ConversationItem::Assistant));
     assert_eq!(
         ptrs4,
         ctx.conversations()
@@ -3891,11 +3799,11 @@ async fn duplicate_request_id_respects_max_concurrency_and_cancels_cleanly() {
     let evs2 = collect_events(rx2).await;
     assert!(matches!(
         evs1.last(),
-        Some(SamplerEvent::Failed { error, .. }) if matches!(error.as_ref(), TransportError::Cancelled)
+        Some(Err(fail)) if matches!(fail.error, TransportError::Cancelled)
     ));
     assert!(matches!(
         evs2.last(),
-        Some(SamplerEvent::Failed { error, .. }) if matches!(error.as_ref(), TransportError::Cancelled)
+        Some(Err(fail)) if matches!(fail.error, TransportError::Cancelled)
     ));
 
     release_first.notify_one();
@@ -3945,11 +3853,9 @@ async fn responses_unary_failed_preserves_usage_and_cancelled_substring_does_not
     let evs1 = collect_events(rx1).await;
     assert!(matches!(
         evs1.last(),
-        Some(SamplerEvent::Failed { error, received_usage: Some(usage), .. })
-            if matches!(error.as_ref(), TransportError::StreamError { error_type, .. } if error_type == "response.failed")
-            && usage.prompt_tokens == 120
-            && usage.completion_tokens == 30
-            && usage.total_tokens == 150
+        Some(Err(fail))
+            if matches!(fail.error, TransportError::StreamError { ref error_type, .. } if error_type == "response.failed")
+            && fail.received_usage.is_some_and(|u| u.prompt_tokens == 120 && u.completion_tokens == 30 && u.total_tokens == 150)
     ));
 
     let (req2, rx2) = make_request(
@@ -3959,10 +3865,8 @@ async fn responses_unary_failed_preserves_usage_and_cancelled_substring_does_not
     );
     mail.submit(req2).await.unwrap();
     let evs2 = collect_events(rx2).await;
-    assert!(matches!(
-        evs2.last(),
-        Some(SamplerEvent::Completed { response, .. }) if response.text_content() == "alive"
-    ));
+    let (resp2, _) = extract_completed(&evs2);
+    assert_eq!(msg_text(resp2), "alive");
 
     server.await.unwrap();
     mail.shutdown().await.unwrap();
@@ -4009,24 +3913,18 @@ async fn zero_arg_tool_calls_succeed_in_chat_completions_and_unary_messages_max_
     );
     mail.submit(req1).await.unwrap();
     let evs1 = collect_events(rx1).await;
-    assert!(matches!(
-        evs1.last(),
-        Some(SamplerEvent::Completed { response, .. })
-            if response.malformed_tool_calls.is_empty()
-            && response.stop_reason == Some(StopReason::ToolUse)
-            && response.has_tool_uses()
-    ));
+    let (resp1, _) = extract_completed(&evs1);
+    assert_eq!(resp1.stop_reason, Some(StopReason::ToolUse));
+    assert!(!msg_tool_uses(resp1).is_empty());
 
     let mut msg_opts = protocol_options(ApiProtocol::AnthropicMessages, "claude");
     msg_opts.response_mode = ResponseMode::UnaryBytes;
     let (req2, rx2) = make_request(Arc::clone(&ep), Bytes::from_static(b"{}"), msg_opts);
     mail.submit(req2).await.unwrap();
     let evs2 = collect_events(rx2).await;
-    assert!(matches!(
-        evs2.last(),
-        Some(SamplerEvent::Completed { response, .. })
-            if response.stop_reason == Some(StopReason::MaxTokens) && response.has_tool_uses()
-    ));
+    let (resp2, _) = extract_completed(&evs2);
+    assert_eq!(resp2.stop_reason, Some(StopReason::MaxTokens));
+    assert!(!msg_tool_uses(resp2).is_empty());
 
     server.await.unwrap();
     mail.shutdown().await.unwrap();

@@ -10,6 +10,9 @@ use futures::Stream;
 use pin_project_lite::pin_project;
 use thiserror::Error;
 
+use crate::endpoint::error_detail;
+use crate::error::TransportError;
+
 pub const MAX_BUFFER: usize = 10 * 1024 * 1024;
 pub const MAX_EVENT_DATA: usize = MAX_BUFFER;
 const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
@@ -62,6 +65,21 @@ pub enum SseError<E = reqwest::Error> {
     Utf8(#[from] Utf8Error),
 }
 
+impl SseError<reqwest::Error> {
+    pub(crate) fn into_transport_error(self, frames_delivered: u64) -> TransportError {
+        match self {
+            Self::Transport(e) => TransportError::StreamBroken {
+                frames_delivered,
+                detail: error_detail(&e),
+            },
+            Self::BufferOverflow { limit } => TransportError::BufferOverflow { limit },
+            Self::Utf8(e) => TransportError::ProtocolDecode {
+                detail: format!("invalid UTF-8 in SSE stream: {e}"),
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SseEvent {
     pub data: Bytes,
@@ -73,8 +91,12 @@ pub struct SseEvent {
 impl SseEvent {
     #[must_use]
     pub fn event_name(&self) -> &str {
-        self.event.as_deref().unwrap_or(DEFAULT_EVENT_NAME)
+        match self.event.as_deref() {
+            Some(name) => name,
+            None => DEFAULT_EVENT_NAME,
+        }
     }
+
     pub fn data_str(&self) -> Result<&str, Utf8Error> {
         str::from_utf8(&self.data)
     }
@@ -86,16 +108,12 @@ enum DataBuf {
     Multi(BytesMut),
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct DataAcc(Option<DataBuf>);
 
 impl DataAcc {
-    #[cfg(test)]
-    fn len(&self) -> Option<usize> {
-        self.0.as_ref().map(|b| match b {
-            DataBuf::Single(s) => s.len(),
-            DataBuf::Multi(m) => m.len(),
-        })
+    const fn new() -> Self {
+        Self(None)
     }
 
     fn push<E>(&mut self, value: Bytes) -> Result<(), SseError<E>> {
@@ -128,6 +146,15 @@ impl DataAcc {
         Ok(())
     }
 
+    #[cfg(test)]
+    fn len(&self) -> Option<usize> {
+        match &self.0 {
+            None => None,
+            Some(DataBuf::Single(s)) => Some(s.len()),
+            Some(DataBuf::Multi(m)) => Some(m.len()),
+        }
+    }
+
     fn take(&mut self) -> Option<Bytes> {
         self.0.take().map(|b| match b {
             DataBuf::Single(s) => s,
@@ -147,12 +174,13 @@ struct Accumulator {
 impl Accumulator {
     const fn new() -> Self {
         Self {
-            data: DataAcc(None),
+            data: DataAcc::new(),
             event: None,
             last_event_id: None,
             retry: None,
         }
     }
+
     fn take(&mut self) -> Option<SseEvent> {
         let event = self.event.take();
         let data = self.data.take()?;
@@ -163,15 +191,22 @@ impl Accumulator {
             retry: self.retry,
         })
     }
+
     fn push_data<E>(&mut self, value: Bytes) -> Result<(), SseError<E>> {
         self.data.push(value)
+    }
+
+    fn discard_pending(&mut self) {
+        self.data.0 = None;
+        self.event = None;
     }
 }
 
 pin_project! {
-    /// 拉取式零拷贝有界 SSE 流适配器（单请求任务独占，无锁）。
+    /// 拉取式零拷贝有界 SSE 流适配器（单请求独占，无锁）。
     pub struct SseStream<S> {
-        #[pin] inner: S,
+        #[pin]
+        inner: S,
         incoming: Bytes,
         buf: BytesMut,
         buf_scanned: usize,
@@ -198,7 +233,8 @@ impl<S: Stream<Item = Result<Bytes, E>>, E> SseStream<S> {
     }
 
     fn line_end_from(buf: &[u8], start: usize, eof: bool) -> Option<(usize, usize)> {
-        let pos = start + find_newline(buf.get(start..)?)?;
+        let tail = buf.get(start..)?;
+        let pos = start + find_newline(tail)?;
         match buf.get(pos) {
             Some(b'\n') => Some((pos, 1)),
             Some(b'\r') => match buf.get(pos + 1) {
@@ -207,7 +243,7 @@ impl<S: Stream<Item = Result<Bytes, E>>, E> SseStream<S> {
                 None if eof => Some((pos, 1)),
                 None => None,
             },
-            _ => None,
+            Some(_) | None => None,
         }
     }
 
@@ -246,28 +282,40 @@ impl<S: Stream<Item = Result<Bytes, E>>, E> SseStream<S> {
             Some(p) => (p, p + 1 + usize::from(line.get(p + 1) == Some(&b' '))),
             None => (line.len(), line.len()),
         };
-        let (field, val) = (
-            line.get(..field_len).unwrap_or(&[]),
-            line.get(val_start..).unwrap_or(&[]),
-        );
+        let field = match line.get(..field_len) {
+            Some(slice) => slice,
+            None => &[],
+        };
+        let val = match line.get(val_start..) {
+            Some(slice) => slice,
+            None => &[],
+        };
         match field {
             b"data" => acc.push_data(line.slice(val_start..))?,
             b"event" => {
-                acc.event = (!(val.is_empty() || val == DEFAULT_EVENT_NAME.as_bytes()))
-                    .then(|| str::from_utf8(val).map(str::to_owned))
-                    .transpose()?
+                acc.event = if val.is_empty() || val == DEFAULT_EVENT_NAME.as_bytes() {
+                    None
+                } else {
+                    Some(str::from_utf8(val)?.to_owned())
+                };
             }
             b"id" if !val.contains(&0) => {
-                acc.last_event_id = Some(Arc::<str>::from(str::from_utf8(val)?))
+                acc.last_event_id = Some(Arc::<str>::from(str::from_utf8(val)?));
             }
-            b"id" => {}
-            b"retry" => {
-                if let Some(ms) = parse_ascii_u64(val) {
-                    acc.retry = Some(ms);
+            b"id" => {
+                // 按 WHATWG SSE 规范忽略含 NUL 字节的 id 字段。
+            }
+            b"retry" => match parse_ascii_u64(val) {
+                Some(ms) => acc.retry = Some(ms),
+                None => {
+                    // 非纯十进制毫秒值的 retry 按规范忽略。
                 }
-            }
+            },
             unknown => {
-                tracing::trace!(field = %String::from_utf8_lossy(unknown), "sse unknown field ignored")
+                tracing::trace!(
+                    field = %String::from_utf8_lossy(unknown),
+                    "sse unknown field ignored"
+                );
             }
         }
         Ok(None)
@@ -282,14 +330,17 @@ impl<S: Stream<Item = Result<Bytes, E>>, E> SseStream<S> {
         eof: bool,
     ) -> Result<Option<SseEvent>, SseError<E>> {
         while !buf.is_empty() {
-            let Some((line_len, term)) = Self::line_end_from(buf, *scanned, eof) else {
-                *scanned = buf
-                    .len()
-                    .saturating_sub(usize::from(buf.last() == Some(&b'\r')));
-                if Self::pending_line_len(buf, *at_start) > MAX_BUFFER {
-                    return Err(SseError::BufferOverflow { limit: MAX_BUFFER });
+            let (line_len, term) = match Self::line_end_from(buf, *scanned, eof) {
+                Some(found) => found,
+                None => {
+                    *scanned = buf
+                        .len()
+                        .saturating_sub(usize::from(buf.last() == Some(&b'\r')));
+                    if Self::pending_line_len(buf, *at_start) > MAX_BUFFER {
+                        return Err(SseError::BufferOverflow { limit: MAX_BUFFER });
+                    }
+                    break;
                 }
-                break;
             };
             let raw = buf.split_to(line_len + term).freeze();
             *scanned = 0;
@@ -298,19 +349,24 @@ impl<S: Stream<Item = Result<Bytes, E>>, E> SseStream<S> {
             }
         }
         while !incoming.is_empty() {
-            let probe = incoming
-                .get(..incoming.len().min(MAX_BUFFER + LINE_LOOKAHEAD_SLACK + 1))
-                .unwrap_or(&[]);
-            let Some((line_len, term)) = Self::line_end_from(probe, 0, eof) else {
-                if Self::pending_line_len(incoming, *at_start) > MAX_BUFFER {
-                    return Err(SseError::BufferOverflow { limit: MAX_BUFFER });
+            let probe_end = incoming.len().min(MAX_BUFFER + LINE_LOOKAHEAD_SLACK + 1);
+            let probe = match incoming.get(..probe_end) {
+                Some(slice) => slice,
+                None => &[],
+            };
+            let (line_len, term) = match Self::line_end_from(probe, 0, eof) {
+                Some(found) => found,
+                None => {
+                    if Self::pending_line_len(incoming, *at_start) > MAX_BUFFER {
+                        return Err(SseError::BufferOverflow { limit: MAX_BUFFER });
+                    }
+                    buf.extend_from_slice(incoming);
+                    *scanned = buf
+                        .len()
+                        .saturating_sub(usize::from(buf.last() == Some(&b'\r')));
+                    incoming.clear();
+                    break;
                 }
-                buf.extend_from_slice(incoming);
-                *scanned = buf
-                    .len()
-                    .saturating_sub(usize::from(buf.last() == Some(&b'\r')));
-                incoming.clear();
-                break;
             };
             let raw = incoming.split_to(line_len + term);
             if let Some(ev) = Self::emit_line(acc, raw.slice(..line_len), at_start)? {
@@ -345,9 +401,11 @@ impl<S: Stream<Item = Result<Bytes, E>>, E> SseStream<S> {
             return Self::emit_line(acc, raw.slice(..raw.len().saturating_sub(1)), at_start);
         }
         let budget = (MAX_BUFFER + LINE_LOOKAHEAD_SLACK).saturating_sub(buf.len());
-        let probe = chunk
-            .get(..chunk.len().min(budget.saturating_add(1)))
-            .unwrap_or(&[]);
+        let probe_end = chunk.len().min(budget.saturating_add(1));
+        let probe = match chunk.get(..probe_end) {
+            Some(slice) => slice,
+            None => &[],
+        };
         match find_newline(probe) {
             None if chunk.len() > budget => Err(SseError::BufferOverflow { limit: MAX_BUFFER }),
             None => {
@@ -403,8 +461,7 @@ impl<S: Stream<Item = Result<Bytes, E>>, E> Stream for SseStream<S> {
                 this.incoming.clear();
                 this.buf.clear();
                 *this.buf_scanned = 0;
-                this.acc.data.0 = None;
-                this.acc.event = None;
+                this.acc.discard_pending();
                 *this.done = true;
                 return Poll::Ready(None);
             }
@@ -430,7 +487,9 @@ impl<S: Stream<Item = Result<Bytes, E>>, E> Stream for SseStream<S> {
                     *this.done = true;
                     return Poll::Ready(Some(Err(SseError::Transport(err))));
                 }
-                Poll::Ready(None) => *this.eof = true,
+                Poll::Ready(None) => {
+                    *this.eof = true;
+                }
             }
         }
     }
