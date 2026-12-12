@@ -1,0 +1,20 @@
+{
+  "listen": "127.0.0.1:8080",
+  "seed": 20261212,
+  "schedule": [
+    { "requests": 1, "fault": null },
+    { "requests": 3, "fault": { "type": "blackhole", "ms": 45000 } },
+    { "requests": 2, "fault": { "type": "delay_headers", "ms": 15000 } },
+    { "requests": 1, "fault": { "type": "status", "code": 503, "retry_after_secs": 1 } },
+    { "requests": 2, "fault": null }
+  ],
+  "rules": [
+    { "chance_bps": 6000, "fault": {
+      "type": "network", "direction": "both", "segment_bytes": 256,
+      "delay_ms": 40, "jitter_ms": 35, "bytes_per_second": 4096,
+      "loss": { "chance_bps": 2500, "repeat_bps": 6000, "retry_ms": 80, "max_retries": 4 }
+    } },
+    { "chance_bps": 1000, "fault": { "type": "disconnect", "after_bytes": 512 } },
+    { "chance_bps": 1000, "fault": { "type": "stall", "after_bytes": 128, "ms": 20000 } }
+  ]
+}

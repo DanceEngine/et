@@ -1,0 +1,15 @@
+{
+  "listen": "127.0.0.1:8080",
+  "seed": 20261212,
+  "timeout_ms": 120000,
+  "rules": [
+    { "chance_bps": 200, "fault": { "type": "reject", "code": 429, "retry_after_secs": 1 } },
+    { "chance_bps": 300, "fault": { "type": "status", "code": 503 } },
+    { "chance_bps": 300, "fault": { "type": "delay_headers", "ms": 3000 } },
+    { "chance_bps": 300, "fault": { "type": "stall", "after_bytes": 128, "ms": 10000 } },
+    { "chance_bps": 200, "fault": { "type": "truncate", "after_bytes": 100 } },
+    { "chance_bps": 200, "fault": { "type": "disconnect", "after_bytes": 512 } },
+    { "chance_bps": 100, "fault": { "type": "corrupt", "offset": 10, "xor": 255 } },
+    { "chance_bps": 400, "fault": { "type": "fragment", "max_bytes": 64, "gap_ms": 20 } }
+  ]
+}

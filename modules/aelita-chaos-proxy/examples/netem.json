@@ -1,0 +1,18 @@
+{
+  "listen": "127.0.0.1:8080",
+  "seed": 20261212,
+  "netem": {
+    "direction": "both",
+    "wsl_distribution": "Ubuntu",
+    "delay_ms": 20,
+    "jitter_ms": 12,
+    "loss_bps": 800,
+    "correlation_bps": 2500,
+    "duplicate_bps": 400,
+    "reorder_bps": 500,
+    "rate_kbit": 256,
+    "blackout_ms": 115,
+    "tcp_timeout_ms": 12000
+  },
+  "rules": []
+}
