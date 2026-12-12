@@ -2,26 +2,20 @@
 name = "aelita-tools"
 version = "0.1.0"
 edition.workspace = true
-description = "Zero-copy trait-based tool abstractions, pre-encoded schema arena registry, and AgentLoop runtime contracts for Aelita"
+description = "强类型工具定义、原始 Schema 检查与可共享的只读工具目录"
 
 [dependencies]
-aelita-events = { workspace = true }
-aelita-protocol-serialization = { workspace = true }
-aelita-token-estimation = { workspace = true }
-aelita-types = { workspace = true }
-ahash = { workspace = true }
-futures = { workspace = true }
-indexmap = { workspace = true }
-jsonschema = { workspace = true }
-rustc-hash = { workspace = true }
-schemars = { workspace = true }
-serde = { workspace = true, features = ["derive", "rc"] }
-serde_json = { workspace = true }
-smallvec = { workspace = true }
-thiserror = { workspace = true }
-tokio-util = { workspace = true }
+aelita-types.workspace = true
+jsonschema.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+urlencoding.workspace = true
 
 [dev-dependencies]
+aelita-sampler.workspace = true
+dotenvy = "0.15.7"
 tokio = { workspace = true, features = ["rt", "macros"] }
 
 [lints]

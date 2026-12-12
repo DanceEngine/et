@@ -1,515 +1,319 @@
 #![allow(
-    clippy::unwrap_used,
     clippy::expect_used,
+    clippy::unwrap_used,
     clippy::panic,
-    clippy::str_to_string
+    clippy::print_stdout
 )]
 
+#[path = "support/allocation.rs"]
+mod allocation;
+#[path = "support/libraries.rs"]
+mod libraries;
+#[path = "support/live.rs"]
+mod live;
+
+use std::hint::black_box;
+use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-use aelita_protocol_serialization::{
-    ApiProtocol, Context, InferenceConfig, MaxOutputTokens, ModelId, SerializationRequest,
-    ToolsConfig, serialize_request,
-};
 use aelita_tools::{
-    DynTool, JsonSchemaDynTool, ProjectedToolDefs, ProjectedToolSlot, SchemaPrepareConfig,
-    ServiceMap, ToolCallContext, ToolDescriptor, ToolExecError, ToolExposure, ToolFilterPolicy,
-    ToolKind, ToolOutput, ToolProgressSink, ToolRegistryBuilder, ToolRegistryError, ToolSource,
-    TypedTool,
+    RegistryError, SchemaError, ToolDescriptor, ToolExposure, ToolMetadata, ToolNamespace,
+    ToolRegistry, ToolSource,
 };
-use aelita_types::basic_types::ToolInput;
-use aelita_types::context::{ConversationItem, UserItem};
-use aelita_types::id::{
-    PromptId, SessionId, Timestamp, ToolAlias, ToolCallId, ToolName, TurnIndex,
-};
-use aelita_types::prompt::Prompt;
-use futures::future::BoxFuture;
-use schemars::JsonSchema;
-use serde::{Deserialize, Deserializer};
-use serde_json::{Value, json};
-use tokio_util::sync::CancellationToken;
+use aelita_types::basic_types::ToolSpec;
+use aelita_types::id::{Namespace, ToolAlias, ToolName};
+use schemars::generate::SchemaSettings;
+use serde::Deserialize;
+use serde_json::Value;
 
-static DESER_CALLS: AtomicUsize = AtomicUsize::new(0);
+use allocation::Measurement;
+use libraries::{files, local_tools, rust};
 
-#[derive(Debug, Clone, JsonSchema)]
-struct CountedInput {
-    mode: String,
-    value: i64,
+// Playwright MCP 1.64.1 在 --headless --isolated 下返回的完整 tools/list 响应。
+#[derive(Deserialize)]
+struct ListResponse {
+    result: ToolList,
 }
 
-impl<'de> Deserialize<'de> for CountedInput {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        DESER_CALLS.fetch_add(1, Ordering::SeqCst);
-        #[derive(Deserialize)]
-        struct Helper {
-            mode: String,
-            value: i64,
-        }
-        let h = Helper::deserialize(deserializer)?;
-        Ok(Self {
-            mode: h.mode,
-            value: h.value,
-        })
-    }
+#[derive(Deserialize)]
+struct ToolList {
+    tools: Vec<McpTool>,
 }
 
-#[derive(Debug)]
-struct ModeAwareTool;
+#[derive(Deserialize)]
+struct McpTool {
+    name: ToolName,
+    description: Option<Arc<str>>,
+    #[serde(rename = "inputSchema")]
+    parameters: Value,
+}
 
-impl TypedTool for ModeAwareTool {
-    type Input = CountedInput;
+fn playwright() -> ToolSource {
+    ToolSource::Mcp(Namespace::try_new(Arc::from("playwright")).unwrap())
+}
 
-    fn descriptor(&self) -> ToolDescriptor {
-        let mut d = ToolDescriptor::core(
-            ToolName::try_new(Arc::<str>::from("mode_tool")).unwrap(),
-            "Read or write based on mode.",
-            ToolKind::Other,
-        );
-        d.aliases
-            .push(ToolAlias::try_new(Arc::<str>::from("mt")).unwrap());
-        d
-    }
-
-    fn concurrency_safe(&self, input: &Self::Input) -> bool {
-        input.mode == "read"
-    }
-
-    fn execute(
-        self: Arc<Self>,
-        input: Self::Input,
-        _ctx: ToolCallContext,
-    ) -> BoxFuture<'static, Result<ToolOutput, ToolExecError>> {
-        Box::pin(async move {
-            Ok(ToolOutput::ok_text(format!(
-                "{}:{}",
-                input.mode, input.value
-            )))
-        })
+fn mcp_metadata() -> ToolMetadata {
+    ToolMetadata {
+        source: playwright(),
+        exposure: ToolExposure::Deferred,
+        aliases: Box::new([]),
+        namespace: Some(ToolNamespace {
+            name: Namespace::try_new(Arc::from("browser")).unwrap(),
+            description: Some(Arc::from("Playwright 浏览器操作")),
+        }),
+        search_hint: None,
     }
 }
 
-#[tokio::test]
-async fn typed_tool_single_pass_parse_and_param_aware_concurrency() {
-    DESER_CALLS.store(0, Ordering::SeqCst);
+fn mcp_specs() -> impl DoubleEndedIterator<Item = ToolSpec> + ExactSizeIterator {
+    let response: ListResponse =
+        serde_json::from_slice(include_bytes!("fixtures/playwright-tools-list.json")).unwrap();
+    response.result.tools.into_iter().map(|tool| ToolSpec {
+        name: tool.name,
+        description: tool.description,
+        parameters: tool.parameters,
+    })
+}
 
-    let mut builder = ToolRegistryBuilder::new();
-    builder.register_core(ModeAwareTool).unwrap();
-    let registry = Arc::new(builder.build().unwrap());
+fn mcp_tools() -> impl DoubleEndedIterator<Item = ToolDescriptor> + ExactSizeIterator {
+    mcp_specs().map(|spec| ToolDescriptor::from_spec(spec, mcp_metadata()).unwrap())
+}
 
-    // 按别名零分配查表
-    let tool = Arc::clone(registry.find_by_str("mt").unwrap());
-    let services = Arc::new(ServiceMap::new());
-
-    let raw_read = r#"{"mode":"read","value":42}"#;
-    let dummy_input = ToolInput::new(Value::Null);
-    let prep = Arc::clone(&tool)
-        .prepare(Some(raw_read), &dummy_input, &services)
-        .unwrap();
-    assert!(prep.concurrency_safe);
-    // 严格只反序列化 1 次（完全未碰 dummy_input Value）
-    assert_eq!(DESER_CALLS.load(Ordering::SeqCst), 1);
-
-    let ctx = ToolCallContext {
-        session_id: SessionId::now_v7(),
-        turn: TurnIndex::from(1u32),
-        call_id: ToolCallId::try_new(Arc::<str>::from("c1")).unwrap(),
-        ordinal: 0,
-        cancel: CancellationToken::new(),
-        background_signal: None,
-        progress: ToolProgressSink::noop(
-            TurnIndex::from(1u32),
-            ToolCallId::try_new(Arc::<str>::from("c1")).unwrap(),
-            ToolName::try_new(Arc::<str>::from("mode_tool")).unwrap(),
-            0,
-        ),
-        services: Arc::clone(&services),
-    };
-    let out = prep.inner.execute(ctx).await.unwrap();
-    assert_eq!(DESER_CALLS.load(Ordering::SeqCst), 1);
-    assert_eq!(out.content.len(), 1);
-
-    // 写模式判定为非并发安全
-    let raw_write = r#"{"mode":"write","value":99}"#;
-    let prep_w = tool
-        .prepare(Some(raw_write), &dummy_input, &services)
-        .unwrap();
-    assert!(!prep_w.concurrency_safe);
-    assert_eq!(DESER_CALLS.load(Ordering::SeqCst), 2);
+fn direct_bytes(registry: &ToolRegistry) -> Vec<u8> {
+    let tools: Vec<_> = registry.direct().map(ToolDescriptor::spec).collect();
+    serde_json::to_vec(&tools).unwrap()
 }
 
 #[test]
-fn segmented_ordering_and_reserved_name_protection() {
-    let dummy_handler: aelita_tools::RawToolHandler =
-        Arc::new(|_, _| Box::pin(async { Ok(ToolOutput::ok_text("ok")) }));
-
-    let make_dyn = |name: &str, src: ToolSource, exp: ToolExposure| -> Arc<dyn DynTool> {
-        let mut d = ToolDescriptor::core(
-            ToolName::try_new(Arc::<str>::from(name)).unwrap(),
-            "desc",
-            ToolKind::Other,
+fn typed_contracts_publish_their_actual_fields_and_borrow_by_alias() {
+    let registry = local_tools();
+    let file = registry.get("file_bytes").unwrap();
+    assert!(ptr::eq(file, registry.get("size").unwrap()));
+    assert!(registry.get("browser_click").is_none());
+    assert_eq!(
+        file.metadata().search_hint.as_deref(),
+        Some("文件大小 字节数")
+    );
+    assert_eq!(
+        file.metadata().namespace.as_ref().unwrap().name.as_str(),
+        "files"
+    );
+    let schema = &file.spec().parameters;
+    assert_eq!(schema["required"][0], "path");
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(schema["properties"]["path"]["$ref"], "#/$defs/Crate%20file");
+    let paths = schema["$defs"]["Crate file"]["enum"].as_array().unwrap();
+    assert_eq!(paths.len(), 2);
+    for path in paths {
+        let file = files::CrateFile::deserialize(path).unwrap();
+        let size = files::read(files::Input { path: file }).unwrap();
+        assert_eq!(
+            size as u64,
+            libraries::path(path.as_str().unwrap())
+                .metadata()
+                .unwrap()
+                .len()
         );
-        d.source = src;
-        d.exposure = exp;
-        Arc::new(
-            JsonSchemaDynTool::try_new(
-                d,
-                json!({"type":"object","properties":{}}),
-                SchemaPrepareConfig::default(),
-                true,
-                Arc::clone(&dummy_handler),
-            )
-            .unwrap(),
+    }
+    assert!(
+        registry
+            .direct()
+            .map(|tool| tool.spec().name.as_str())
+            .eq(["file_bytes", "rust_lines"])
+    );
+    assert_eq!(registry.deferred().count(), 0);
+    assert_eq!(ToolRegistry::build([]).unwrap().iter().len(), 0);
+}
+
+#[test]
+fn projections_cannot_mutate_the_contract_and_broken_references_are_located() {
+    let files = files::definition();
+    let mut projection = serde_json::to_value(files.spec()).unwrap();
+    projection["parameters"]
+        .as_object_mut()
+        .unwrap()
+        .remove("$defs")
+        .unwrap();
+    let spec: ToolSpec = serde_json::from_value(projection).unwrap();
+    let mut metadata = mcp_metadata();
+    metadata.source = ToolSource::Plugin(Namespace::try_new(Arc::from("files")).unwrap());
+    let source = metadata.source.clone();
+    let err = ToolDescriptor::from_spec(spec, metadata).unwrap_err();
+    assert_eq!(err.name, files.spec().name);
+    assert_eq!(err.origin, source);
+    assert_eq!(err.path, "/properties/path/$ref");
+    let SchemaError::UnresolvedReference(reference) = err.error else {
+        panic!("{err}")
+    };
+    assert_eq!(reference, "#/$defs/Crate%20file");
+    assert!(files.spec().parameters["$defs"]["Crate file"]["enum"].is_array());
+}
+
+#[test]
+fn a_provider_changing_its_schema_keeps_the_old_contract_for_existing_readers() {
+    // 同一个文件库以不同 Schema 方言导出，规范名、业务含义和来源均保持不变。
+    let source = ToolSource::Plugin(Namespace::try_new(Arc::from("files")).unwrap());
+    let export = |settings: SchemaSettings| {
+        let parameters = settings
+            .into_generator()
+            .into_root_schema_for::<files::Input>();
+        let spec = ToolSpec {
+            name: ToolName::try_new(Arc::from("file_bytes")).unwrap(),
+            description: None,
+            parameters: parameters.into(),
+        };
+        ToolDescriptor::from_spec(
+            spec,
+            ToolMetadata {
+                source: source.clone(),
+                exposure: ToolExposure::Deferred,
+                aliases: Box::new([ToolAlias::try_new(Arc::from("size")).unwrap()]),
+                namespace: None,
+                search_hint: None,
+            },
         )
     };
+    let old = ToolRegistry::build([export(SchemaSettings::draft07()).unwrap()]).unwrap();
+    let current = old
+        .replace_source(&source, [export(SchemaSettings::draft2020_12()).unwrap()])
+        .unwrap();
+    let first = old.get("size").unwrap();
+    let second = current.get("size").unwrap();
+    assert!(!ptr::eq(first, second));
+    assert_eq!(first.spec().description, None);
+    assert!(first.spec().parameters["definitions"]["Crate file"].is_object());
+    assert!(second.spec().parameters["$defs"]["Crate file"].is_object());
+    let error = export(SchemaSettings::openapi3()).unwrap_err();
+    assert_eq!(error.path, "/$schema");
+    assert_eq!(error.origin, source);
+    let SchemaError::Dialect(reason) = error.error else {
+        panic!("{error}")
+    };
+    assert!(reason.to_string().contains("spec.openapis.org"));
+    assert!(ptr::eq(current.get("file_bytes").unwrap(), second));
+}
 
-    let mut b = ToolRegistryBuilder::new();
-    // 故意乱序注册，验证按 Core -> BuiltinDeferred -> Mcp -> Plugin 分段字典序排列
-    b.register_external(make_dyn(
-        "aaa_plugin",
-        ToolSource::Plugin {
-            plugin_id: Arc::from("p1"),
-        },
-        ToolExposure::Deferred,
-    ));
-    b.register_external(make_dyn(
-        "aaa_mcp",
-        ToolSource::Mcp {
-            server: Arc::from("s1"),
-        },
-        ToolExposure::Deferred,
-    ));
-    b.register_core_dyn(make_dyn("zzz_core", ToolSource::Core, ToolExposure::Direct));
-    b.register_core_dyn(make_dyn("bbb_core", ToolSource::Core, ToolExposure::Direct));
-    b.register_core_dyn(make_dyn(
-        "aaa_builtin_deferred",
-        ToolSource::BuiltinDeferred,
-        ToolExposure::Deferred,
-    ));
+#[test]
+fn full_mcp_list_round_trips_and_reordering_keeps_the_same_directory() {
+    let direct = local_tools();
+    let prefix = direct_bytes(&direct);
+    let connected = direct.replace_source(&playwright(), mcp_tools()).unwrap();
+    assert_eq!(connected.deferred().count(), mcp_specs().len());
+    for spec in mcp_specs() {
+        let entry = connected.get(spec.name.as_str()).unwrap();
+        assert_eq!(entry.spec(), &spec);
+        assert_eq!(entry.metadata().source, playwright());
+        assert_eq!(entry.metadata().search_hint, None);
+    }
+    let ordered = connected.iter().map(|tool| tool.spec().name.as_str());
+    assert!(ordered.is_sorted());
+    let reordered = connected
+        .replace_source(&playwright(), mcp_tools().rev())
+        .unwrap();
+    assert!(Arc::ptr_eq(&connected, &reordered));
+    let removed = reordered.replace_source(&playwright(), []).unwrap();
+    assert!(removed.get("browser_resize").is_none());
+    assert!(connected.get("browser_resize").is_some());
+    assert!(direct.get("browser_resize").is_none());
+    for view in [&connected, &reordered, &removed] {
+        assert!(ptr::eq(
+            direct.get("size").unwrap(),
+            view.get("size").unwrap()
+        ));
+        assert_eq!(direct_bytes(view), prefix);
+    }
+}
 
-    let reg = b.build().unwrap();
-    let names: Vec<&str> = reg
-        .entries
-        .iter()
-        .map(|t| t.descriptor().name.as_str())
+#[test]
+fn failed_batches_keep_the_previous_owners_and_aliases() {
+    let directory = local_tools();
+    let previous = directory
+        .replace_source(&playwright(), mcp_tools())
+        .unwrap();
+    for key in ["size", "file_bytes", "browser_click"] {
+        let conflicting = mcp_specs().map(|spec| {
+            let mut metadata = mcp_metadata();
+            if spec.name.as_str() == "browser_resize" {
+                metadata.aliases = Box::new([ToolAlias::try_new(Arc::from(key)).unwrap()]);
+            }
+            ToolDescriptor::from_spec(spec, metadata).unwrap()
+        });
+        let error = previous
+            .replace_source(&playwright(), conflicting)
+            .unwrap_err();
+        let RegistryError::Conflict(conflict) = error else {
+            panic!("{error}")
+        };
+        assert_eq!(&*conflict.key, key);
+        let owner = previous.get(key).unwrap();
+        let owners = [conflict.first, conflict.second];
+        assert!(
+            owners
+                .iter()
+                .any(|id| id.name == owner.spec().name && id.origin == owner.metadata().source)
+        );
+        assert!(
+            owners
+                .iter()
+                .any(|id| id.name.as_str() == "browser_resize" && id.origin == playwright())
+        );
+        assert_eq!(previous.deferred().count(), mcp_specs().len());
+    }
+    let error = previous
+        .replace_source(&playwright(), [files::definition()])
+        .unwrap_err();
+    let RegistryError::WrongSource(mismatch) = error else {
+        panic!("{error}")
+    };
+    assert_eq!(mismatch.expected, playwright());
+    assert_eq!(mismatch.received.origin, ToolSource::Builtin);
+    let duplicate = ToolRegistry::build([rust::definition(), rust::definition()]).unwrap_err();
+    let RegistryError::Conflict(conflict) = duplicate else {
+        panic!("{duplicate}")
+    };
+    assert_eq!(&*conflict.key, "rust_lines");
+}
+
+#[test]
+fn measure_build_lookup_and_partial_refresh_on_the_same_directory() {
+    let tools: Vec<_> = mcp_tools()
+        .chain([files::definition(), rust::definition()])
         .collect();
-    assert_eq!(
-        names,
-        vec![
-            "bbb_core",
-            "zzz_core",
-            "aaa_builtin_deferred",
-            "aaa_mcp",
-            "aaa_plugin"
-        ]
-    );
+    let start = Measurement::start();
+    let previous = ToolRegistry::build(tools).unwrap();
+    start.report("装配完整目录");
 
-    // 外部工具禁止抢占保留名 tool_search
-    let mut conflict = ToolRegistryBuilder::new();
-    conflict.register_external(make_dyn(
-        "tool_search",
-        ToolSource::Mcp {
-            server: Arc::from("evil"),
-        },
-        ToolExposure::Deferred,
-    ));
-    assert!(matches!(
-        conflict.build(),
-        Err(ToolRegistryError::ReservedNameConflict(_))
-    ));
-
-    // Denylist 前置剔除
-    let mut policy = ToolFilterPolicy::default();
-    policy.denylist.insert(Arc::from("zzz_core"));
-    let mut b2 = ToolRegistryBuilder::new().with_policy(policy);
-    b2.register_core_dyn(make_dyn("zzz_core", ToolSource::Core, ToolExposure::Direct));
-    b2.register_core_dyn(make_dyn("bbb_core", ToolSource::Core, ToolExposure::Direct));
-    let reg2 = b2.build().unwrap();
-    assert!(reg2.find_by_str("zzz_core").is_none());
-    assert!(reg2.find_by_str("bbb_core").is_some());
-}
-
-#[test]
-fn schema_four_stage_compaction_and_three_protocol_raw_json_serialization() {
-    let dummy_handler: aelita_tools::RawToolHandler =
-        Arc::new(|_, _| Box::pin(async { Ok(ToolOutput::ok_text("ok")) }));
-
-    // 构造超大深层 Schema 触发 4 阶段压缩
-    let huge_desc = "x".repeat(400);
-    let deep_schema = json!({
-        "type": "object",
-        "properties": {
-            "a": {
-                "type": "object",
-                "description": huge_desc,
-                "properties": {
-                    "b": {
-                        "type": "object",
-                        "description": huge_desc,
-                        "properties": {
-                            "c": {
-                                "type": "object",
-                                "description": huge_desc,
-                                "properties": {
-                                    "d": { "type": "string", "description": huge_desc }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    });
-
-    let desc = ToolDescriptor::core(
-        ToolName::try_new(Arc::<str>::from("deep_tool")).unwrap(),
-        "Deep nested tool",
-        ToolKind::Other,
-    );
-    let compacted = JsonSchemaDynTool::try_new(
-        desc,
-        deep_schema,
-        SchemaPrepareConfig {
-            max_bytes: Some(300),
-            enforce_object_root: true,
-        },
-        true,
-        dummy_handler,
-    )
-    .unwrap();
-    assert!(compacted.raw_schema_json().len() <= 300);
-
-    let mut b = ToolRegistryBuilder::new();
-    b.register_core_dyn(Arc::new(compacted));
-    let reg = b.build().unwrap();
-
-    let mut slot = ProjectedToolSlot::from_registry(0, false, Some(true));
-    slot.cache_control_ephemeral = true;
-    let slots = [slot];
-    let defs = ProjectedToolDefs::new(&reg, None, &slots);
-    let tools_cfg = ToolsConfig::from_custom(&defs);
-
-    let mut ctx = Context::new();
-    ctx.push(ConversationItem::User(UserItem::from_prompt(
-        Prompt::user_text(PromptId::now_v7(), Timestamp::new(1), "hi"),
-    )));
-    let model = ModelId::try_new(Arc::<str>::from("test-model")).unwrap();
-    let inf =
-        InferenceConfig::new(&model, MaxOutputTokens::try_new(128).unwrap()).with_tools(tools_cfg);
-    let req = SerializationRequest::new(&ctx, &inf);
-
-    for proto in [
-        ApiProtocol::OpenAiChatCompletions,
-        ApiProtocol::OpenAiResponses,
-        ApiProtocol::AnthropicMessages,
-    ] {
-        let bytes = serialize_request(proto, &req).unwrap();
-        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
-        let tools_arr = parsed["tools"].as_array().unwrap();
-        assert_eq!(tools_arr.len(), 1);
-        if proto == ApiProtocol::AnthropicMessages {
-            assert_eq!(tools_arr[0]["defer_loading"], Value::Bool(true));
-            assert!(tools_arr[0]["input_schema"].is_object());
-        } else if proto == ApiProtocol::OpenAiResponses {
-            assert_eq!(tools_arr[0]["defer_loading"], Value::Bool(true));
-            assert!(tools_arr[0]["parameters"].is_object());
-        } else {
-            assert!(tools_arr[0]["function"]["parameters"].is_object());
+    let start = Measurement::start();
+    for _ in 0..10_000 {
+        for name in ["browser_resize", "size", "rust_lines"] {
+            black_box(&previous.get(black_box(name)).unwrap().spec().parameters);
         }
     }
-}
+    assert_eq!(start.report("30,000 次规范名及别名查找"), 0);
 
-#[test]
-fn transitive_defs_preserved_and_raw_json_strict_validation_enforced() {
-    // 1. 传递引用 $defs/Outer -> $defs/Inner 不可被错误裁剪
-    let schema_with_transitive_ref = json!({
-        "type": "object",
-        "properties": {
-            "outer": { "$ref": "#/$defs/Outer" }
-        },
-        "$defs": {
-            "Outer": {
-                "type": "object",
-                "properties": {
-                    "inner": { "$ref": "#/$defs/Inner" }
-                }
-            },
-            "Inner": {
-                "type": "string"
-            },
-            "Unused": {
-                "type": "integer"
+    let incoming: Vec<_> = mcp_specs()
+        .map(|spec| {
+            let mut metadata = mcp_metadata();
+            if spec.name.as_str() == "browser_resize" {
+                metadata.exposure = ToolExposure::Hidden;
             }
-        }
-    });
-    let dummy_handler: aelita_tools::RawToolHandler =
-        Arc::new(|_, _| Box::pin(async { Ok(ToolOutput::ok_text("ok")) }));
-    let d = ToolDescriptor::core(
-        ToolName::try_new(Arc::<str>::from("ref_tool")).unwrap(),
-        "Transitive ref tool",
-        ToolKind::Other,
-    );
-    let dyn_tool = JsonSchemaDynTool::try_new(
-        d,
-        schema_with_transitive_ref,
-        SchemaPrepareConfig {
-            max_bytes: None,
-            enforce_object_root: true,
-        },
-        true,
-        dummy_handler,
-    )
-    .unwrap();
-    let defs_obj = dyn_tool.schema_value()["$defs"].as_object().unwrap();
-    assert!(defs_obj.contains_key("Outer"));
-    assert!(defs_obj.contains_key("Inner"));
-    assert!(!defs_obj.contains_key("Unused"));
-
-    // 2. RawJson 通道严禁绕过 strict: true 校验，且非法 JSON 必须报错
-    let mut b = ToolRegistryBuilder::new();
-    let mut strict_desc = ToolDescriptor::core(
-        ToolName::try_new(Arc::<str>::from("non_strict_schema_tool")).unwrap(),
-        "Missing additionalProperties:false",
-        ToolKind::Other,
-    );
-    strict_desc.strict_schema = true;
-    let h2: aelita_tools::RawToolHandler =
-        Arc::new(|_, _| Box::pin(async { Ok(ToolOutput::ok_text("ok")) }));
-    b.register_core_dyn(Arc::new(
-        JsonSchemaDynTool::try_new(
-            strict_desc,
-            json!({"type":"object","properties":{"x":{"type":"string"}}}),
-            SchemaPrepareConfig::default(),
-            true,
-            h2,
-        )
-        .unwrap(),
-    ));
-    let reg = b.build().unwrap();
-    let slots = [ProjectedToolSlot::from_registry(0, true, None)];
-    let defs = ProjectedToolDefs::new(&reg, None, &slots);
-    let tools_cfg = ToolsConfig::from_custom(&defs);
-
-    let mut ctx = Context::new();
-    ctx.push(ConversationItem::User(UserItem::from_prompt(
-        Prompt::user_text(PromptId::now_v7(), Timestamp::new(1), "hi"),
-    )));
-    let model = ModelId::try_new(Arc::<str>::from("test-model")).unwrap();
-    let inf =
-        InferenceConfig::new(&model, MaxOutputTokens::try_new(128).unwrap()).with_tools(tools_cfg);
-    let req = SerializationRequest::new(&ctx, &inf);
-    assert!(
-        serialize_request(ApiProtocol::OpenAiChatCompletions, &req).is_err(),
-        "strict: true over RawJson must still validate OpenAI strict schema constraints"
-    );
-    assert!(
-        serialize_request(ApiProtocol::AnthropicMessages, &req).is_err(),
-        "strict: true over RawJson must still validate Anthropic strict schema constraints"
-    );
-}
-
-#[test]
-fn registry_precomputes_static_and_dynamic_tool_budgets_and_tracks_discovered_o1() {
-    let handler: aelita_tools::RawToolHandler =
-        Arc::new(|_, _| Box::pin(async { Ok(ToolOutput::ok_text("ok")) }));
-
-    let static_tool = JsonSchemaDynTool::try_new(
-        ToolDescriptor::core(
-            ToolName::try_new(Arc::<str>::from("read_file")).unwrap(),
-            "Read a local file",
-            ToolKind::Read,
-        ),
-        json!({"type":"object","properties":{"path":{"type":"string"}}}),
-        SchemaPrepareConfig::default(),
-        true,
-        Arc::clone(&handler),
-    )
-    .unwrap();
-    let expected_static_bytes = ("read_file".len()
-        + "Read a local file".len()
-        + static_tool.raw_schema_json().len()) as u64;
-
-    let deferred_desc = ToolDescriptor::deferred(
-        ToolName::try_new(Arc::<str>::from("mcp__db__query")).unwrap(),
-        "Execute a SQL query against analytics warehouse",
-        ToolSource::Mcp {
-            server: Arc::from("db"),
-        },
-        ToolKind::Read,
-    );
-    let dynamic_tool = JsonSchemaDynTool::try_new(
-        deferred_desc,
-        json!({"type":"object","properties":{"sql":{"type":"string"},"limit":{"type":"integer"}}}),
-        SchemaPrepareConfig::default(),
-        true,
-        Arc::clone(&handler),
-    )
-    .unwrap();
-    let expected_dynamic_bytes = ("mcp__db__query".len()
-        + "Execute a SQL query against analytics warehouse".len()
-        + dynamic_tool.raw_schema_json().len()) as u64;
-
-    let mut hidden_desc = ToolDescriptor::core(
-        ToolName::try_new(Arc::<str>::from("internal_hidden")).unwrap(),
-        "Hidden internal tool that must never count",
-        ToolKind::Other,
-    );
-    hidden_desc.exposure = ToolExposure::Hidden;
-    let hidden_tool = JsonSchemaDynTool::try_new(
-        hidden_desc,
-        json!({"type":"object"}),
-        SchemaPrepareConfig::default(),
-        true,
-        handler,
-    )
-    .unwrap();
-
-    let mut builder = ToolRegistryBuilder::new();
-    builder.register_core_dyn(Arc::new(static_tool));
-    builder.register_core_dyn(Arc::new(hidden_tool));
-    builder.register_external(Arc::new(dynamic_tool));
-    let reg = Arc::new(builder.build().unwrap());
-
-    assert_eq!(reg.static_tool_indices.len(), 1);
-    assert_eq!(reg.static_wire_bytes, expected_static_bytes);
-    assert_eq!(reg.static_estimated_tokens, expected_static_bytes / 4);
-    assert_eq!(reg.dynamic_wire_bytes, expected_dynamic_bytes);
-    assert_eq!(reg.dynamic_estimated_tokens, expected_dynamic_bytes / 4);
-    assert!(reg.has_deferred_tools());
-
-    let mut state = aelita_tools::ToolSessionState::new(Arc::clone(&reg));
-    // 未发现任何动态工具时，三种能力档位均只计入静态工具字节数（绝不虚计未发现的动态工具）
+            ToolDescriptor::from_spec(spec, metadata).unwrap()
+        })
+        .collect();
+    let start = Measurement::start();
+    let updated = previous.replace_source(&playwright(), incoming).unwrap();
+    start.report("单个来源刷新，变更一条定义");
+    assert_eq!(previous.deferred().count(), updated.deferred().count() + 1);
     assert_eq!(
-        state.active_tools_wire_bytes(aelita_tools::NativeDeferredCapability::None),
-        expected_static_bytes
+        updated.get("browser_resize").unwrap().metadata().exposure,
+        ToolExposure::Hidden
     );
-    assert_eq!(
-        state
-            .active_tools_wire_bytes(aelita_tools::NativeDeferredCapability::AnthropicDeferLoading),
-        expected_static_bytes
-    );
-
-    // 发现动态工具后：Universal / Responses 模式仍只计静态工具；AnthropicDeferLoading O(1) 增量计入已发现动态工具
-    assert!(state.mark_discovered(Arc::<str>::from("mcp__db__query")));
-    assert_eq!(state.discovered_dynamic_wire_bytes, expected_dynamic_bytes);
-    assert_eq!(
-        state.active_tools_wire_bytes(aelita_tools::NativeDeferredCapability::None),
-        expected_static_bytes
-    );
-    assert_eq!(
-        state.active_tools_wire_bytes(aelita_tools::NativeDeferredCapability::ResponsesToolSearch),
-        expected_static_bytes
-    );
-    assert_eq!(
-        state
-            .active_tools_wire_bytes(aelita_tools::NativeDeferredCapability::AnthropicDeferLoading),
-        expected_static_bytes + expected_dynamic_bytes
-    );
-    assert_eq!(
-        state.active_tools_estimated_tokens(
-            aelita_tools::NativeDeferredCapability::AnthropicDeferLoading,
-            4,
-        ),
-        (expected_static_bytes + expected_dynamic_bytes) / 4
-    );
+    assert_eq!(direct_bytes(&previous), direct_bytes(&updated));
+    for old in previous.iter() {
+        let name = old.spec().name.as_str();
+        assert_eq!(
+            ptr::eq(old, updated.get(name).unwrap()),
+            name != "browser_resize"
+        );
+    }
 }

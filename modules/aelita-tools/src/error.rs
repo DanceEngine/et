@@ -1,81 +1,64 @@
-//! 工具定义、Schema 构筑、注册、校验与执行错误类型。
+//! 定义错误定位到具体来源和字段。目录错误区分名称冲突和来源混入。
+
+use std::string::FromUtf8Error;
+use std::sync::Arc;
 
 use aelita_types::id::ToolName;
-use std::sync::Arc;
+use jsonschema::{ReferencingError, ValidationError};
 use thiserror::Error;
 
+use crate::ToolSource;
+
 #[derive(Debug, Error)]
-pub enum SchemaBuildError {
-    #[error("failed to serialize generated JSON schema: {0}")]
-    Serialize(#[from] serde_json::Error),
-    #[error("invalid JSON schema for tool '{tool}': {detail}")]
-    InvalidSchema { tool: Arc<str>, detail: String },
+#[error("工具 {name}（{origin:?}）的参数定义在 #{path} 处无效，{error}")]
+pub struct DefinitionError {
+    pub name: ToolName,
+    pub origin: ToolSource,
+    /// JSON Pointer，空字符串表示根。
+    pub path: String,
+    #[source]
+    pub error: SchemaError,
 }
 
 #[derive(Debug, Error)]
-pub enum ToolRegistryError {
-    #[error("duplicate core tool name: '{0}'")]
-    DuplicateCoreTool(ToolName),
-    #[error("external tool '{0}' conflicts with reserved or core tool name")]
-    ReservedNameConflict(ToolName),
-    #[error("external tool name collision: '{0}'")]
-    ExternalCollision(ToolName),
-    #[error("invalid tool name '{raw}': {detail}")]
-    InvalidToolName { raw: String, detail: String },
-    #[error("schema arena overflow (> u32::MAX bytes)")]
-    ArenaOverflow,
+pub enum SchemaError {
+    #[error("工具参数必须使用对象 Schema")]
+    ObjectRequired,
+    #[error("无法识别 Schema 方言，{0}")]
+    Dialect(#[source] Box<ReferencingError>),
+    #[error("Schema 结构错误，{0}")]
+    Structure(#[source] Box<ValidationError<'static>>),
+    #[error("引用片段无法解码为 UTF-8，{0}")]
+    Fragment(#[source] FromUtf8Error),
+    #[error("引用 {0} 没有指向当前文档内的 Schema")]
+    UnresolvedReference(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ToolIdentity {
+    pub origin: ToolSource,
+    pub name: ToolName,
+}
+
+#[derive(Debug, Error)]
+#[error("名称或别名 {key} 冲突，已有 {first:?}，新声明 {second:?}")]
+pub struct NameConflict {
+    pub key: Arc<str>,
+    pub first: ToolIdentity,
+    pub second: ToolIdentity,
+}
+
+#[derive(Debug, Error)]
+#[error("刷新 {expected:?} 时收到其他来源的定义 {received:?}")]
+pub struct SourceMismatch {
+    pub expected: ToolSource,
+    pub received: ToolIdentity,
+}
+
+#[derive(Debug, Error)]
+pub enum RegistryError {
     #[error(transparent)]
-    Schema(#[from] SchemaBuildError),
-}
-
-#[derive(Debug, Error)]
-pub enum ToolValidationError {
-    #[error("invalid JSON arguments: {message}")]
-    InvalidJson { message: String },
-    #[error("schema validation failed: {message}")]
-    SchemaMismatch { message: String },
-    #[error("invalid tool input: {message}")]
-    Semantic { message: String },
-}
-impl ToolValidationError {
-    #[must_use]
-    pub fn invalid_json(m: impl Into<String>) -> Self {
-        Self::InvalidJson { message: m.into() }
-    }
-    #[must_use]
-    pub fn schema(m: impl Into<String>) -> Self {
-        Self::SchemaMismatch { message: m.into() }
-    }
-    #[must_use]
-    pub fn semantic(m: impl Into<String>) -> Self {
-        Self::Semantic { message: m.into() }
-    }
-}
-
-#[derive(Debug, Error)]
-pub enum ToolExecError {
-    #[error("tool execution failed: {message}")]
-    Failed { message: String },
-    #[error("tool execution timed out after {timeout_ms}ms")]
-    TimedOut { timeout_ms: u64 },
-    #[error("tool execution cancelled")]
-    Cancelled,
-    #[error("missing required runtime service: {service}")]
-    MissingService { service: &'static str },
-}
-impl ToolExecError {
-    #[must_use]
-    pub fn failed(m: impl Into<String>) -> Self {
-        Self::Failed { message: m.into() }
-    }
-}
-
-#[derive(Debug, Error)]
-pub enum SpillError {
-    #[error("output exceeds maximum spill size limit ({size} > {limit} bytes)")]
-    SizeLimitExceeded { size: usize, limit: usize },
-    #[error("spill target rejected for security reasons: {reason}")]
-    UnsafeTarget { reason: String },
-    #[error("spill storage I/O failed: {message}")]
-    Io { message: String },
+    Conflict(#[from] NameConflict),
+    #[error(transparent)]
+    WrongSource(#[from] SourceMismatch),
 }

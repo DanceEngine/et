@@ -1,319 +1,139 @@
-//! JSON Schema 生成、协议清洗、四阶段体积压缩与预编译校验器。
+//! 按声明的方言检查定义。只访问 Schema 子资源，示例和默认值中的同名字段属于业务数据。
 
-use crate::error::SchemaBuildError;
-use ahash::AHashSet;
-use jsonschema::Validator;
-use schemars::JsonSchema;
-use schemars::generate::SchemaSettings;
-use serde_json::{Map, Value};
-use std::collections::VecDeque;
-use std::fmt::{self, Debug, Formatter};
-use std::io::{self, Write};
-use std::sync::Arc;
+use std::ptr;
 
-pub const DEFAULT_MAX_SCHEMA_BYTES: usize = 5_000;
-pub const EXTERNAL_MAX_SCHEMA_BYTES: usize = 8_000;
-pub const MAX_COMPACT_SCHEMA_DEPTH: usize = 3;
-const MAX_SCHEMA_TRAVERSAL_DEPTH: usize = 64;
-pub const MAX_INLINE_SCHEMA_ERROR_BYTES: usize = 10_000;
+use jsonschema::{Draft, meta};
+use serde_json::Value;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SchemaPrepareConfig {
-    pub max_bytes: Option<usize>,
-    pub enforce_object_root: bool,
-}
-impl Default for SchemaPrepareConfig {
-    fn default() -> Self {
-        Self {
-            max_bytes: Some(DEFAULT_MAX_SCHEMA_BYTES),
-            enforce_object_root: true,
-        }
+use crate::SchemaError;
+
+/// 元 Schema 检查关键字结构，局部引用检查覆盖未被根属性使用的定义。
+pub(crate) fn check_schema(root: &Value) -> Result<(), (String, SchemaError)> {
+    if !root.is_object() {
+        return Err((String::new(), SchemaError::ObjectRequired));
     }
-}
-
-pub struct PreparedSchema {
-    pub value: Value,
-    pub raw_json: Arc<str>,
-}
-impl Debug for PreparedSchema {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PreparedSchema")
-            .field("raw_json_len", &self.raw_json.len())
-            .finish()
+    meta::try_validate(root)
+        .map_err(|error| ("/$schema".to_owned(), SchemaError::Dialect(Box::new(error))))?
+        .map_err(|error| {
+            (
+                error.instance_path.to_string(),
+                SchemaError::Structure(Box::new(error.to_owned())),
+            )
+        })?;
+    // 引用或组合定义可以省略 type。显式声明时，工具的参数表必须容纳对象。
+    if root.get("type").is_some_and(|kind| {
+        kind != "object"
+            && !kind
+                .as_array()
+                .is_some_and(|types| types.iter().any(|v| v == "object"))
+    }) {
+        return Err(("/type".to_owned(), SchemaError::ObjectRequired));
     }
-}
-
-struct ByteCountWriter(usize);
-impl Write for ByteCountWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0 = self.0.saturating_add(buf.len());
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-fn serialized_json_len(value: &Value) -> Result<usize, SchemaBuildError> {
-    let mut counter = ByteCountWriter(0);
-    serde_json::to_writer(&mut counter, value)?;
-    Ok(counter.0)
-}
-
-pub fn build_typed_schema<T: JsonSchema>(
-    cfg: SchemaPrepareConfig,
-) -> Result<PreparedSchema, SchemaBuildError> {
-    let mut settings = SchemaSettings::draft07();
-    settings.inline_subschemas = true;
-    settings.meta_schema = None;
-    let generated = settings.into_generator().into_root_schema_for::<T>();
-    prepare_raw_schema(serde_json::to_value(&generated)?, cfg)
-}
-
-pub fn prepare_raw_schema(
-    mut schema: Value,
-    cfg: SchemaPrepareConfig,
-) -> Result<PreparedSchema, SchemaBuildError> {
-    sanitize_json_schema(&mut schema, cfg.enforce_object_root);
-    if let Some(limit) = cfg.max_bytes
-        && serialized_json_len(&schema)? > limit
-    {
-        compact_schema_in_place(&mut schema, limit, cfg.enforce_object_root)?;
-    }
-    let raw = serde_json::to_string(&schema)?;
-    Ok(PreparedSchema {
-        value: schema,
-        raw_json: Arc::from(raw),
+    check_references(root, root, Draft::Draft202012).map_err(|(field, error)| {
+        let mut path = String::new();
+        locate(root, field, &mut path);
+        (path, error)
     })
 }
 
-pub fn compile_schema_validator(
-    tool_name: &Arc<str>,
-    schema: &Value,
-) -> Result<Validator, SchemaBuildError> {
-    jsonschema::validator_for(schema).map_err(|err| SchemaBuildError::InvalidSchema {
-        tool: Arc::clone(tool_name),
-        detail: err.to_string(),
-    })
-}
-
-fn ensure_type(map: &mut Map<String, Value>, ty: &str) {
-    if !map.contains_key("type") {
-        let _t = map.insert("type".to_owned(), Value::String(ty.to_owned()));
-    }
-}
-fn ensure_obj(map: &mut Map<String, Value>, key: &str) {
-    if !map.contains_key(key) {
-        let _v = map.insert(key.to_owned(), Value::Object(Map::new()));
-    }
-}
-fn set_container(map: &mut Map<String, Value>, ty: &str, field: &str) {
-    map.clear();
-    let _t = map.insert("type".to_owned(), Value::String(ty.to_owned()));
-    let _f = map.insert(field.to_owned(), Value::Object(Map::new()));
-}
-
-fn walk_schema_mut(
-    node: &mut Value,
-    depth: usize,
-    max_depth: usize,
-    visit: &mut impl FnMut(&mut Map<String, Value>, usize) -> bool,
-) {
-    if depth >= max_depth {
-        return;
-    }
-    let Some(map) = node.as_object_mut() else {
-        return;
+/// 只沿文档的结构向下遍历，引用只定位目标，递归类型不会导致循环展开。
+fn check_references<'a>(
+    node: &'a Value,
+    resource: &'a Value,
+    inherited: Draft,
+) -> Result<(), (&'a Value, SchemaError)> {
+    let draft = match node.get("$schema") {
+        Some(field) => inherited
+            .detect(node)
+            .map_err(|error| (field, SchemaError::Dialect(Box::new(error))))?,
+        None => inherited,
     };
-    if !visit(map, depth) {
-        return;
-    }
-    for key in ["properties", "patternProperties", "$defs", "definitions"] {
-        if let Some(sub) = map.get_mut(key).and_then(Value::as_object_mut) {
-            for val in sub.values_mut() {
-                walk_schema_mut(val, depth + 1, max_depth, visit);
-            }
-        }
-    }
-    for key in [
-        "items",
-        "additionalProperties",
-        "not",
-        "anyOf",
-        "oneOf",
-        "allOf",
-        "prefixItems",
-    ] {
-        match map.get_mut(key) {
-            Some(v @ Value::Object(_)) => walk_schema_mut(v, depth + 1, max_depth, visit),
-            Some(Value::Array(arr)) => {
-                for sub in arr {
-                    walk_schema_mut(sub, depth + 1, max_depth, visit);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-pub fn sanitize_json_schema(schema: &mut Value, enforce_object_root: bool) {
-    if let Some(map) = schema.as_object_mut() {
-        let _r = map.remove("$schema");
-        if enforce_object_root {
-            ensure_type(map, "object");
-        }
-    }
-    prune_unreachable_definitions(schema);
-    walk_schema_mut(schema, 0, MAX_SCHEMA_TRAVERSAL_DEPTH, &mut |map, _| {
-        if let Some(c) = map.remove("const")
-            && !map.contains_key("enum")
-        {
-            let _e = map.insert("enum".to_owned(), Value::Array(vec![c]));
-        }
-        if map.contains_key("properties") {
-            ensure_type(map, "object");
-        } else if map.contains_key("items") {
-            ensure_type(map, "array");
-        }
-        match map.get("type").and_then(Value::as_str) {
-            Some("object") => ensure_obj(map, "properties"),
-            Some("array") => ensure_obj(map, "items"),
-            _ => {}
-        }
-        true
-    });
-}
-
-fn prune_unreachable_definitions(schema: &mut Value) {
-    let (mut refs, mut queue) = (AHashSet::new(), VecDeque::new());
-    collect_refs(schema, &mut refs, &mut queue, 0, true);
-    while let Some(def_name) = queue.pop_front() {
-        for key in ["$defs", "definitions"] {
-            if let Some(node) = schema
-                .as_object()
-                .and_then(|m| m.get(key))
-                .and_then(Value::as_object)
-                .and_then(|d| d.get(def_name.as_ref()))
-            {
-                collect_refs(node, &mut refs, &mut queue, 0, false);
-            }
-        }
-    }
-    let Some(map) = schema.as_object_mut() else {
-        return;
+    let resource = if draft.create_resource_ref(node).id().is_some() {
+        node
+    } else {
+        resource
     };
-    for key in ["$defs", "definitions"] {
-        if map
-            .get_mut(key)
-            .and_then(Value::as_object_mut)
-            .is_some_and(|defs| {
-                defs.retain(|n, _| refs.contains(n.as_str()));
-                defs.is_empty()
-            })
-        {
-            let _r = map.remove(key);
-        }
+    let reference_keys: &[&str] = if draft == Draft::Draft202012 {
+        &["$ref", "$dynamicRef"]
+    } else if draft == Draft::Draft201909 {
+        &["$ref", "$recursiveRef"]
+    } else {
+        &["$ref"]
+    };
+    for key in reference_keys {
+        let Some(field) = node.get(*key) else {
+            continue;
+        };
+        let Some(reference) = field.as_str() else {
+            return Err((field, SchemaError::UnresolvedReference(field.to_string())));
+        };
+        check_reference(resource, reference, draft).map_err(|error| (field, error))?;
     }
-}
-
-fn collect_refs(
-    value: &Value,
-    refs: &mut AHashSet<Arc<str>>,
-    queue: &mut VecDeque<Arc<str>>,
-    depth: usize,
-    skip_root_defs: bool,
-) {
-    if depth >= MAX_SCHEMA_TRAVERSAL_DEPTH {
-        return;
-    }
-    match value {
-        Value::Object(map) => {
-            if let Some(raw) = map.get("$ref").and_then(Value::as_str)
-                && let Some(name) = raw
-                    .strip_prefix("#/$defs/")
-                    .or_else(|| raw.strip_prefix("#/definitions/"))
-                && !refs.contains(name)
-            {
-                let shared = Arc::<str>::from(name);
-                let _ins = refs.insert(Arc::clone(&shared));
-                queue.push_back(shared);
-            }
-            for (k, v) in map {
-                if !(skip_root_defs && depth == 0 && (k == "$defs" || k == "definitions")) {
-                    collect_refs(v, refs, queue, depth + 1, skip_root_defs);
-                }
-            }
-        }
-        Value::Array(arr) => {
-            for item in arr {
-                collect_refs(item, refs, queue, depth + 1, skip_root_defs);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn compact_schema_in_place(
-    schema: &mut Value,
-    max_bytes: usize,
-    enforce_root: bool,
-) -> Result<(), SchemaBuildError> {
-    for stage in 0..4u8 {
-        match stage {
-            0 => walk_schema_mut(schema, 0, MAX_SCHEMA_TRAVERSAL_DEPTH, &mut |map, depth| {
-                if depth > 0 {
-                    let (_d, _t) = (map.remove("description"), map.remove("title"));
-                }
-                true
-            }),
-            1 => {
-                if let Some(map) = schema.as_object_mut() {
-                    let (_a, _b) = (map.remove("$defs"), map.remove("definitions"));
-                }
-                walk_schema_mut(schema, 0, MAX_SCHEMA_TRAVERSAL_DEPTH, &mut |map, depth| {
-                    if !map.contains_key("$ref") {
-                        return true;
-                    }
-                    if depth == 0 && enforce_root {
-                        set_container(map, "object", "properties");
-                    } else {
-                        map.clear();
-                    }
-                    false
-                });
-            }
-            2 => walk_schema_mut(
-                schema,
-                0,
-                MAX_COMPACT_SCHEMA_DEPTH + 1,
-                &mut |map, depth| {
-                    if depth < MAX_COMPACT_SCHEMA_DEPTH {
-                        return true;
-                    }
-                    let ty = map.get("type").and_then(Value::as_str);
-                    if ty == Some("array") || map.contains_key("items") {
-                        set_container(map, "array", "items");
-                    } else if ty == Some("object") || map.contains_key("properties") {
-                        set_container(map, "object", "properties");
-                    } else if map.contains_key("anyOf")
-                        || map.contains_key("oneOf")
-                        || map.contains_key("allOf")
-                    {
-                        map.clear();
-                    }
-                    false
-                },
-            ),
-            _ => walk_schema_mut(schema, 0, MAX_SCHEMA_TRAVERSAL_DEPTH, &mut |map, _| {
-                for key in ["anyOf", "oneOf", "allOf"] {
-                    let _r = map.remove(key);
-                }
-                true
-            }),
-        }
-        if serialized_json_len(schema)? <= max_bytes {
-            break;
-        }
+    for child in draft.subresources_of(node) {
+        check_references(child, resource, draft)?;
     }
     Ok(())
+}
+
+/// 参数契约必须能够离线解析。先解码 URI 片段，再由 JSON Pointer 处理 ~0、~1 和数组下标。
+fn check_reference(resource: &Value, reference: &str, draft: Draft) -> Result<(), SchemaError> {
+    if reference.is_empty() {
+        return Ok(());
+    }
+    let invalid = || SchemaError::UnresolvedReference(reference.to_owned());
+    let fragment = reference.strip_prefix('#').ok_or_else(invalid)?;
+    let pointer = urlencoding::decode(fragment).map_err(SchemaError::Fragment)?;
+    if !pointer.is_empty() && !pointer.starts_with('/') {
+        return has_anchor(resource, &pointer, draft)
+            .then_some(())
+            .ok_or_else(invalid);
+    }
+    let target = resource.pointer(&pointer).ok_or_else(invalid)?;
+    if target.is_object() || (draft != Draft::Draft4 && target.is_boolean()) {
+        return Ok(());
+    }
+    Err(invalid())
+}
+
+fn has_anchor(node: &Value, name: &str, draft: Draft) -> bool {
+    // 旧方言使用带片段的 id，2019-09 起使用独立锚点关键字。
+    let here = if draft < Draft::Draft201909 {
+        let key = if draft == Draft::Draft4 { "id" } else { "$id" };
+        node.get(key)
+            .and_then(Value::as_str)
+            .and_then(|id| id.strip_prefix('#'))
+            == Some(name)
+    } else {
+        node.get("$anchor").is_some_and(|value| value == name)
+            || (draft == Draft::Draft202012
+                && node
+                    .get("$dynamicAnchor")
+                    .is_some_and(|value| value == name))
+    };
+    here || draft.subresources_of(node).any(|child| {
+        draft.create_resource_ref(child).id().is_none() && has_anchor(child, name, draft)
+    })
+}
+
+/// 只在出错时构造字段路径。按地址定位可区分文本相同、所属资源不同的引用。
+fn locate(node: &Value, field: &Value, path: &mut String) -> bool {
+    if ptr::eq(node, field) {
+        return true;
+    }
+    let base = path.len();
+    match node {
+        Value::Object(fields) => fields.iter().any(|(key, child)| {
+            path.truncate(base);
+            path.push('/');
+            path.push_str(&key.replace('~', "~0").replace('/', "~1"));
+            locate(child, field, path)
+        }),
+        Value::Array(items) => items.iter().enumerate().any(|(index, child)| {
+            path.truncate(base);
+            path.push('/');
+            path.push_str(&index.to_string());
+            locate(child, field, path)
+        }),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => false,
+    }
 }
