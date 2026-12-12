@@ -1,72 +1,69 @@
-//! 统一事件枚举及其专用载荷类型定义。
+//! 一个会话的用户可见事件。循环串行，采样与并发工具通过请求标识关联。
 
-use std::sync::Arc;
+use aelita_compaction::CompactionOutcome;
+pub use aelita_compaction::{CompactionKind, CompactionTrigger};
+use aelita_types::context::{PriorTurnInterrupt, StripImagesOutcome};
+use aelita_types::id::{DurationMs, HookName, PromptId, RequestId, SessionId, TurnIndex};
+use aelita_types::protocol::{StopReason, Usage};
 
-use aelita_types::basic_types::{ToolDenialSource, ToolExecOutput, ToolInput};
-use aelita_types::context::{PriorTurnInterrupt, SyntheticReason};
-use aelita_types::id::{
-    DurationMs, HookName, HttpStatusCode, InjectionTag, MediaUrl, MessageId, ModeName, ModelId,
-    PromptId, ProviderMessageId, RequestId, ResponseId, SessionId, TaskId, TokenCount, ToolCallId,
-    ToolName, TurnIndex,
+use crate::error::TurnFailure;
+use crate::sampling::{
+    ModelCancellationRequested, ModelRequestRetrying, ModelRequestStarted, Sampling,
 };
-use aelita_types::prompt::{Delivery, PromptContent};
-use aelita_types::protocol::{ApiProtocol, AssistantPhase, ModelStreamDelta, StopReason, Usage};
-use bytes::Bytes;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use crate::session::{
+    ChangeRejected, ModeChanged, ModelChanged, PermissionMode, PromptAdded, PromptQueueChange,
+    PromptRejected, SessionClosed, SessionConfigChanged, SessionEvictReason, SessionForkFailed,
+    SessionResumed, SessionStartFailed, SessionStarted,
+};
+use crate::tool::{
+    DeferredCall, DeferredResolved, DynamicToolsChanged, ToolApprovalWithdrawn, ToolCall,
+    ToolCallCompleted, ToolCallInterrupted, ToolCallProgress, ToolPermissionDecided,
+    ToolPermissionRequested, ToolPosition, ToolProgress, ToolResultCommitted,
+};
 
-use crate::error::ModelError;
-
-macro_rules! copy_enum {
-    ($(pub enum $name:ident { $($variant:ident),+ $(,)? })*) => {
-        $(
-            #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-            #[serde(rename_all = "snake_case")]
-            pub enum $name { $($variant),+ }
-        )*
-    };
+#[derive(Debug)]
+pub struct AgentLoopStarted {
+    pub trigger_prompt_id: Option<PromptId>,
+    pub start_turn: TurnIndex,
 }
 
-copy_enum! {
-    pub enum ConfigScope { Persisted, Runtime }
-    pub enum SessionEvictReason { IdleTimeout, MemoryPressure, Manual }
-    pub enum SessionCloseReason { Completed, UserClosed, HostShutdown, FatalError }
-    pub enum LoopOutcome { Completed, MaxTurnsReached, Deferred, Interrupted, Failed }
-    pub enum TurnInterruptReason { UserAbort, PermissionRejected, PermissionCancelled, HookAborted, Cancelled }
-    pub enum RetrySource { Transport, AgentLoop }
-    pub enum CancelReason { UserAbort, Timeout, Superseded, SessionClosed, Other }
-    pub enum CompactionTrigger { ThresholdReached, ContextOverflow, Manual, HookRequested, ModelSwitch }
-    pub enum CompactionKind { Summary, NativeResponses, NativeAnthropic, Truncation }
-    pub enum ImageStripReason { ServerRejectedImage, PayloadTooLarge }
-    pub enum ApprovalStage { AutomatedReview, HumanApproval }
-    pub enum PermissionActor { User, Policy, Hook, Reviewer }
-    pub enum PermissionDecision { AllowOnce, AllowSession, AllowAlways, Deny }
-    pub enum OutputStream { Stdout, Stderr, Combined }
-    pub enum ToolInterruptReason { UserAbort, Timeout, Cancelled, ProcessKilled }
-    pub enum HookFailureKind { Error, Panic, Timeout }
-    pub enum HookPoint {
-        SessionStart, SessionEnd, UserPromptSubmit, LoopStart, LoopEnd,
-        TurnStart, TurnEnd, TurnInterrupt, TurnError,
-        BeforeRequest, AfterRequest, BeforeCompact, AfterCompact,
-        PreToolUse, PermissionRequest, PostToolUse, PostToolUseFailure,
-        ToolCallDeny, PostToolBatch, BeforeStop, StreamEvent, ToolsUpdate, ConfigChange,
-    }
+/// 同一请求可含多条共享响应 ID 的助手消息，按原始 Message.messages 的下标定位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AssistantPosition {
+    pub request_id: RequestId,
+    pub message_index: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum SessionOrigin {
-    Created,
-    Forked { parent_session_id: SessionId },
+/// 自然结束时指向实际选中的回复。空队列正常退出时没有最终回复。
+#[derive(Debug)]
+pub enum LoopOutcome {
+    Natural(Option<AssistantPosition>),
+    MaxTurnsReached,
+    HookStopped(String),
+    ToolStopped,
+    ModelStopped(Option<StopReason>),
+    Deferred,
+    Interrupted(TurnInterruptReason),
+    Failed(Box<TurnFailure>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConfigChange {
-    pub key: Arc<str>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub previous: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub current: Option<Value>,
+#[derive(Debug)]
+pub struct AgentLoopFinished {
+    pub outcome: LoopOutcome,
+    pub turn_count: u32,
+    pub total_usage: Usage,
+    pub duration_ms: DurationMs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnInterruptReason {
+    UserAbort,
+    PermissionRejected,
+    PermissionCancelled,
+    HookAborted,
+    Cancelled,
+    Preempted(PromptId),
+    Unknown,
 }
 
 impl From<PriorTurnInterrupt> for TurnInterruptReason {
@@ -75,7 +72,7 @@ impl From<PriorTurnInterrupt> for TurnInterruptReason {
             PriorTurnInterrupt::MidTurnAbort => Self::UserAbort,
             PriorTurnInterrupt::PermissionRejected => Self::PermissionRejected,
             PriorTurnInterrupt::PermissionCancelled => Self::PermissionCancelled,
-            PriorTurnInterrupt::Unknown => Self::Cancelled,
+            PriorTurnInterrupt::Unknown => Self::Unknown,
         }
     }
 }
@@ -85,376 +82,244 @@ impl From<TurnInterruptReason> for PriorTurnInterrupt {
         match reason {
             TurnInterruptReason::UserAbort
             | TurnInterruptReason::HookAborted
+            | TurnInterruptReason::Preempted(_)
             | TurnInterruptReason::Cancelled => Self::MidTurnAbort,
             TurnInterruptReason::PermissionRejected => Self::PermissionRejected,
             TurnInterruptReason::PermissionCancelled => Self::PermissionCancelled,
+            TurnInterruptReason::Unknown => Self::Unknown,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum RetryReason {
-    RateLimited {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        retry_after_secs: Option<u64>,
-    },
-    Overloaded,
-    ServerError {
-        status: HttpStatusCode,
-    },
-    Connect,
-    ConnectTimeout,
-    IdleTimeout,
-    PreBodyStreamError,
-    Http1RebuildRequired,
-    StreamIncomplete,
-    ContextOverflow,
-    ImageRejected,
-    Other,
+#[derive(Debug)]
+pub enum TurnOutcome {
+    Finished(Option<StopReason>),
+    Interrupted(TurnInterruptReason),
+    Failed(Box<TurnFailure>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ToolProgress {
-    OutputChunk {
-        stream: OutputStream,
-        chunk: Arc<str>,
-    },
-    Status {
-        message: Arc<str>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        percent: Option<u8>,
-    },
-    Backgrounded {
-        task_id: TaskId,
-    },
+#[derive(Debug)]
+pub struct TurnEnded {
+    pub turn: TurnIndex,
+    pub outcome: TurnOutcome,
+    /// 本轮采样和压缩合计。中断或失败时仅包含已报告的用量。
+    pub usage: Option<Usage>,
+    pub duration_ms: DurationMs,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+/// 续跑会进入下一轮，与当前轮内换请求重试分开记录。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Continuation {
+    ToolResults,
+    FollowUp,
+    PauseTurn,
+    MaxTokens,
+    Hook,
+}
+
+#[derive(Debug)]
+pub struct LoopContinued {
+    pub after_turn: TurnIndex,
+    pub reason: Continuation,
+}
+
+#[derive(Debug)]
+pub struct CompactionStarted {
+    pub turn: Option<TurnIndex>,
+    pub trigger: CompactionTrigger,
+}
+
+/// 仅投递压缩结果摘要，替换下来的完整历史由上下文持有。
+#[derive(Debug)]
+pub struct CompactionCompleted {
+    pub kind: CompactionKind,
+    pub before_tokens: u64,
+    pub after_tokens: u64,
+    pub compacted_items: usize,
+    pub usage: Usage,
+}
+
+impl From<&CompactionOutcome> for CompactionCompleted {
+    fn from(outcome: &CompactionOutcome) -> Self {
+        Self {
+            kind: outcome.kind,
+            before_tokens: outcome.before_tokens,
+            after_tokens: outcome.after_tokens,
+            compacted_items: outcome.replaced_items.len(),
+            usage: outcome.usage,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum CompactionResult {
+    Completed(CompactionCompleted),
+    Skipped,
+    HookAborted(String),
+    Cancelled,
+    Failed(Box<TurnFailure>),
+}
+
+#[derive(Debug)]
+pub struct CompactionEnded {
+    pub turn: Option<TurnIndex>,
+    pub result: CompactionResult,
+    pub duration_ms: DurationMs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageStripReason {
+    ServerRejectedImage,
+    PayloadTooLarge,
+}
+
+#[derive(Debug)]
+pub struct ImageStripped {
+    pub turn: TurnIndex,
+    pub reason: ImageStripReason,
+    pub removed: StripImagesOutcome,
+}
+
+/// 与 Hook 的实际拦截点对应。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookPoint {
+    SessionStart,
+    SessionEnd,
+    ModeChange,
+    ConfigChange,
+    ToolsUpdate,
+    LoopStart,
+    LoopEnd,
+    PromptSubmit,
+    TurnStart,
+    TurnEnd,
+    TurnError,
+    BeforeCompact,
+    AfterCompact,
+    PreToolUse,
+    PostToolUse,
+    ToolDenied,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookFailureKind {
+    Error,
+    Panic,
+    Timeout,
+}
+
+#[derive(Debug)]
+pub struct HookFailed {
+    pub turn: Option<TurnIndex>,
+    pub hook_name: HookName,
+    pub hook_point: HookPoint,
+    pub failure: HookFailureKind,
+    pub message: String,
+}
+
+#[derive(Debug)]
 pub enum Event {
-    SessionInitialized {
-        session_id: SessionId,
-        origin: SessionOrigin,
-        mode: ModeName,
-        model_id: ModelId,
-        protocol: ApiProtocol,
-    },
-    SessionResumed {
-        session_id: SessionId,
-        mode: ModeName,
-        model_id: ModelId,
-    },
-    SessionConfigChanged {
-        scope: ConfigScope,
-        changes: Vec<ConfigChange>,
-    },
-    ModeChanged {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        previous_mode: Option<ModeName>,
-        current_mode: ModeName,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reason: Option<Arc<str>>,
-    },
-    SessionEvicted {
-        session_id: SessionId,
-        reason: SessionEvictReason,
-    },
-    SessionClosed {
-        session_id: SessionId,
-        reason: SessionCloseReason,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        message: Option<Arc<str>>,
-    },
-    AgentLoopStarted {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        trigger_prompt_id: Option<PromptId>,
-        start_turn: TurnIndex,
-    },
-    AgentLoopFinished {
-        outcome: LoopOutcome,
-        turn_count: u32,
-        total_usage: Usage,
-        duration_ms: DurationMs,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        error: Option<Box<ModelError>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        message: Option<Arc<str>>,
-    },
-    TurnStarted {
-        turn: TurnIndex,
-    },
-    TurnFinished {
-        turn: TurnIndex,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        stop_reason: Option<StopReason>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        usage: Option<Usage>,
-        duration_ms: DurationMs,
-    },
-    TurnInterrupted {
-        turn: TurnIndex,
-        reason: TurnInterruptReason,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        partial_usage: Option<Usage>,
-        duration_ms: DurationMs,
-    },
-    TurnFailed {
-        turn: TurnIndex,
-        error: Box<ModelError>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        partial_usage: Option<Usage>,
-        duration_ms: DurationMs,
-    },
-    PromptAdded {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        turn: Option<TurnIndex>,
-        prompt_id: PromptId,
-        delivery: Delivery,
-        content: Vec<PromptContent>,
-    },
-    PromptInjected {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        turn: Option<TurnIndex>,
-        prompt_id: PromptId,
-        reason: SyntheticReason,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        tag: Option<InjectionTag>,
-        content: Vec<PromptContent>,
-    },
-    AgentMessageAdded {
-        turn: TurnIndex,
-        message_id: MessageId,
-        sender: SessionId,
-        starts_task: bool,
-        prompt_id: PromptId,
-        content: Vec<PromptContent>,
-    },
-    ModelRequestStarted {
-        turn: TurnIndex,
-        request_id: RequestId,
-        model_id: ModelId,
-        protocol: ApiProtocol,
-        attempt: u32,
-    },
-    ModelRequestRetrying {
-        turn: TurnIndex,
-        request_id: RequestId,
-        source: RetrySource,
-        reason: RetryReason,
-        attempt: u32,
-        max_attempts: u32,
-        delay_ms: DurationMs,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        message: Option<Arc<str>>,
-    },
-    ModelResponseOpened {
-        turn: TurnIndex,
-        request_id: RequestId,
-        status: HttpStatusCode,
-        attempt: u32,
-        queue_wait_ms: DurationMs,
-        response_headers_ms: DurationMs,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        provider_message_id: Option<ProviderMessageId>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        model_id: Option<ModelId>,
-    },
-    ModelFirstToken {
-        turn: TurnIndex,
-        request_id: RequestId,
-        ttft_ms: DurationMs,
-    },
-    AssistantMessageBoundary {
-        turn: TurnIndex,
-        request_id: RequestId,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        phase: Option<AssistantPhase>,
-    },
-    ModelStreamDelta {
-        turn: TurnIndex,
-        request_id: RequestId,
-        chunk_index: u64,
-        delta: ModelStreamDelta,
-    },
-    ModelRawFrame {
-        turn: TurnIndex,
-        request_id: RequestId,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        event: Option<Arc<str>>,
-        data: Bytes,
-        frame_index: u64,
-    },
-    ModelRequestCompleted {
-        turn: TurnIndex,
-        request_id: RequestId,
-        response_id: ResponseId,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        provider_message_id: Option<ProviderMessageId>,
-        model_id: ModelId,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        stop_reason: Option<StopReason>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        stop_sequence: Option<Arc<str>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        stop_message: Option<Arc<str>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        usage: Option<Usage>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        ttft_ms: Option<DurationMs>,
-        duration_ms: DurationMs,
-    },
-    ModelRequestFailed {
-        turn: TurnIndex,
-        request_id: RequestId,
-        error: Box<ModelError>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        partial_usage: Option<Usage>,
-        duration_ms: DurationMs,
-    },
-    ModelRequestCancelled {
-        turn: TurnIndex,
-        request_id: RequestId,
-        reason: CancelReason,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        partial_usage: Option<Usage>,
-        duration_ms: DurationMs,
-    },
-    CompactionStarted {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        turn: Option<TurnIndex>,
-        trigger: CompactionTrigger,
-        strategy: CompactionKind,
-        before_tokens: TokenCount,
-    },
-    CompactionCompleted {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        turn: Option<TurnIndex>,
-        strategy: CompactionKind,
-        before_tokens: TokenCount,
-        after_tokens: TokenCount,
-        compacted_items: u32,
-        duration_ms: DurationMs,
-    },
-    CompactionFailed {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        turn: Option<TurnIndex>,
-        strategy: CompactionKind,
-        message: Arc<str>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        model_error: Option<Box<ModelError>>,
-        duration_ms: DurationMs,
-    },
-    CompactionCancelled {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        turn: Option<TurnIndex>,
-        strategy: CompactionKind,
-        duration_ms: DurationMs,
-    },
-    ImageStripped {
-        turn: TurnIndex,
-        stripped_count: u32,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        stripped_urls: Vec<MediaUrl>,
-        reason: ImageStripReason,
-    },
-    ToolPermissionRequested {
-        turn: TurnIndex,
-        tool_call_id: ToolCallId,
-        tool_name: ToolName,
-        ordinal: u32,
-        input: ToolInput,
-        stage: ApprovalStage,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        summary: Option<Arc<str>>,
-    },
-    ToolPermissionDecided {
-        turn: TurnIndex,
-        tool_call_id: ToolCallId,
-        tool_name: ToolName,
-        ordinal: u32,
-        actor: PermissionActor,
-        decision: PermissionDecision,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reason: Option<Arc<str>>,
-    },
-    ToolApprovalWithdrawn {
-        turn: TurnIndex,
-        tool_call_id: ToolCallId,
-        tool_name: ToolName,
-        ordinal: u32,
-        reason: TurnInterruptReason,
-    },
-    ToolCallStarted {
-        turn: TurnIndex,
-        tool_call_id: ToolCallId,
-        tool_name: ToolName,
-        ordinal: u32,
-        input: ToolInput,
-    },
-    ToolCallProgress {
-        turn: TurnIndex,
-        tool_call_id: ToolCallId,
-        tool_name: ToolName,
-        ordinal: u32,
-        progress: ToolProgress,
-    },
-    ToolCallCompleted {
-        turn: TurnIndex,
-        tool_call_id: ToolCallId,
-        tool_name: ToolName,
-        ordinal: u32,
-        is_error: bool,
-        output: Vec<ToolExecOutput>,
-        duration_ms: DurationMs,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        background_task_id: Option<TaskId>,
-    },
-    ToolCallDenied {
-        turn: TurnIndex,
-        tool_call_id: ToolCallId,
-        tool_name: ToolName,
-        ordinal: u32,
-        input: ToolInput,
-        source: ToolDenialSource,
-        reason: Arc<str>,
-    },
-    ToolCallInterrupted {
-        turn: TurnIndex,
-        tool_call_id: ToolCallId,
-        tool_name: ToolName,
-        ordinal: u32,
-        reason: ToolInterruptReason,
-        output: Vec<ToolExecOutput>,
-        duration_ms: DurationMs,
-    },
-    DynamicToolsActivated {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        turn: Option<TurnIndex>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        activated: Vec<ToolName>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        deactivated: Vec<ToolName>,
-    },
-    HookFailed {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        turn: Option<TurnIndex>,
-        hook_name: HookName,
-        hook_point: HookPoint,
-        failure: HookFailureKind,
-        message: Arc<str>,
-    },
+    SessionInitialized(SessionStarted),
+    SessionResumed(SessionResumed),
+    SessionStartFailed(SessionStartFailed),
+    /// 在父会话上报告创建成功的子会话。
+    SessionForked(SessionId),
+    SessionForkFailed(SessionForkFailed),
+    SessionConfigChanged(SessionConfigChanged),
+    ModeChanged(ModeChanged),
+    PermissionModeChanged(PermissionMode),
+    ModelChanged(ModelChanged),
+    ChangeRejected(ChangeRejected),
+    SessionEvicted(SessionEvictReason),
+    SessionClosed(SessionClosed),
+
+    PromptQueueChanged(PromptQueueChange),
+    PromptRejected(PromptRejected),
+    PromptAdded(PromptAdded),
+    AgentLoopStarted(AgentLoopStarted),
+    TurnStarted(TurnIndex),
+    TurnEnded(TurnEnded),
+    LoopContinued(LoopContinued),
+    AgentLoopFinished(AgentLoopFinished),
+
+    ModelRequestStarted(ModelRequestStarted),
+    Sampler(Sampling),
+    ModelCancellationRequested(ModelCancellationRequested),
+    ModelRequestRetrying(ModelRequestRetrying),
+    /// 当前请求的助手消息已被采纳并写入上下文。
+    AssistantCommitted(RequestId),
+
+    CompactionStarted(CompactionStarted),
+    CompactionEnded(CompactionEnded),
+    ImageStripped(ImageStripped),
+
+    ToolCallPrepared(ToolCall),
+    ToolPermissionRequested(ToolPermissionRequested),
+    ToolPermissionDecided(ToolPermissionDecided),
+    ToolApprovalWithdrawn(ToolApprovalWithdrawn),
+    ToolCallStarted(ToolPosition),
+    ToolCallProgress(ToolCallProgress),
+    ToolCallCompleted(ToolCallCompleted),
+    ToolCallInterrupted(ToolCallInterrupted),
+    ToolResultCommitted(ToolResultCommitted),
+    /// 采样被放弃，已提前执行的调用结果不进入上下文。
+    ToolResultDiscarded(ToolPosition),
+    ToolDeferred(DeferredCall),
+    DeferredResolved(DeferredResolved),
+    DynamicToolsChanged(DynamicToolsChanged),
+    HookFailed(HookFailed),
 }
 
 impl Event {
+    /// 会话转发时须保留的事件。高频展示进度允许合并，直接使用 emit_observation 始终背压发送。
     #[must_use]
     pub const fn is_persistable(&self) -> bool {
-        !matches!(
-            self,
-            Self::ModelStreamDelta { .. }
-                | Self::ModelRawFrame { .. }
-                | Self::ToolCallProgress { .. }
-        )
+        match self {
+            Self::Sampler(sample) => sample.requires_delivery(),
+            Self::ToolCallProgress(progress) => match &progress.progress {
+                ToolProgress::Backgrounded(_) => true,
+                ToolProgress::OutputChunk(_) | ToolProgress::Status(_) => false,
+            },
+            Self::SessionInitialized(_)
+            | Self::SessionResumed(_)
+            | Self::SessionStartFailed(_)
+            | Self::SessionForked(_)
+            | Self::SessionForkFailed(_)
+            | Self::SessionConfigChanged(_)
+            | Self::ModeChanged(_)
+            | Self::PermissionModeChanged(_)
+            | Self::ModelChanged(_)
+            | Self::ChangeRejected(_)
+            | Self::SessionEvicted(_)
+            | Self::SessionClosed(_)
+            | Self::PromptQueueChanged(_)
+            | Self::PromptRejected(_)
+            | Self::PromptAdded(_)
+            | Self::AgentLoopStarted(_)
+            | Self::TurnStarted(_)
+            | Self::TurnEnded(_)
+            | Self::LoopContinued(_)
+            | Self::AgentLoopFinished(_)
+            | Self::ModelRequestStarted(_)
+            | Self::ModelCancellationRequested(_)
+            | Self::ModelRequestRetrying(_)
+            | Self::AssistantCommitted(_)
+            | Self::CompactionStarted(_)
+            | Self::CompactionEnded(_)
+            | Self::ImageStripped(_)
+            | Self::ToolCallPrepared(_)
+            | Self::ToolPermissionRequested(_)
+            | Self::ToolPermissionDecided(_)
+            | Self::ToolApprovalWithdrawn(_)
+            | Self::ToolCallStarted(_)
+            | Self::ToolCallCompleted(_)
+            | Self::ToolCallInterrupted(_)
+            | Self::ToolResultCommitted(_)
+            | Self::ToolResultDiscarded(_)
+            | Self::ToolDeferred(_)
+            | Self::DeferredResolved(_)
+            | Self::DynamicToolsChanged(_)
+            | Self::HookFailed(_) => true,
+        }
     }
 }

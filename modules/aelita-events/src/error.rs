@@ -1,59 +1,84 @@
-//! 协议语义层模型错误分类与统一模型错误。
+//! 循环和轮次失败使用可展示的摘要。完整的请求错误由 Sampler 信封持有。
 
+use aelita_sampler::{ApiErrorCode, CanonicalErrorKind, TransportError};
 use aelita_types::id::{DurationMs, HttpStatusCode};
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::event::Event;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ModelErrorKind {
-    ContextOverflow,
-    ImageRejected,
-    StreamIncomplete,
-    Authentication,
-    PermissionDenied,
-    BillingOrQuota,
-    RateLimited,
-    Overloaded,
-    ServerError,
-    Network,
-    Timeout,
-    ModelNotFound,
-    ContentPolicy,
-    BadRequest,
-    ProtocolDecode,
-}
+#[derive(Debug, Error)]
+#[error("观测接收端已关闭")]
+pub struct ObservationSendError(pub Box<Event>);
 
-impl ModelErrorKind {
-    #[must_use]
-    pub const fn is_transient(self) -> bool {
-        matches!(
-            self,
-            Self::RateLimited
-                | Self::Overloaded
-                | Self::ServerError
-                | Self::Network
-                | Self::Timeout
-                | Self::StreamIncomplete
-        )
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
-#[error("model error ({kind:?}): {message}")]
+#[derive(Debug, Error)]
+#[error("{message}")]
 pub struct ModelError {
-    pub kind: ModelErrorKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: CanonicalErrorKind,
     pub http_status: Option<HttpStatusCode>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider_code: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_code: Option<ApiErrorCode>,
+    pub retryable: bool,
     pub retry_after_ms: Option<DurationMs>,
     pub message: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error("observation receiver closed")]
-pub struct ObservationSendError(pub Box<Event>);
+impl From<&TransportError> for ModelError {
+    fn from(error: &TransportError) -> Self {
+        // 展示摘要省略响应头、凭据、原始错误体、代理地址和工具参数预览。
+        let (http_status, provider_code, message) = match error {
+            TransportError::HttpStatus {
+                status, error_code, ..
+            } => (
+                Some(*status),
+                error_code.as_deref().cloned(),
+                error.to_string(),
+            ),
+            TransportError::StreamError { code, message, .. } => {
+                (None, code.clone(), message.clone())
+            }
+            TransportError::InvalidToolArguments(detail) => {
+                (None, None, format!("工具参数无效，{}", detail.source))
+            }
+            TransportError::Proxy(_) => (None, None, "代理配置无效".into()),
+            TransportError::Credential(_) => (None, None, "无法取得模型凭据".into()),
+            TransportError::RequestTooLarge { .. }
+            | TransportError::InvalidRequest { .. }
+            | TransportError::Connect { .. }
+            | TransportError::ConnectTimeout { .. }
+            | TransportError::IdleTimeout { .. }
+            | TransportError::StreamBroken { .. }
+            | TransportError::BufferOverflow { .. }
+            | TransportError::IncompleteStream { .. }
+            | TransportError::ProtocolDecode { .. }
+            | TransportError::MaxTokensTruncation
+            | TransportError::DoomLoopAborted { .. }
+            | TransportError::QueueFull { .. }
+            | TransportError::EvictedFromQueue
+            | TransportError::Cancelled
+            | TransportError::ActorClosed => (None, None, error.to_string()),
+        };
+        Self {
+            kind: error.canonical_kind(),
+            http_status,
+            provider_code,
+            retryable: error.is_retryable(),
+            retry_after_ms: error.retry_after().map(DurationMs::from),
+            message,
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+#[error("{code}，{message}")]
+pub struct InternalFailure {
+    pub code: String,
+    pub message: String,
+}
+
+/// 模型错误与内部错误均可终止当前轮次或整个循环。
+#[derive(Debug, Error)]
+pub enum TurnFailure {
+    #[error("{0}")]
+    Model(#[from] Box<ModelError>),
+    #[error("{0}")]
+    Internal(InternalFailure),
+}

@@ -1,569 +1,450 @@
-use std::collections::HashSet;
+//! 通过公开观测通道验证真实录制中的回复、引用和工具调用，以及采样器实际产生的错误。
+
 use std::error::Error;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aelita_events::{
-    ApprovalStage, CancelReason, CompactionKind, CompactionTrigger, ConfigChange, ConfigScope,
-    Event, HookFailureKind, HookPoint, ImageStripReason, LoopOutcome, ModelError, ModelErrorKind,
-    OutputStream, PermissionActor, PermissionDecision, RetryReason, RetrySource,
-    SessionCloseReason, SessionEvictReason, SessionOrigin, ToolInterruptReason, ToolProgress,
-    TurnInterruptReason, emit_observation, observation_channel,
+    Annotation, CanonicalErrorKind, CompletedMessage, Decision, DeltaEvent, Event, ModelError,
+    Sampling, StreamEvent, ToolCall, ToolPermissionDecided, ToolPosition, TurnFailure,
+    UnaryResponse, emit_observation, observation_channel,
 };
-use aelita_types::basic_types::{ToolDenialSource, ToolExecOutput, ToolInput};
-use aelita_types::context::{PriorTurnInterrupt, SyntheticReason};
+use aelita_permission::{AnalyzerRegistry, PermissionConfig, PermissionEngine, PermissionSession};
+use aelita_sampler::{
+    AttemptNumber, AuthScheme, CredentialSource, Endpoint, EndpointUrl, HttpRequestSpec,
+    LatencyTracker, MaxRequestBytes, ModelMetadata, ProtocolDecodeContext, RawBodyEvent,
+    RequestOptions, SamplerActor, SamplerActorConfig, SamplerRequest, StreamContentBlock,
+    StreamEnded, StreamStarted, TransportError, UrlCitation,
+};
+use aelita_tools::ToolRegistry;
+use aelita_types::basic_types::{ContentBlock, ToolDenialSource, ToolUse};
+use aelita_types::context::{AssistantItem, Context, ConversationItem};
 use aelita_types::id::{
-    ChannelCapacity, DurationMs, HookName, HttpStatusCode, InjectionTag, MediaUrl, MessageId,
-    ModeName, ModelId, PromptId, ProviderMessageId, RequestId, ResponseId, SessionId, TaskId,
-    TokenCount, ToolCallId, ToolName, TurnIndex,
+    ChannelCapacity, DurationMs, HttpStatusCode, ModelId, ProviderMessageId, RequestId, ResponseId,
+    Timestamp, TurnIndex,
 };
-use aelita_types::prompt::{Delivery, PromptContent};
-use aelita_types::protocol::{ApiProtocol, AssistantPhase, ModelStreamDelta, StopReason, Usage};
-use bytes::Bytes;
-use serde_json::{Value, json};
+use aelita_types::protocol::{ApiProtocol, ReasoningEffort, StopReason, Usage};
+use serde::Deserialize;
+use serde_json::Value;
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 
-type TestResult = Result<(), Box<dyn Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
-fn mode(raw: &str) -> Result<ModeName, Box<dyn Error>> {
-    Ok(ModeName::try_new(Arc::<str>::from(raw))?)
+/// 只在读取仓内原始录制时解析 JSON，通道收发的都是原生类型。
+fn recording(name: &str) -> TestResult<Value> {
+    let records: Vec<Value> = serde_json::from_str(include_str!(
+        "../../aelita-protocol/tests/fixtures/openai_chat_recorded_cassettes.json"
+    ))?;
+    records
+        .into_iter()
+        .find(|record| record.get("name").and_then(Value::as_str) == Some(name))
+        .ok_or_else(|| format!("找不到录制 {name}").into())
 }
 
-fn model(raw: &str) -> Result<ModelId, Box<dyn Error>> {
-    Ok(ModelId::try_new(Arc::<str>::from(raw))?)
+fn field<'a>(value: &'a Value, path: &str) -> TestResult<&'a str> {
+    value
+        .pointer(path)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("录制缺少文本字段 {path}").into())
 }
 
-fn tool_name(raw: &str) -> Result<ToolName, Box<dyn Error>> {
-    Ok(ToolName::try_new(Arc::<str>::from(raw))?)
+fn recorded_tool_call() -> TestResult<ToolUse> {
+    let line = include_str!("../../aelita-tool-executor/tests/fixtures/qwen-tool-uses.jsonl")
+        .lines()
+        .next()
+        .ok_or("缺少真实工具调用")?;
+    Ok(serde_json::from_str(line)?)
 }
 
-fn tool_call_id(raw: &str) -> Result<ToolCallId, Box<dyn Error>> {
-    Ok(ToolCallId::try_new(Arc::<str>::from(raw))?)
-}
-
-fn sample_usage() -> Usage {
-    Usage {
-        prompt_tokens: 1_200,
-        completion_tokens: 340,
-        total_tokens: 1_540,
-        reasoning_tokens: 120,
-        cached_prompt_tokens: 800,
-        cache_creation_prompt_tokens: 200,
-        server_tool_calls: 1,
-    }
-}
-
-fn sample_model_error() -> Result<ModelError, Box<dyn Error>> {
-    Ok(ModelError {
-        kind: ModelErrorKind::RateLimited,
-        http_status: Some(HttpStatusCode::try_new(429)?),
-        provider_code: Some("rate_limit_exceeded".to_owned()),
-        retry_after_ms: Some(DurationMs::from(2_500)),
-        message: "rate limit exceeded".to_owned(),
-    })
-}
-
-#[test]
-fn all_40_event_variants_round_trip_serde() -> TestResult {
-    let session_id = SessionId::now_v7();
-    let parent_session_id = SessionId::now_v7();
-    let sender_session_id = SessionId::now_v7();
-    let prompt_id = PromptId::now_v7();
-    let message_id = MessageId::now_v7();
-    let request_id = RequestId::now_v7();
-    let response_id = ResponseId::now_v7();
-    let turn = TurnIndex::from(3u32);
-    let call_id = tool_call_id("call_01")?;
-    let tname = tool_name("bash")?;
-    let status_200 = HttpStatusCode::try_new(200)?;
-    let status_503 = HttpStatusCode::try_new(503)?;
-    let model_err = sample_model_error()?;
-
-    let events = vec![
-        // 1..=6 Session
-        Event::SessionInitialized {
-            session_id,
-            origin: SessionOrigin::Forked { parent_session_id },
-            mode: mode("default")?,
-            model_id: model("claude-sonnet-4-5")?,
-            protocol: ApiProtocol::AnthropicMessages,
-        },
-        Event::SessionResumed {
-            session_id,
-            mode: mode("goal")?,
-            model_id: model("gpt-5.4")?,
-        },
-        Event::SessionConfigChanged {
-            scope: ConfigScope::Persisted,
-            changes: vec![ConfigChange {
-                key: Arc::<str>::from("model_id"),
-                previous: Some(json!("gpt-5.3")),
-                current: Some(json!("gpt-5.4")),
-            }],
-        },
-        Event::ModeChanged {
-            previous_mode: Some(mode("default")?),
-            current_mode: mode("goal")?,
-            reason: Some(Arc::<str>::from("user switched mode")),
-        },
-        Event::SessionEvicted {
-            session_id,
-            reason: SessionEvictReason::IdleTimeout,
-        },
-        Event::SessionClosed {
-            session_id,
-            reason: SessionCloseReason::Completed,
-            message: Some(Arc::<str>::from("normal shutdown")),
-        },
-        // 7..=8 Loop
-        Event::AgentLoopStarted {
-            trigger_prompt_id: Some(prompt_id),
-            start_turn: TurnIndex::from(1u32),
-        },
-        Event::AgentLoopFinished {
-            outcome: LoopOutcome::Completed,
-            turn_count: 3,
-            total_usage: sample_usage(),
-            duration_ms: DurationMs::from(4_200),
-            error: None,
-            message: Some(Arc::<str>::from("done")),
-        },
-        // 9..=12 Turn
-        Event::TurnStarted { turn },
-        Event::TurnFinished {
-            turn,
-            stop_reason: Some(StopReason::EndTurn),
-            usage: Some(sample_usage()),
-            duration_ms: DurationMs::from(980),
-        },
-        Event::TurnInterrupted {
-            turn,
-            reason: TurnInterruptReason::UserAbort,
-            partial_usage: Some(sample_usage()),
-            duration_ms: DurationMs::from(310),
-        },
-        Event::TurnFailed {
-            turn,
-            error: Box::new(model_err.clone()),
-            partial_usage: None,
-            duration_ms: DurationMs::from(500),
-        },
-        // 13..=15 Prompt
-        Event::PromptAdded {
-            turn: Some(turn),
-            prompt_id,
-            delivery: Delivery::Steering,
-            content: vec![PromptContent::text("run tests")],
-        },
-        Event::PromptInjected {
-            turn: Some(turn),
-            prompt_id,
-            reason: SyntheticReason::SystemReminder,
-            tag: Some(InjectionTag::try_new(Arc::<str>::from("goal_nudge"))?),
-            content: vec![PromptContent::text("continue goal")],
-        },
-        Event::AgentMessageAdded {
-            turn,
-            message_id,
-            sender: sender_session_id,
-            starts_task: true,
-            prompt_id,
-            content: vec![PromptContent::text("subagent report")],
-        },
-        // 16..=25 Model
-        Event::ModelRequestStarted {
-            turn,
-            request_id,
-            model_id: model("gpt-5.4")?,
-            protocol: ApiProtocol::OpenAiResponses,
-            attempt: 1,
-        },
-        Event::ModelRequestRetrying {
-            turn,
-            request_id,
-            source: RetrySource::Transport,
-            reason: RetryReason::ServerError { status: status_503 },
-            attempt: 1,
-            max_attempts: 5,
-            delay_ms: DurationMs::from(1_500),
-            message: Some(Arc::<str>::from("upstream 503")),
-        },
-        Event::ModelResponseOpened {
-            turn,
-            request_id,
-            status: status_200,
-            attempt: 2,
-            queue_wait_ms: DurationMs::from(4),
-            response_headers_ms: DurationMs::from(85),
-            provider_message_id: Some(ProviderMessageId::try_new("resp_abc123".to_owned())?),
-            model_id: Some(model("gpt-5.4")?),
-        },
-        Event::ModelFirstToken {
-            turn,
-            request_id,
-            ttft_ms: DurationMs::from(240),
-        },
-        Event::AssistantMessageBoundary {
-            turn,
-            request_id,
-            phase: Some(AssistantPhase::Commentary),
-        },
-        Event::ModelStreamDelta {
-            turn,
-            request_id,
-            chunk_index: 7,
-            delta: ModelStreamDelta::Text {
-                text: Arc::<str>::from("hello world"),
-            },
-        },
-        Event::ModelRawFrame {
-            turn,
-            request_id,
-            event: Some(Arc::<str>::from("response.output_text.delta")),
-            data: Bytes::from_static(br#"{"delta":"hello"}"#),
-            frame_index: 7,
-        },
-        Event::ModelRequestCompleted {
-            turn,
-            request_id,
-            response_id,
-            provider_message_id: Some(ProviderMessageId::try_new("resp_abc123".to_owned())?),
-            model_id: model("gpt-5.4")?,
-            stop_reason: Some(StopReason::ToolUse),
-            stop_sequence: None,
-            stop_message: None,
-            usage: Some(sample_usage()),
-            ttft_ms: Some(DurationMs::from(240)),
-            duration_ms: DurationMs::from(1_120),
-        },
-        Event::ModelRequestFailed {
-            turn,
-            request_id,
-            error: Box::new(model_err.clone()),
-            partial_usage: Some(sample_usage()),
-            duration_ms: DurationMs::from(650),
-        },
-        Event::ModelRequestCancelled {
-            turn,
-            request_id,
-            reason: CancelReason::UserAbort,
-            partial_usage: None,
-            duration_ms: DurationMs::from(120),
-        },
-        // 26..=30 Compaction & Sanitization
-        Event::CompactionStarted {
-            turn: Some(turn),
-            trigger: CompactionTrigger::ThresholdReached,
-            strategy: CompactionKind::NativeResponses,
-            before_tokens: TokenCount::from(160_000u32),
-        },
-        Event::CompactionCompleted {
-            turn: Some(turn),
-            strategy: CompactionKind::NativeResponses,
-            before_tokens: TokenCount::from(160_000u32),
-            after_tokens: TokenCount::from(28_000u32),
-            compacted_items: 44,
-            duration_ms: DurationMs::from(890),
-        },
-        Event::CompactionFailed {
-            turn: Some(turn),
-            strategy: CompactionKind::Summary,
-            message: Arc::<str>::from("summary call failed"),
-            model_error: Some(Box::new(model_err)),
-            duration_ms: DurationMs::from(410),
-        },
-        Event::CompactionCancelled {
-            turn: Some(turn),
-            strategy: CompactionKind::Summary,
-            duration_ms: DurationMs::from(95),
-        },
-        Event::ImageStripped {
-            turn,
-            stripped_count: 2,
-            stripped_urls: vec![MediaUrl::try_new(Arc::<str>::from(
-                "https://example.com/a.png",
-            ))?],
-            reason: ImageStripReason::ServerRejectedImage,
-        },
-        // 31..=39 Tool & Approval
-        Event::ToolPermissionRequested {
-            turn,
-            tool_call_id: call_id.clone(),
-            tool_name: tname.clone(),
-            ordinal: 0,
-            input: ToolInput::new(json!({ "cmd": "cargo test" })),
-            stage: ApprovalStage::HumanApproval,
-            summary: Some(Arc::<str>::from("Run cargo test")),
-        },
-        Event::ToolPermissionDecided {
-            turn,
-            tool_call_id: call_id.clone(),
-            tool_name: tname.clone(),
-            ordinal: 0,
-            actor: PermissionActor::User,
-            decision: PermissionDecision::AllowOnce,
-            reason: None,
-        },
-        Event::ToolApprovalWithdrawn {
-            turn,
-            tool_call_id: call_id.clone(),
-            tool_name: tname.clone(),
-            ordinal: 0,
-            reason: TurnInterruptReason::UserAbort,
-        },
-        Event::ToolCallStarted {
-            turn,
-            tool_call_id: call_id.clone(),
-            tool_name: tname.clone(),
-            ordinal: 0,
-            input: ToolInput::new(json!({ "cmd": "cargo test" })),
-        },
-        Event::ToolCallProgress {
-            turn,
-            tool_call_id: call_id.clone(),
-            tool_name: tname.clone(),
-            ordinal: 0,
-            progress: ToolProgress::OutputChunk {
-                stream: OutputStream::Stdout,
-                chunk: Arc::<str>::from("running 12 tests...\n"),
-            },
-        },
-        Event::ToolCallCompleted {
-            turn,
-            tool_call_id: call_id.clone(),
-            tool_name: tname.clone(),
-            ordinal: 0,
-            is_error: false,
-            output: vec![ToolExecOutput::text("ok", None)],
-            duration_ms: DurationMs::from(1_450),
-            background_task_id: Some(TaskId::try_new(Arc::<str>::from("bg_task_1"))?),
-        },
-        Event::ToolCallDenied {
-            turn,
-            tool_call_id: call_id.clone(),
-            tool_name: tname.clone(),
-            ordinal: 0,
-            input: ToolInput::new(json!({ "cmd": "rm -rf /" })),
-            source: ToolDenialSource::PermissionCheck,
-            reason: Arc::<str>::from("destructive command blocked"),
-        },
-        Event::ToolCallInterrupted {
-            turn,
-            tool_call_id: call_id,
-            tool_name: tname,
-            ordinal: 0,
-            reason: ToolInterruptReason::Timeout,
-            output: vec![ToolExecOutput::text("tool interrupted by timeout", None)],
-            duration_ms: DurationMs::from(30_000),
-        },
-        Event::DynamicToolsActivated {
-            turn: Some(turn),
-            activated: vec![tool_name("web_fetch")?],
-            deactivated: vec![tool_name("legacy_search")?],
-        },
-        // 40 Hook
-        Event::HookFailed {
-            turn: Some(turn),
-            hook_name: HookName::try_new(Arc::<str>::from("audit_hook"))?,
-            hook_point: HookPoint::PreToolUse,
-            failure: HookFailureKind::Timeout,
-            message: Arc::<str>::from("hook exceeded 500ms budget"),
-        },
-    ];
-
-    assert_eq!(events.len(), 40);
-
-    let mut seen_tags = HashSet::new();
-    let mut non_persistable = 0usize;
-
-    for event in events {
-        if !event.is_persistable() {
-            non_persistable += 1;
-        }
-        let encoded = serde_json::to_string(&event)?;
-        let value: Value = serde_json::from_str(&encoded)?;
-        let tag = value
-            .get("type")
-            .and_then(Value::as_str)
-            .ok_or("missing type tag")?;
-        assert!(seen_tags.insert(tag.to_owned()), "duplicate tag: {tag}");
-
-        let decoded: Event = serde_json::from_str(&encoded)?;
-        assert_eq!(decoded, event);
-    }
-
-    assert_eq!(seen_tags.len(), 40);
-    assert_eq!(non_persistable, 3);
-    Ok(())
-}
-
-#[test]
-fn stream_delta_and_tool_progress_variants_round_trip() -> TestResult {
-    let deltas = [
-        ModelStreamDelta::Text {
-            text: Arc::<str>::from("hello"),
-        },
-        ModelStreamDelta::Reasoning {
-            text: Arc::<str>::from("step 1"),
-        },
-        ModelStreamDelta::Narration {
-            text: Arc::<str>::from("checking files"),
-        },
-        ModelStreamDelta::ToolCall {
-            index: 0,
-            id: Some(tool_call_id("tc_1")?),
-            name: Some(tool_name("read_file")?),
-            arguments_delta: Arc::<str>::from(r#"{"path":"src/lib.rs"}"#),
-        },
-        ModelStreamDelta::HostedTool {
-            call_id: tool_call_id("ws_1")?,
-            name: tool_name("web_search")?,
-            payload: Some(Arc::<str>::from(r#"{"hits":3}"#)),
-        },
-    ];
-    for delta in deltas {
-        let raw = serde_json::to_string(&delta)?;
-        let back: ModelStreamDelta = serde_json::from_str(&raw)?;
-        assert_eq!(back, delta);
-    }
-
-    let progresses = [
-        ToolProgress::OutputChunk {
-            stream: OutputStream::Stderr,
-            chunk: Arc::<str>::from("warning\n"),
-        },
-        ToolProgress::Status {
-            message: Arc::<str>::from("indexing"),
-            percent: Some(55),
-        },
-        ToolProgress::Backgrounded {
-            task_id: TaskId::try_new(Arc::<str>::from("task_42"))?,
-        },
-    ];
-    for progress in progresses {
-        let raw = serde_json::to_string(&progress)?;
-        let back: ToolProgress = serde_json::from_str(&raw)?;
-        assert_eq!(back, progress);
-    }
-    Ok(())
-}
-
-#[test]
-fn usage_primitives_and_model_errors() -> TestResult {
-    assert_eq!(
-        DurationMs::from(Duration::from_millis(250)).into_inner(),
-        250
-    );
-    assert_eq!(
-        Duration::from(DurationMs::from(500)),
-        Duration::from_millis(500)
-    );
-    assert_eq!(DurationMs::from(Duration::MAX).into_inner(), u64::MAX);
-
-    assert!(HttpStatusCode::try_new(99).is_err());
-    assert!(HttpStatusCode::try_new(600).is_err());
-    assert_eq!(HttpStatusCode::try_new(200)?.into_inner(), 200);
-
-    let mut total = Usage::default();
-    total += sample_usage();
-    total += Usage {
-        prompt_tokens: u64::MAX,
-        completion_tokens: u64::MAX,
-        total_tokens: u64::MAX,
-        reasoning_tokens: u64::MAX,
-        cached_prompt_tokens: u64::MAX,
-        cache_creation_prompt_tokens: u64::MAX,
-        server_tool_calls: u64::MAX,
+/// 用录制的非流式响应验证入队顺序和正文。延迟统计测量本地读取录制的过程。
+#[tokio::test]
+async fn unary_without_deltas_preserves_metadata_reply_and_end() -> TestResult {
+    let mut latency = LatencyTracker::new(DurationMs::new(0));
+    latency.begin_attempt();
+    latency.mark_request_built();
+    let record = recording("annotations_unary_non_ascii")?;
+    let status = HttpStatusCode::deserialize(record.get("status").ok_or("缺少响应状态")?)?;
+    let processing = field(&record, "/openai_processing_ms/0")?;
+    let headers_ms = latency.mark_headers_received();
+    let response = record.get("response").ok_or("缺少响应")?;
+    let text = field(response, "/choices/0/message/content")?;
+    let model = ModelId::try_new(Arc::from(field(response, "/model")?))?;
+    let created = response
+        .get("created")
+        .and_then(Value::as_i64)
+        .ok_or("缺少时间")?;
+    let provider_id = field(response, "/id")?;
+    let timestamp = Timestamp::new(created * 1000);
+    let assistant = AssistantItem::new(
+        ResponseId::now_v7(),
+        timestamp,
+        model,
+        ReasoningEffort::None,
+        vec![ContentBlock::text(text, None)],
+    )
+    .with_provider_id(ProviderMessageId::try_new(provider_id.to_owned())?);
+    let usage = Usage::deserialize(response.get("usage").ok_or("缺少用量")?)?;
+    let message = CompletedMessage {
+        id: Some(ProviderMessageId::try_new(provider_id.to_owned())?),
+        messages: vec![assistant],
+        complete: field(response, "/choices/0/finish_reason")? == "stop",
+        stop_reason: Some(StopReason::EndTurn),
+        stop_sequence: None,
+        usage: Some(usage),
     };
-    assert_eq!(total.prompt_tokens, u64::MAX);
-    assert_eq!(total.server_tool_calls, u64::MAX);
-
-    let prior: PriorTurnInterrupt = TurnInterruptReason::PermissionRejected.into();
-    assert_eq!(prior, PriorTurnInterrupt::PermissionRejected);
-    assert_eq!(
-        TurnInterruptReason::from(PriorTurnInterrupt::PermissionCancelled),
-        TurnInterruptReason::PermissionCancelled
-    );
-
-    let all_kinds = [
-        (ModelErrorKind::ContextOverflow, false),
-        (ModelErrorKind::ImageRejected, false),
-        (ModelErrorKind::StreamIncomplete, true),
-        (ModelErrorKind::Authentication, false),
-        (ModelErrorKind::PermissionDenied, false),
-        (ModelErrorKind::BillingOrQuota, false),
-        (ModelErrorKind::RateLimited, true),
-        (ModelErrorKind::Overloaded, true),
-        (ModelErrorKind::ServerError, true),
-        (ModelErrorKind::Network, true),
-        (ModelErrorKind::Timeout, true),
-        (ModelErrorKind::ModelNotFound, false),
-        (ModelErrorKind::ContentPolicy, false),
-        (ModelErrorKind::BadRequest, false),
-        (ModelErrorKind::ProtocolDecode, false),
-    ];
-    for (kind, transient) in all_kinds {
-        assert_eq!(kind.is_transient(), transient);
-        let raw = serde_json::to_string(&kind)?;
-        let decoded: ModelErrorKind = serde_json::from_str(&raw)?;
-        assert_eq!(decoded, kind);
-    }
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn observation_channel_delivers_and_returns_event_when_closed() -> TestResult {
-    let (tx, mut rx) = observation_channel(ChannelCapacity::try_new(16)?);
+    assert!(latency.record_content_frame());
+    let metrics = latency.finish(Instant::now());
+    let response = UnaryResponse {
+        started: StreamStarted {
+            status,
+            headers: vec![("openai-processing-ms".into(), processing.to_owned())],
+            started_at: timestamp,
+            queue_wait_ms: metrics.queue_wait_ms,
+            response_headers_ms: headers_ms,
+            attempt: AttemptNumber::first(),
+        },
+        metadata: Some(ModelMetadata {
+            model_id: Some(ModelId::try_new(Arc::from(field(response, "/model")?))?),
+            model_fingerprint: None,
+            context_window: None,
+            max_completion_tokens: None,
+            models_etag: None,
+        }),
+        message,
+        ended: StreamEnded {
+            ended_at: Timestamp::new(
+                timestamp.into_inner() + i64::try_from(metrics.time_to_last_byte_ms.into_inner())?,
+            ),
+            metrics: Box::new(metrics),
+            doom_loop_signals: Vec::new(),
+        },
+    };
+    let turn = TurnIndex::new(0);
     let request_id = RequestId::now_v7();
-
-    let mut handles = Vec::new();
-    for p in 0..4usize {
-        let sender = tx.clone();
-        handles.push(tokio::spawn(async move {
-            for i in 0..25usize {
-                let chunk_index = u64::try_from(p * 25 + i).unwrap_or(0);
-                let event = Event::ModelStreamDelta {
-                    turn: TurnIndex::from(1u32),
-                    request_id,
-                    chunk_index,
-                    delta: ModelStreamDelta::Text {
-                        text: Arc::<str>::from("tok"),
-                    },
-                };
-                emit_observation(&sender, event)
-                    .await
-                    .map_err(|err| err.to_string())?;
-            }
-            Ok::<(), String>(())
-        }));
-    }
-
-    let mut seen = HashSet::new();
-    for _ in 0..100 {
-        let Some(event) = rx.recv().await else {
-            return Err("unexpected channel close".into());
+    let (tx, mut rx) = observation_channel(ChannelCapacity::try_new(1)?);
+    let mut received = Vec::new();
+    for sample in Sampling::from_unary(turn, request_id, Ok(response)) {
+        let event = Event::Sampler(sample);
+        assert!(event.is_persistable());
+        emit_observation(&tx, event).await?;
+        let Some(Event::Sampler(sample)) = rx.recv().await else {
+            return Err("未收到采样事件".into());
         };
-        if let Event::ModelStreamDelta { chunk_index, .. } = event {
-            assert!(seen.insert(chunk_index));
+        assert_eq!(sample.turn, turn);
+        assert_eq!(sample.envelope.request_id, request_id);
+        received.push(sample.envelope.outcome.map_err(|failure| failure.error)?);
+    }
+    drop(tx);
+    let Ok(
+        [
+            StreamEvent::StreamStarted(started),
+            StreamEvent::ModelMetadata(metadata),
+            StreamEvent::Message(message),
+            StreamEvent::StreamEnded(ended),
+        ],
+    ) = <[_; 4]>::try_from(received)
+    else {
+        return Err("非流式采样事件数量或顺序错误".into());
+    };
+    assert_eq!(started.status, status);
+    assert_eq!(
+        started.headers.first().map(|header| header.1.as_str()),
+        Some(processing)
+    );
+    assert_eq!(
+        metadata.model_id.as_ref(),
+        message.messages.first().map(|item| &item.model_id)
+    );
+    assert_eq!(ended.metrics.frame_count, 1);
+    assert!(message.complete);
+    assert_eq!(message.usage, Some(usage));
+    assert_eq!(
+        message.id.as_ref().map(ProviderMessageId::as_str),
+        Some(provider_id)
+    );
+    let mut history = message
+        .messages
+        .into_iter()
+        .map(ConversationItem::Assistant);
+    assert_eq!(history.next().ok_or("缺少回复")?.text_content(), text);
+    assert!(history.next().is_none());
+    assert!(rx.recv().await.is_none());
+    Ok(())
+}
+
+/// 引用是独立的展示增量，事件库不解析 URL、不合并内容，也不额外产生消息。
+#[tokio::test]
+async fn citation_delta_keeps_recorded_offsets_and_url() -> TestResult {
+    let record = recording("annotations_stream")?;
+    let citation = record
+        .pointer("/chunks/2/choices/0/delta/annotations/0/url_citation")
+        .ok_or("录制缺少网页标注")?;
+    let start = u32::try_from(
+        citation
+            .get("start_index")
+            .and_then(Value::as_u64)
+            .ok_or("缺少起点")?,
+    )?;
+    let end = u32::try_from(
+        citation
+            .get("end_index")
+            .and_then(Value::as_u64)
+            .ok_or("缺少终点")?,
+    )?;
+    let url = field(citation, "/url")?;
+    let title = field(citation, "/title")?;
+    let delta = DeltaEvent::AnnotationDelta(Annotation::UrlCitation(UrlCitation {
+        url: url.to_owned(),
+        title: Some(title.to_owned()),
+        start_index: Some(start),
+        end_index: Some(end),
+        cited_text: None,
+    }));
+    let sample = Sampling::from_stream(
+        TurnIndex::new(0),
+        RequestId::now_v7(),
+        Ok(StreamEvent::Delta(delta)),
+    );
+    let (tx, mut rx) = observation_channel(ChannelCapacity::try_new(1)?);
+    let event = Event::Sampler(sample);
+    assert!(!event.is_persistable());
+    emit_observation(&tx, event).await?;
+    drop(tx);
+    let Some(Event::Sampler(sample)) = rx.recv().await else {
+        return Err("未收到采样事件".into());
+    };
+    let Ok(StreamEvent::Delta(DeltaEvent::AnnotationDelta(Annotation::UrlCitation(received)))) =
+        sample.envelope.outcome
+    else {
+        return Err("网页标注被丢弃或改写".into());
+    };
+    assert_eq!(received.url, url);
+    assert_eq!(received.title.as_deref(), Some(title));
+    assert_eq!(
+        (received.start_index, received.end_index),
+        (Some(start), Some(end))
+    );
+    assert!(rx.recv().await.is_none());
+    Ok(())
+}
+
+/// 容量只有一个槽。先收到模型提出的调用，再收到本地准备通知，消费者按请求关联。
+#[tokio::test]
+async fn full_channel_preserves_the_tool_block_before_admission() -> TestResult {
+    let position = ToolPosition {
+        turn: TurnIndex::new(0),
+        request_id: RequestId::now_v7(),
+        order: 0,
+    };
+    let block = StreamContentBlock {
+        index: 0,
+        block: ContentBlock::ToolUse(recorded_tool_call()?),
+    };
+    let event = Event::Sampler(Sampling::from_stream(
+        position.turn,
+        position.request_id,
+        Ok(StreamEvent::ContentBlock(block)),
+    ));
+    assert!(event.is_persistable());
+    let (tx, mut rx) = observation_channel(ChannelCapacity::try_new(1)?);
+    emit_observation(&tx, event).await?;
+    let prepared = Event::ToolCallPrepared(ToolCall {
+        position,
+        call: recorded_tool_call()?,
+    });
+    let send = emit_observation(&tx, prepared);
+    tokio::pin!(send);
+    let first = tokio::select! {
+        biased;
+        result = &mut send => return Err(format!("通道已满时发送提前结束 {result:?}").into()),
+        first = rx.recv() => first,
+    };
+    let Some(Event::Sampler(sample)) = first else {
+        return Err("未先收到采样块".into());
+    };
+    let Ok(StreamEvent::ContentBlock(StreamContentBlock {
+        block: ContentBlock::ToolUse(proposed),
+        ..
+    })) = sample.envelope.outcome
+    else {
+        return Err("采样块缺少工具调用".into());
+    };
+    send.await?;
+    let Some(Event::ToolCallPrepared(prepared)) = rx.recv().await else {
+        return Err("未收到调用准备通知".into());
+    };
+    assert_eq!(prepared.position, position);
+    assert_eq!(sample.envelope.request_id, prepared.position.request_id);
+    assert_eq!(prepared.call, proposed);
+    Ok(())
+}
+
+/// 在没有注册该工具的会话中，策略拒绝和用户取消必须能从同一检查入口区分。
+#[tokio::test]
+async fn permission_decision_preserves_denial_and_cancellation() -> TestResult {
+    let call = recorded_tool_call()?;
+    let tools = ToolRegistry::build([])?;
+    let history = Context::new();
+    let mut session = PermissionSession::try_new(
+        PermissionConfig::default(),
+        [],
+        AnalyzerRegistry::default(),
+        None,
+    )?;
+    let (tx, mut rx) = observation_channel(ChannelCapacity::try_new(1)?);
+    for source in [
+        ToolDenialSource::PermissionCheck,
+        ToolDenialSource::Cancelled,
+    ] {
+        let cancel = CancellationToken::new();
+        if source == ToolDenialSource::Cancelled {
+            cancel.cancel();
+        }
+        let mut engine = PermissionEngine {
+            session: &mut session,
+            tools: &tools,
+            history: &history,
+            cancel: &cancel,
+            approvals: None,
+            reviewer: None,
+        };
+        let position = ToolPosition {
+            turn: TurnIndex::new(0),
+            request_id: RequestId::now_v7(),
+            order: 0,
+        };
+        let event = Event::ToolPermissionDecided(ToolPermissionDecided {
+            position,
+            outcome: engine.check(&call).await,
+        });
+        assert!(event.is_persistable());
+        emit_observation(&tx, event).await?;
+        let Some(Event::ToolPermissionDecided(received)) = rx.recv().await else {
+            return Err("未收到工具裁决".into());
+        };
+        assert_eq!(received.position, position);
+        let Decision::DoNotExecute(denial) = received.outcome? else {
+            return Err("工具调用意外获准".into());
+        };
+        assert_eq!(denial.source, source);
+        assert!(!denial.ends_turn);
+        assert!(!denial.reason.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn closed_receiver_returns_the_original_raw_body() -> TestResult {
+    let record = recording("annotations_unary")?;
+    let response = record.get("response").ok_or("缺少响应")?;
+    let raw = RawBodyEvent {
+        data: serde_json::to_vec(response)?.into(),
+    };
+    let data = raw.data.as_ptr();
+    let event = Event::Sampler(Sampling::from_stream(
+        TurnIndex::new(0),
+        RequestId::now_v7(),
+        Ok(StreamEvent::RawBody(raw)),
+    ));
+    assert!(event.is_persistable());
+    let (tx, rx) = observation_channel(ChannelCapacity::try_new(1)?);
+    drop(rx);
+    let Err(error) = emit_observation(&tx, event).await else {
+        return Err("关闭后仍然报告成功".into());
+    };
+    let Event::Sampler(sample) = *error.0 else {
+        return Err("未返还采样事件".into());
+    };
+    let Ok(StreamEvent::RawBody(returned)) = sample.envelope.outcome else {
+        return Err("未返还原始响应体".into());
+    };
+    assert_eq!(returned.data.as_ptr(), data);
+    assert_eq!(&serde_json::from_slice::<Value>(&returned.data)?, response);
+    Ok(())
+}
+
+/// 真实 Actor 在发包前拒绝已取消和超限请求，检查两条终态在事件通道中可区分。
+#[tokio::test]
+async fn actor_preserves_cancellation_and_size_failure() -> TestResult {
+    let record = recording("allowed_tools_turn0")?;
+    let request = record.get("request").ok_or("缺少录制请求")?;
+    let (base, _) = field(&record, "/uri")?
+        .rsplit_once("/chat/completions")
+        .ok_or("缺少服务地址")?;
+    let endpoint = Arc::new(Endpoint::new(
+        EndpointUrl::try_new(base.to_owned())?,
+        AuthScheme::Bearer,
+        CredentialSource::None,
+    ));
+    let (actor, task) = SamplerActor::spawn(SamplerActorConfig::default());
+    let (tx, mut rx) = observation_channel(ChannelCapacity::try_new(1)?);
+    for cancelled in [true, false] {
+        let cancel = CancellationToken::new();
+        if cancelled {
+            cancel.cancel();
+        }
+        let mut options = RequestOptions::for_protocol(ProtocolDecodeContext::new(
+            ApiProtocol::OpenAiChatCompletions,
+            ModelId::try_new(Arc::from(field(request, "/model")?))?,
+            ReasoningEffort::None,
+        ));
+        options.cancel_token = Some(cancel);
+        let limit = MaxRequestBytes::try_new(1)?;
+        options.max_request_bytes = Some(limit);
+        let (responses, mut replies) = mpsc::channel(1);
+        let request_id = actor
+            .submit(SamplerRequest::with_options(
+                RequestId::now_v7(),
+                Arc::clone(&endpoint),
+                HttpRequestSpec {
+                    path: "/chat/completions".into(),
+                    headers: Vec::new(),
+                    body: serde_json::to_vec(request)?.into(),
+                },
+                responses,
+                options,
+            ))
+            .await?;
+        let envelope = timeout(Duration::from_secs(5), replies.recv())
+            .await?
+            .ok_or("未收到 Actor 结果")?;
+        let event = Event::Sampler(Sampling {
+            turn: TurnIndex::new(0),
+            envelope,
+        });
+        assert!(event.is_persistable());
+        emit_observation(&tx, event).await?;
+        let Some(Event::Sampler(sample)) = rx.recv().await else {
+            return Err("未收到采样终态".into());
+        };
+        assert_eq!(sample.envelope.request_id, request_id);
+        let Err(failure) = sample.envelope.outcome else {
+            return Err("请求在发包前应该终止".into());
+        };
+        let summary = ModelError::from(&failure.error);
+        if cancelled {
+            assert_eq!(summary.kind, CanonicalErrorKind::Cancelled);
+            let TransportError::Cancelled = failure.error else {
+                return Err("丢失采样取消原因".into());
+            };
         } else {
-            return Err("unexpected event variant".into());
+            let TransportError::RequestTooLarge {
+                actual_bytes,
+                max_bytes,
+            } = failure.error
+            else {
+                return Err("丢失请求体超限详情".into());
+            };
+            assert!(actual_bytes > max_bytes);
+            assert_eq!(max_bytes, limit.into_inner());
+            assert_eq!(summary.kind, CanonicalErrorKind::ContextLength);
+            let turn_failure = TurnFailure::Model(Box::new(summary));
+            assert!(turn_failure.source().is_some());
         }
     }
-    assert_eq!(seen.len(), 100);
-
-    for handle in handles {
-        handle.await?.map_err(Box::<dyn Error>::from)?;
-    }
-
-    rx.close();
-    let undelivered = Event::TurnStarted {
-        turn: TurnIndex::from(9u32),
-    };
-    let err = match emit_observation(&tx, undelivered.clone()).await {
-        Ok(()) => return Err("expected closed channel error".into()),
-        Err(err) => err,
-    };
-    assert_eq!(*err.0, undelivered);
-
+    actor.shutdown().await?;
+    task.await?;
     Ok(())
 }
