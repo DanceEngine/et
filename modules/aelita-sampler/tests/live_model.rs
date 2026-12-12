@@ -15,23 +15,31 @@ use std::time::Duration;
 
 use aelita_protocol_serialization::{
     ApiProtocol, Context, InferenceConfig, MaxOutputTokens, ModelId, ReasoningConfig,
-    ReasoningEffort, SerializationRequest, SystemPrompt, ThinkingBudget, ToolChoice, ToolName,
-    ToolSpec, ToolsConfig, serialize_request_bytes,
+    ReasoningEffort, RequestMode, SerializationRequest, SystemPrompt, ThinkingBudget, ToolChoice,
+    ToolName, ToolSpec, ToolsConfig, serialize_request_bytes,
 };
 use aelita_sampler::{
-    AuthScheme, ClientConfig, CompletedMessage, ContentBlock, CredentialSource, DecodeContext,
-    DeltaEvent, Endpoint, EndpointUrl, HttpRequestSpec, LlmTarget, ProtocolDecodeContext,
-    ProviderConfig, RequestConfig, RequestId, RequestOptions, SamplerActor, SamplerActorConfig,
-    SamplerEnvelope, SamplerRequest, SecretToken, StreamEvent, StreamOptions, TimeoutConfig,
-    create_client, query_stream, query_unary,
+    AuthScheme, ClientConfig, CompletedMessage, ContentBlock, CredentialSource, DEFAULT_USER_AGENT,
+    DecodeContext, DeltaEvent, Endpoint, EndpointUrl, HttpRequestSpec, LlmTarget,
+    OpenAiResponsesConfig, ProtocolDecodeContext, ProviderConfig, RequestConfig, RequestId,
+    RequestOptions, ResponseMode, SamplerActor, SamplerActorConfig, SamplerEnvelope,
+    SamplerRequest, SecretToken, StreamEvent, StreamOptions, TimeoutConfig, create_client,
+    openai_responses, query_stream, query_unary,
 };
 use aelita_types::context::{ConversationItem, ToolResultItem, UserItem};
-use aelita_types::id::{PromptId, PromptSegmentSource, Timestamp};
+use aelita_types::id::{
+    EndpointUrl as ContextEndpointUrl, PromptId, PromptSegmentSource, Timestamp,
+};
 use aelita_types::prompt::{Prompt, SystemPromptSegment};
 use futures::TryStreamExt;
 use serde_json::json;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
+
+#[path = "live_model/chaos.rs"]
+mod chaos;
+
+const QA_PROMPT: &str = "What is 2 + 2? Reply with just the number.";
 
 struct LiveConfig {
     base_url: String,
@@ -101,6 +109,15 @@ impl LiveConfig {
         }
     }
 
+    fn provider<'a>(&'a self, protocol: ApiProtocol, base: &'a str) -> ProviderConfig<'a> {
+        match protocol {
+            ApiProtocol::AnthropicMessages => ProviderConfig::x_api_key(base, &self.api_key),
+            ApiProtocol::OpenAiChatCompletions | ApiProtocol::OpenAiResponses => {
+                ProviderConfig::bearer(base, &self.api_key)
+            }
+        }
+    }
+
     fn endpoint(&self, protocol: ApiProtocol) -> Arc<Endpoint> {
         let auth = match protocol {
             ApiProtocol::AnthropicMessages => AuthScheme::XApiKey,
@@ -116,14 +133,11 @@ impl LiveConfig {
     }
 }
 
-fn actor_route(protocol: ApiProtocol) -> (&'static str, Vec<(String, String)>) {
+fn actor_route(protocol: ApiProtocol) -> &'static str {
     match protocol {
-        ApiProtocol::OpenAiChatCompletions => ("/v1/chat/completions", Vec::new()),
-        ApiProtocol::OpenAiResponses => ("/v1/responses", Vec::new()),
-        ApiProtocol::AnthropicMessages => (
-            "/v1/messages",
-            vec![("anthropic-version".to_owned(), "2023-06-01".to_owned())],
-        ),
+        ApiProtocol::OpenAiChatCompletions => "/v1/chat/completions",
+        ApiProtocol::OpenAiResponses => "/v1/responses",
+        ApiProtocol::AnthropicMessages => "/v1/messages",
     }
 }
 
@@ -172,12 +186,7 @@ async fn verify_protocol_suite(cfg: &LiveConfig, protocol: ApiProtocol) {
     })
     .unwrap();
     let proto_base = cfg.protocol_base_url(protocol);
-    let provider = match protocol {
-        ApiProtocol::AnthropicMessages => ProviderConfig::x_api_key(&proto_base, &cfg.api_key),
-        ApiProtocol::OpenAiChatCompletions | ApiProtocol::OpenAiResponses => {
-            ProviderConfig::bearer(&proto_base, &cfg.api_key)
-        }
-    };
+    let provider = cfg.provider(protocol, &proto_base);
     let sys = SystemPrompt::new(vec![SystemPromptSegment::new(
         PromptSegmentSource::try_new(Arc::<str>::from("system")).unwrap(),
         "You are a concise assistant. Reply directly in one short sentence.",
@@ -185,7 +194,7 @@ async fn verify_protocol_suite(cfg: &LiveConfig, protocol: ApiProtocol) {
 
     // 1. Streaming QA (emit_deltas = true)
     let mut ctx = Context::new();
-    ctx.push(user_item("What is 2 + 2? Reply with just the number."));
+    ctx.push(user_item(QA_PROMPT));
     let max_out = MaxOutputTokens::try_new(256).unwrap();
     let inf_stream = InferenceConfig::new(&cfg.model, max_out)
         .with_stream(true)
@@ -391,23 +400,37 @@ async fn verify_protocol_suite(cfg: &LiveConfig, protocol: ApiProtocol) {
         .with_reasoning(ReasoningConfig::Disabled);
     let req_turn2 = SerializationRequest::new(&tool_ctx, &inf_turn2);
     let view_turn2 = req_turn2.view(protocol);
-    let turn2_stream = query_stream(
-        LlmTarget::for_protocol(
-            protocol,
-            RequestConfig {
-                client: &client,
-                provider: &provider,
-                decode: DecodeContext {
-                    model_id: cfg.model.clone(),
-                    reasoning_effort: ReasoningEffort::None,
-                },
-                stream_options: StreamOptions::disabled(),
+    let target = LlmTarget::for_protocol(
+        protocol,
+        RequestConfig {
+            client: &client,
+            provider: &provider,
+            decode: DecodeContext {
+                model_id: cfg.model.clone(),
+                reasoning_effort: ReasoningEffort::None,
             },
-        ),
-        &view_turn2,
-    )
-    .await
-    .unwrap();
+            stream_options: StreamOptions::disabled(),
+        },
+    );
+    if protocol == ApiProtocol::AnthropicMessages {
+        // 对同一次真实调用，比较工具结果回传前后，检查原生请求能否进入摘要端点。
+        let settings = inf_turn2.with_stream(false);
+        let summary =
+            SerializationRequest::new(&tool_ctx, &settings).with_mode(RequestMode::Compact);
+        let mut native = serde_json::to_value(summary.view(protocol)).unwrap();
+        target
+            .build_request(ResponseMode::UnaryBytes, &native)
+            .unwrap();
+        let result = native["messages"].as_array_mut().unwrap().pop().unwrap();
+        assert_eq!(result["content"][0]["type"], "tool_result");
+        let Err(aelita_sampler::TransportError::InvalidRequest { detail }) =
+            target.build_request(ResponseMode::UnaryBytes, &native)
+        else {
+            panic!("compaction accepted a pending tool call");
+        };
+        assert!(detail.contains("pending tool result"));
+    }
+    let turn2_stream = query_stream(target, &view_turn2).await.unwrap();
     let turn2_events: Vec<StreamEvent> =
         timeout(Duration::from_secs(120), turn2_stream.try_collect())
             .await
@@ -464,6 +487,306 @@ async fn live_openai_responses_e2e() {
 }
 
 #[tokio::test]
+#[ignore = "需要支持 compact-2026-09-04 的 Messages 端点"]
+async fn live_anthropic_compaction_replay() {
+    let cfg = LiveConfig::from_env();
+    let protocol = ApiProtocol::AnthropicMessages;
+    let provider = ProviderConfig::x_api_key(cfg.root_base_url(), &cfg.api_key);
+    let client = create_client(&ClientConfig {
+        timeout: Duration::from_secs(120),
+        http1_only: true,
+        ..ClientConfig::default()
+    })
+    .unwrap();
+    let target = || {
+        LlmTarget::for_protocol(
+            protocol,
+            RequestConfig {
+                client: &client,
+                provider: &provider,
+                decode: DecodeContext {
+                    model_id: cfg.model.clone(),
+                    reasoning_effort: ReasoningEffort::None,
+                },
+                stream_options: StreamOptions::disabled(),
+            },
+        )
+    };
+    // 与 Responses 使用同一段行程，第二轮只交给模型签名摘要和追问。
+    let config = InferenceConfig::new(&cfg.model, MaxOutputTokens::try_new(4096).unwrap())
+        .with_stream(false);
+    let history = [user_item("Plan a trip to Kyoto.")];
+    let compact =
+        SerializationRequest::from_items(&history, &config).with_mode(RequestMode::Compact);
+    let compact_view = compact.view(protocol);
+    let (http, _) = target()
+        .build_request(ResponseMode::UnaryBytes, &compact_view)
+        .unwrap();
+    assert_eq!(http.headers()["anthropic-beta"], "compact-2026-09-04");
+    let first = query_unary(target(), &compact_view).await.unwrap().message;
+    assert!(first.complete);
+    let mut next: Vec<_> = first
+        .messages
+        .into_iter()
+        .map(ConversationItem::Assistant)
+        .collect();
+    next.push(user_item("Which city is my trip to?"));
+    let request = SerializationRequest::from_items(&next, &config);
+    let view = request.view(protocol);
+    let (http, _) = target()
+        .build_request(ResponseMode::UnaryBytes, &view)
+        .unwrap();
+    let sent: serde_json::Value =
+        serde_json::from_slice(http.body().unwrap().as_bytes().unwrap()).unwrap();
+    let block = &sent["messages"][0]["content"][0];
+    assert_eq!(block["type"], "compaction");
+    assert!(block["signature"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(http.headers()["anthropic-beta"], "compact-2026-09-04");
+    let answer = query_unary(target(), &view).await.unwrap().message;
+    assert!(answer.complete);
+    let text = assistant_text(&answer).to_lowercase();
+    assert!(text.contains("kyoto") || text.contains("京都"));
+    assert!(first.usage.is_some_and(|u| u.total_tokens > 0));
+}
+
+// 检查 Unary 只产生一次原始正文、一次完整消息和一次结束事件。
+async fn responses_actor_unary(
+    cfg: &LiveConfig,
+    path: &str,
+    body: bytes::Bytes,
+) -> (CompletedMessage, bytes::Bytes) {
+    let protocol = ApiProtocol::OpenAiResponses;
+    let (mail, handle) = SamplerActor::spawn(SamplerActorConfig::default());
+    let (tx, rx) = mpsc::channel(32);
+    let mut options = RequestOptions::for_protocol(ProtocolDecodeContext::new(
+        protocol,
+        cfg.model.clone(),
+        ReasoningEffort::None,
+    ));
+    options.response_mode = ResponseMode::UnaryBytes;
+    options.stream_options = StreamOptions::disabled();
+    options.emit_raw_frames = true;
+    let request = SamplerRequest::with_options(
+        RequestId::now_v7(),
+        cfg.endpoint(protocol),
+        HttpRequestSpec {
+            path: path.to_owned(),
+            headers: Vec::new(),
+            body,
+        },
+        tx,
+        options,
+    );
+    mail.submit(request).await.unwrap();
+    let outcomes = timeout(Duration::from_secs(120), collect_actor_envelopes(rx))
+        .await
+        .unwrap();
+    mail.shutdown().await.unwrap();
+    handle.await.unwrap();
+    let mut message = None;
+    let mut raw_body = None;
+    let mut ended = false;
+    for outcome in outcomes {
+        match outcome.unwrap() {
+            StreamEvent::StreamStarted(_) | StreamEvent::ModelMetadata(_) => continue,
+            StreamEvent::RawBody(raw) => {
+                assert!(!raw.data.is_empty());
+                assert!(raw_body.replace(raw.data).is_none());
+            }
+            StreamEvent::Message(completed) => {
+                assert!(message.replace(completed).is_none());
+            }
+            StreamEvent::StreamEnded(end) => {
+                assert!(message.is_some());
+                assert!(
+                    end.metrics
+                        .time_to_first_token_ms
+                        .is_none_or(|ms| ms <= end.metrics.time_to_last_byte_ms)
+                );
+                ended = true;
+            }
+            StreamEvent::FirstToken(_)
+            | StreamEvent::Delta(_)
+            | StreamEvent::ContentBlock(_)
+            | StreamEvent::Retrying(_)
+            | StreamEvent::DoomLoopSignals(_)
+            | StreamEvent::RawSse(_) => panic!("unexpected event in the unary response"),
+        }
+    }
+    assert!(ended);
+    (message.unwrap(), raw_body.unwrap())
+}
+
+#[tokio::test]
+#[ignore = "需要支持 POST /responses/compact 的 Responses 端点"]
+async fn live_responses_compact_actor_window() {
+    let cfg = LiveConfig::from_env();
+    let protocol = ApiProtocol::OpenAiResponses;
+    let endpoint = ContextEndpointUrl::try_new(Arc::from(cfg.root_base_url())).unwrap();
+    let config = InferenceConfig::new(&cfg.model, MaxOutputTokens::try_new(4096).unwrap())
+        .with_endpoint_url(&endpoint)
+        .with_stream(false)
+        .with_store(false);
+    let history = [user_item("Plan a trip to Kyoto.")];
+    let compact =
+        SerializationRequest::from_items(&history, &config).with_mode(RequestMode::Compact);
+    let body = serde_json::to_vec(&compact.view(protocol)).unwrap();
+    let (message, raw) = responses_actor_unary(&cfg, "/v1/responses/compact", body.into()).await;
+    assert!(message.complete && message.usage.is_some());
+
+    // 对照本次收到的原始窗口，验证压缩项和所有保留消息都按原顺序进入下一轮实际请求。
+    let response: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    let output = response["output"].as_array().unwrap();
+    assert!(output.iter().any(|item| item["type"] == "compaction"));
+    let mut next: Vec<_> = message
+        .messages
+        .into_iter()
+        .map(ConversationItem::Assistant)
+        .collect();
+    next.push(user_item("Which city is my trip to?"));
+    let followup = SerializationRequest::from_items(&next, &config);
+    let replay = serde_json::to_value(followup.view(protocol)).unwrap();
+    let input = replay["input"].as_array().unwrap();
+    assert_eq!(input.len(), output.len() + 1);
+    assert!(
+        input.starts_with(output),
+        "replayed items differ from the compacted window"
+    );
+}
+
+// 复用 OpenAI Compaction Guide 的行程对话，通过实际端点触发压缩并跨轮回放。
+#[tokio::test]
+#[ignore = "需要支持 compaction_trigger 和加密项回放的 Responses 端点"]
+async fn live_responses_compaction_replay_unary() {
+    verify_compaction_replay(RequestMode::CompactTrigger, false).await;
+}
+
+#[tokio::test]
+#[ignore = "需要支持流式 compaction_trigger 和加密项回放的 Responses 端点"]
+async fn live_responses_compaction_replay_stream() {
+    verify_compaction_replay(RequestMode::CompactTrigger, true).await;
+}
+
+#[tokio::test]
+#[ignore = "需要支持 POST /responses/compact 和加密项回放的 Responses 端点"]
+async fn live_responses_compaction_replay_standalone() {
+    verify_compaction_replay(RequestMode::Compact, false).await;
+}
+
+async fn verify_compaction_replay(mode: RequestMode<'_>, stream: bool) {
+    let cfg = LiveConfig::from_env();
+    let protocol = ApiProtocol::OpenAiResponses;
+    let url = cfg.protocol_base_url(protocol);
+    let endpoint = ContextEndpointUrl::try_new(Arc::from(url.as_str())).unwrap();
+    let provider = ProviderConfig::bearer(&url, &cfg.api_key);
+    let client = create_client(&ClientConfig {
+        timeout: Duration::from_secs(120),
+        http1_only: true,
+        ..ClientConfig::default()
+    })
+    .unwrap();
+    let request_config = || RequestConfig {
+        client: &client,
+        provider: &provider,
+        decode: DecodeContext {
+            model_id: cfg.model.clone(),
+            reasoning_effort: ReasoningEffort::None,
+        },
+        stream_options: StreamOptions::disabled(),
+    };
+    let target = || LlmTarget::for_protocol(protocol, request_config());
+    let config = InferenceConfig::new(&cfg.model, MaxOutputTokens::try_new(4096).unwrap())
+        .with_endpoint_url(&endpoint)
+        .with_store(false);
+    let history = [user_item("Plan a trip to Kyoto.")];
+    let settings = config.with_stream(stream);
+    let request = SerializationRequest::from_items(&history, &settings).with_mode(mode);
+    let view = request.view(protocol);
+    let message = if stream {
+        let mut events = query_stream(target(), &view).await.unwrap();
+        let mut blocks = 0;
+        let mut final_message = None;
+        while let Some(event) = events.try_next().await.unwrap() {
+            match event {
+                StreamEvent::ContentBlock(block) => {
+                    let ContentBlock::Compaction(_) = block.block else {
+                        continue;
+                    };
+                    blocks += 1;
+                }
+                StreamEvent::Message(message) => final_message = Some(message),
+                StreamEvent::StreamStarted(_)
+                | StreamEvent::ModelMetadata(_)
+                | StreamEvent::FirstToken(_)
+                | StreamEvent::StreamEnded(_) => continue,
+                StreamEvent::Delta(_)
+                | StreamEvent::Retrying(_)
+                | StreamEvent::DoomLoopSignals(_)
+                | StreamEvent::RawSse(_)
+                | StreamEvent::RawBody(_) => panic!("unexpected event in the compaction stream"),
+            }
+        }
+        assert_eq!(blocks, 1);
+        final_message.unwrap()
+    } else {
+        let response = match mode {
+            RequestMode::Compact => openai_responses::compact(
+                OpenAiResponsesConfig {
+                    request: request_config(),
+                    user_agent: DEFAULT_USER_AGENT,
+                },
+                &view,
+            )
+            .await
+            .unwrap(),
+            RequestMode::CompactTrigger => query_unary(target(), &view).await.unwrap(),
+            RequestMode::Standard | RequestMode::WebSocket(_) => {
+                panic!("expected a compaction request")
+            }
+        };
+        assert!(response.message.usage.is_some());
+        response.message
+    };
+    assert!(message.complete);
+    let mut next: Vec<_> = message
+        .messages
+        .into_iter()
+        .map(ConversationItem::Assistant)
+        .collect();
+    next.push(user_item("Which city is my trip to?"));
+    let followup = config.with_stream(stream);
+    let request = SerializationRequest::from_items(&next, &followup);
+    let view = request.view(protocol);
+    let body = serde_json::to_value(view).unwrap();
+    assert!(body["input"].as_array().unwrap().iter().any(|item| {
+        item["type"] == "compaction"
+            && item["encrypted_content"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+    }));
+    let answer = if stream {
+        let mut events = query_stream(target(), &body).await.unwrap();
+        let mut answer = None;
+        while let Some(event) = events.try_next().await.unwrap() {
+            let StreamEvent::Message(message) = event else {
+                continue;
+            };
+            answer = Some(message);
+        }
+        answer.unwrap()
+    } else {
+        // 首轮用直调，回放用 Actor，覆盖同一网关忽略 stream=false 而返回 SSE 的情况。
+        let bytes = serde_json::to_vec(&body).unwrap();
+        responses_actor_unary(&cfg, actor_route(protocol), bytes.into())
+            .await
+            .0
+    };
+    assert!(answer.complete);
+    let text = assistant_text(&answer).to_lowercase();
+    assert!(text.contains("kyoto") || text.contains("京都"));
+}
+
+#[tokio::test]
 #[ignore = "requires live model server via AELITA_LIVE_BASE_URL / AELITA_LIVE_API_KEY / AELITA_LIVE_MODEL"]
 async fn live_actor_three_protocols_e2e() {
     let cfg = LiveConfig::from_env();
@@ -482,7 +805,7 @@ async fn live_actor_three_protocols_e2e() {
             .with_reasoning(ReasoningConfig::Disabled);
         let ser_req = SerializationRequest::new(&ctx, &inf);
         let body = serialize_request_bytes(protocol, &ser_req).unwrap();
-        let (path, headers) = actor_route(protocol);
+        let path = actor_route(protocol);
         let (tx, rx) = mpsc::channel(64);
         let mut opts = RequestOptions::for_protocol(ProtocolDecodeContext::new(
             protocol,
@@ -498,7 +821,8 @@ async fn live_actor_three_protocols_e2e() {
             cfg.endpoint(protocol),
             HttpRequestSpec {
                 path: path.to_owned(),
-                headers,
+                // 协议模式由采样器补齐 Messages 版本头。
+                headers: Vec::new(),
                 body,
             },
             tx,
@@ -574,12 +898,7 @@ async fn live_thinking_three_protocols_e2e() {
         ApiProtocol::OpenAiResponses,
     ] {
         let proto_base = cfg.protocol_base_url(protocol);
-        let provider = match protocol {
-            ApiProtocol::AnthropicMessages => ProviderConfig::x_api_key(&proto_base, &cfg.api_key),
-            ApiProtocol::OpenAiChatCompletions | ApiProtocol::OpenAiResponses => {
-                ProviderConfig::bearer(&proto_base, &cfg.api_key)
-            }
-        };
+        let provider = cfg.provider(protocol, &proto_base);
         let mut ctx = Context::new();
         ctx.push(user_item(
             "Calculate 17 * 23 step by step, then give the final integer.",

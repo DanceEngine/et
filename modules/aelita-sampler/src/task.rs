@@ -8,23 +8,28 @@ use std::time::{Duration, Instant};
 
 use aelita_types::id::Timestamp;
 use aelita_types::protocol::{ApiProtocol, Usage};
-use bytes::{Bytes, BytesMut};
-use futures::{Stream, StreamExt};
+use bytes::Bytes;
+use futures::{Stream, StreamExt, stream};
 use reqwest::Response;
 use reqwest::header::{
-    ACCEPT, AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue,
+    AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderValue,
 };
 use tokio::sync::mpsc;
 use tokio::time::{Instant as TokioInstant, sleep, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 
-use crate::anthropic::{self, AnthropicStreamDecoder, FrameStepOutcome, UnaryDecodeError};
-use crate::client::{DecodeContext, StreamOptions};
+use crate::anthropic::{AnthropicStreamDecoder, FrameStepOutcome, UnaryDecodeError};
+use crate::client::{
+    Auth, DEFAULT_ANTHROPIC_VERSION, DecodeContext, HeaderAuth, MAX_ERROR_BODY_BYTES,
+    MAX_UNARY_BODY_BYTES, StreamOptions, apply_auth_headers, read_response_body,
+};
 use crate::compression;
+use crate::decode_unary;
 use crate::doom_loop::{DoomLoopDetector, DoomLoopSignal};
 use crate::endpoint::{AuthScheme, Endpoint, error_detail};
 use crate::error::{
-    ApiErrorCode, CredentialError, SentCredentialState, TransportError, parse_error_code,
+    ApiErrorCode, CredentialError, SentCredentialState, TransportError, collect_header_pairs,
+    parse_error_code,
 };
 use crate::event::{
     CompletedMessage, DeltaEvent, DoomLoopSignalsEvent, ModelMetadata, RawBodyEvent, RawSseEvent,
@@ -32,8 +37,9 @@ use crate::event::{
 };
 use crate::metadata::{extract_model_metadata, now_timestamp};
 use crate::metrics::{InferenceLatencyStats, LatencyTracker, TtftOutcome, duration_ms_between};
-use crate::openai_chat::{self, OpenAiChatStreamDecoder};
-use crate::openai_responses::{self, OpenAiResponsesStreamDecoder};
+use crate::openai_chat::OpenAiChatStreamDecoder;
+use crate::openai_responses::OpenAiResponsesStreamDecoder;
+use crate::outbound::{Operation, PreparedBody, insert_header, json_headers, prepare_body};
 use crate::request::{
     FrameClassifier, FrameMetricClass, ProtocolDecodeContext, ResponseDecode, ResponseMode,
     SamplerRequest,
@@ -46,12 +52,9 @@ use crate::ring_buffer::QueuedRequest;
 use crate::sse::{SseError, SseEvent, SseStream};
 use crate::transport::ResolvedClients;
 use crate::types::{
-    AttemptNumber, DurationMs, HttpStatusCode, RequestId, SecretToken, is_http_rate_limited,
-    is_http_success,
+    AttemptNumber, DurationMs, HttpStatusCode, MaxRequestBytes, RequestId, SecretToken,
+    is_http_rate_limited, is_http_success,
 };
-
-const MAX_UNARY_BODY_BYTES: usize = 64 * 1024 * 1024;
-const MAX_ERROR_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 pub(crate) struct TaskContext {
     pub(crate) queued: QueuedRequest,
@@ -79,9 +82,7 @@ enum OpenOutcome {
 
 enum BodyOutcome {
     Body(Bytes),
-    Overflow,
-    StreamErr(reqwest::Error),
-    Timeout,
+    Failed(TransportError),
     Cancelled(CancellationCause),
 }
 
@@ -100,6 +101,8 @@ enum ProtocolDecoder {
 impl ProtocolDecoder {
     fn new(
         ctx: ProtocolDecodeContext,
+        operation: Operation,
+        base_url: &str,
         stream_options: StreamOptions,
         received_at: Timestamp,
     ) -> Self {
@@ -110,6 +113,7 @@ impl ProtocolDecoder {
         match ctx.protocol {
             ApiProtocol::AnthropicMessages => Self::Anthropic(AnthropicStreamDecoder::new(
                 decode,
+                operation,
                 stream_options.emit_deltas,
                 received_at,
             )),
@@ -119,9 +123,14 @@ impl ProtocolDecoder {
                 ctx.reasoning_deltas_cumulative,
                 received_at,
             )),
-            ApiProtocol::OpenAiResponses => Self::OpenAiResponses(
-                OpenAiResponsesStreamDecoder::new(decode, stream_options.emit_deltas, received_at),
-            ),
+            ApiProtocol::OpenAiResponses => {
+                Self::OpenAiResponses(OpenAiResponsesStreamDecoder::new(
+                    decode,
+                    base_url,
+                    stream_options.emit_deltas,
+                    received_at,
+                ))
+            }
         }
     }
 
@@ -182,28 +191,114 @@ impl ProtocolDecoder {
             Self::OpenAiResponses(dec) => dec.finish_eof(frames_delivered),
         }
     }
+}
 
-    fn decode_unary(
-        ctx: &ProtocolDecodeContext,
-        received_at: Timestamp,
-        raw_bytes: &[u8],
-    ) -> Result<(Option<ModelMetadata>, CompletedMessage), Box<UnaryDecodeError>> {
-        let decode = DecodeContext {
-            model_id: ctx.model_id.clone(),
-            reasoning_effort: ctx.reasoning_effort,
+pub(crate) fn is_event_stream(response: &Response) -> bool {
+    response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.as_bytes().split(|b| *b == b';').next())
+        .is_some_and(|mime| mime.trim_ascii().eq_ignore_ascii_case(b"text/event-stream"))
+}
+
+// 部分网关即使收到 stream=false 也只返回 SSE。沿用协议终态规则，单次请求仅交付汇总结果。
+pub(crate) async fn collect_unary_stream(
+    ctx: ProtocolDecodeContext,
+    operation: Operation,
+    base_url: &str,
+    started_at: Timestamp,
+    chunks: impl Stream<Item = reqwest::Result<Bytes>>,
+    buffered_at: Option<Instant>,
+    latency: &mut LatencyTracker,
+) -> Result<(Option<ModelMetadata>, CompletedMessage), Box<UnaryDecodeError>> {
+    let mut decoder = ProtocolDecoder::new(
+        ctx,
+        operation,
+        base_url,
+        StreamOptions::disabled(),
+        started_at,
+    );
+    let mut stream = pin!(SseStream::new(chunks));
+    let mut pending = VecDeque::new();
+    let mut metadata = None;
+    let mut frames = 0;
+    let (received, terminal) = loop {
+        let frame = stream.next().await;
+        // Actor 交付原始正文可能被消费者阻塞，按实际收完正文的时刻记账。
+        let received = buffered_at.unwrap_or_else(Instant::now);
+        let Some(frame) = frame else {
+            break (received, false);
         };
-        match ctx.protocol {
-            ApiProtocol::AnthropicMessages => {
-                anthropic::decode_unary_bytes(raw_bytes, &decode, received_at)
-            }
-            ApiProtocol::OpenAiChatCompletions => {
-                openai_chat::decode_unary_bytes(raw_bytes, &decode, received_at)
-            }
-            ApiProtocol::OpenAiResponses => {
-                openai_responses::decode_unary_bytes(raw_bytes, &decode, received_at)
-            }
+        let frame = frame.map_err(|err| {
+            Box::new(UnaryDecodeError {
+                error: err.into_transport_error(frames),
+                received_usage: decoder.received_usage(),
+            })
+        })?;
+        frames += 1;
+        let step = decoder
+            .push_sse_frame(
+                frame.event.as_deref(),
+                &frame.data,
+                received,
+                latency,
+                &mut pending,
+            )
+            .map_err(|error| {
+                Box::new(UnaryDecodeError {
+                    error,
+                    received_usage: decoder.received_usage(),
+                })
+            })?;
+        if step.finished {
+            break (received, true);
+        }
+        for event in pending.drain(..) {
+            let StreamEvent::ModelMetadata(meta) = event else {
+                continue;
+            };
+            metadata = Some(meta);
+        }
+    };
+    let usage = decoder.received_usage();
+    let result = if terminal {
+        decoder.finish_terminal(received, latency, &mut pending)
+    } else {
+        decoder.finish_eof(frames, received, latency, &mut pending)
+    };
+    result.map_err(|error| {
+        Box::new(UnaryDecodeError {
+            error,
+            received_usage: usage,
+        })
+    })?;
+    let mut message = None;
+    for event in pending {
+        match event {
+            StreamEvent::ModelMetadata(meta) => metadata = Some(meta),
+            StreamEvent::Message(completed) => message = Some(completed),
+            // Unary 的生命周期和计时由调用入口统一交付，中间事件不重复发布。
+            StreamEvent::StreamStarted(_)
+            | StreamEvent::FirstToken(_)
+            | StreamEvent::Delta(_)
+            | StreamEvent::ContentBlock(_)
+            | StreamEvent::Retrying(_)
+            | StreamEvent::DoomLoopSignals(_)
+            | StreamEvent::RawSse(_)
+            | StreamEvent::RawBody(_)
+            | StreamEvent::StreamEnded(_) => continue,
         }
     }
+    let message = message.ok_or_else(|| {
+        Box::new(UnaryDecodeError {
+            error: TransportError::IncompleteStream {
+                frames_delivered: frames,
+                detail: "SSE response ended without a message".to_owned(),
+            },
+            received_usage: usage,
+        })
+    })?;
+    Ok((metadata, message))
 }
 
 enum SseMode {
@@ -273,22 +368,6 @@ pub(crate) async fn run_request_task(ctx: TaskContext) {
         runner.emit_cancelled(cause, None, None);
         return;
     }
-    if let Some(limit) = options.max_request_bytes {
-        let actual_bytes = payload.body.len() as u64;
-        if actual_bytes > limit.into_inner() {
-            runner
-                .emit_failed(
-                    TransportError::RequestTooLarge {
-                        actual_bytes,
-                        max_bytes: limit.into_inner(),
-                    },
-                    None,
-                    None,
-                )
-                .await;
-            return;
-        }
-    }
     let url = match runner.endpoint.resolve_url(&payload.path) {
         Ok(u) => u,
         Err(err) => {
@@ -308,9 +387,39 @@ pub(crate) async fn run_request_task(ctx: TaskContext) {
             return;
         }
     };
+    // Actor 的路径由调用方提供。只识别 Responses 明确指定的独立压缩路径。
+    let operation = match &options.decode {
+        ResponseDecode::Protocol(ctx)
+            if ctx.protocol == ApiProtocol::OpenAiResponses
+                && url.split('?').next().is_some_and(|path| {
+                    path.trim_end_matches('/').ends_with("/responses/compact")
+                }) =>
+        {
+            Operation::ResponsesCompact
+        }
+        ResponseDecode::Protocol(_) | ResponseDecode::Raw => Operation::Generate,
+    };
+    let PreparedBody {
+        bytes: body,
+        operation,
+    } = match prepare_actor_body(
+        payload.body,
+        &options.decode,
+        operation,
+        options.response_mode,
+        &mut base_headers,
+        options.max_request_bytes,
+    ) {
+        Ok(body) => body,
+        Err(err) => {
+            runner.emit_failed(err, None, None).await;
+            return;
+        }
+    };
     let (prepared_body, compressed) =
-        compression::maybe_compress_bytes(options.compression, payload.body).await;
+        compression::maybe_compress_bytes(options.compression, body).await;
     if compressed {
+        base_headers.remove(CONTENT_LENGTH);
         base_headers.insert(CONTENT_ENCODING, HeaderValue::from_static("zstd"));
     }
 
@@ -360,7 +469,7 @@ pub(crate) async fn run_request_task(ctx: TaskContext) {
     match options.response_mode {
         ResponseMode::UnaryBytes => {
             runner
-                .drive_unary(response, options.decode, started_at)
+                .drive_unary(response, options.decode, operation, started_at)
                 .await
         }
         ResponseMode::SseStream => {
@@ -368,6 +477,7 @@ pub(crate) async fn run_request_task(ctx: TaskContext) {
                 .drive_sse(
                     response,
                     options.decode,
+                    operation,
                     options.raw_frame_classifier,
                     started_at,
                 )
@@ -637,67 +747,18 @@ impl TaskRunner {
 
     async fn read_bounded_body(
         &self,
-        mut resp: Response,
+        response: Response,
         max_bytes: usize,
         truncate: bool,
     ) -> BodyOutcome {
-        if !truncate
-            && resp
-                .content_length()
-                .is_some_and(|len| len > max_bytes as u64)
-        {
-            return BodyOutcome::Overflow;
+        tokio::select! {
+            biased;
+            cause = self.wait_cancelled() => BodyOutcome::Cancelled(cause),
+            result = read_response_body(response, max_bytes, truncate, Some(self.idle_timeout)) => match result {
+                Ok(bytes) => BodyOutcome::Body(bytes),
+                Err(err) => BodyOutcome::Failed(err),
+            },
         }
-        let mut deadline = pin!(sleep_until(TokioInstant::now() + self.idle_timeout));
-        let (mut first, mut buf, mut total): (Option<Bytes>, Option<BytesMut>, usize) =
-            (None, None, 0);
-        let push =
-            |first: &mut Option<Bytes>, buf: &mut Option<BytesMut>, chunk: Bytes, cap: usize| {
-                match buf.as_mut() {
-                    Some(m) => m.extend_from_slice(&chunk),
-                    None => match first.take() {
-                        Some(prev) => {
-                            let mut combined = BytesMut::with_capacity(cap);
-                            combined.extend_from_slice(&prev);
-                            combined.extend_from_slice(&chunk);
-                            *buf = Some(combined);
-                        }
-                        None => *first = Some(chunk),
-                    },
-                }
-            };
-        loop {
-            let chunk = tokio::select! {
-                biased;
-                cause = self.wait_cancelled() => return BodyOutcome::Cancelled(cause),
-                () = deadline.as_mut() => return BodyOutcome::Timeout,
-                res = resp.chunk() => match res {
-                    Ok(Some(c)) => c,
-                    Ok(None) => break,
-                    Err(e) => return BodyOutcome::StreamErr(e),
-                },
-            };
-            if chunk.is_empty() {
-                continue;
-            }
-            if total.saturating_add(chunk.len()) > max_bytes {
-                if !truncate {
-                    return BodyOutcome::Overflow;
-                }
-                let take = max_bytes.saturating_sub(total);
-                if take > 0 {
-                    push(&mut first, &mut buf, chunk.slice(..take), max_bytes);
-                }
-                break;
-            }
-            total += chunk.len();
-            push(&mut first, &mut buf, chunk, total);
-        }
-        BodyOutcome::Body(match (buf, first) {
-            (Some(m), _) => m.freeze(),
-            (None, Some(s)) => s,
-            (None, None) => Bytes::new(),
-        })
     }
 
     async fn build_http_status_error(
@@ -708,7 +769,7 @@ impl TaskRunner {
         should_retry: Option<bool>,
         retry_after_secs: Option<u64>,
     ) -> Result<TransportError, CancellationCause> {
-        let headers = collect_response_headers(resp.headers());
+        let headers = collect_header_pairs(resp.headers());
         let model_metadata = extract_model_metadata(&headers).map(Box::new);
         let body = match self
             .read_bounded_body(resp, MAX_ERROR_BODY_BYTES, true)
@@ -716,12 +777,8 @@ impl TaskRunner {
         {
             BodyOutcome::Body(b) => b,
             BodyOutcome::Cancelled(cause) => return Err(cause),
-            BodyOutcome::StreamErr(err) => {
+            BodyOutcome::Failed(err) => {
                 tracing::debug!(status = status.into_inner(), %err, "failed reading error body");
-                Bytes::new()
-            }
-            BodyOutcome::Timeout | BodyOutcome::Overflow => {
-                tracing::debug!(status = status.into_inner(), "timed out reading error body");
                 Bytes::new()
             }
         };
@@ -811,7 +868,7 @@ impl TaskRunner {
                     let ok = is_http_success(status);
                     let response_headers_ms = self.latency.mark_headers_received_span(status, ok);
                     if ok {
-                        let headers = collect_response_headers(resp.headers());
+                        let headers = collect_header_pairs(resp.headers());
                         return OpenOutcome::Opened {
                             response: resp,
                             status,
@@ -956,8 +1013,10 @@ impl TaskRunner {
         &mut self,
         response: Response,
         decode: ResponseDecode,
+        operation: Operation,
         started_at: Timestamp,
     ) {
+        let event_stream = operation != Operation::ResponsesCompact && is_event_stream(&response);
         let bytes = match self
             .read_bounded_body(response, MAX_UNARY_BODY_BYTES, false)
             .await
@@ -967,44 +1026,16 @@ impl TaskRunner {
                 self.cancel_stream(c, None);
                 return;
             }
-            BodyOutcome::Overflow => {
-                self.fail_stream(
-                    TransportError::BufferOverflow {
-                        limit: MAX_UNARY_BODY_BYTES,
-                    },
-                    None,
-                )
-                .await;
-                return;
-            }
-            BodyOutcome::StreamErr(e) => {
-                self.fail_stream(
-                    TransportError::StreamBroken {
-                        frames_delivered: 0,
-                        detail: error_detail(&e),
-                    },
-                    None,
-                )
-                .await;
-                return;
-            }
-            BodyOutcome::Timeout => {
-                self.fail_stream(
-                    TransportError::IdleTimeout {
-                        timeout_ms: DurationMs::from(self.idle_timeout),
-                        frames_delivered: 0,
-                    },
-                    None,
-                )
-                .await;
+            BodyOutcome::Failed(error) => {
+                self.fail_stream(error, None).await;
                 return;
             }
         };
         let received_at = Instant::now();
-        self.latency.record_content_frame_at(received_at);
-        let metrics = self.latency.finish(received_at);
         match decode {
             ResponseDecode::Raw => {
+                self.latency.record_content_frame_at(received_at);
+                let metrics = self.latency.finish(received_at);
                 if let Some(c) = self
                     .send_event(StreamEvent::RawBody(RawBodyEvent { data: bytes }))
                     .await
@@ -1022,6 +1053,9 @@ impl TaskRunner {
                     .await;
             }
             ResponseDecode::Protocol(ctx) => {
+                if !event_stream {
+                    self.latency.record_content_frame_at(received_at);
+                }
                 if self.emit_raw_frames
                     && let Some(c) = self
                         .send_event(StreamEvent::RawBody(RawBodyEvent {
@@ -1029,10 +1063,38 @@ impl TaskRunner {
                         }))
                         .await
                 {
-                    self.emit_cancelled(c, None, Some(metrics));
+                    self.emit_cancelled(c, None, Some(self.latency.finish(received_at)));
                     return;
                 }
-                match ProtocolDecoder::decode_unary(&ctx, started_at, &bytes) {
+                let base_url = self.endpoint.base_url.as_str();
+                let decoded = if event_stream {
+                    // Actor 先完成有界读取，保留取消、空闲超时和原始正文事件的既有契约。
+                    collect_unary_stream(
+                        ctx,
+                        operation,
+                        base_url,
+                        started_at,
+                        stream::iter([Ok(bytes)]),
+                        Some(received_at),
+                        &mut self.latency,
+                    )
+                    .await
+                } else {
+                    let decode = DecodeContext {
+                        model_id: ctx.model_id,
+                        reasoning_effort: ctx.reasoning_effort,
+                    };
+                    decode_unary(
+                        operation,
+                        ctx.protocol,
+                        &decode,
+                        base_url,
+                        started_at,
+                        &bytes,
+                    )
+                };
+                let metrics = self.latency.finish(received_at);
+                match decoded {
                     Ok((wire_meta, message)) => {
                         let usage = message.usage;
                         let mut pending = VecDeque::with_capacity(4);
@@ -1066,6 +1128,7 @@ impl TaskRunner {
         &mut self,
         response: Response,
         decode: ResponseDecode,
+        operation: Operation,
         classifier: Option<FrameClassifier>,
         started_at: Timestamp,
     ) {
@@ -1078,6 +1141,8 @@ impl TaskRunner {
             ResponseDecode::Raw => SseMode::Raw(classifier),
             ResponseDecode::Protocol(ctx) => SseMode::Protocol(Box::new(ProtocolDecoder::new(
                 ctx,
+                operation,
+                self.endpoint.base_url.as_str(),
                 self.stream_options,
                 started_at,
             ))),
@@ -1401,15 +1466,37 @@ fn default_frame_metric_class(data: &[u8]) -> FrameMetricClass {
     }
 }
 
-fn insert_header(headers: &mut HeaderMap, name: &str, value: &str) -> Result<(), TransportError> {
-    let k = HeaderName::try_from(name).map_err(|e| TransportError::InvalidRequest {
-        detail: format!("invalid HTTP header name '{name}': {e}"),
-    })?;
-    let v = HeaderValue::from_str(value).map_err(|e| TransportError::InvalidRequest {
-        detail: format!("invalid HTTP header value for '{name}': {e}"),
-    })?;
-    headers.insert(k, v);
-    Ok(())
+// 先限制输入开销，再校验补齐传输字段后的实际大小。Raw 正文保持原样。
+fn prepare_actor_body(
+    body: Bytes,
+    decode: &ResponseDecode,
+    operation: Operation,
+    mode: ResponseMode,
+    headers: &mut HeaderMap,
+    max_bytes: Option<MaxRequestBytes>,
+) -> Result<PreparedBody, TransportError> {
+    let check_size = |actual_bytes: u64| match max_bytes {
+        Some(limit) if actual_bytes > limit.into_inner() => Err(TransportError::RequestTooLarge {
+            actual_bytes,
+            max_bytes: limit.into_inner(),
+        }),
+        Some(_) | None => Ok(()),
+    };
+    check_size(body.len() as u64)?;
+    let ResponseDecode::Protocol(context) = decode else {
+        return Ok(PreparedBody {
+            bytes: body,
+            operation,
+        });
+    };
+    if context.protocol == ApiProtocol::AnthropicMessages {
+        headers
+            .entry("anthropic-version")
+            .or_insert(HeaderValue::from_static(DEFAULT_ANTHROPIC_VERSION));
+    }
+    let prepared = prepare_body(context.protocol, operation, mode, headers, body)?;
+    check_size(prepared.bytes.len() as u64)?;
+    Ok(prepared)
 }
 
 fn build_base_headers(
@@ -1418,11 +1505,7 @@ fn build_base_headers(
     mode: ResponseMode,
     det: Option<&DoomLoopDetector>,
 ) -> Result<HeaderMap, TransportError> {
-    let mut headers = HeaderMap::new();
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    if mode == ResponseMode::SseStream {
-        headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
-    }
+    let mut headers = json_headers(mode);
     for (k, v) in endpoint.default_headers.iter().chain(req_headers) {
         insert_header(&mut headers, k, v)?;
     }
@@ -1444,37 +1527,12 @@ fn apply_auth_header(
     let Some(token) = token else {
         return Ok(SentCredentialState::Missing);
     };
-    let (name, raw, label) = match scheme {
-        AuthScheme::Bearer => (
-            AUTHORIZATION,
-            format!("Bearer {}", token.expose()),
-            "bearer",
-        ),
-        AuthScheme::XApiKey => (
-            HeaderName::from_static("x-api-key"),
-            token.expose().to_owned(),
-            "x-api-key",
-        ),
+    let auth = match scheme {
+        AuthScheme::Bearer => Auth::Bearer(token.expose()),
+        AuthScheme::XApiKey => Auth::Header(HeaderAuth {
+            name: "x-api-key",
+            value: token.expose(),
+        }),
     };
-    let val = HeaderValue::from_str(&raw).map_err(|e| TransportError::InvalidRequest {
-        detail: format!("invalid {label} credential header value: {e}"),
-    })?;
-    headers.insert(name, val);
-    Ok(SentCredentialState::from_present_suffix(token.suffix()))
-}
-
-fn collect_response_headers(headers: &HeaderMap) -> Vec<(String, String)> {
-    headers
-        .iter()
-        .map(|(k, v)| {
-            let text = match v.to_str() {
-                Ok(t) => t.to_owned(),
-                Err(err) => {
-                    tracing::trace!(header = %k, %err, "lossy-decoding non-ASCII response header");
-                    String::from_utf8_lossy(v.as_bytes()).into_owned()
-                }
-            };
-            (k.as_str().to_owned(), text)
-        })
-        .collect()
+    apply_auth_headers(headers, auth)
 }

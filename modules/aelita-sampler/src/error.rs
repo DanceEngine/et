@@ -13,6 +13,7 @@ use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
+use crate::client::{MAX_ERROR_BODY_BYTES, read_response_body};
 use crate::doom_loop::DoomLoopSignal;
 use crate::endpoint::error_detail;
 use crate::metadata::extract_response_model_metadata;
@@ -747,7 +748,14 @@ pub(crate) async fn decode_http_error(
     let retry_after_secs = parse_retry_after_header_map(response.headers());
     let headers = collect_header_pairs(response.headers());
     let model_metadata = extract_response_model_metadata(&headers).map(Box::new);
-    let body = response.bytes().await?;
+    let body = match read_response_body(response, MAX_ERROR_BODY_BYTES, true, None).await {
+        Ok(body) => body,
+        Err(error) => {
+            // 即使错误正文中途断开，仍保留 HTTP 状态、重试提示与请求标识。
+            tracing::debug!(status = raw_status, %error, "failed reading error body");
+            Bytes::new()
+        }
+    };
     let error_code = parse_error_code(&body).map(Box::new);
     Ok(TransportError::HttpStatus {
         status,

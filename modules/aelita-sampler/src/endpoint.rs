@@ -1,6 +1,5 @@
 //! 模型端点配置、鉴权方案、凭据源与 mTLS 客户端身份加载。
 
-use std::collections::HashSet;
 use std::error::Error as StdError;
 use std::fmt::{self, Debug, Formatter};
 use std::fs::File;
@@ -14,7 +13,7 @@ use indexmap::IndexMap;
 use reqwest::Identity;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
-use url::Url;
+use url::{Url, form_urlencoded};
 
 use crate::error::{CredentialError, TransportError};
 use crate::types::{EndpointUrl, SecretToken};
@@ -134,15 +133,29 @@ impl MtlsIdentity {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Endpoint {
     pub base_url: EndpointUrl,
     pub query_params: IndexMap<String, String>,
     pub auth_scheme: AuthScheme,
     pub credential: CredentialSource,
     pub mtls: Option<Arc<MtlsIdentity>>,
+    /// 显式出站代理，与 ClientConfig.proxy 使用相同的地址格式。未指定时直连。
+    pub proxy: Option<String>,
     pub force_http1: bool,
     pub default_headers: Vec<(String, String)>,
+}
+
+impl Debug for Endpoint {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Endpoint")
+            .field("base_url", &self.base_url)
+            .field("auth_scheme", &self.auth_scheme)
+            .field("has_mtls", &self.mtls.is_some())
+            .field("has_proxy", &self.proxy.is_some())
+            .field("force_http1", &self.force_http1)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Endpoint {
@@ -158,50 +171,68 @@ impl Endpoint {
             auth_scheme,
             credential,
             mtls: None,
+            proxy: None,
             force_http1: false,
             default_headers: Vec::new(),
         }
     }
 
     pub fn resolve_url(&self, relative_path: &str) -> Result<String, TransportError> {
-        let trimmed_base = self.base_url.as_str().trim_end_matches('/');
-        let suffix = if relative_path.is_empty() {
-            String::new()
-        } else if relative_path.starts_with('/') {
-            relative_path.to_owned()
-        } else {
-            format!("/{relative_path}")
-        };
-        if self.query_params.is_empty() && !trimmed_base.contains('?') {
-            return Ok(format!("{trimmed_base}{suffix}"));
+        let mut url = join_endpoint_url(self.base_url.as_str(), relative_path)?;
+        if !self.query_params.is_empty() {
+            let kept: Vec<_> = url
+                .query_pairs()
+                .filter(|(key, _)| !self.query_params.contains_key(key.as_ref()))
+                .map(|(key, value)| (key.into_owned(), value.into_owned()))
+                .collect();
+            url.query_pairs_mut()
+                .clear()
+                .extend_pairs(kept)
+                .extend_pairs(&self.query_params);
         }
-        let mut url = Url::parse(trimmed_base)
-            .map_err(|e| invalid_req(format!("invalid base_url '{trimmed_base}': {e}")))?;
-        let overridden: HashSet<&str> = self.query_params.keys().map(String::as_str).collect();
-        let kept: Vec<(String, String)> = url
-            .query_pairs()
-            .filter(|(k, _)| !overridden.contains(k.as_ref()))
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
-        let prefix = trimmed_base
-            .split_once('?')
-            .map_or(trimmed_base, |(b, _)| b)
-            .trim_end_matches('/');
-        {
-            let mut pairs = url.query_pairs_mut();
-            pairs.clear();
-            for (k, v) in &kept {
-                pairs.append_pair(k, v);
-            }
-            for (k, v) in &self.query_params {
-                pairs.append_pair(k, v);
-            }
-        }
-        Ok(match url.query() {
-            Some(q) => format!("{prefix}{suffix}?{q}"),
-            None => format!("{prefix}{suffix}"),
-        })
+        Ok(url.into())
     }
+}
+
+/// 只拼接路径段，保留部署前缀和 api-version 等查询参数。相对路径上的同名参数优先。
+pub(crate) fn join_endpoint_url(base: &str, relative: &str) -> Result<Url, TransportError> {
+    let mut url =
+        Url::parse(base).map_err(|err| invalid_req(format!("invalid endpoint URL: {err}")))?;
+    if !url.has_host() || (url.scheme() != "http" && url.scheme() != "https") {
+        return Err(invalid_req("expected an HTTP or HTTPS endpoint".to_owned()));
+    }
+    url.set_fragment(None);
+    let relative = relative.split_once('#').map_or(relative, |(path, _)| path);
+    let (path, query) = match relative.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (relative, None),
+    };
+    let prefix = url.path().trim_end_matches('/');
+    let mut suffix = path.trim_start_matches('/');
+    if prefix.ends_with("/v1") {
+        suffix = suffix.strip_prefix("v1/").unwrap_or(suffix);
+    }
+    if !suffix.is_empty() {
+        url.set_path(&format!("{prefix}/{suffix}"));
+    }
+    let Some(query) = query else {
+        return Ok(url);
+    };
+    if url.query().is_none() {
+        url.set_query(Some(query));
+    } else {
+        let relative_pairs: Vec<_> = form_urlencoded::parse(query.as_bytes()).collect();
+        let kept: Vec<_> = url
+            .query_pairs()
+            .filter(|(key, _)| !relative_pairs.iter().any(|(name, _)| name == key))
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect();
+        url.query_pairs_mut()
+            .clear()
+            .extend_pairs(kept)
+            .extend_pairs(relative_pairs);
+    }
+    Ok(url)
 }
 
 fn hex_prefix(digest: &[u8; 32]) -> String {

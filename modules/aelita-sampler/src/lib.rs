@@ -14,6 +14,7 @@ mod metadata;
 pub mod metrics;
 pub mod openai_chat;
 pub mod openai_responses;
+mod outbound;
 pub mod request;
 pub mod retry;
 pub mod ring_buffer;
@@ -23,12 +24,15 @@ pub mod transport;
 pub mod types;
 
 use std::pin::Pin;
+use std::time::Instant;
 
+use aelita_types::id::Timestamp;
 use futures::Stream;
 use serde::Serialize;
 
 pub use actor::{SamplerActor, SamplerActorConfig, SamplerCommand, SamplerMailAddr, SamplerStatus};
 pub use anthropic::AnthropicConfig;
+use anthropic::UnaryDecodeError;
 pub use client::{
     ANTHROPIC_VERSION_2026_10_21, Auth, BearerAndHeaderAuth, ClientConfig,
     DEFAULT_ANTHROPIC_VERSION, DEFAULT_CLIENT_CONNECT_TIMEOUT, DEFAULT_EMIT_DELTAS,
@@ -63,11 +67,13 @@ pub use event::{
     ToolUseIdentity, UnaryResponse, UrlCitation, Usage,
 };
 pub use metadata::extract_model_metadata;
+use metadata::now_timestamp;
 pub use metrics::{
     InferenceLatencyStats, LatencyPercentiles, LatencyTracker, TtftOutcome, compute_percentiles,
 };
 pub use openai_chat::OpenAiChatConfig;
 pub use openai_responses::OpenAiResponsesConfig;
+use outbound::Operation;
 pub use request::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_IDLE_TIMEOUT, FrameClassifier, FrameMetricClass,
     ProtocolDecodeContext, RequestCompression, RequestOptions, ResponseDecode, ResponseMode,
@@ -157,9 +163,94 @@ pub async fn query_unary(
     target: LlmTarget<'_>,
     body: &(impl Serialize + Sync),
 ) -> Result<UnaryResponse, TransportError> {
-    match target {
-        LlmTarget::Anthropic(config) => anthropic::complete(config, body).await,
-        LlmTarget::OpenAiChat(config) => openai_chat::complete(config, body).await,
-        LlmTarget::OpenAiResponses(config) => openai_responses::complete(config, body).await,
+    query_unary_post(target, Operation::Generate, body).await
+}
+
+async fn query_unary_post(
+    target: LlmTarget<'_>,
+    operation: Operation,
+    body: &(impl Serialize + Sync),
+) -> Result<UnaryResponse, TransportError> {
+    let mut opened = target
+        .send(operation, ResponseMode::UnaryBytes, body)
+        .await?;
+    let (result, received) = if opened.operation != Operation::ResponsesCompact
+        && task::is_event_stream(&opened.response)
+    {
+        let ctx = ProtocolDecodeContext {
+            protocol: opened.protocol,
+            model_id: opened.decode.model_id,
+            reasoning_effort: opened.decode.reasoning_effort,
+            reasoning_deltas_cumulative: opened.reasoning_deltas_cumulative,
+        };
+        let decoded = task::collect_unary_stream(
+            ctx,
+            opened.operation,
+            opened.base_url,
+            opened.started.started_at,
+            opened.response.bytes_stream(),
+            None,
+            &mut opened.latency,
+        )
+        .await;
+        (decoded, Instant::now())
+    } else {
+        let bytes =
+            client::read_response_body(opened.response, client::MAX_UNARY_BODY_BYTES, false, None)
+                .await?;
+        let received = Instant::now();
+        opened.latency.record_content_frame_at(received);
+        let decoded = decode_unary(
+            opened.operation,
+            opened.protocol,
+            &opened.decode,
+            opened.base_url,
+            opened.started.started_at,
+            &bytes,
+        );
+        (decoded, received)
+    };
+    let (wire, message) = result.map_err(|failure| failure.error)?;
+    let metadata = match (opened.header_metadata, wire) {
+        (Some(mut header), Some(wire)) => {
+            header.model_id = wire.model_id;
+            header.model_fingerprint = wire.model_fingerprint;
+            Some(header)
+        }
+        (header, wire) => header.or(wire),
+    };
+    Ok(UnaryResponse {
+        started: opened.started,
+        metadata,
+        message,
+        ended: StreamEnded {
+            ended_at: now_timestamp(),
+            metrics: Box::new(opened.latency.finish(received)),
+            doom_loop_signals: Vec::new(),
+        },
+    })
+}
+
+fn decode_unary(
+    operation: Operation,
+    protocol: ApiProtocol,
+    decode: &DecodeContext,
+    base_url: &str,
+    received_at: Timestamp,
+    bytes: &[u8],
+) -> Result<(Option<ModelMetadata>, CompletedMessage), Box<UnaryDecodeError>> {
+    if operation == Operation::ResponsesCompact {
+        return openai_responses::decode_compact_bytes(bytes, decode, base_url, received_at);
+    }
+    match protocol {
+        ApiProtocol::AnthropicMessages => {
+            anthropic::decode_unary_bytes(bytes, decode, operation, received_at)
+        }
+        ApiProtocol::OpenAiChatCompletions => {
+            openai_chat::decode_unary_bytes(bytes, decode, received_at)
+        }
+        ApiProtocol::OpenAiResponses => {
+            openai_responses::decode_unary_bytes(bytes, decode, base_url, received_at)
+        }
     }
 }

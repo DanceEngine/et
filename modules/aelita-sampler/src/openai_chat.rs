@@ -14,39 +14,31 @@ use aelita_protocol::openai::completions::types::{
 };
 use aelita_types::basic_types::{ContentBlock, Text, Thinking, ToolUse};
 use aelita_types::context::AssistantItem;
-use aelita_types::id::{
-    DurationMs, ModelFingerprint, ModelId, ProviderMessageId, ResponseId, Timestamp,
-};
+use aelita_types::id::{ModelFingerprint, ModelId, ProviderMessageId, ResponseId, Timestamp};
 use aelita_types::protocol::{StopReason, Usage};
 use bytes::Bytes;
 use futures::Stream;
 use pin_project_lite::pin_project;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::anthropic::{FrameStepOutcome, UnaryDecodeError};
-use crate::client::{
-    DecodeContext, RequestConfig, build_openai_headers, build_post_request, join_endpoint_url,
-    parse_http_status,
-};
+use crate::client::{DecodeContext, RequestConfig};
 use crate::doom_loop::DoomLoopSignal;
-use crate::error::{
-    TransportError, collect_header_pairs, decode_http_error, decode_openai_wire, incomplete_stream,
-    protocol_error,
-};
+use crate::error::{TransportError, decode_openai_wire, incomplete_stream, protocol_error};
 use crate::event::{
     Annotation, CompletedMessage, ContentBlockBoundary, ContentBlockType, DeltaEvent, FirstToken,
     ModelMetadata, StreamContentBlock, StreamEnded, StreamEvent, StreamStarted, ToolInputJsonDelta,
     ToolUseIdentity, UnaryResponse, UrlCitation,
 };
 use crate::metadata::{
-    extract_header_metadata, merge_tool_name, now_timestamp, parse_custom_tool_input,
-    parse_model_fingerprint, parse_model_id_opt, parse_model_id_or, parse_provider_message_id,
-    parse_tool_arguments_object, parse_tool_call_id, parse_tool_call_id_opt, parse_tool_name,
-    parse_tool_name_opt,
+    merge_tool_name, now_timestamp, parse_custom_tool_input, parse_model_fingerprint,
+    parse_model_id_opt, parse_model_id_or, parse_provider_message_id, parse_tool_arguments_object,
+    parse_tool_call_id, parse_tool_call_id_opt, parse_tool_name, parse_tool_name_opt,
 };
 use crate::metrics::{LatencyTracker, TtftOutcome};
+use crate::outbound::Operation;
 use crate::sse::SseStream;
-use crate::types::AttemptNumber;
+use crate::{LlmTarget, ResponseMode, query_unary};
 
 const PROVIDER: &str = "openai-chat";
 const LEGACY_FUNCTION_CALL_ID: &str = "fn_call";
@@ -59,28 +51,6 @@ pub struct OpenAiChatConfig<'a> {
     pub user_agent: &'a str,
 }
 
-#[derive(Deserialize)]
-struct ChoiceCountProbe {
-    n: Option<u64>,
-}
-
-fn validate_single_choice(body: &[u8]) -> Result<(), TransportError> {
-    let probe: ChoiceCountProbe =
-        serde_json::from_slice(body).map_err(|err| TransportError::InvalidRequest {
-            detail: format!(
-                "OpenAI Chat Completions unified stream requires `n` to be 1, null, or omitted: {err}"
-            ),
-        })?;
-    match probe.n {
-        None | Some(1) => Ok(()),
-        Some(n) => Err(TransportError::InvalidRequest {
-            detail: format!(
-                "OpenAI Chat Completions unified stream requires `n` to be 1, null, or omitted, got {n}"
-            ),
-        }),
-    }
-}
-
 /// 发起 OpenAI Chat Completions 流式请求并实时返回统一的协议无关流。
 pub async fn stream(
     config: OpenAiChatConfig<'_>,
@@ -89,49 +59,17 @@ pub async fn stream(
     impl Stream<Item = Result<StreamEvent, TransportError>> + Send + Sync + 'static,
     TransportError,
 > {
-    let mut latency = LatencyTracker::new(DurationMs::from(0));
-    latency.begin_attempt();
-    let body_bytes = serde_json::to_vec(body)?;
-    validate_single_choice(&body_bytes)?;
-    let url = join_endpoint_url(config.request.provider.base_url, "/chat/completions");
-    let (headers, sent_credential) =
-        build_openai_headers(config.request.provider, config.user_agent, true)?;
-    let http_req = build_post_request(
-        config.request.client,
-        &url,
-        headers,
-        body_bytes,
-        config.request.provider.timeout,
-    )?;
-    latency.mark_request_built();
-
-    let resp = config.request.client.execute(http_req).await?;
-    if !resp.status().is_success() {
-        return Err(decode_http_error(resp, sent_credential).await?);
-    }
-
-    let status = parse_http_status(resp.status().as_u16())?;
-    let response_headers_ms = latency.mark_headers_received();
-    let resp_headers = collect_header_pairs(resp.headers());
-    let header_metadata = extract_header_metadata(resp.headers());
-    let started = StreamStarted {
-        status,
-        headers: resp_headers,
-        started_at: now_timestamp(),
-        queue_wait_ms: DurationMs::from(0),
-        response_headers_ms,
-        attempt: AttemptNumber::first(),
-    };
-    let sse = SseStream::new(resp.bytes_stream());
-
+    let opened = LlmTarget::OpenAiChat(config)
+        .send(Operation::Generate, ResponseMode::SseStream, body)
+        .await?;
     Ok(OpenAiChatUnifiedStream::new(
-        sse,
-        config.request.decode,
-        config.request.stream_options.emit_deltas,
-        config.reasoning_deltas_cumulative,
-        latency,
-        started,
-        header_metadata,
+        SseStream::new(opened.response.bytes_stream()),
+        opened.decode,
+        opened.stream_options.emit_deltas,
+        opened.reasoning_deltas_cumulative,
+        opened.latency,
+        opened.started,
+        opened.header_metadata,
     ))
 }
 
@@ -140,57 +78,7 @@ pub async fn complete(
     config: OpenAiChatConfig<'_>,
     body: &(impl Serialize + Sync),
 ) -> Result<UnaryResponse, TransportError> {
-    let mut latency = LatencyTracker::new(DurationMs::from(0));
-    latency.begin_attempt();
-    let body_bytes = serde_json::to_vec(body)?;
-    validate_single_choice(&body_bytes)?;
-    let url = join_endpoint_url(config.request.provider.base_url, "/chat/completions");
-    let (headers, sent_credential) =
-        build_openai_headers(config.request.provider, config.user_agent, false)?;
-    let http_req = build_post_request(
-        config.request.client,
-        &url,
-        headers,
-        body_bytes,
-        config.request.provider.timeout,
-    )?;
-    latency.mark_request_built();
-
-    let resp = config.request.client.execute(http_req).await?;
-    if !resp.status().is_success() {
-        return Err(decode_http_error(resp, sent_credential).await?);
-    }
-
-    let status = parse_http_status(resp.status().as_u16())?;
-    let response_headers_ms = latency.mark_headers_received();
-    let resp_headers = collect_header_pairs(resp.headers());
-    let header_metadata = extract_header_metadata(resp.headers());
-    let started_at = now_timestamp();
-    let started = StreamStarted {
-        status,
-        headers: resp_headers,
-        started_at,
-        queue_wait_ms: DurationMs::from(0),
-        response_headers_ms,
-        attempt: AttemptNumber::first(),
-    };
-    let raw_bytes = resp.bytes().await?;
-    let received = Instant::now();
-    latency.record_content_frame_at(received);
-    let (wire_meta, message) =
-        decode_unary_bytes(&raw_bytes, &config.request.decode, started_at).map_err(|e| e.error)?;
-    let metadata = merge_header_and_wire_metadata(header_metadata, wire_meta);
-    let ended = StreamEnded {
-        ended_at: now_timestamp(),
-        metrics: Box::new(latency.finish(received)),
-        doom_loop_signals: Vec::new(),
-    };
-    Ok(UnaryResponse {
-        started,
-        metadata,
-        message,
-        ended,
-    })
+    query_unary(LlmTarget::OpenAiChat(config), body).await
 }
 
 pub(crate) fn decode_unary_bytes(
@@ -226,22 +114,6 @@ pub(crate) fn decode_unary_bytes(
         })
     })?;
     Ok((wire_meta_opt, message))
-}
-
-fn merge_header_and_wire_metadata(
-    header_metadata: Option<ModelMetadata>,
-    wire_metadata: Option<ModelMetadata>,
-) -> Option<ModelMetadata> {
-    match (header_metadata, wire_metadata) {
-        (Some(mut header), Some(wire)) => {
-            header.model_id = wire.model_id;
-            header.model_fingerprint = wire.model_fingerprint;
-            Some(header)
-        }
-        (Some(header), None) => Some(header),
-        (None, Some(wire)) => Some(wire),
-        (None, None) => None,
-    }
 }
 
 struct ChatToolCallState {

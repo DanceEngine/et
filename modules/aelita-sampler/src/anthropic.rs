@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::pin::Pin;
-use std::str::from_utf8;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Instant;
@@ -18,26 +17,21 @@ use aelita_protocol::anthropic::types::event::{
     MessageDeltaUsage, StopReason as ProtoStopReason, StreamErrorEvent,
     StreamEvent as ProtoStreamEvent,
 };
-use aelita_protocol::anthropic::types::usage::Usage as ProtoUsage;
+use aelita_protocol::anthropic::types::usage::{Usage as ProtoUsage, UsageIteration};
 use aelita_types::basic_types::{ContentBlock, Text, Thinking, ToolCallResult, ToolUse};
 use aelita_types::context::AssistantItem;
-use aelita_types::id::{DurationMs, ModelId, ProviderMessageId, ResponseId, Timestamp};
+use aelita_types::id::{ModelId, ProviderMessageId, ResponseId, Timestamp};
 use aelita_types::protocol::{StopReason, Usage};
 use bytes::Bytes;
 use futures::Stream;
 use pin_project_lite::pin_project;
-use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, USER_AGENT};
-use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
-use crate::client::{
-    DecodeContext, RequestConfig, apply_auth_headers, build_post_request, insert_extra_headers,
-    join_endpoint_url, parse_http_status,
-};
+use crate::client::{DecodeContext, RequestConfig};
 use crate::doom_loop::DoomLoopSignal;
 use crate::error::{
-    ApiErrorCode, SentCredentialState, TransportError, collect_header_pairs, decode_http_error,
-    incomplete_stream, is_recoverable_stream_error, probe_wire_error, protocol_error,
+    ApiErrorCode, TransportError, incomplete_stream, is_recoverable_stream_error, probe_wire_error,
+    protocol_error,
 };
 use crate::event::{
     Annotation, BlockCitationRange, CharCitationRange, CompletedMessage, ContentBlockBoundary,
@@ -47,16 +41,15 @@ use crate::event::{
     UrlCitation,
 };
 use crate::metadata::{
-    extract_header_metadata, map_to_tool_input, now_timestamp, parse_model_id_opt,
-    parse_model_id_or, parse_provider_message_id, parse_tool_arguments_map, parse_tool_call_id,
-    parse_tool_name,
+    map_to_tool_input, now_timestamp, parse_model_id_opt, parse_model_id_or,
+    parse_provider_message_id, parse_tool_arguments_map, parse_tool_call_id, parse_tool_name,
 };
 use crate::metrics::{LatencyTracker, TtftOutcome};
+use crate::outbound::Operation;
 use crate::sse::SseStream;
-use crate::types::AttemptNumber;
+use crate::{LlmTarget, ResponseMode, query_unary};
 
 const PROVIDER: &str = "anthropic";
-const EFFORT_BETA_HEADER: &str = "effort-2025-11-24";
 
 /// Anthropic Messages 单函数请求配置。
 pub struct AnthropicConfig<'a> {
@@ -64,16 +57,6 @@ pub struct AnthropicConfig<'a> {
     pub api_version: &'a str,
     pub beta_features: Option<&'a [&'a str]>,
     pub user_agent: &'a str,
-}
-
-#[derive(Deserialize)]
-struct EffortFeatureProbe {
-    output_config: Option<EffortOutputProbe>,
-}
-
-#[derive(Deserialize)]
-struct EffortOutputProbe {
-    effort: Option<IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -104,36 +87,17 @@ pub async fn stream(
     impl Stream<Item = Result<StreamEvent, TransportError>> + Send + Sync + 'static,
     TransportError,
 > {
-    let mut latency = LatencyTracker::new(DurationMs::from(0));
-    latency.begin_attempt();
-    let (http_req, sent_credential) = build_messages_request(&config, body, true)?;
-    latency.mark_request_built();
-    let resp = config.request.client.execute(http_req).await?;
-    if !resp.status().is_success() {
-        return Err(decode_http_error(resp, sent_credential).await?);
-    }
-
-    let status = parse_http_status(resp.status().as_u16())?;
-    let response_headers_ms = latency.mark_headers_received();
-    let resp_headers = collect_header_pairs(resp.headers());
-    let header_metadata = extract_header_metadata(resp.headers());
-    let started = StreamStarted {
-        status,
-        headers: resp_headers,
-        started_at: now_timestamp(),
-        queue_wait_ms: DurationMs::from(0),
-        response_headers_ms,
-        attempt: AttemptNumber::first(),
-    };
-    let sse = SseStream::new(resp.bytes_stream());
-
+    let opened = LlmTarget::Anthropic(config)
+        .send(Operation::Generate, ResponseMode::SseStream, body)
+        .await?;
     Ok(AnthropicUnifiedStream::new(
-        sse,
-        config.request.decode,
-        config.request.stream_options.emit_deltas,
-        latency,
-        started,
-        header_metadata,
+        SseStream::new(opened.response.bytes_stream()),
+        opened.decode,
+        opened.operation,
+        opened.stream_options.emit_deltas,
+        opened.latency,
+        opened.started,
+        opened.header_metadata,
     ))
 }
 
@@ -142,50 +106,13 @@ pub async fn complete(
     config: AnthropicConfig<'_>,
     body: &(impl Serialize + Sync),
 ) -> Result<UnaryResponse, TransportError> {
-    let mut latency = LatencyTracker::new(DurationMs::from(0));
-    latency.begin_attempt();
-    let (http_req, sent_credential) = build_messages_request(&config, body, false)?;
-    latency.mark_request_built();
-    let resp = config.request.client.execute(http_req).await?;
-    if !resp.status().is_success() {
-        return Err(decode_http_error(resp, sent_credential).await?);
-    }
-
-    let status = parse_http_status(resp.status().as_u16())?;
-    let response_headers_ms = latency.mark_headers_received();
-    let resp_headers = collect_header_pairs(resp.headers());
-    let header_metadata = extract_header_metadata(resp.headers());
-    let started_at = now_timestamp();
-    let started = StreamStarted {
-        status,
-        headers: resp_headers,
-        started_at,
-        queue_wait_ms: DurationMs::from(0),
-        response_headers_ms,
-        attempt: AttemptNumber::first(),
-    };
-    let raw_bytes = resp.bytes().await?;
-    let received = Instant::now();
-    latency.record_content_frame_at(received);
-    let (wire_meta, message) =
-        decode_unary_bytes(&raw_bytes, &config.request.decode, started_at).map_err(|e| e.error)?;
-    let metadata = merge_header_and_wire_metadata(header_metadata, wire_meta);
-    let ended = StreamEnded {
-        ended_at: now_timestamp(),
-        metrics: Box::new(latency.finish(received)),
-        doom_loop_signals: Vec::new(),
-    };
-    Ok(UnaryResponse {
-        started,
-        metadata,
-        message,
-        ended,
-    })
+    query_unary(LlmTarget::Anthropic(config), body).await
 }
 
 pub(crate) fn decode_unary_bytes(
     raw_bytes: &[u8],
     decode: &DecodeContext,
+    operation: Operation,
     received_at: Timestamp,
 ) -> Result<(Option<ModelMetadata>, CompletedMessage), Box<UnaryDecodeError>> {
     let raw: RawMessage = match serde_json::from_slice(raw_bytes) {
@@ -218,120 +145,20 @@ pub(crate) fn decode_unary_bytes(
         models_etag: None,
     });
     let usage = Some(convert_anthropic_usage(&raw.usage));
-    let message = raw_message_to_completed(raw, decode, received_at).map_err(|error| {
-        Box::new(UnaryDecodeError {
-            error,
-            received_usage: usage,
-        })
-    })?;
+    let message =
+        raw_message_to_completed(raw, decode, operation, received_at, usage).map_err(|error| {
+            Box::new(UnaryDecodeError {
+                error,
+                received_usage: usage,
+            })
+        })?;
     Ok((wire_meta, message))
-}
-
-fn build_messages_request(
-    config: &AnthropicConfig<'_>,
-    body: &impl Serialize,
-    streaming: bool,
-) -> Result<(reqwest::Request, SentCredentialState), TransportError> {
-    let url = join_endpoint_url(config.request.provider.base_url, "/v1/messages");
-    let body_bytes = serde_json::to_vec(body)?;
-    let (mut headers, sent_credential) = compose_anthropic_headers(config, streaming)?;
-    match serde_json::from_slice::<EffortFeatureProbe>(&body_bytes) {
-        Ok(probe) => {
-            if let Some(output) = probe.output_config
-                && output.effort.is_some()
-            {
-                merge_beta_headers(&mut headers, &[EFFORT_BETA_HEADER])?
-            }
-        }
-        Err(err) => {
-            tracing::trace!(%err, "skipping effort beta probe on non-object Anthropic request body");
-        }
-    }
-    let req = build_post_request(
-        config.request.client,
-        &url,
-        headers,
-        body_bytes,
-        config.request.provider.timeout,
-    )?;
-    Ok((req, sent_credential))
-}
-
-fn compose_anthropic_headers(
-    config: &AnthropicConfig<'_>,
-    streaming: bool,
-) -> Result<(HeaderMap, SentCredentialState), TransportError> {
-    let mut headers = HeaderMap::with_capacity(8);
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    if streaming {
-        headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
-    } else {
-        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-    }
-    headers.insert(USER_AGENT, HeaderValue::from_str(config.user_agent)?);
-    headers.insert(
-        HeaderName::from_static("anthropic-version"),
-        HeaderValue::from_str(config.api_version)?,
-    );
-    insert_extra_headers(&mut headers, config.request.provider.extra_headers)?;
-    let sent_credential = apply_auth_headers(&mut headers, config.request.provider.auth)?;
-    if let Some(betas) = config.beta_features {
-        merge_beta_headers(&mut headers, betas)?
-    }
-    Ok((headers, sent_credential))
-}
-
-fn merge_beta_headers(headers: &mut HeaderMap, betas: &[&str]) -> Result<(), TransportError> {
-    if betas.is_empty() {
-        return Ok(());
-    }
-    let existing = match headers.get("anthropic-beta") {
-        Some(value) => Some(from_utf8(value.as_bytes())?),
-        None => None,
-    };
-    let mut joined = String::new();
-    for token in existing
-        .into_iter()
-        .flat_map(|v| v.split(','))
-        .chain(betas.iter().flat_map(|v| v.split(',')))
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-    {
-        if !joined.split(',').any(|present| present == token) {
-            if !joined.is_empty() {
-                joined.push(',');
-            }
-            joined.push_str(token);
-        }
-    }
-    if !joined.is_empty() {
-        headers.insert(
-            HeaderName::from_static("anthropic-beta"),
-            HeaderValue::from_str(&joined)?,
-        );
-    }
-    Ok(())
-}
-
-fn merge_header_and_wire_metadata(
-    header_metadata: Option<ModelMetadata>,
-    wire_metadata: Option<ModelMetadata>,
-) -> Option<ModelMetadata> {
-    match (header_metadata, wire_metadata) {
-        (Some(mut header), Some(wire)) => {
-            header.model_id = wire.model_id;
-            header.model_fingerprint = wire.model_fingerprint;
-            Some(header)
-        }
-        (Some(header), None) => Some(header),
-        (None, Some(wire)) => Some(wire),
-        (None, None) => None,
-    }
 }
 
 /// 可被直接拉取流与 Actor 任务复用的 Anthropic SSE 帧解码状态机。
 pub(crate) struct AnthropicStreamDecoder {
     decode: DecodeContext,
+    operation: Operation,
     emit_deltas: bool,
     received_at: Timestamp,
     complete: bool,
@@ -343,14 +170,20 @@ pub(crate) struct AnthropicStreamDecoder {
     unified_content: Vec<ContentBlock>,
     native_content: Vec<ProtoContentBlock>,
     usage: Option<ProtoUsage>,
-    stop_reason: Option<StopReason>,
+    stop_reason: Option<ProtoStopReason>,
     stop_sequence: Option<String>,
 }
 
 impl AnthropicStreamDecoder {
-    pub(crate) fn new(decode: DecodeContext, emit_deltas: bool, received_at: Timestamp) -> Self {
+    pub(crate) fn new(
+        decode: DecodeContext,
+        operation: Operation,
+        emit_deltas: bool,
+        received_at: Timestamp,
+    ) -> Self {
         Self {
             decode,
+            operation,
             emit_deltas,
             received_at,
             complete: false,
@@ -459,6 +292,7 @@ impl<S> AnthropicUnifiedStream<S> {
     fn new(
         sse: SseStream<S>,
         decode: DecodeContext,
+        operation: Operation,
         emit_deltas: bool,
         latency: LatencyTracker,
         started: StreamStarted,
@@ -474,6 +308,7 @@ impl<S> AnthropicUnifiedStream<S> {
             inner: Some(sse),
             decoder: Some(AnthropicStreamDecoder::new(
                 decode,
+                operation,
                 emit_deltas,
                 received_at,
             )),
@@ -710,6 +545,15 @@ fn process_wire_event(
         }
         ProtoStreamEvent::ContentBlockStart(start) => {
             ensure_started(state, "content_block_start")?;
+            if state.operation == Operation::MessagesCompact {
+                // 摘要请求不会执行工具。网关忽略 compaction 时，禁止把普通回复发给工具消费者。
+                let ProtoContentBlock::Compaction(_) = &start.content_block else {
+                    return Err(protocol_error(
+                        PROVIDER,
+                        "expected a compaction block for Messages summarization",
+                    ));
+                };
+            }
             if state.active_blocks.contains_key(&start.index) {
                 return Err(protocol_error(
                     PROVIDER,
@@ -858,18 +702,23 @@ fn process_wire_event(
         }
         ProtoStreamEvent::MessageDelta(delta) => {
             ensure_started(state, "message_delta")?;
+            let delta = *delta;
             let usage_ref = state.usage.get_or_insert_with(ProtoUsage::default);
-            merge_delta_usage(usage_ref, &delta.usage);
+            merge_delta_usage(usage_ref, delta.usage);
             let unified_usage = convert_anthropic_usage(usage_ref);
             if emit_deltas {
                 pending.push_back(StreamEvent::Delta(DeltaEvent::Usage(unified_usage)));
             }
-            if let Some(reason) = delta.delta.stop_reason.as_ref() {
-                let unified = convert_anthropic_stop_reason(reason);
-                state.stop_reason = Some(unified);
-                if emit_deltas {
-                    pending.push_back(StreamEvent::Delta(DeltaEvent::Stop(unified)));
+            match delta.delta.stop_reason {
+                Some(reason) => {
+                    if emit_deltas {
+                        pending.push_back(StreamEvent::Delta(DeltaEvent::Stop(
+                            convert_anthropic_stop_reason(&reason),
+                        )));
+                    }
+                    state.stop_reason = Some(reason);
                 }
+                None => { /* 中途用量更新不覆盖已收到的停止原因。 */ }
             }
             match delta.delta.stop_sequence {
                 Some(seq) if !seq.is_empty() => state.stop_sequence = Some(seq),
@@ -1369,10 +1218,17 @@ fn push_terminal_events(
     pending: &mut VecDeque<StreamEvent>,
     doom_loop_signals: Vec<DoomLoopSignal>,
 ) -> Result<(), TransportError> {
-    if state.stop_reason == Some(StopReason::MaxTokens) && state.saw_empty_tool_use {
+    if state.operation == Operation::MessagesCompact {
+        validate_summary(&state.native_content, state.stop_reason.as_ref())?;
+    }
+    let stop_reason = state
+        .stop_reason
+        .as_ref()
+        .map(convert_anthropic_stop_reason);
+    if stop_reason == Some(StopReason::MaxTokens) && state.saw_empty_tool_use {
         return Err(TransportError::MaxTokensTruncation);
     }
-    if !state.active_blocks.is_empty() && state.stop_reason != Some(StopReason::MaxTokens) {
+    if !state.active_blocks.is_empty() && stop_reason != Some(StopReason::MaxTokens) {
         return Err(protocol_error(
             PROVIDER,
             "message_stop received while content blocks remain open",
@@ -1457,7 +1313,7 @@ fn push_terminal_events(
         id: state.response_id,
         messages,
         complete: state.complete,
-        stop_reason: state.stop_reason,
+        stop_reason,
         stop_sequence: state.stop_sequence,
         usage,
     }));
@@ -1469,14 +1325,44 @@ fn push_terminal_events(
     Ok(())
 }
 
+// 摘要成功时只返回一个有签名的压缩块。截断、拒绝等无摘要结果保留原停止原因和用量。
+fn validate_summary(
+    content: &[ProtoContentBlock],
+    reason: Option<&ProtoStopReason>,
+) -> Result<(), TransportError> {
+    if reason != Some(&ProtoStopReason::Compaction) && content.is_empty() {
+        return Ok(());
+    }
+    let [ProtoContentBlock::Compaction(block)] = content else {
+        return Err(protocol_error(
+            PROVIDER,
+            "expected a single compaction block for Messages summarization",
+        ));
+    };
+    if reason != Some(&ProtoStopReason::Compaction)
+        || block.content.as_deref().is_none_or(str::is_empty)
+        || block.signature.as_deref().is_none_or(str::is_empty)
+    {
+        return Err(protocol_error(
+            PROVIDER,
+            "Messages summary requires stop_reason=compaction, content and signature",
+        ));
+    }
+    Ok(())
+}
+
 fn raw_message_to_completed(
     raw: RawMessage,
     decode: &DecodeContext,
+    operation: Operation,
     received_at: Timestamp,
+    usage: Option<Usage>,
 ) -> Result<CompletedMessage, TransportError> {
+    if operation == Operation::MessagesCompact {
+        validate_summary(&raw.content, raw.stop_reason.as_ref())?;
+    }
     let provider_id = parse_provider_message_id(&raw.id);
     let model_id = parse_model_id_or(Some(raw.model.as_str()), &decode.model_id);
-    let usage = Some(convert_anthropic_usage(&raw.usage));
     let stop_reason = raw.stop_reason.as_ref().map(convert_anthropic_stop_reason);
     let stop_sequence = raw.stop_sequence.filter(|s| !s.is_empty());
 
@@ -1516,25 +1402,82 @@ fn raw_message_to_completed(
     })
 }
 
-fn convert_anthropic_usage(u: &ProtoUsage) -> Usage {
-    let cache_read = u.cache_read_input_tokens.unwrap_or_default();
-    let cache_creation = u.cache_creation_input_tokens.unwrap_or_default();
-    let prompt_tokens = u
-        .input_tokens
+fn convert_anthropic_usage(usage: &ProtoUsage) -> Usage {
+    // 服务端压缩可能把顶层输入和输出都置零。完整的 iterations 包含生成和压缩两部分，不能再加顶层值。
+    let top_level = (
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.cache_read_input_tokens.unwrap_or(0),
+        usage.cache_creation_input_tokens.unwrap_or(0),
+    );
+    let (input, output, cache_read, cache_creation) = match usage.iterations.as_deref() {
+        Some(items) if !items.is_empty() => {
+            let mut input = 0_u64;
+            let mut output = 0_u64;
+            let mut cache_read = 0_u64;
+            let mut cache_creation = 0_u64;
+            for item in items {
+                match item {
+                    UsageIteration::Message {
+                        input_tokens,
+                        output_tokens,
+                        cache_read_input_tokens,
+                        cache_creation_input_tokens,
+                        ..
+                    }
+                    | UsageIteration::Compaction {
+                        input_tokens,
+                        output_tokens,
+                        cache_read_input_tokens,
+                        cache_creation_input_tokens,
+                        ..
+                    }
+                    | UsageIteration::AdvisorMessage {
+                        input_tokens,
+                        output_tokens,
+                        cache_read_input_tokens,
+                        cache_creation_input_tokens,
+                        ..
+                    }
+                    | UsageIteration::FallbackMessage {
+                        input_tokens,
+                        output_tokens,
+                        cache_read_input_tokens,
+                        cache_creation_input_tokens,
+                        ..
+                    } => {
+                        input = input.saturating_add(*input_tokens);
+                        output = output.saturating_add(*output_tokens);
+                        cache_read = cache_read.saturating_add(*cache_read_input_tokens);
+                        cache_creation =
+                            cache_creation.saturating_add(*cache_creation_input_tokens);
+                    }
+                    UsageIteration::Unknown => {
+                        // 未知迭代无法可靠汇总，沿用服务端给出的顶层计数。
+                        (input, output, cache_read, cache_creation) = top_level;
+                        break;
+                    }
+                }
+            }
+            (input, output, cache_read, cache_creation)
+        }
+        Some(_) | None => top_level,
+    };
+    let prompt_tokens = input
         .saturating_add(cache_read)
         .saturating_add(cache_creation);
-    let reasoning_tokens = match u.output_tokens_details.as_ref() {
+    let reasoning_tokens = match usage.output_tokens_details.as_ref() {
         Some(d) => d.thinking_tokens,
         None => 0,
     };
-    let server_tool_calls = match u.server_tool_use.as_ref() {
+    let server_tool_calls = match usage.server_tool_use.as_ref() {
         Some(s) => s.web_search_requests.saturating_add(s.web_fetch_requests),
         None => 0,
     };
     Usage {
         prompt_tokens,
-        completion_tokens: u.output_tokens,
-        total_tokens: prompt_tokens.saturating_add(u.output_tokens),
+        completion_tokens: output,
+        total_tokens: prompt_tokens.saturating_add(output),
         reasoning_tokens,
         cached_prompt_tokens: cache_read,
         cache_creation_prompt_tokens: cache_creation,
@@ -1542,23 +1485,23 @@ fn convert_anthropic_usage(u: &ProtoUsage) -> Usage {
     }
 }
 
-fn merge_delta_usage(usage: &mut ProtoUsage, delta: &MessageDeltaUsage) {
+fn merge_delta_usage(usage: &mut ProtoUsage, delta: MessageDeltaUsage) {
+    // message_delta 是累计快照。只替换本次返回的字段，保留 message_start 中其他计数。
     usage.output_tokens = delta.output_tokens;
-    if let Some(v) = delta.input_tokens {
-        usage.input_tokens = v
-    }
-    if let Some(v) = delta.cache_read_input_tokens {
-        usage.cache_read_input_tokens = Some(v)
-    }
-    if let Some(v) = delta.cache_creation_input_tokens {
-        usage.cache_creation_input_tokens = Some(v)
-    }
-    if let Some(d) = delta.output_tokens_details.as_ref() {
-        usage.output_tokens_details = Some(d.clone())
-    }
-    if let Some(s) = delta.server_tool_use.as_ref() {
-        usage.server_tool_use = Some(s.clone())
-    }
+    usage.input_tokens = delta.input_tokens.unwrap_or(usage.input_tokens);
+    usage.cache_read_input_tokens = delta
+        .cache_read_input_tokens
+        .or(usage.cache_read_input_tokens);
+    usage.cache_creation_input_tokens = delta
+        .cache_creation_input_tokens
+        .or(usage.cache_creation_input_tokens);
+    usage.output_tokens_details = delta
+        .output_tokens_details
+        .or_else(|| usage.output_tokens_details.take());
+    usage.server_tool_use = delta
+        .server_tool_use
+        .or_else(|| usage.server_tool_use.take());
+    usage.iterations = delta.iterations.or_else(|| usage.iterations.take());
 }
 
 fn convert_anthropic_stop_reason(reason: &ProtoStopReason) -> StopReason {

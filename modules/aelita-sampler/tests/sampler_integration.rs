@@ -9,18 +9,27 @@ use std::fs;
 use std::io::Error as IoError;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aelita_protocol::anthropic::types::request::{
+    ContextManagementConfig, ContextManagementEdit, CreateMessageRequest, ThreadParam,
+};
+use aelita_protocol::openai::responses::request::{
+    BackgroundCompletionWindow, BackgroundOptions, CreateResponseRequest,
+};
 use aelita_protocol_serialization::{
     Context, InferenceConfig, MaxOutputTokens, ModelId, ReasoningConfig, ReasoningEffort,
-    SerializationRequest,
+    RequestMode, SerializationRequest,
 };
 use aelita_sampler::{
-    ANTHROPIC_VERSION_2026_10_21, Annotation, AnthropicConfig, ApiProtocol, CanonicalErrorKind,
-    ClientConfig, ContentBlockType, DecodeContext, DeltaEvent, LlmTarget, OpenAiChatConfig,
-    OpenAiResponsesConfig, ProviderConfig, ProxyError, RequestConfig, SseError, SseStream,
-    StopReason, StreamEvent, StreamOptions, TransportError, anthropic, create_client, openai_chat,
-    openai_responses, parse_proxy, query_stream, query_unary,
+    ANTHROPIC_VERSION_2026_10_21, Annotation, AnthropicConfig, ApiProtocol, AuthScheme,
+    CanonicalErrorKind, ClientConfig, ContentBlockType, CredentialSource, DecodeContext,
+    DeltaEvent, Endpoint, EndpointUrl, HttpRequestSpec, LlmTarget, MaxRequestBytes,
+    OpenAiChatConfig, OpenAiResponsesConfig, ProtocolDecodeContext, ProviderConfig, ProxyError,
+    RequestConfig, RequestId, RequestOptions, ResponseMode, SamplerActor, SamplerActorConfig,
+    SamplerRequest, SseError, SseStream, StopReason, StreamEvent, StreamOptions, TransportError,
+    anthropic, create_client, openai_chat, openai_responses, parse_proxy, query_stream,
+    query_unary,
 };
 use aelita_types::basic_types::ContentBlock;
 use aelita_types::context::{ConversationItem, UserItem};
@@ -32,7 +41,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
@@ -121,6 +130,388 @@ fn test_decode(model: &str) -> DecodeContext {
         model_id: ModelId::try_new(Arc::<str>::from(model)).unwrap(),
         reasoning_effort: ReasoningEffort::None,
     }
+}
+
+// 从仓内调研文档提取完整 HTTP 示例，和录制请求共用实际发送所用的公开构造入口。
+fn documented_body(file: &str, path: &str) -> Value {
+    let reference = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../Doc/References")
+        .join(file);
+    let doc = fs::read_to_string(&reference)
+        .unwrap_or_else(|err| panic!("failed to read {}: {err}", reference.display()));
+    let request = doc.split_once(&format!("POST {path} HTTP/1.1")).unwrap().1;
+    let block = request.split_once("```").unwrap().0;
+    let json = block.get(block.find('{').unwrap()..).unwrap();
+    serde_json::from_str(json).unwrap()
+}
+
+fn request_json(request: &reqwest::Request) -> Value {
+    serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap()
+}
+
+// 将调研请求中的用户输入通过实际会话和序列化入口发送给构建器。
+fn documented_user(text: &Value) -> ConversationItem {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    ConversationItem::User(UserItem::from_prompt(Prompt::user_text(
+        PromptId::now_v7(),
+        Timestamp::from(i64::try_from(now.as_millis()).unwrap()),
+        text.as_str().unwrap(),
+    )))
+}
+
+#[test]
+fn outbound_chat_recordings_preserve_tools_and_select_transport() {
+    let client = test_client();
+    let provider = ProviderConfig {
+        base_url: "https://api.openai.com/v1/",
+        auth: aelita_sampler::Auth::None,
+        extra_headers: None,
+        timeout: None,
+    };
+    let recorded = find_cassette("deprecated_functions_and_function_call").request;
+    let target = LlmTarget::for_protocol(
+        ApiProtocol::OpenAiChatCompletions,
+        RequestConfig {
+            client: &client,
+            provider: &provider,
+            decode: test_decode(recorded["model"].as_str().unwrap()),
+            stream_options: StreamOptions::enabled(),
+        },
+    );
+    let (http, _) = target
+        .build_request(ResponseMode::SseStream, &recorded)
+        .unwrap();
+    assert_eq!(http.method(), reqwest::Method::POST);
+    assert_eq!(
+        http.url().as_str(),
+        "https://api.openai.com/v1/chat/completions"
+    );
+    assert_eq!(http.headers()["accept"], "text/event-stream");
+    let mut sent = request_json(&http);
+    assert_eq!(
+        sent.as_object_mut().unwrap().remove("stream"),
+        Some(Value::Bool(true))
+    );
+    assert_eq!(sent, recorded);
+
+    // 保留单候选语义，去掉新模型拒绝的显式 n。非流式入口不能带 SSE 选项。
+    let mut stream = find_cassette("annotations_stream").request;
+    let (http, _) = target
+        .build_request(ResponseMode::SseStream, &stream)
+        .unwrap();
+    assert_eq!(request_json(&http), stream);
+    assert!(
+        target
+            .build_request(ResponseMode::UnaryBytes, &stream)
+            .is_err()
+    );
+    stream["n"] = Value::from(1);
+    stream["stream"] = Value::Bool(false);
+    let (http, _) = target
+        .build_request(ResponseMode::UnaryBytes, &stream)
+        .unwrap();
+    let sent = request_json(&http);
+    assert!(sent.get("n").is_none() && sent.get("stream_options").is_none());
+    assert_eq!(sent["messages"], stream["messages"]);
+    stream["n"] = Value::from(2);
+    assert!(
+        target
+            .build_request(ResponseMode::UnaryBytes, &stream)
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn outbound_actor_checks_final_size_before_requesting_credentials() {
+    let recorded = find_cassette("deprecated_functions_and_function_call").request;
+    let bytes = serde_json::to_vec(&recorded).unwrap();
+    let limit = bytes.len() as u64;
+    let model = test_decode(recorded["model"].as_str().unwrap()).model_id;
+    let mut options = RequestOptions::for_protocol(ProtocolDecodeContext::new(
+        ApiProtocol::OpenAiChatCompletions,
+        model,
+        ReasoningEffort::None,
+    ));
+    options.max_request_bytes = Some(MaxRequestBytes::try_new(limit).unwrap());
+    let (credentials, mut fetches) = mpsc::channel(1);
+    let endpoint = Endpoint::new(
+        EndpointUrl::try_new("https://api.openai.com/v1".to_owned()).unwrap(),
+        AuthScheme::Bearer,
+        CredentialSource::Dynamic(credentials),
+    );
+    let (tx, mut rx) = mpsc::channel(1);
+    let request = SamplerRequest::with_options(
+        RequestId::now_v7(),
+        Arc::new(endpoint),
+        HttpRequestSpec {
+            path: "/chat/completions".to_owned(),
+            headers: Vec::new(),
+            body: bytes.into(),
+        },
+        tx,
+        options,
+    );
+    let (mail, handle) = SamplerActor::spawn(SamplerActorConfig::default());
+    mail.submit(request).await.unwrap();
+    let failure = timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .outcome
+        .unwrap_err();
+    mail.shutdown().await.unwrap();
+    handle.await.unwrap();
+    assert!(fetches.recv().await.is_none());
+    let TransportError::RequestTooLarge {
+        actual_bytes,
+        max_bytes,
+    } = failure.error
+    else {
+        panic!("unexpected error: {:?}", failure.error);
+    };
+    assert_eq!(max_bytes, limit);
+    assert_eq!(actual_bytes, limit + br#","stream":true"#.len() as u64);
+}
+
+#[test]
+fn outbound_messages_native_headers_version_and_prewarm() {
+    let body = documented_body(
+        "Anthropic/Anthropic_Messages_API调研_2026-12-11.md",
+        "/v1/messages",
+    );
+    let mut native: CreateMessageRequest = serde_json::from_value(body).unwrap();
+    let client = test_client();
+    let provider = ProviderConfig {
+        base_url: "https://api.anthropic.com/v1/",
+        auth: aelita_sampler::Auth::None,
+        extra_headers: Some(&[
+            ("Anthropic-Beta", "task-budgets-2026-03-13"),
+            (
+                "anthropic-beta",
+                "inline-tools-2026-09-15, task-budgets-2026-03-13",
+            ),
+        ]),
+        timeout: None,
+    };
+    let target = LlmTarget::Anthropic(AnthropicConfig {
+        request: RequestConfig {
+            client: &client,
+            provider: &provider,
+            decode: test_decode(&native.model),
+            stream_options: StreamOptions::disabled(),
+        },
+        api_version: ANTHROPIC_VERSION_2026_10_21,
+        beta_features: Some(&["task-budgets-2026-03-13"]),
+        user_agent: aelita_sampler::DEFAULT_USER_AGENT,
+    });
+    native.betas = Some(vec![
+        "compact-2026-09-04".to_owned(),
+        "prompt-caching-2024-07-31".to_owned(),
+    ]);
+    native.thread = Some(ThreadParam::Create);
+    let (http, _) = target
+        .build_request(ResponseMode::UnaryBytes, &native)
+        .unwrap();
+    assert_eq!(http.url().as_str(), "https://api.anthropic.com/v1/messages");
+    assert_eq!(
+        http.headers()["anthropic-version"],
+        ANTHROPIC_VERSION_2026_10_21
+    );
+    assert_eq!(
+        http.headers()["anthropic-beta"],
+        "task-budgets-2026-03-13,inline-tools-2026-09-15,compact-2026-09-04,message-threads-2026-08-12"
+    );
+    let mut expected = serde_json::to_value(&native).unwrap();
+    expected.as_object_mut().unwrap().remove("betas");
+    assert_eq!(request_json(&http), expected);
+
+    // 取录制请求中的实际温度值，核实新版在发送之前拒绝旧采样参数。
+    let legacy = find_cassette("extra_params_seed_max_tokens_text_format").request;
+    expected["temperature"] = legacy["temperature"].clone();
+    assert!(
+        target
+            .build_request(ResponseMode::UnaryBytes, &expected)
+            .is_err()
+    );
+    // 续轮使用调研文档中的响应 ID。上一轮的 system 和 tools 必须一起省略。
+    native.thread = Some(ThreadParam::Continue {
+        previous_message_id: "msg_01HCDu5LRGeP2o7s2xGmxyx8".to_owned(),
+    });
+    assert!(
+        target
+            .build_request(ResponseMode::UnaryBytes, &native)
+            .is_err()
+    );
+    native.system = None;
+    native.tools = None;
+    native.tool_choice = None;
+    let (http, _) = target
+        .build_request(ResponseMode::UnaryBytes, &native)
+        .unwrap();
+    let mut continuation = request_json(&http);
+    assert!(continuation.get("tools").is_none());
+    continuation["tools"] = Value::Null;
+    assert!(
+        target
+            .build_request(ResponseMode::UnaryBytes, &continuation)
+            .is_err()
+    );
+    native.thread = None;
+    native.max_tokens = 0;
+    native.stream = None;
+    let (http, _) = target
+        .build_request(ResponseMode::UnaryBytes, &native)
+        .unwrap();
+    assert_eq!(request_json(&http)["max_tokens"], 0);
+    assert!(
+        target
+            .build_request(ResponseMode::SseStream, &native)
+            .is_err()
+    );
+}
+
+#[test]
+fn outbound_messages_separates_on_demand_and_threshold_compaction() {
+    let body = documented_body(
+        "Anthropic/Anthropic_Messages_API调研_2026-12-11.md",
+        "/v1/messages",
+    );
+    let history = [documented_user(&body["messages"][0]["content"][0]["text"])];
+    let native: CreateMessageRequest = serde_json::from_value(body).unwrap();
+    let client = test_client();
+    let provider = ProviderConfig {
+        base_url: "https://api.anthropic.com",
+        auth: aelita_sampler::Auth::None,
+        extra_headers: None,
+        timeout: None,
+    };
+    let protocol = ApiProtocol::AnthropicMessages;
+    let model = ModelId::try_new(Arc::<str>::from(native.model)).unwrap();
+    let config = InferenceConfig::new(&model, MaxOutputTokens::try_new(native.max_tokens).unwrap())
+        .with_stream(false);
+    let target = LlmTarget::for_protocol(
+        protocol,
+        RequestConfig {
+            client: &client,
+            provider: &provider,
+            decode: DecodeContext {
+                model_id: model.clone(),
+                reasoning_effort: ReasoningEffort::None,
+            },
+            stream_options: StreamOptions::disabled(),
+        },
+    );
+    let compact =
+        SerializationRequest::from_items(&history, &config).with_mode(RequestMode::Compact);
+    let (http, _) = target
+        .build_request(ResponseMode::UnaryBytes, &compact.view(protocol))
+        .unwrap();
+    assert_eq!(http.headers()["anthropic-beta"], "compact-2026-09-04");
+    let mut request: CreateMessageRequest = serde_json::from_value(request_json(&http)).unwrap();
+    assert!(request.compaction.is_some());
+    request.context_management = Some(ContextManagementConfig {
+        edits: Some(vec![ContextManagementEdit::Compact20260112 {
+            instructions: None,
+            pause_after_compaction: Some(true),
+            trigger: None,
+        }]),
+    });
+    assert!(
+        target
+            .build_request(ResponseMode::UnaryBytes, &request)
+            .is_err()
+    );
+    request.compaction = None;
+    let (threshold, _) = target
+        .build_request(ResponseMode::UnaryBytes, &request)
+        .unwrap();
+    assert_eq!(threshold.headers()["anthropic-beta"], "compact-2026-01-12");
+}
+
+#[test]
+fn outbound_responses_keep_deployment_query_cache_and_replay_controls() {
+    let body = documented_body(
+        "openai/OpenAI_Responses_API调研_2026-12-11.md",
+        "/v1/responses",
+    );
+    let client = test_client();
+    let provider = ProviderConfig {
+        base_url: "https://api.openai.com/v1?api-version=2025-04-01-preview",
+        auth: aelita_sampler::Auth::None,
+        extra_headers: None,
+        timeout: None,
+    };
+    let target = LlmTarget::for_protocol(
+        ApiProtocol::OpenAiResponses,
+        RequestConfig {
+            client: &client,
+            provider: &provider,
+            decode: test_decode(body["model"].as_str().unwrap()),
+            stream_options: StreamOptions::enabled(),
+        },
+    );
+    let (http, _) = target
+        .build_request(ResponseMode::SseStream, &body)
+        .unwrap();
+    assert_eq!(http.url().path(), "/v1/responses");
+    assert_eq!(http.url().query(), Some("api-version=2025-04-01-preview"));
+    assert_eq!(request_json(&http), body);
+    let mut native: CreateResponseRequest = serde_json::from_value(body.clone()).unwrap();
+    native.background = Some(true);
+    native.background_options = Some(BackgroundOptions {
+        completion_window: Some(BackgroundCompletionWindow::Hours2),
+        continuation_id: None,
+    });
+    assert!(
+        target
+            .build_request(ResponseMode::SseStream, &native)
+            .is_err()
+    );
+    native.stream = Some(false);
+    let (background, _) = target
+        .build_request(ResponseMode::UnaryBytes, &native)
+        .unwrap();
+    assert_eq!(
+        request_json(&background)["background_options"]["completion_window"],
+        "2h"
+    );
+    native.background = Some(false);
+    assert!(
+        target
+            .build_request(ResponseMode::UnaryBytes, &native)
+            .is_err()
+    );
+
+    // 在正式序列化器生成的触发项之后追加下一轮输入，构建器应拒绝该顺序。
+    let history = [documented_user(&body["input"][1]["content"][0]["text"])];
+    let model = test_decode(native.model.as_deref().unwrap()).model_id;
+    let limit = MaxOutputTokens::try_new(native.max_output_tokens.unwrap()).unwrap();
+    let config = InferenceConfig::new(&model, limit).with_stream(true);
+    let compact =
+        SerializationRequest::from_items(&history, &config).with_mode(RequestMode::CompactTrigger);
+    let (trigger, _) = target
+        .build_request(
+            ResponseMode::SseStream,
+            &compact.view(ApiProtocol::OpenAiResponses),
+        )
+        .unwrap();
+    let mut continued = request_json(&trigger);
+    let input = continued["input"].as_array_mut().unwrap();
+    assert_eq!(input.last().unwrap()["type"], "compaction_trigger");
+    input.push(body["input"][1].clone());
+    assert!(
+        target
+            .build_request(ResponseMode::SseStream, &continued)
+            .is_err()
+    );
+
+    let mut mixed = body;
+    mixed["stream_options"] = find_cassette("annotations_stream").request["stream_options"].take();
+    assert!(
+        target
+            .build_request(ResponseMode::SseStream, &mixed)
+            .is_err()
+    );
 }
 
 async fn spawn_single_response_server(

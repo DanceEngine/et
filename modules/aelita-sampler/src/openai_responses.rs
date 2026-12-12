@@ -6,34 +6,32 @@ use std::task::{Context, Poll};
 use std::time::Instant;
 
 use aelita_protocol::openai::completions::input::RefusalContentPart;
+use aelita_protocol::openai::responses::compaction::CompactItem;
 use aelita_protocol::openai::responses::events::ResponsesStreamEvent;
 use aelita_protocol::openai::responses::items::{
-    Annotation as ProtoAnnotation, ItemStatus, OutputContent as ProtoOutputContent,
-    OutputItem as ProtoOutputItem, WebSearchAction,
+    Annotation as ProtoAnnotation, CompactionOutputItem, ItemStatus,
+    OutputContent as ProtoOutputContent, OutputItem as ProtoOutputItem, WebSearchAction,
 };
 use aelita_protocol::openai::responses::types::{
     IncompleteDetails, IncompleteReason, Response, ResponseError, ResponseStatus, ResponseUsage,
 };
 use aelita_types::basic_types::{ContentBlock, Text, Thinking, ToolCallResult, ToolInput, ToolUse};
-use aelita_types::context::AssistantItem;
+use aelita_types::context::{AssistantItem, CompactionOrigin, NativeCompaction};
 use aelita_types::id::{
-    DurationMs, ModelFingerprint, ModelId, ProviderMessageId, ResponseId, Timestamp, ToolCallId,
+    EndpointUrl, ModelFingerprint, ModelId, ProviderMessageId, ResponseId, Timestamp, ToolCallId,
 };
-use aelita_types::protocol::{ReasoningEffort, StopReason, Usage};
+use aelita_types::protocol::{ApiProtocol, ReasoningEffort, StopReason, Usage};
 use bytes::Bytes;
 use futures::Stream;
 use pin_project_lite::pin_project;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::anthropic::{FrameStepOutcome, UnaryDecodeError};
-use crate::client::{
-    DecodeContext, RequestConfig, build_openai_headers, build_post_request, join_endpoint_url,
-    parse_http_status,
-};
+use crate::client::{DecodeContext, RequestConfig};
 use crate::doom_loop::DoomLoopSignal;
 use crate::error::{
-    ApiErrorCode, TransportError, collect_header_pairs, decode_http_error, incomplete_stream,
-    is_recoverable_stream_error, parse_retry_after_struct, probe_wire_error, protocol_error,
+    ApiErrorCode, TransportError, incomplete_stream, is_recoverable_stream_error,
+    parse_retry_after_struct, probe_wire_error, protocol_error,
 };
 use crate::event::{
     Annotation, CompletedMessage, ContentBlockBoundary, ContentBlockType, DeltaEvent, FileCitation,
@@ -41,13 +39,14 @@ use crate::event::{
     StreamStarted, ToolInputJsonDelta, ToolUseIdentity, UnaryResponse, UrlCitation,
 };
 use crate::metadata::{
-    extract_header_metadata, now_timestamp, parse_custom_tool_input, parse_model_fingerprint,
-    parse_model_id_opt, parse_model_id_or, parse_provider_message_id, parse_tool_arguments_object,
-    parse_tool_call_id, parse_tool_call_id_opt, parse_tool_name, parse_tool_name_opt,
+    now_timestamp, parse_custom_tool_input, parse_model_fingerprint, parse_model_id_opt,
+    parse_model_id_or, parse_provider_message_id, parse_tool_arguments_object, parse_tool_call_id,
+    parse_tool_call_id_opt, parse_tool_name, parse_tool_name_opt,
 };
 use crate::metrics::{LatencyTracker, TtftOutcome};
+use crate::outbound::Operation;
 use crate::sse::SseStream;
-use crate::types::AttemptNumber;
+use crate::{LlmTarget, ResponseMode, query_unary, query_unary_post};
 
 const PROVIDER: &str = "openai-responses";
 
@@ -65,47 +64,17 @@ pub async fn stream(
     impl Stream<Item = Result<StreamEvent, TransportError>> + Send + Sync + 'static,
     TransportError,
 > {
-    let mut latency = LatencyTracker::new(DurationMs::from(0));
-    latency.begin_attempt();
-    let body_bytes = serde_json::to_vec(body)?;
-    let url = join_endpoint_url(config.request.provider.base_url, "/responses");
-    let (headers, sent_credential) =
-        build_openai_headers(config.request.provider, config.user_agent, true)?;
-    let http_req = build_post_request(
-        config.request.client,
-        &url,
-        headers,
-        body_bytes,
-        config.request.provider.timeout,
-    )?;
-    latency.mark_request_built();
-
-    let resp = config.request.client.execute(http_req).await?;
-    if !resp.status().is_success() {
-        return Err(decode_http_error(resp, sent_credential).await?);
-    }
-
-    let status = parse_http_status(resp.status().as_u16())?;
-    let response_headers_ms = latency.mark_headers_received();
-    let resp_headers = collect_header_pairs(resp.headers());
-    let header_metadata = extract_header_metadata(resp.headers());
-    let started = StreamStarted {
-        status,
-        headers: resp_headers,
-        started_at: now_timestamp(),
-        queue_wait_ms: DurationMs::from(0),
-        response_headers_ms,
-        attempt: AttemptNumber::first(),
-    };
-    let sse = SseStream::new(resp.bytes_stream());
-
+    let opened = LlmTarget::OpenAiResponses(config)
+        .send(Operation::Generate, ResponseMode::SseStream, body)
+        .await?;
     Ok(OpenAiResponsesUnifiedStream::new(
-        sse,
-        config.request.decode,
-        config.request.stream_options.emit_deltas,
-        latency,
-        started,
-        header_metadata,
+        SseStream::new(opened.response.bytes_stream()),
+        opened.decode,
+        opened.base_url,
+        opened.stream_options.emit_deltas,
+        opened.latency,
+        opened.started,
+        opened.header_metadata,
     ))
 }
 
@@ -114,61 +83,85 @@ pub async fn complete(
     config: OpenAiResponsesConfig<'_>,
     body: &(impl Serialize + Sync),
 ) -> Result<UnaryResponse, TransportError> {
-    let mut latency = LatencyTracker::new(DurationMs::from(0));
-    latency.begin_attempt();
-    let body_bytes = serde_json::to_vec(body)?;
-    let url = join_endpoint_url(config.request.provider.base_url, "/responses");
-    let (headers, sent_credential) =
-        build_openai_headers(config.request.provider, config.user_agent, false)?;
-    let http_req = build_post_request(
-        config.request.client,
-        &url,
-        headers,
-        body_bytes,
-        config.request.provider.timeout,
-    )?;
-    latency.mark_request_built();
+    query_unary(LlmTarget::OpenAiResponses(config), body).await
+}
 
-    let resp = config.request.client.execute(http_req).await?;
-    if !resp.status().is_success() {
-        return Err(decode_http_error(resp, sent_credential).await?);
+/// 将 RequestMode::Compact 的请求发往独立压缩端点，返回可整体回放的上下文窗口。
+pub async fn compact(
+    config: OpenAiResponsesConfig<'_>,
+    body: &(impl Serialize + Sync),
+) -> Result<UnaryResponse, TransportError> {
+    query_unary_post(
+        LlmTarget::OpenAiResponses(config),
+        Operation::ResponsesCompact,
+        body,
+    )
+    .await
+}
+
+// 压缩结果包含用户输入和调用结果，必须按 CompactItem 保留原顺序，不能当作助手输出逐项转换。
+#[derive(Deserialize)]
+struct CompactedWindow {
+    id: String,
+    object: String,
+    output: Vec<CompactItem>,
+    usage: ResponseUsage,
+}
+
+pub(crate) fn decode_compact_bytes(
+    raw_bytes: &[u8],
+    decode: &DecodeContext,
+    base_url: &str,
+    received_at: Timestamp,
+) -> Result<(Option<ModelMetadata>, CompletedMessage), Box<UnaryDecodeError>> {
+    let window: CompactedWindow = serde_json::from_slice(raw_bytes).map_err(|err| {
+        Box::new(UnaryDecodeError {
+            error: probe_wire_error(raw_bytes).unwrap_or_else(|| TransportError::from(err)),
+            received_usage: None,
+        })
+    })?;
+    let usage = Some(convert_responses_usage(&window.usage, 0));
+    if window.object != "response.compaction" {
+        return Err(Box::new(UnaryDecodeError {
+            error: protocol_error(PROVIDER, "expected a response.compaction window"),
+            received_usage: usage,
+        }));
     }
-
-    let status = parse_http_status(resp.status().as_u16())?;
-    let response_headers_ms = latency.mark_headers_received();
-    let resp_headers = collect_header_pairs(resp.headers());
-    let header_metadata = extract_header_metadata(resp.headers());
-    let started_at = now_timestamp();
-    let started = StreamStarted {
-        status,
-        headers: resp_headers,
-        started_at,
-        queue_wait_ms: DurationMs::from(0),
-        response_headers_ms,
-        attempt: AttemptNumber::first(),
+    let block = compact_window(window.output, base_url, &decode.model_id).map_err(|error| {
+        Box::new(UnaryDecodeError {
+            error,
+            received_usage: usage,
+        })
+    })?;
+    let id = parse_provider_message_id(&window.id);
+    let assistant = AssistantItem::new(
+        ResponseId::now_v7(),
+        received_at,
+        decode.model_id.clone(),
+        decode.reasoning_effort,
+        vec![block],
+    );
+    let assistant = match &id {
+        Some(id) => assistant.with_provider_id(id.clone()),
+        None => assistant,
     };
-    let raw_bytes = resp.bytes().await?;
-    let received = Instant::now();
-    latency.record_content_frame_at(received);
-    let (wire_meta, message) =
-        decode_unary_bytes(&raw_bytes, &config.request.decode, started_at).map_err(|e| e.error)?;
-    let metadata = merge_header_and_wire_metadata(header_metadata, wire_meta);
-    let ended = StreamEnded {
-        ended_at: now_timestamp(),
-        metrics: Box::new(latency.finish(received)),
-        doom_loop_signals: Vec::new(),
-    };
-    Ok(UnaryResponse {
-        started,
-        metadata,
-        message,
-        ended,
-    })
+    Ok((
+        None,
+        CompletedMessage {
+            id,
+            messages: vec![assistant],
+            complete: true,
+            stop_reason: Some(StopReason::EndTurn),
+            stop_sequence: None,
+            usage,
+        },
+    ))
 }
 
 pub(crate) fn decode_unary_bytes(
     raw_bytes: &[u8],
     decode: &DecodeContext,
+    base_url: &str,
     received_at: Timestamp,
 ) -> Result<(Option<ModelMetadata>, CompletedMessage), Box<UnaryDecodeError>> {
     let raw: Response = match serde_json::from_slice(raw_bytes) {
@@ -206,29 +199,14 @@ pub(crate) fn decode_unary_bytes(
     } else {
         Some(wire_meta)
     };
-    let message = raw_response_to_completed(raw, decode, received_at).map_err(|error| {
-        Box::new(UnaryDecodeError {
-            error,
-            received_usage: usage,
-        })
-    })?;
+    let message =
+        raw_response_to_completed(raw, decode, base_url, received_at).map_err(|error| {
+            Box::new(UnaryDecodeError {
+                error,
+                received_usage: usage,
+            })
+        })?;
     Ok((wire_meta_opt, message))
-}
-
-fn merge_header_and_wire_metadata(
-    header_metadata: Option<ModelMetadata>,
-    wire_metadata: Option<ModelMetadata>,
-) -> Option<ModelMetadata> {
-    match (header_metadata, wire_metadata) {
-        (Some(mut header), Some(wire)) => {
-            header.model_id = wire.model_id;
-            header.model_fingerprint = wire.model_fingerprint;
-            Some(header)
-        }
-        (Some(header), None) => Some(header),
-        (None, Some(wire)) => Some(wire),
-        (None, None) => None,
-    }
 }
 
 struct ResponsesItemState {
@@ -260,6 +238,7 @@ impl ResponsesItemState {
 /// 可被直接拉取流与 Actor 任务复用的 OpenAI Responses SSE 帧解码状态机。
 pub(crate) struct OpenAiResponsesStreamDecoder {
     decode: DecodeContext,
+    base_url: String,
     emit_deltas: bool,
     received_at: Timestamp,
     wire_metadata_emitted: bool,
@@ -272,9 +251,15 @@ pub(crate) struct OpenAiResponsesStreamDecoder {
 }
 
 impl OpenAiResponsesStreamDecoder {
-    pub(crate) fn new(decode: DecodeContext, emit_deltas: bool, received_at: Timestamp) -> Self {
+    pub(crate) fn new(
+        decode: DecodeContext,
+        base_url: &str,
+        emit_deltas: bool,
+        received_at: Timestamp,
+    ) -> Self {
         Self {
             decode,
+            base_url: base_url.to_owned(),
             emit_deltas,
             received_at,
             wire_metadata_emitted: false,
@@ -372,6 +357,7 @@ impl<S> OpenAiResponsesUnifiedStream<S> {
     fn new(
         sse: SseStream<S>,
         decode: DecodeContext,
+        base_url: &str,
         emit_deltas: bool,
         latency: LatencyTracker,
         started: StreamStarted,
@@ -387,6 +373,7 @@ impl<S> OpenAiResponsesUnifiedStream<S> {
             inner: Some(sse),
             decoder: Some(OpenAiResponsesStreamDecoder::new(
                 decode,
+                base_url,
                 emit_deltas,
                 received_at,
             )),
@@ -1085,10 +1072,15 @@ fn emit_done_item_blocks(
             }));
             Ok(true)
         }
-        ProtoOutputItem::Compaction(_) => Err(protocol_error(
-            PROVIDER,
-            "normal generation stream contained unexpected compaction output item",
-        )),
+        ProtoOutputItem::Compaction(item) => {
+            // 实时事件与终态回放分别拥有压缩载荷，终态仍保留原始 done 条目。
+            let block = compaction_block(item.clone(), &state.base_url, &state.decode.model_id)?;
+            pending.push_back(StreamEvent::ContentBlock(StreamContentBlock {
+                index: output_idx,
+                block,
+            }));
+            Ok(true)
+        }
         ProtoOutputItem::FunctionCallOutput(_)
         | ProtoOutputItem::FileSearchCall(_)
         | ProtoOutputItem::ComputerCall(_)
@@ -1175,7 +1167,7 @@ fn terminal_flush(
         }
         (out, emitted)
     } else {
-        backfill_reasoning_items(response.output, state.items)
+        backfill_replay_items(response.output, state.items)
     };
 
     let usage = match response.usage.as_ref() {
@@ -1196,6 +1188,7 @@ fn terminal_flush(
         status,
         usage,
         decode: &state.decode,
+        base_url: &state.base_url,
         model_id,
         reply_effort,
         provider_id: provider_id.as_ref(),
@@ -1249,6 +1242,7 @@ fn terminal_flush(
 fn raw_response_to_completed(
     raw: Response,
     decode: &DecodeContext,
+    base_url: &str,
     received_at: Timestamp,
 ) -> Result<CompletedMessage, TransportError> {
     if raw.status == ResponseStatus::Failed {
@@ -1283,6 +1277,7 @@ fn raw_response_to_completed(
         status,
         usage,
         decode,
+        base_url,
         model_id,
         reply_effort,
         provider_id: provider_id.as_ref(),
@@ -1312,6 +1307,7 @@ struct OutputItemsContext<'a> {
     status: ResponseStatus,
     usage: Option<Usage>,
     decode: &'a DecodeContext,
+    base_url: &'a str,
     model_id: ModelId,
     reply_effort: ReasoningEffort,
     provider_id: Option<&'a ProviderMessageId>,
@@ -1319,135 +1315,92 @@ struct OutputItemsContext<'a> {
     received_at: Timestamp,
 }
 
-fn take_matching_encrypted_content(
-    done_item: &mut ProtoOutputItem,
-    expected_id: &str,
-) -> Option<String> {
-    match done_item {
-        ProtoOutputItem::Reasoning(done_reasoning) if done_reasoning.id == expected_id => {
-            done_reasoning.encrypted_content.take()
-        }
-        ProtoOutputItem::Reasoning(_)
-        | ProtoOutputItem::Compaction(_)
-        | ProtoOutputItem::Message(_)
-        | ProtoOutputItem::FunctionCall(_)
-        | ProtoOutputItem::FunctionCallOutput(_)
-        | ProtoOutputItem::WebSearchCall(_)
-        | ProtoOutputItem::FileSearchCall(_)
-        | ProtoOutputItem::ComputerCall(_)
-        | ProtoOutputItem::ComputerCallOutput(_)
-        | ProtoOutputItem::CodeInterpreterCall(_)
-        | ProtoOutputItem::ImageGenerationCall(_)
-        | ProtoOutputItem::LocalShellCall(_)
-        | ProtoOutputItem::LocalShellCallOutput(_)
-        | ProtoOutputItem::ShellCall(_)
-        | ProtoOutputItem::ShellCallOutput(_)
-        | ProtoOutputItem::ApplyPatchCall(_)
-        | ProtoOutputItem::ApplyPatchCallOutput(_)
-        | ProtoOutputItem::McpCall(_)
-        | ProtoOutputItem::McpListTools(_)
-        | ProtoOutputItem::McpApprovalRequest(_)
-        | ProtoOutputItem::McpApprovalResponse(_)
-        | ProtoOutputItem::CustomToolCall(_)
-        | ProtoOutputItem::CustomToolCallOutput(_)
-        | ProtoOutputItem::Program(_)
-        | ProtoOutputItem::ProgramOutput(_)
-        | ProtoOutputItem::ToolSearchCall(_)
-        | ProtoOutputItem::ToolSearchOutput(_)
-        | ProtoOutputItem::AdditionalTools(_)
-        | ProtoOutputItem::AgentMessage(_)
-        | ProtoOutputItem::MultiAgentCall(_)
-        | ProtoOutputItem::MultiAgentCallOutput(_)
-        | ProtoOutputItem::Unknown => None,
-    }
+// context_management 可以在普通生成中返回压缩项。保留原请求端点，供序列化层判断能否回放。
+fn compaction_block(
+    item: CompactionOutputItem,
+    base_url: &str,
+    model_id: &ModelId,
+) -> Result<ContentBlock, TransportError> {
+    let compact = CompactItem::Compaction {
+        id: item.id,
+        encrypted_content: item.encrypted_content,
+    };
+    compact_window(vec![compact], base_url, model_id)
 }
 
-fn backfill_reasoning_items(
-    mut response_output: Vec<ProtoOutputItem>,
-    mut items: BTreeMap<usize, ResponsesItemState>,
+fn compact_window(
+    output: Vec<CompactItem>,
+    base_url: &str,
+    model_id: &ModelId,
+) -> Result<ContentBlock, TransportError> {
+    // 原始用户消息也会出现在独立压缩窗口里。只有加密压缩项才能证明该窗口可供下一轮回放。
+    let has_compaction = output.iter().any(|item| {
+        let CompactItem::Compaction {
+            encrypted_content, ..
+        } = item
+        else {
+            return false;
+        };
+        !encrypted_content.is_empty()
+    });
+    if !has_compaction {
+        return Err(protocol_error(
+            PROVIDER,
+            "missing encrypted compaction item",
+        ));
+    }
+    let endpoint = EndpointUrl::try_new(base_url.into())
+        .map_err(|err| protocol_error(PROVIDER, format!("invalid compaction origin: {err}")))?;
+    let origin = CompactionOrigin::new(ApiProtocol::OpenAiResponses, endpoint, model_id.clone());
+    Ok(ContentBlock::Compaction(Box::new(
+        NativeCompaction::responses(origin, output),
+    )))
+}
+
+// 终态可能省略推理或压缩项。按 output_index 补回原位置，保留后续工具调用顺序，避免重复发块。
+fn backfill_replay_items(
+    mut output: Vec<ProtoOutputItem>,
+    items: BTreeMap<usize, ResponsesItemState>,
 ) -> (Vec<ProtoOutputItem>, HashSet<usize>) {
-    let mut present_reasoning_ids: HashSet<String> = HashSet::new();
-    for item in &mut response_output {
-        match item {
-            ProtoOutputItem::Reasoning(reasoning) => {
-                present_reasoning_ids.insert(reasoning.id.clone());
-                if reasoning.encrypted_content.is_none() {
-                    for entry in items.values_mut() {
-                        if let Some(done_item) = entry.done.as_mut()
-                            && let Some(enc) =
-                                take_matching_encrypted_content(done_item, reasoning.id.as_str())
-                        {
-                            reasoning.encrypted_content = Some(enc);
-                            break;
-                        }
-                    }
-                }
-            }
-            ProtoOutputItem::Compaction(_)
-            | ProtoOutputItem::Message(_)
-            | ProtoOutputItem::FunctionCall(_)
-            | ProtoOutputItem::FunctionCallOutput(_)
-            | ProtoOutputItem::WebSearchCall(_)
-            | ProtoOutputItem::FileSearchCall(_)
-            | ProtoOutputItem::ComputerCall(_)
-            | ProtoOutputItem::ComputerCallOutput(_)
-            | ProtoOutputItem::CodeInterpreterCall(_)
-            | ProtoOutputItem::ImageGenerationCall(_)
-            | ProtoOutputItem::LocalShellCall(_)
-            | ProtoOutputItem::LocalShellCallOutput(_)
-            | ProtoOutputItem::ShellCall(_)
-            | ProtoOutputItem::ShellCallOutput(_)
-            | ProtoOutputItem::ApplyPatchCall(_)
-            | ProtoOutputItem::ApplyPatchCallOutput(_)
-            | ProtoOutputItem::McpCall(_)
-            | ProtoOutputItem::McpListTools(_)
-            | ProtoOutputItem::McpApprovalRequest(_)
-            | ProtoOutputItem::McpApprovalResponse(_)
-            | ProtoOutputItem::CustomToolCall(_)
-            | ProtoOutputItem::CustomToolCallOutput(_)
-            | ProtoOutputItem::Program(_)
-            | ProtoOutputItem::ProgramOutput(_)
-            | ProtoOutputItem::ToolSearchCall(_)
-            | ProtoOutputItem::ToolSearchOutput(_)
-            | ProtoOutputItem::AdditionalTools(_)
-            | ProtoOutputItem::AgentMessage(_)
-            | ProtoOutputItem::MultiAgentCall(_)
-            | ProtoOutputItem::MultiAgentCallOutput(_)
-            | ProtoOutputItem::Unknown => {}
-        }
-    }
-
-    let mut prepended: Vec<(ProtoOutputItem, bool)> = Vec::new();
-    let mut emitted_orig_indices: HashSet<usize> = HashSet::new();
-    for (idx, entry) in items {
-        if entry.blocks_emitted {
-            emitted_orig_indices.insert(idx);
-        }
-        match entry.done {
-            Some(ProtoOutputItem::Reasoning(r)) if !present_reasoning_ids.contains(&r.id) => {
-                prepended.push((ProtoOutputItem::Reasoning(r), entry.blocks_emitted));
-            }
-            Some(_) | None => {}
-        }
-    }
-
-    let prepend_count = prepended.len();
-    let mut merged = Vec::with_capacity(prepend_count + response_output.len());
     let mut emitted = HashSet::new();
-    for (item, was_emitted) in prepended {
-        if was_emitted {
-            emitted.insert(merged.len());
+    for (index, entry) in items {
+        if entry.blocks_emitted {
+            emitted.insert(index);
         }
-        merged.push(item);
-    }
-    for (orig_idx, item) in response_output.into_iter().enumerate() {
-        let lookup_idx = orig_idx + prepend_count;
-        if emitted_orig_indices.contains(&lookup_idx) {
-            emitted.insert(merged.len());
+        let Some(done @ (ProtoOutputItem::Reasoning(_) | ProtoOutputItem::Compaction(_))) =
+            entry.done
+        else {
+            continue;
+        };
+        // compaction.id 可省略，两个不同的无 ID 压缩项不能合并。
+        let same_item = |item: &ProtoOutputItem| {
+            let (ProtoOutputItem::Compaction(a), ProtoOutputItem::Compaction(b)) = (item, &done)
+            else {
+                return item.identity() == done.identity();
+            };
+            match (&a.id, &b.id) {
+                (Some(left), Some(right)) => left == right,
+                (None, _) | (_, None) => a.encrypted_content == b.encrypted_content,
+            }
+        };
+        let position = match output.get(index) {
+            Some(item) if same_item(item) => Some(index),
+            Some(_) | None => output.iter().position(same_item),
+        };
+        let Some(existing) = position.and_then(|i| output.get_mut(i)) else {
+            output.insert(index.min(output.len()), done);
+            continue;
+        };
+        let (ProtoOutputItem::Reasoning(target), ProtoOutputItem::Reasoning(source)) =
+            (existing, done)
+        else {
+            continue;
+        };
+        if target.encrypted_content.is_none() {
+            target.encrypted_content = source.encrypted_content;
         }
-        merged.push(item);
     }
-    (merged, emitted)
+    (output, emitted)
 }
 
 struct ConvertedOutputItems {
@@ -1574,11 +1527,8 @@ fn convert_output_items(
                     text,
                 )));
             }
-            ProtoOutputItem::Compaction(_) => {
-                return Err(protocol_error(
-                    PROVIDER,
-                    "normal generation response contained unexpected compaction output item",
-                ));
+            ProtoOutputItem::Compaction(item) => {
+                content.push(compaction_block(item, ctx.base_url, &ctx.decode.model_id)?);
             }
             ProtoOutputItem::FunctionCallOutput(_)
             | ProtoOutputItem::FileSearchCall(_)

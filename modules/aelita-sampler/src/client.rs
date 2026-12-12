@@ -3,20 +3,28 @@
 use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::time::Duration;
 
-use aelita_types::id::{HttpStatusCode, ModelId};
-use aelita_types::protocol::ReasoningEffort;
-use reqwest::header::{
-    ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, USER_AGENT,
-};
+use aelita_types::id::{DurationMs, HttpStatusCode, ModelId};
+use aelita_types::protocol::{ApiProtocol, ReasoningEffort};
+use bytes::{Bytes, BytesMut};
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, USER_AGENT};
 use reqwest::redirect::Policy as RedirectPolicy;
-use reqwest::{Client, Proxy, Request};
+use reqwest::{Client, ClientBuilder, Proxy, Request, Response, retry};
+use serde::Serialize;
+use tokio::time::timeout;
 use url::Url;
 
+use crate::LlmTarget;
+use crate::endpoint::{error_detail, join_endpoint_url};
 use crate::error::{
     InvalidProxyUrlError, ProxyError, SentCredentialState, TransportError,
-    UnsupportedProxySchemeError,
+    UnsupportedProxySchemeError, collect_header_pairs, decode_http_error,
 };
-use crate::types::CredentialSuffix;
+use crate::event::{ModelMetadata, StreamStarted};
+use crate::metadata::{extract_header_metadata, now_timestamp};
+use crate::metrics::LatencyTracker;
+use crate::outbound::{Operation, insert_header, json_headers, prepare_body, request_json_error};
+use crate::request::ResponseMode;
+use crate::types::{AttemptNumber, CredentialSuffix};
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
 pub const DEFAULT_CLIENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -27,7 +35,7 @@ pub const DEFAULT_HTTP1_ONLY: bool = false;
 pub const DEFAULT_EMIT_DELTAS: bool = true;
 pub const DEFAULT_USER_AGENT: &str = concat!("aelita-sampler/", env!("CARGO_PKG_VERSION"));
 pub const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
-pub const ANTHROPIC_VERSION_2026_10_21: &str = "2026-10-21";
+pub use aelita_protocol::anthropic::types::request::ANTHROPIC_API_VERSION_2026_10_21 as ANTHROPIC_VERSION_2026_10_21;
 
 /// 自定义请求头鉴权。
 #[derive(Clone, Copy)]
@@ -149,7 +157,7 @@ pub struct RequestConfig<'a> {
 }
 
 /// 面向用户的 HTTP 客户端外部配置（仅在外部边界提供具名常量默认值）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ClientConfig {
     pub timeout: Duration,
     pub connect_timeout: Duration,
@@ -159,6 +167,20 @@ pub struct ClientConfig {
     pub http1_only: bool,
     /// 显式出站代理地址；`None` 表示直连，绝不读取进程环境变量。
     pub proxy: Option<String>,
+}
+
+impl Debug for ClientConfig {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        f.debug_struct("ClientConfig")
+            .field("timeout", &self.timeout)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("pool_idle_per_host", &self.pool_idle_per_host)
+            .field("tcp_keepalive", &self.tcp_keepalive)
+            .field("follow_redirects", &self.follow_redirects)
+            .field("http1_only", &self.http1_only)
+            .field("has_proxy", &self.proxy.is_some())
+            .finish()
+    }
 }
 
 impl Default for ClientConfig {
@@ -184,7 +206,7 @@ pub fn parse_proxy(raw: &str) -> Result<Proxy, ProxyError> {
     let parsed = match Url::parse(trimmed) {
         Ok(url) => url,
         Err(err) => {
-            tracing::debug!(%err, url = trimmed, "failed to parse proxy URL");
+            tracing::debug!(%err, "failed to parse proxy URL");
             return Err(ProxyError::UnsupportedScheme(UnsupportedProxySchemeError {
                 url: trimmed.to_owned(),
             }));
@@ -206,9 +228,22 @@ pub fn parse_proxy(raw: &str) -> Result<Proxy, ProxyError> {
     })
 }
 
+/// 两种入口均使用同一套出站路由。代理地址无效时直接报错，避免请求意外直连。
+pub(crate) fn configure_proxy(
+    builder: ClientBuilder,
+    address: Option<&str>,
+) -> Result<ClientBuilder, ProxyError> {
+    let builder = builder.no_proxy();
+    match address {
+        Some(url) => Ok(builder.proxy(parse_proxy(url)?)),
+        None => Ok(builder),
+    }
+}
+
 /// 按显式配置构造可跨请求复用的 `reqwest::Client`（不读环境代理，不持有全局状态）。
 pub fn create_client(config: &ClientConfig) -> Result<Client, TransportError> {
     let mut builder = Client::builder()
+        .retry(retry::never())
         .timeout(config.timeout)
         .connect_timeout(config.connect_timeout)
         .pool_max_idle_per_host(config.pool_idle_per_host)
@@ -217,122 +252,270 @@ pub fn create_client(config: &ClientConfig) -> Result<Client, TransportError> {
             RedirectPolicy::limited(10)
         } else {
             RedirectPolicy::none()
-        })
-        .no_proxy();
+        });
 
     if config.http1_only {
         builder = builder.http1_only();
     }
 
-    match config.proxy.as_deref() {
-        Some(url) => {
-            builder = builder.proxy(parse_proxy(url)?);
-        }
-        None => {
-            // 显式直连模式，不设置出站代理。
-        }
+    Ok(configure_proxy(builder, config.proxy.as_deref())?.build()?)
+}
+
+pub(crate) const MAX_UNARY_BODY_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_ERROR_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+/// 单块直接移交所有权。成功响应必须完整读取，错误响应仅截取诊断所需的前缀。
+pub(crate) async fn read_response_body(
+    mut response: Response,
+    max_bytes: usize,
+    truncate: bool,
+    idle_timeout: Option<Duration>,
+) -> Result<Bytes, TransportError> {
+    if !truncate
+        && response
+            .content_length()
+            .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err(TransportError::BufferOverflow { limit: max_bytes });
     }
-
-    Ok(builder.build()?)
-}
-
-pub(crate) fn join_endpoint_url(base_url: &str, path: &str) -> String {
-    format!("{}{path}", base_url.trim_end_matches('/'))
-}
-
-pub(crate) fn insert_extra_headers(
-    headers: &mut HeaderMap,
-    extra: Option<&[(&str, &str)]>,
-) -> Result<(), TransportError> {
-    match extra {
-        Some(pairs) => {
-            for &(name, value) in pairs {
-                headers.insert(
-                    HeaderName::from_bytes(name.as_bytes())?,
-                    HeaderValue::from_str(value)?,
-                );
+    let mut first = Bytes::new();
+    let mut combined = BytesMut::new();
+    let mut remaining = max_bytes;
+    loop {
+        // 空闲时间只计算等待下一段有效数据的间隔，不能把整个下载时长算作空闲。
+        let next = async {
+            loop {
+                match response.chunk().await {
+                    Ok(Some(chunk)) if chunk.is_empty() => continue,
+                    Ok(chunk) => return Ok(chunk),
+                    Err(err) => {
+                        return Err(TransportError::StreamBroken {
+                            frames_delivered: 0,
+                            detail: error_detail(&err),
+                        });
+                    }
+                }
             }
-            Ok(())
+        };
+        let chunk = match idle_timeout {
+            Some(idle) => {
+                timeout(idle, next)
+                    .await
+                    .map_err(|_elapsed| TransportError::IdleTimeout {
+                        timeout_ms: DurationMs::from(idle),
+                        frames_delivered: 0,
+                    })?
+            }
+            None => next.await,
+        }?;
+        let Some(mut chunk) = chunk else { break };
+        if chunk.len() > remaining {
+            if !truncate {
+                return Err(TransportError::BufferOverflow { limit: max_bytes });
+            }
+            chunk.truncate(remaining);
         }
-        None => Ok(()),
+        remaining -= chunk.len();
+        if first.is_empty() && combined.is_empty() {
+            first = chunk;
+        } else {
+            if combined.is_empty() {
+                combined.reserve(first.len() + chunk.len());
+                combined.extend_from_slice(&first);
+                first = Bytes::new();
+            }
+            combined.extend_from_slice(&chunk);
+        }
+        if truncate && remaining == 0 {
+            break;
+        }
     }
+    if combined.is_empty() {
+        Ok(first)
+    } else {
+        Ok(combined.freeze())
+    }
+}
+
+// reqwest 调试输出需要同时遮盖标准鉴权头和供应商自定义凭据头。
+fn insert_credential(
+    headers: &mut HeaderMap,
+    name: HeaderName,
+    raw: &str,
+) -> Result<(), TransportError> {
+    let mut value = HeaderValue::from_str(raw)?;
+    value.set_sensitive(true);
+    headers.insert(name, value);
+    Ok(())
 }
 
 pub(crate) fn apply_auth_headers(
     headers: &mut HeaderMap,
     auth: Auth<'_>,
 ) -> Result<SentCredentialState, TransportError> {
-    match auth {
-        Auth::None => Ok(SentCredentialState::Missing),
+    let token = match auth {
+        Auth::None => return Ok(SentCredentialState::Missing),
         Auth::Bearer(token) => {
-            let value = format!("Bearer {token}");
-            headers.insert(AUTHORIZATION, HeaderValue::from_str(&value)?);
-            Ok(SentCredentialState::from_present_suffix(
-                CredentialSuffix::from_token(token),
-            ))
+            insert_credential(headers, AUTHORIZATION, &format!("Bearer {token}"))?;
+            token
         }
-        Auth::Header(auth) => {
-            headers.insert(
-                HeaderName::from_bytes(auth.name.as_bytes())?,
-                HeaderValue::from_str(auth.value)?,
-            );
-            Ok(SentCredentialState::from_present_suffix(
-                CredentialSuffix::from_token(auth.value),
-            ))
+        Auth::Header(header) => {
+            insert_credential(
+                headers,
+                HeaderName::from_bytes(header.name.as_bytes())?,
+                header.value,
+            )?;
+            header.value
         }
-        Auth::BearerAndHeader(auth) => {
-            let value = format!("Bearer {}", auth.bearer);
-            headers.insert(AUTHORIZATION, HeaderValue::from_str(&value)?);
-            headers.insert(
-                HeaderName::from_bytes(auth.header_name.as_bytes())?,
-                HeaderValue::from_str(auth.header_value)?,
-            );
-            Ok(SentCredentialState::from_present_suffix(
-                CredentialSuffix::from_token(auth.bearer),
-            ))
+        Auth::BearerAndHeader(pair) => {
+            let name = HeaderName::from_bytes(pair.header_name.as_bytes())?;
+            if name == AUTHORIZATION {
+                return Err(TransportError::InvalidRequest {
+                    detail: "custom header conflicts with Bearer authorization".to_owned(),
+                });
+            }
+            insert_credential(headers, AUTHORIZATION, &format!("Bearer {}", pair.bearer))?;
+            insert_credential(headers, name, pair.header_value)?;
+            pair.bearer
         }
+    };
+    Ok(SentCredentialState::from_present_suffix(
+        CredentialSuffix::from_token(token),
+    ))
+}
+
+/// HTTP 成功建连后移交给流式或非流式解码器的数据。
+pub(crate) struct OpenedResponse<'a> {
+    pub(crate) operation: Operation,
+    pub(crate) base_url: &'a str,
+    pub(crate) response: Response,
+    pub(crate) started: StreamStarted,
+    pub(crate) header_metadata: Option<ModelMetadata>,
+    pub(crate) latency: LatencyTracker,
+    pub(crate) decode: DecodeContext,
+    pub(crate) stream_options: StreamOptions,
+    pub(crate) protocol: ApiProtocol,
+    pub(crate) reasoning_deltas_cumulative: bool,
+}
+
+impl<'a> LlmTarget<'a> {
+    /// 构建可直接交给 reqwest 发送的 POST 请求，同时返回错误归因所需的凭据状态。
+    pub fn build_request(
+        &self,
+        mode: ResponseMode,
+        body: &impl Serialize,
+    ) -> Result<(Request, SentCredentialState), TransportError> {
+        let (request, sent, _) = self.build_post(Operation::Generate, mode, body)?;
+        Ok((request, sent))
+    }
+
+    fn build_post(
+        &self,
+        operation: Operation,
+        mode: ResponseMode,
+        body: &impl Serialize,
+    ) -> Result<(Request, SentCredentialState, Operation), TransportError> {
+        let mut headers = json_headers(mode);
+        let (request, protocol, path, user_agent) = match self {
+            Self::Anthropic(config) => {
+                insert_header(&mut headers, "anthropic-version", config.api_version)?;
+                for beta in config.beta_features.into_iter().flatten() {
+                    insert_header(&mut headers, "anthropic-beta", beta)?;
+                }
+                (
+                    &config.request,
+                    ApiProtocol::AnthropicMessages,
+                    "/v1/messages",
+                    config.user_agent,
+                )
+            }
+            Self::OpenAiChat(config) => (
+                &config.request,
+                ApiProtocol::OpenAiChatCompletions,
+                "/chat/completions",
+                config.user_agent,
+            ),
+            Self::OpenAiResponses(config) => (
+                &config.request,
+                ApiProtocol::OpenAiResponses,
+                if operation == Operation::ResponsesCompact {
+                    "/responses/compact"
+                } else {
+                    "/responses"
+                },
+                config.user_agent,
+            ),
+        };
+        let provider = request.provider;
+        let url = join_endpoint_url(provider.base_url, path)?;
+        headers.insert(USER_AGENT, HeaderValue::from_str(user_agent)?);
+        for &(name, value) in provider.extra_headers.into_iter().flatten() {
+            insert_header(&mut headers, name, value)?;
+        }
+        let bytes = Bytes::from(serde_json::to_vec(body).map_err(request_json_error)?);
+        let prepared = prepare_body(protocol, operation, mode, &mut headers, bytes)?;
+        let sent = apply_auth_headers(&mut headers, provider.auth)?;
+        let builder = request
+            .client
+            .post(url)
+            .headers(headers)
+            .body(prepared.bytes);
+        let builder = match provider.timeout {
+            Some(timeout) => builder.timeout(timeout),
+            None => builder,
+        };
+        Ok((builder.build()?, sent, prepared.operation))
+    }
+
+    /// 直调只发起一次请求。Actor 独立管理凭据刷新、重试与取消。
+    pub(crate) async fn send(
+        self,
+        operation: Operation,
+        mode: ResponseMode,
+        body: &(impl Serialize + Sync),
+    ) -> Result<OpenedResponse<'a>, TransportError> {
+        let queue_wait_ms = DurationMs::from(0);
+        let mut latency = LatencyTracker::new(queue_wait_ms);
+        latency.begin_attempt();
+        let (http_request, sent, operation) = self.build_post(operation, mode, body)?;
+        latency.mark_request_built();
+        let (request, protocol, reasoning_deltas_cumulative) = match self {
+            Self::Anthropic(config) => (config.request, ApiProtocol::AnthropicMessages, false),
+            Self::OpenAiChat(config) => (
+                config.request,
+                ApiProtocol::OpenAiChatCompletions,
+                config.reasoning_deltas_cumulative,
+            ),
+            Self::OpenAiResponses(config) => (config.request, ApiProtocol::OpenAiResponses, false),
+        };
+        let response = request.client.execute(http_request).await?;
+        if !response.status().is_success() {
+            return Err(decode_http_error(response, sent).await?);
+        }
+        let started = StreamStarted {
+            status: parse_http_status(response.status().as_u16())?,
+            response_headers_ms: latency.mark_headers_received(),
+            headers: collect_header_pairs(response.headers()),
+            started_at: now_timestamp(),
+            queue_wait_ms,
+            attempt: AttemptNumber::first(),
+        };
+        Ok(OpenedResponse {
+            operation,
+            base_url: request.provider.base_url,
+            header_metadata: extract_header_metadata(response.headers()),
+            response,
+            started,
+            latency,
+            decode: request.decode,
+            stream_options: request.stream_options,
+            protocol,
+            reasoning_deltas_cumulative,
+        })
     }
 }
 
-pub(crate) fn build_openai_headers(
-    provider: &ProviderConfig<'_>,
-    user_agent: &str,
-    streaming: bool,
-) -> Result<(HeaderMap, SentCredentialState), TransportError> {
-    let mut headers = HeaderMap::with_capacity(6);
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    if streaming {
-        headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
-    } else {
-        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-    }
-    headers.insert(USER_AGENT, HeaderValue::from_str(user_agent)?);
-    // 扩展头先写入，鉴权头后写入覆盖同名项，防止自定义头篡改凭据。
-    insert_extra_headers(&mut headers, provider.extra_headers)?;
-    let sent_credential = apply_auth_headers(&mut headers, provider.auth)?;
-    Ok((headers, sent_credential))
-}
-
-pub(crate) fn build_post_request(
-    client: &Client,
-    url: &str,
-    headers: HeaderMap,
-    body: Vec<u8>,
-    timeout: Option<Duration>,
-) -> Result<Request, TransportError> {
-    let mut builder = client.post(url).headers(headers).body(body);
-    match timeout {
-        Some(duration) => {
-            builder = builder.timeout(duration);
-        }
-        None => {
-            // 沿用 Client 级别超时配置。
-        }
-    }
-    Ok(builder.build()?)
-}
-
-pub(crate) fn parse_http_status(raw_status: u16) -> Result<HttpStatusCode, TransportError> {
+fn parse_http_status(raw_status: u16) -> Result<HttpStatusCode, TransportError> {
     match HttpStatusCode::try_new(raw_status) {
         Ok(status) => Ok(status),
         Err(err) => Err(TransportError::InvalidRequest {

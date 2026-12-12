@@ -11,6 +11,7 @@ use strum::{AsRefStr, IntoStaticStr};
 use tokio::time::timeout;
 use tracing::field;
 
+use crate::client::configure_proxy;
 use crate::endpoint::{Endpoint, MtlsIdentity, error_detail};
 use crate::error::TransportError;
 use crate::request::DEFAULT_CONNECT_TIMEOUT;
@@ -61,6 +62,7 @@ pub fn configure_http1_client(builder: ClientBuilder, connect_timeout: Duration)
 
 fn build_client(
     mtls: Option<&MtlsIdentity>,
+    proxy: Option<&str>,
     force_http1: bool,
     connect_timeout: Duration,
     pool_idle: Duration,
@@ -70,9 +72,11 @@ fn build_client(
     } else {
         configure_http2_client(Client::builder(), connect_timeout, pool_idle)
     };
-    if let Some(id) = mtls {
-        b = b.identity(id.to_reqwest_identity()?).https_only(true);
-    }
+    b = configure_proxy(b, proxy)?;
+    b = match mtls {
+        Some(id) => b.identity(id.to_reqwest_identity()?).https_only(true),
+        None => b,
+    };
     b.build().map_err(|err| TransportError::InvalidRequest {
         detail: format!("failed to build HTTP client: {}", error_detail(&err)),
     })
@@ -88,6 +92,7 @@ fn shared_client(force_http1: bool) -> Result<Client, TransportError> {
         return Ok(client.clone());
     }
     let built = build_client(
+        None,
         None,
         force_http1,
         DEFAULT_CONNECT_TIMEOUT,
@@ -251,6 +256,7 @@ pub(crate) struct ResolvedClients {
     pub(crate) primary_is_http1: bool,
     shared_http_pool: bool,
     mtls: Option<Arc<MtlsIdentity>>,
+    proxy: Option<Arc<str>>,
     connect_timeout: Duration,
     pool_idle_timeout: Duration,
 }
@@ -264,6 +270,7 @@ impl ResolvedClients {
             Some(ref client) => client,
             None => {
                 let client = if self.mtls.is_none()
+                    && self.proxy.is_none()
                     && self.shared_http_pool
                     && self.connect_timeout == DEFAULT_CONNECT_TIMEOUT
                 {
@@ -271,6 +278,7 @@ impl ResolvedClients {
                 } else {
                     build_client(
                         self.mtls.as_deref(),
+                        self.proxy.as_deref(),
                         true,
                         self.connect_timeout,
                         self.pool_idle_timeout,
@@ -282,11 +290,19 @@ impl ResolvedClients {
     }
 }
 
+/// 缓存按连接配置隔离，避免同一源站切换代理时复用之前的连接。
+#[derive(PartialEq, Eq)]
+struct ClientKey {
+    http1: bool,
+    timeout: Duration,
+    proxy: Option<Arc<str>>,
+}
+
 pub(crate) struct TransportRegistry {
     pub(crate) shared_http_pool: bool,
     pub(crate) pool_idle_timeout: Duration,
-    plain_cache: LruClientCache<(bool, u64)>,
-    mtls_cache: LruClientCache<([u8; 32], bool, u64)>,
+    plain_cache: LruClientCache<ClientKey>,
+    mtls_cache: LruClientCache<([u8; 32], ClientKey)>,
     pub(crate) prewarm: PrewarmTracker,
 }
 
@@ -306,24 +322,35 @@ impl TransportRegistry {
         endpoint: &Endpoint,
         connect_timeout: Duration,
     ) -> Result<ResolvedClients, TransportError> {
-        self.prewarm
-            .note_first_sampling_use(&endpoint.base_url, self.pool_idle_timeout);
-        let timeout_ms = u64::try_from(connect_timeout.as_millis()).unwrap_or(u64::MAX);
+        if endpoint.proxy.is_none() {
+            self.prewarm
+                .note_first_sampling_use(&endpoint.base_url, self.pool_idle_timeout);
+        }
+        let proxy: Option<Arc<str>> = endpoint.proxy.as_deref().map(Arc::from);
+        let key = ClientKey {
+            http1: endpoint.force_http1,
+            timeout: connect_timeout,
+            proxy: proxy.clone(),
+        };
         let pool_idle = self.pool_idle_timeout;
+        let build = || {
+            build_client(
+                endpoint.mtls.as_deref(),
+                endpoint.proxy.as_deref(),
+                endpoint.force_http1,
+                connect_timeout,
+                pool_idle,
+            )
+        };
         let primary = match endpoint.mtls.as_deref() {
-            Some(id) => self
-                .mtls_cache
-                .get_or_insert((id.digest, endpoint.force_http1, timeout_ms), || {
-                    build_client(Some(id), endpoint.force_http1, connect_timeout, pool_idle)
-                })?,
-            None if self.shared_http_pool && connect_timeout == DEFAULT_CONNECT_TIMEOUT => {
+            Some(id) => self.mtls_cache.get_or_insert((id.digest, key), build)?,
+            None if proxy.is_none()
+                && self.shared_http_pool
+                && connect_timeout == DEFAULT_CONNECT_TIMEOUT =>
+            {
                 shared_client(endpoint.force_http1)?
             }
-            None => self
-                .plain_cache
-                .get_or_insert((endpoint.force_http1, timeout_ms), || {
-                    build_client(None, endpoint.force_http1, connect_timeout, pool_idle)
-                })?,
+            None => self.plain_cache.get_or_insert(key, build)?,
         };
         Ok(ResolvedClients {
             primary,
@@ -331,6 +358,7 @@ impl TransportRegistry {
             primary_is_http1: endpoint.force_http1,
             shared_http_pool: self.shared_http_pool,
             mtls: endpoint.mtls.as_ref().map(Arc::clone),
+            proxy,
             connect_timeout,
             pool_idle_timeout: pool_idle,
         })
@@ -340,10 +368,14 @@ impl TransportRegistry {
         if self.shared_http_pool {
             return shared_client(false);
         }
-        let ms = u64::try_from(DEFAULT_CONNECT_TIMEOUT.as_millis()).unwrap_or(u64::MAX);
+        let key = ClientKey {
+            http1: false,
+            timeout: DEFAULT_CONNECT_TIMEOUT,
+            proxy: None,
+        };
         let pool_idle = self.pool_idle_timeout;
-        self.plain_cache.get_or_insert((false, ms), || {
-            build_client(None, false, DEFAULT_CONNECT_TIMEOUT, pool_idle)
+        self.plain_cache.get_or_insert(key, || {
+            build_client(None, None, false, DEFAULT_CONNECT_TIMEOUT, pool_idle)
         })
     }
 }
