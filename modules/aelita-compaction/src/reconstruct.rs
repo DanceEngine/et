@@ -1,24 +1,22 @@
-//! 压缩后上下文确定性重建 Trait（[`ContextReconstructor`]）与预算化默认重建器。
+//! 按调用方提供的快照与可用预算重建压缩后的会话提醒。
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::HashSet;
-use std::fmt::{Arguments, Write as FmtWrite};
 use std::sync::Arc;
 
-use aelita_types::basic_types::{ContentBlock, ToolExecOutput};
+use aelita_types::basic_types::ToolExecOutput;
 use aelita_types::context::{ConversationItem, SyntheticReason};
 use aelita_types::id::Timestamp;
 use aelita_types::prompt::PromptContent;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::error::CompactionError;
 use crate::types::CompactionCarryover;
 use crate::util::grouping::synthetic_compaction_user;
-use crate::util::token::estimate_text_tokens;
-use crate::util::truncation::{
-    allocate_fair_budgets, truncate_middle_bytes, truncate_middle_tokens,
-};
+use crate::util::summary::neutralize_boundary_tags;
+use crate::util::token::{estimate_item_tokens, estimate_items_tokens, estimate_text_tokens};
+use crate::util::truncation::{allocate_fair_budgets, truncate_middle_tokens};
 
 pub const DEFAULT_MAX_RESTORED_FILES: usize = 5;
 pub const DEFAULT_MAX_RESTORED_ARTIFACTS: usize = 5;
@@ -29,7 +27,6 @@ pub const DEFAULT_TOTAL_SKILLS_MAX_TOKENS: u64 = 25_000;
 pub const DEFAULT_TASK_COMMAND_MAX_CHARS: usize = 500;
 pub const DEFAULT_TASK_DESCRIPTION_MAX_CHARS: usize = 200;
 pub const DEFAULT_HANDBACK_TOTAL_MAX_CHARS: usize = 50_000;
-pub const DEFAULT_HANDBACK_MIN_ITEM_CHARS: usize = 4_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReconstructionBudget {
@@ -42,7 +39,6 @@ pub struct ReconstructionBudget {
     pub task_command_max_chars: usize,
     pub task_description_max_chars: usize,
     pub handback_total_max_chars: usize,
-    pub handback_min_item_chars: usize,
 }
 
 impl Default for ReconstructionBudget {
@@ -57,7 +53,6 @@ impl Default for ReconstructionBudget {
             task_command_max_chars: DEFAULT_TASK_COMMAND_MAX_CHARS,
             task_description_max_chars: DEFAULT_TASK_DESCRIPTION_MAX_CHARS,
             handback_total_max_chars: DEFAULT_HANDBACK_TOTAL_MAX_CHARS,
-            handback_min_item_chars: DEFAULT_HANDBACK_MIN_ITEM_CHARS,
         }
     }
 }
@@ -166,126 +161,134 @@ pub struct ReconstructionOutput {
     pub restored_handbacks: usize,
     pub truncated_handbacks: usize,
     pub used_fallback: bool,
+    /// 活跃目标、待执行调用或计划模式正文无法完整装入剩余空间。
+    pub missing_critical_state: bool,
 }
 
-pub trait ContextReconstructor: Send + Sync {
-    fn reconstruct(
-        &self,
-        input: &ReconstructionInput<'_>,
-    ) -> Result<ReconstructionOutput, CompactionError>;
-    fn reconstruct_fallback(&self, input: &ReconstructionInput<'_>) -> ReconstructionOutput;
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct DefaultContextReconstructor {
-    pub budget: ReconstructionBudget,
-}
-impl DefaultContextReconstructor {
-    #[must_use]
-    pub const fn new(budget: ReconstructionBudget) -> Self {
-        Self { budget }
-    }
-}
-
-impl ContextReconstructor for DefaultContextReconstructor {
-    fn reconstruct(
-        &self,
-        input: &ReconstructionInput<'_>,
-    ) -> Result<ReconstructionOutput, CompactionError> {
-        let mut out = ReconstructionOutput::default();
-        if let Some(b) = render_core_and_env_section(input.snapshot, input.carryover) {
-            out.items.push(make_reminder_item("state", b, input.now));
-        }
-        let Some(snap) = input.snapshot else {
-            return Ok(out);
-        };
-        let tail = TailDeduplicationIndex::from_tail(input.retained_tail);
-        if let Some(p) = snap.plan.as_ref() {
-            out.items.push(make_reminder_item(
-                "plan",
-                render_plan_section(p),
-                input.now,
-            ));
-        }
-        let (fb, fn_, an) = render_files_section(
-            &snap.recent_files,
-            &tail,
-            self.budget,
-            input.bytes_per_token,
-        );
-        out.restored_files = fn_;
-        out.restored_artifacts = an;
-        if let Some(b) = fb {
-            out.items.push(make_reminder_item("files", b, input.now));
-        }
-        let (sb, sn, reload) = render_skills_section(
-            &snap.invoked_skills,
-            &tail,
-            self.budget,
-            input.bytes_per_token,
-        );
-        out.restored_skills = sn;
-        out.skills_to_reload = reload;
-        if let Some(b) = sb {
-            out.items.push(make_reminder_item("skills", b, input.now));
-        }
-        if let Some((b, n)) = render_tasks_section(&snap.active_tasks, self.budget) {
-            out.restored_tasks = n;
-            out.items.push(make_reminder_item("tasks", b, input.now));
-        }
-        if let Some((b, n, t)) = render_handbacks_section(&snap.pending_handbacks, self.budget) {
-            out.restored_handbacks = n;
-            out.truncated_handbacks = t;
-            out.items
-                .push(make_reminder_item("handbacks", b, input.now));
-        }
-        for (idx, extra) in snap.extra_reminders.iter().enumerate() {
-            let trimmed = extra.trim();
-            if !trimmed.is_empty() {
-                let key = idx.to_string();
-                if trimmed.len() == extra.len() {
-                    out.items
-                        .push(make_reminder_item(&key, Arc::clone(extra), input.now));
-                } else {
-                    out.items.push(make_reminder_item(&key, trimmed, input.now));
-                }
-            }
-        }
-        Ok(out)
+/// 完整重建超出可用空间时，保留当前目标、活跃计划和待交还结果。
+#[must_use]
+pub fn reconstruct_context(
+    input: &ReconstructionInput<'_>,
+    budget: ReconstructionBudget,
+    available_tokens: u64,
+) -> ReconstructionOutput {
+    let mut output = ReconstructionOutput::default();
+    output.items.extend(
+        render_core_and_env_section(input.snapshot, input.carryover)
+            .map(|body| make_reminder_item("state", body, input.now)),
+    );
+    restore_snapshot(input, budget, &mut output);
+    if estimate_items_tokens(&output.items, input.bytes_per_token) <= available_tokens {
+        return output;
     }
 
-    fn reconstruct_fallback(&self, input: &ReconstructionInput<'_>) -> ReconstructionOutput {
-        let mut out = ReconstructionOutput {
-            used_fallback: true,
-            ..ReconstructionOutput::default()
+    // 完整恢复超窗时逐项验收关键态，避免在任意位置切断提醒边界。
+    let mut remaining = available_tokens;
+    let mut critical = ReconstructionOutput {
+        used_fallback: true,
+        ..ReconstructionOutput::default()
+    };
+    let mut state = String::from("<post-compaction-state fallback=\"true\">\n");
+    let header = state.len();
+    append_carryover_and_goal(&mut state, input.carryover, input.snapshot, "");
+    if state.len() > header {
+        state.push_str("</post-compaction-state>");
+        let item = make_reminder_item("fallback_state", state, input.now);
+        let cost = estimate_item_tokens(&item, input.bytes_per_token);
+        if cost <= remaining {
+            critical.items.push(item);
+            remaining -= cost;
+        } else {
+            critical.missing_critical_state = true;
+        }
+    }
+    let Some(data) = input.snapshot else {
+        return critical;
+    };
+    critical.skills_to_reload = data
+        .invoked_skills
+        .iter()
+        .map(|skill| Arc::clone(&skill.name))
+        .collect();
+    let plan = data
+        .plan
+        .as_ref()
+        .filter(|plan| plan.in_plan_mode)
+        .map(|plan| make_reminder_item("fallback_plan", render_plan_section(plan), input.now));
+    critical.items.extend(plan.filter(|item| {
+        let cost = estimate_item_tokens(item, input.bytes_per_token);
+        if cost > remaining {
+            critical.missing_critical_state = true;
+            return false;
+        }
+        remaining -= cost;
+        true
+    }));
+    let Some((body, count, truncated)) = render_handbacks_section(&data.pending_handbacks, budget)
+    else {
+        return critical;
+    };
+    let item = make_reminder_item("fallback_handbacks", body, input.now);
+    if estimate_item_tokens(&item, input.bytes_per_token) <= remaining {
+        critical.items.push(item);
+        critical.restored_handbacks = count;
+        critical.truncated_handbacks = truncated;
+    }
+    critical
+}
+
+fn restore_snapshot(
+    input: &ReconstructionInput<'_>,
+    budget: ReconstructionBudget,
+    out: &mut ReconstructionOutput,
+) {
+    let Some(data) = input.snapshot else { return };
+    let tail = TailDeduplicationIndex::from_tail(input.retained_tail);
+    out.items.extend(
+        data.plan
+            .as_ref()
+            .map(|plan| make_reminder_item("plan", render_plan_section(plan), input.now)),
+    );
+    let (files, count, artifacts) =
+        render_files_section(&data.recent_files, &tail, budget, input.bytes_per_token);
+    out.restored_files = count;
+    out.restored_artifacts = artifacts;
+    out.items
+        .extend(files.map(|body| make_reminder_item("files", body, input.now)));
+
+    let (skills, count, reload) =
+        render_skills_section(&data.invoked_skills, &tail, budget, input.bytes_per_token);
+    out.restored_skills = count;
+    out.skills_to_reload = reload;
+    out.items
+        .extend(skills.map(|body| make_reminder_item("skills", body, input.now)));
+
+    out.restored_tasks = data.active_tasks.len();
+    out.items.extend(
+        render_tasks_section(&data.active_tasks, budget)
+            .map(|body| make_reminder_item("tasks", body, input.now)),
+    );
+    out.items.extend(
+        render_handbacks_section(&data.pending_handbacks, budget).map(
+            |(body, restored, truncated)| {
+                out.restored_handbacks = restored;
+                out.truncated_handbacks = truncated;
+                make_reminder_item("handbacks", body, input.now)
+            },
+        ),
+    );
+    for (idx, extra) in data.extra_reminders.iter().enumerate() {
+        let trimmed = extra.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let text = if trimmed.len() == extra.len() {
+            Arc::clone(extra)
+        } else {
+            Arc::from(trimmed)
         };
-        let mut critical = String::from("<post-compaction-state fallback=\"true\">\n");
-        let hdr = critical.len();
-        append_carryover_and_goal(&mut critical, input.carryover, input.snapshot, "");
-        if critical.len() > hdr {
-            critical.push_str("</post-compaction-state>");
-            out.items
-                .push(make_reminder_item("fallback_state", critical, input.now));
-        }
-        let Some(snap) = input.snapshot else {
-            return out;
-        };
-        if let Some(p) = snap.plan.as_ref()
-            && p.in_plan_mode
-        {
-            out.items.push(make_reminder_item(
-                "fallback_plan",
-                render_plan_section(p),
-                input.now,
-            ));
-        }
-        if let Some((b, n, t)) = render_handbacks_section(&snap.pending_handbacks, self.budget) {
-            out.restored_handbacks = n;
-            out.truncated_handbacks = t;
-            out.items
-                .push(make_reminder_item("fallback_handbacks", b, input.now));
-        }
-        out
+        out.items
+            .push(make_reminder_item(&idx.to_string(), text, input.now));
     }
 }
 
@@ -324,34 +327,43 @@ impl<'a> TailDeduplicationIndex<'a> {
                 ConversationItem::ToolResult(tr) => {
                     result_ids.insert(tr.tool_call_id.as_str());
                     for p in &tr.content {
-                        if let ToolExecOutput::Text(t) = p {
-                            idx.push_slice(t.as_str());
-                        }
+                        let ToolExecOutput::Text(text) = p else {
+                            continue;
+                        };
+                        idx.push_slice(text.as_str());
                     }
                 }
                 ConversationItem::User(u)
                     if u.synthetic_reason == SyntheticReason::SystemReminder =>
                 {
                     for p in &u.prompt.content {
-                        if let PromptContent::Text(t) = p {
-                            idx.push_slice(t.as_str());
-                        }
+                        let PromptContent::Text(text) = p else {
+                            continue;
+                        };
+                        idx.push_slice(text.as_str());
                     }
                 }
-                _ => {}
+                ConversationItem::User(_)
+                | ConversationItem::Assistant(_)
+                | ConversationItem::System(_)
+                | ConversationItem::Reasoning(_)
+                | ConversationItem::BackendToolCall(_)
+                | ConversationItem::Compaction(_)
+                | ConversationItem::MessagesPause(_)
+                | ConversationItem::ResponsesOutput(_) => continue,
             }
         }
-        if !result_ids.is_empty() {
-            for item in tail {
-                if let ConversationItem::Assistant(a) = item {
-                    for b in &a.content {
-                        if let ContentBlock::ToolUse(tu) = b
-                            && result_ids.contains(tu.id.as_str())
-                        {
-                            idx.completed_tool_calls
-                                .push((tu.name.as_str(), &tu.input.0));
-                        }
-                    }
+        if result_ids.is_empty() {
+            return idx;
+        }
+        for item in tail {
+            let ConversationItem::Assistant(assistant) = item else {
+                continue;
+            };
+            for call in assistant.tool_uses() {
+                if result_ids.contains(call.id.as_str()) {
+                    idx.completed_tool_calls
+                        .push((call.name.as_str(), call.input.as_value()));
                 }
             }
         }
@@ -380,6 +392,7 @@ impl<'a> TailDeduplicationIndex<'a> {
     }
 
     fn has_tag_attribute(&self, prefix: &str, val: &str) -> bool {
+        let val = attribute(val);
         let min_len = prefix.len().saturating_add(val.len()).saturating_add(1);
         if !self.has_restored_tag || min_len > self.max_slice_len {
             return false;
@@ -393,7 +406,10 @@ impl<'a> TailDeduplicationIndex<'a> {
                 let Some(after) = rest.get(pos.saturating_add(prefix.len())..) else {
                     break;
                 };
-                if after.strip_prefix(val).is_some_and(|r| r.starts_with('"')) {
+                if after
+                    .strip_prefix(val.as_ref())
+                    .is_some_and(|r| r.starts_with('"'))
+                {
                     return true;
                 }
                 rest = after;
@@ -449,15 +465,34 @@ fn json_value_contains_str(value: &Value, needle: &str) -> bool {
     }
 }
 
-#[inline]
-fn fmt_into(out: &mut String, args: Arguments<'_>) {
-    let Ok(()) = out.write_fmt(args) else {
-        return;
-    };
+/// 只编码结构所需的属性字符，正文保留代码原文并中和伪造的提醒边界。
+fn attribute(text: &str) -> Cow<'_, str> {
+    if !text.contains(['&', '"', '<', '>']) {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(
+        text.replace('&', "&amp;")
+            .replace('"', "&quot;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;"),
+    )
 }
-#[inline]
-fn write_xml_block(out: &mut String, tag: &str, attrs: Arguments<'_>, body: &str) {
-    fmt_into(out, format_args!("<{tag} {attrs}>\n{body}\n</{tag}>\n"));
+
+fn write_xml_block(out: &mut String, tag: &str, attrs: &[(&str, &str)], body: &str) {
+    out.push('<');
+    out.push_str(tag);
+    for &(key, value) in attrs {
+        out.push(' ');
+        out.push_str(key);
+        out.push_str("=\"");
+        out.push_str(&attribute(value));
+        out.push('"');
+    }
+    out.push_str(">\n");
+    out.push_str(&neutralize_boundary_tags(body));
+    out.push_str("\n</");
+    out.push_str(tag);
+    out.push_str(">\n");
 }
 
 fn push_comma_joined<'a>(out: &mut String, iter: impl Iterator<Item = &'a str>) {
@@ -475,25 +510,42 @@ fn append_carryover_and_goal(
     snap: Option<&ReconstructionSnapshot>,
     prefix: &str,
 ) {
-    if let Some(c) = carryover {
-        if !c.active_dynamic_tools.is_empty() {
-            fmt_into(out, format_args!("{prefix}Active dynamic tools: "));
-            push_comma_joined(out, c.active_dynamic_tools.iter().map(|t| t.as_str()));
-            out.push('\n');
-        }
-        if !c.pending_deferred_calls.is_empty() {
-            fmt_into(out, format_args!("{prefix}Pending deferred tool calls: "));
-            push_comma_joined(out, c.pending_deferred_calls.iter().map(|id| id.as_str()));
-            out.push('\n');
-        }
+    let tools = carryover
+        .into_iter()
+        .flat_map(|state| &state.active_dynamic_tools);
+    let calls = carryover
+        .into_iter()
+        .flat_map(|state| &state.pending_deferred_calls);
+    let mut tool_names = tools.map(|tool| tool.as_str()).peekable();
+    let mut call_ids = calls.map(|call| call.as_str()).peekable();
+    if tool_names.peek().is_some() {
+        out.push_str(prefix);
+        out.push_str("Active dynamic tools: ");
+        push_comma_joined(out, tool_names);
+        out.push('\n');
     }
-    if let Some(goal) = snap
-        .and_then(|s| s.active_goal.as_deref())
+    if call_ids.peek().is_some() {
+        out.push_str(prefix);
+        out.push_str("Pending deferred tool calls: ");
+        push_comma_joined(out, call_ids);
+        out.push('\n');
+    }
+    out.extend(
+        carryover
+            .and_then(|data| data.cwd_generation)
+            .map(|generation| format!("{prefix}Working directory generation: {generation}\n")),
+    );
+    let Some(goal) = snap
+        .and_then(|data| data.active_goal.as_deref())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        fmt_into(out, format_args!("{prefix}Active goal: {goal}\n"));
-    }
+        .filter(|goal| !goal.is_empty())
+    else {
+        return;
+    };
+    out.push_str(prefix);
+    out.push_str("Active goal: ");
+    out.push_str(&neutralize_boundary_tags(goal));
+    out.push('\n');
 }
 
 fn render_core_and_env_section(
@@ -502,69 +554,66 @@ fn render_core_and_env_section(
 ) -> Option<String> {
     let mut out = String::from("<system-reminder type=\"post_compaction_state\">\n");
     let hdr = out.len();
-    append_carryover_and_goal(&mut out, carryover, None, "- ");
-    if let Some(g) = carryover.and_then(|c| c.cwd_generation) {
-        fmt_into(
-            &mut out,
-            format_args!("- Working directory generation: {g}\n"),
-        );
+    append_carryover_and_goal(&mut out, carryover, snap, "- ");
+    let Some(data) = snap else {
+        return finish_reminder(out, hdr);
+    };
+    let mut todos = data
+        .pending_todos
+        .iter()
+        .map(|task| task.trim())
+        .filter(|task| !task.is_empty())
+        .peekable();
+    if todos.peek().is_some() {
+        out.push_str("- Pending TODOs:\n");
+        for task in todos {
+            out.push_str("  - ");
+            out.push_str(&neutralize_boundary_tags(task));
+            out.push('\n');
+        }
     }
-    if let Some(s) = snap {
-        append_carryover_and_goal(&mut out, None, Some(s), "- ");
-        if !s.pending_todos.is_empty() {
-            out.push_str("- Pending TODOs:\n");
-            for t in s
-                .pending_todos
-                .iter()
-                .map(|t| t.trim())
-                .filter(|t| !t.is_empty())
-            {
-                fmt_into(&mut out, format_args!("  - {t}\n"));
-            }
+    if !data.environment_facts.is_empty() {
+        out.push_str("- Environment:\n");
+        for (key, value) in &data.environment_facts {
+            out.push_str(&format!(
+                "  - {}: {}\n",
+                neutralize_boundary_tags(key),
+                neutralize_boundary_tags(value)
+            ));
         }
-        if !s.environment_facts.is_empty() {
-            out.push_str("- Environment:\n");
-            for (k, v) in &s.environment_facts {
-                fmt_into(&mut out, format_args!("  - {k}: {v}\n"));
-            }
-        }
-        if let Some(h) = s
-            .transcript_archive_hint
+    }
+    out.extend(
+        data.transcript_archive_hint
             .as_deref()
             .map(str::trim)
-            .filter(|x| !x.is_empty())
-        {
-            fmt_into(
-                &mut out,
-                format_args!("- Pre-compaction transcript archive path: {h}\n"),
-            );
-        }
-    }
+            .filter(|path| !path.is_empty())
+            .map(|path| {
+                format!(
+                    "- Pre-compaction transcript archive path: {}\n",
+                    neutralize_boundary_tags(path)
+                )
+            }),
+    );
     finish_reminder(out, hdr)
 }
 
 fn render_plan_section(plan: &RestoredPlan) -> String {
-    let (mode, body) = (
-        if plan.in_plan_mode {
-            "active"
-        } else {
-            "reference"
-        },
-        plan.content.trim(),
+    let mode = if plan.in_plan_mode {
+        "active"
+    } else {
+        "reference"
+    };
+    let mut out = format!("<system-reminder type=\"restored_plan\" mode=\"{mode}\">\n");
+    out.extend(
+        plan.path
+            .as_deref()
+            .map(|path| format!("Plan path: {}\n", neutralize_boundary_tags(path))),
     );
-    let mut out =
-        String::with_capacity(128 + plan.path.as_deref().map_or(0, str::len) + body.len());
-    fmt_into(
-        &mut out,
-        format_args!("<system-reminder type=\"restored_plan\" mode=\"{mode}\">\n"),
-    );
-    if let Some(p) = plan.path.as_deref() {
-        fmt_into(&mut out, format_args!("Plan path: {p}\n"));
-    }
     if plan.in_plan_mode {
         out.push_str("Plan mode is active.\n");
     }
-    fmt_into(&mut out, format_args!("{body}\n</system-reminder>"));
+    out.push_str(&neutralize_boundary_tags(plan.content.trim()));
+    out.push_str("\n</system-reminder>");
     out
 }
 
@@ -613,10 +662,10 @@ fn render_files_section(
     ) {
         if f.is_artifact {
             if n_art < budget.max_artifacts {
-                fmt_into(
-                    &mut out,
-                    format_args!("<restored-artifact path=\"{path}\" />\n"),
-                );
+                out.push_str(&format!(
+                    "<restored-artifact path=\"{}\" />\n",
+                    attribute(path)
+                ));
                 n_art = n_art.saturating_add(1);
             }
             continue;
@@ -629,12 +678,7 @@ fn render_files_section(
         if used > rem {
             continue;
         }
-        write_xml_block(
-            &mut out,
-            "restored-file",
-            format_args!("path=\"{path}\""),
-            &excerpt,
-        );
+        write_xml_block(&mut out, "restored-file", &[("path", path)], &excerpt);
         rem = rem.saturating_sub(used);
         n_files = n_files.saturating_add(1);
     }
@@ -668,12 +712,7 @@ fn render_skills_section(
         if estimate_text_tokens(&s.content, bpt) > cap || excerpt.len() < s.content.len() {
             reload.push(Arc::clone(&s.name));
         }
-        write_xml_block(
-            &mut out,
-            "restored-skill",
-            format_args!("name=\"{name}\""),
-            &excerpt,
-        );
+        write_xml_block(&mut out, "restored-skill", &[("name", name)], &excerpt);
         rem = rem.saturating_sub(estimate_text_tokens(&excerpt, bpt).max(1));
         n_skills = n_skills.saturating_add(1);
     }
@@ -685,47 +724,44 @@ fn render_skills_section(
     (finish_reminder(out, hdr), n_skills, reload)
 }
 
-fn render_tasks_section(
-    tasks: &[RestoredTask],
-    budget: ReconstructionBudget,
-) -> Option<(String, usize)> {
+fn render_tasks_section(tasks: &[RestoredTask], budget: ReconstructionBudget) -> Option<String> {
     if tasks.is_empty() {
         return None;
     }
     let mut out = String::from("<system-reminder type=\"restored_tasks\">\n");
-    for t in tasks {
-        fmt_into(
-            &mut out,
-            format_args!(
-                "- [{}] id={} status={}",
-                t.kind.label(),
-                t.task_id,
-                t.status
+    for task in tasks {
+        out.push_str(&format!(
+            "- [{}] id={} status={}",
+            task.kind.label(),
+            neutralize_boundary_tags(&task.task_id),
+            neutralize_boundary_tags(&task.status)
+        ));
+        for (label, value, limit) in [
+            (
+                " cmd=",
+                task.command.as_deref(),
+                budget.task_command_max_chars,
             ),
-        );
-        if let Some(c) = t.command.as_deref() {
-            out.push_str(" cmd=\"");
+            (
+                " desc=",
+                task.description.as_deref(),
+                budget.task_description_max_chars,
+            ),
+            (" output=", task.output_path.as_deref(), usize::MAX),
+        ] {
+            let Some(text) = value else { continue };
+            out.push_str(label);
+            out.push('"');
             push_escaped_inline(
                 &mut out,
-                truncate_chars_prefix(c, budget.task_command_max_chars),
+                &neutralize_boundary_tags(truncate_chars_prefix(text, limit)),
             );
             out.push('"');
-        }
-        if let Some(d) = t.description.as_deref() {
-            out.push_str(" desc=\"");
-            push_escaped_inline(
-                &mut out,
-                truncate_chars_prefix(d, budget.task_description_max_chars),
-            );
-            out.push('"');
-        }
-        if let Some(p) = t.output_path.as_deref() {
-            fmt_into(&mut out, format_args!(" output={p}"));
         }
         out.push('\n');
     }
     out.push_str("</system-reminder>");
-    Some((out, tasks.len()))
+    Some(out)
 }
 
 fn render_handbacks_section(
@@ -736,7 +772,10 @@ fn render_handbacks_section(
     if handbacks.is_empty() || total == 0 {
         return None;
     }
-    let lengths: Vec<usize> = handbacks.iter().map(|h| h.content.len()).collect();
+    let lengths: Vec<usize> = handbacks
+        .iter()
+        .map(|h| h.content.chars().count())
+        .collect();
     let grants = allocate_fair_budgets(&lengths, total);
     let mut out = String::with_capacity(
         total
@@ -744,23 +783,33 @@ fn render_handbacks_section(
             .min(256 * 1024),
     );
     out.push_str("<system-reminder type=\"restored_handbacks\">\n");
-    let (mut rem, mut restored, mut truncated) = (total, 0_usize, 0_usize);
-    for (hb, grant) in handbacks.iter().zip(grants) {
-        if rem == 0 && !hb.content.is_empty() {
-            break;
+    let mut restored = 0_usize;
+    let mut truncated = 0_usize;
+    for ((hb, grant), length) in handbacks.iter().zip(grants).zip(lengths) {
+        if grant == 0 {
+            continue;
         }
-        let eff = grant
-            .max(hb.content.len().min(budget.handback_min_item_chars))
-            .min(rem);
-        rem = rem.saturating_sub(eff);
-        let excerpt = truncate_middle_bytes(&hb.content, eff, "\n[…handback truncated…]\n");
-        if excerpt.len() < hb.content.len() {
-            truncated = truncated.saturating_add(1);
-        }
+        // 先为所有交还结果公平分配，再在单条内部保留首尾；不能让前一条透支后续额度。
+        let excerpt = if grant < length {
+            truncated += 1;
+            let marker = "\n[…handback truncated…]\n";
+            let marker_len = marker.chars().count();
+            if grant <= marker_len {
+                Cow::Borrowed(truncate_chars_prefix(&hb.content, grant))
+            } else {
+                let available = grant - marker_len;
+                let head = truncate_chars_prefix(&hb.content, available / 2);
+                let suffix = available - available / 2;
+                let offset = truncate_chars_prefix(&hb.content, length - suffix).len();
+                Cow::Owned(format!("{head}{marker}{}", hb.content.split_at(offset).1))
+            }
+        } else {
+            Cow::Borrowed(hb.content.as_ref())
+        };
         write_xml_block(
             &mut out,
             "peer-handback",
-            format_args!("id=\"{}\" source=\"{}\"", hb.id, hb.source),
+            &[("id", &hb.id), ("source", &hb.source)],
             &excerpt,
         );
         restored = restored.saturating_add(1);

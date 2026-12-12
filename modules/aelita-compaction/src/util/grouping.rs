@@ -4,12 +4,13 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
-use aelita_types::anthropic::MessagesContentBlock;
+use aelita_protocol_serialization::anthropic_types::types::content::ContentBlock as MessagesContentBlock;
 use aelita_types::context::{
     ConversationItem, ConversationRole, InputSource, SyntheticReason, ToolResultItem, UserItem,
 };
 use aelita_types::id::{PromptId, Timestamp, ToolCallId};
 use aelita_types::prompt::{Delivery, Prompt};
+use smallvec::SmallVec;
 use uuid::Uuid;
 
 pub const SYNTHETIC_TOOL_RESULT_NAMESPACE: Uuid =
@@ -42,22 +43,7 @@ impl RepairReport {
 
 #[must_use]
 pub fn deterministic_synthetic_id(prefix: &str, call_id: &str) -> Uuid {
-    let total = prefix.len().saturating_add(1).saturating_add(call_id.len());
-    if total <= 128 {
-        let mut buf = [0_u8; 128];
-        let p = prefix.as_bytes();
-        if let Some(h) = buf.get_mut(..p.len()) {
-            h.copy_from_slice(p);
-        }
-        if let Some(c) = buf.get_mut(p.len()) {
-            *c = b':';
-        }
-        if let Some(t) = buf.get_mut(p.len().saturating_add(1)..total) {
-            t.copy_from_slice(call_id.as_bytes());
-        }
-        return Uuid::new_v5(&SYNTHETIC_TOOL_RESULT_NAMESPACE, buf.split_at(total).0);
-    }
-    let mut seed = Vec::with_capacity(total);
+    let mut seed = SmallVec::<[u8; 128]>::new();
     seed.extend_from_slice(prefix.as_bytes());
     seed.push(b':');
     seed.extend_from_slice(call_id.as_bytes());
@@ -75,13 +61,18 @@ pub(crate) fn for_each_tool_use_id_str<'a>(
                 found = true;
                 visit(tu.id.as_str());
             }
-            if !found && let Some(blocks) = a.messages_content.as_ref() {
-                for b in blocks.iter() {
-                    if let MessagesContentBlock::ToolUse(tu) = b
-                        && !tu.id.trim().is_empty()
-                    {
-                        visit(tu.id.as_str());
-                    }
+            if found {
+                return;
+            }
+            let Some(blocks) = a.messages_content.as_deref() else {
+                return;
+            };
+            for block in blocks {
+                let MessagesContentBlock::ToolUse(call) = block else {
+                    continue;
+                };
+                if !call.id.trim().is_empty() {
+                    visit(&call.id);
                 }
             }
         }
@@ -92,14 +83,22 @@ pub(crate) fn for_each_tool_use_id_str<'a>(
         }
         ConversationItem::MessagesPause(p) => {
             for b in p.content.iter() {
-                if let MessagesContentBlock::ToolUse(tu) = b
-                    && !tu.id.trim().is_empty()
-                {
-                    visit(tu.id.as_str());
+                let MessagesContentBlock::ToolUse(call) = b else {
+                    continue;
+                };
+                if !call.id.trim().is_empty() {
+                    visit(&call.id);
                 }
             }
         }
-        _ => {}
+        ConversationItem::System(_)
+        | ConversationItem::User(_)
+        | ConversationItem::ToolResult(_)
+        | ConversationItem::BackendToolCall(_)
+        | ConversationItem::Reasoning(_)
+        | ConversationItem::Compaction(_) => {
+            // 这些条目不会产生待配对的客户端调用。
+        }
     }
 }
 
@@ -135,8 +134,8 @@ pub fn group_conversations(items: &[ConversationItem]) -> Vec<TurnGroup> {
                 ConversationItem::Assistant(_)
                 | ConversationItem::ResponsesOutput(_)
                 | ConversationItem::MessagesPause(_)
-                | ConversationItem::Reasoning(_)
-                | ConversationItem::BackendToolCall(_) => has_asst,
+                | ConversationItem::Reasoning(_) => has_asst,
+                ConversationItem::BackendToolCall(_) => false,
                 ConversationItem::System(_) | ConversationItem::ToolResult(_) => false,
             };
         if split {
@@ -162,7 +161,11 @@ pub fn group_conversations(items: &[ConversationItem]) -> Vec<TurnGroup> {
             ConversationItem::ToolResult(r) => {
                 pending.remove(r.tool_call_id.as_str());
             }
-            _ => {}
+            ConversationItem::User(_)
+            | ConversationItem::System(_)
+            | ConversationItem::BackendToolCall(_)
+            | ConversationItem::Compaction(_)
+            | ConversationItem::Reasoning(_) => continue,
         }
     }
     groups.push(TurnGroup {
@@ -173,124 +176,57 @@ pub fn group_conversations(items: &[ConversationItem]) -> Vec<TurnGroup> {
     groups
 }
 
-#[inline]
-fn is_tool_caller(item: &ConversationItem) -> bool {
-    matches!(
-        item,
-        ConversationItem::Assistant(_)
-            | ConversationItem::ResponsesOutput(_)
-            | ConversationItem::MessagesPause(_)
-    )
-}
-
-/// 零堆分配单遍流式工具配对检查器（`<= 8` 并行调用走栈数组，超限无缝回退 `HashSet`）。
+/// 常见工具批次使用栈内存，超过容量后仍走同一套配对算法。
 #[derive(Default)]
 pub(crate) struct ToolPairScanner<'a> {
-    stack: [&'a str; STACK_TOOL_PAIR_CAP],
-    len: usize,
-    seen_mask: u8,
-    seen_count: usize,
-    pub(crate) overflow: bool,
-    pub(crate) needs_repair: bool,
+    pending: SmallVec<[&'a str; STACK_TOOL_PAIR_CAP]>,
+    invalid: bool,
 }
 
 impl<'a> ToolPairScanner<'a> {
-    #[inline]
     pub(crate) fn step(&mut self, item: &'a ConversationItem) {
-        if self.needs_repair || self.overflow {
+        if self.invalid {
             return;
         }
-        if let ConversationItem::ToolResult(r) = item {
-            let Some(pos) = self
-                .stack
-                .split_at(self.len)
-                .0
-                .iter()
-                .position(|&e| e == r.tool_call_id.as_str())
-            else {
-                self.needs_repair = true;
-                return;
-            };
-            let bit = 1_u8 << pos;
-            if (self.seen_mask & bit) != 0 {
-                self.needs_repair = true;
+        let ConversationItem::ToolResult(result) = item else {
+            if !self.pending.is_empty() {
+                self.invalid = true;
                 return;
             }
-            self.seen_mask |= bit;
-            self.seen_count = self.seen_count.saturating_add(1);
-            return;
-        }
-        if self.seen_count != self.len {
-            self.needs_repair = true;
-            return;
-        }
-        self.len = 0;
-        self.seen_mask = 0;
-        self.seen_count = 0;
-        if is_tool_caller(item) {
             for_each_tool_use_id_str(item, &mut |id| {
-                if self.overflow || self.stack.split_at(self.len).0.contains(&id) {
-                    return;
-                }
-                if let Some(slot) = self.stack.get_mut(self.len) {
-                    *slot = id;
-                    self.len = self.len.saturating_add(1);
-                } else {
-                    self.overflow = true;
+                if !self.pending.contains(&id) {
+                    self.pending.push(id);
                 }
             });
+            return;
+        };
+        match self
+            .pending
+            .iter()
+            .position(|&id| id == result.tool_call_id.as_str())
+        {
+            Some(index) => {
+                self.pending.swap_remove(index);
+            }
+            None => self.invalid = true,
         }
     }
 
-    #[inline]
-    pub(crate) fn finish(&self, full_items: &[ConversationItem]) -> bool {
-        if self.needs_repair {
-            true
-        } else if self.overflow {
-            needs_tool_pair_repair_slow(full_items)
-        } else {
-            self.seen_count != self.len
-        }
+    pub(crate) fn finish(&self) -> bool {
+        self.invalid || !self.pending.is_empty()
     }
-}
-
-fn needs_tool_pair_repair_slow(items: &[ConversationItem]) -> bool {
-    let (mut expected, mut seen) = (HashSet::new(), HashSet::new());
-    for item in items {
-        if let ConversationItem::ToolResult(r) = item {
-            let id = r.tool_call_id.as_str();
-            if !expected.contains(id) || !seen.insert(id) {
-                return true;
-            }
-            continue;
-        }
-        if seen.len() != expected.len() {
-            return true;
-        }
-        expected.clear();
-        seen.clear();
-        if is_tool_caller(item) {
-            for_each_tool_use_id_str(item, &mut |id| {
-                expected.insert(id);
-            });
-        }
-    }
-    seen.len() != expected.len()
 }
 
 #[must_use]
 pub fn needs_tool_pair_repair(items: &[ConversationItem]) -> bool {
-    let mut s = ToolPairScanner::default();
+    let mut scanner = ToolPairScanner::default();
     for item in items {
-        s.step(item);
-        if s.needs_repair {
+        scanner.step(item);
+        if scanner.invalid {
             return true;
         }
-        if s.overflow {
-            return needs_tool_pair_repair_slow(items);
-        }
     }
-    s.finish(items)
+    scanner.finish()
 }
 
 pub fn repair_tool_pairs(items: &mut Vec<ConversationItem>) -> RepairReport {
@@ -301,7 +237,7 @@ pub fn repair_tool_pairs(items: &mut Vec<ConversationItem>) -> RepairReport {
     {
         let mut iter = items.drain(..).peekable();
         while let Some(item) = iter.next() {
-            if matches!(item, ConversationItem::ToolResult(_)) {
+            if item.role() == ConversationRole::Tool {
                 report.removed_orphan_results = report.removed_orphan_results.saturating_add(1);
                 continue;
             }
@@ -319,7 +255,10 @@ pub fn repair_tool_pairs(items: &mut Vec<ConversationItem>) -> RepairReport {
                 Vec::with_capacity(expected.len()),
                 vec![None; expected.len()],
             );
-            while matches!(iter.peek(), Some(ConversationItem::ToolResult(_))) {
+            while iter
+                .peek()
+                .is_some_and(|item| item.role() == ConversationRole::Tool)
+            {
                 let Some(ConversationItem::ToolResult(res)) = iter.next() else {
                     break;
                 };
@@ -327,14 +266,19 @@ pub fn repair_tool_pairs(items: &mut Vec<ConversationItem>) -> RepairReport {
                     report.removed_orphan_results = report.removed_orphan_results.saturating_add(1);
                     continue;
                 };
-                if let Some(pos_slot) = slots.get_mut(slot) {
-                    if let Some(pos) = *pos_slot {
-                        if let Some(existing) = matched.get_mut(pos) {
-                            *existing = res;
-                        }
+                let Some(position) = slots.get_mut(slot) else {
+                    continue;
+                };
+                match *position {
+                    Some(pos) => {
+                        let Some(existing) = matched.get_mut(pos) else {
+                            continue;
+                        };
+                        *existing = res;
                         report.deduplicated_results = report.deduplicated_results.saturating_add(1);
-                    } else {
-                        *pos_slot = Some(matched.len());
+                    }
+                    None => {
+                        *position = Some(matched.len());
                         matched.push(res);
                     }
                 }
@@ -342,7 +286,7 @@ pub fn repair_tool_pairs(items: &mut Vec<ConversationItem>) -> RepairReport {
             drop(index);
             repaired.extend(matched.into_iter().map(ConversationItem::ToolResult));
             for (slot, id) in expected.into_iter().enumerate() {
-                if matches!(slots.get(slot), Some(None)) {
+                if slots.get(slot) == Some(&None) {
                     repaired.push(ConversationItem::ToolResult(ToolResultItem::error_text(
                         id,
                         SYNTHETIC_MISSING_TOOL_RESULT,
@@ -360,17 +304,10 @@ pub fn repair_tool_pairs(items: &mut Vec<ConversationItem>) -> RepairReport {
 fn find_invalid_head_idx(items: &[ConversationItem]) -> Option<usize> {
     let idx = items
         .iter()
-        .position(|i| !matches!(i, ConversationItem::System(_)))?;
-    matches!(
-        items.get(idx)?.role(),
-        ConversationRole::Assistant | ConversationRole::Tool
-    )
-    .then_some(idx)
-}
-
-#[must_use]
-pub(crate) fn needs_valid_head_insert(items: &[ConversationItem]) -> bool {
-    find_invalid_head_idx(items).is_some()
+        .position(|item| item.role() != ConversationRole::System)?;
+    [ConversationRole::Assistant, ConversationRole::Tool]
+        .contains(&items.get(idx)?.role())
+        .then_some(idx)
 }
 
 #[must_use]

@@ -1,73 +1,26 @@
-//! 无锁 5 态自动压缩抑制机、Rapid-Refill 抖动熔断器与错误分类。
+//! 无锁 5 态自动压缩抑制机与 Rapid-Refill 抖动熔断器。
 
-use aelita_events::{ModelError, ModelErrorKind};
+use aelita_sampler::CanonicalErrorKind;
 use serde::{Deserialize, Serialize};
 
-use crate::error::CompactionError;
+use crate::error::{CompactionError, RapidRefill};
 
 pub const DEFAULT_CONSECUTIVE_FAILURE_BREAKER: u8 = 3;
 pub const DEFAULT_RAPID_REFILL_MIN_TURNS: u32 = 3;
 pub const DEFAULT_RAPID_REFILL_MAX_STREAK: u8 = 3;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// 按恢复条件从宽到严排列，后续失败只会提高抑制级别。
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum SuppressionState {
     #[default]
     Active,
     SuppressedForTurn,
     SuppressedSticky,
-    SuppressedUntilSuccess,
     SuppressedAuth,
-}
-
-impl SuppressionState {
-    #[inline]
-    const fn severity(self) -> u8 {
-        match self {
-            Self::Active => 0,
-            Self::SuppressedForTurn => 1,
-            Self::SuppressedSticky => 2,
-            Self::SuppressedAuth => 3,
-            Self::SuppressedUntilSuccess => 4,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CompactionFailureClass {
-    Transient,
-    RateLimit,
-    SizeOrSchema,
-    BillingOrQuota,
-    Auth,
-}
-
-#[must_use]
-pub fn classify_model_error(err: &ModelError) -> CompactionFailureClass {
-    if err.http_status.is_some_and(|s| s.into_inner() == 429) {
-        return match err.kind {
-            ModelErrorKind::BillingOrQuota => CompactionFailureClass::BillingOrQuota,
-            _ => CompactionFailureClass::RateLimit,
-        };
-    }
-    match err.kind {
-        ModelErrorKind::RateLimited => CompactionFailureClass::RateLimit,
-        ModelErrorKind::BillingOrQuota => CompactionFailureClass::BillingOrQuota,
-        ModelErrorKind::Authentication | ModelErrorKind::PermissionDenied => {
-            CompactionFailureClass::Auth
-        }
-        ModelErrorKind::ContextOverflow
-        | ModelErrorKind::BadRequest
-        | ModelErrorKind::ImageRejected => CompactionFailureClass::SizeOrSchema,
-        ModelErrorKind::StreamIncomplete
-        | ModelErrorKind::Overloaded
-        | ModelErrorKind::ServerError
-        | ModelErrorKind::Network
-        | ModelErrorKind::Timeout
-        | ModelErrorKind::ModelNotFound
-        | ModelErrorKind::ContentPolicy
-        | ModelErrorKind::ProtocolDecode => CompactionFailureClass::Transient,
-    }
+    SuppressedUntilSuccess,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,28 +49,69 @@ impl CompactionGuard {
 
     pub fn check_auto_allowed(&self) -> Result<(), CompactionError> {
         if self.state != SuppressionState::Active {
-            return Err(CompactionError::Suppressed { state: self.state });
+            return Err(CompactionError::Suppressed(self.state));
         }
         if self.consecutive_failures >= self.failure_breaker_threshold {
-            return Err(CompactionError::Suppressed {
-                state: SuppressionState::SuppressedForTurn,
-            });
+            return Err(CompactionError::Suppressed(
+                SuppressionState::SuppressedForTurn,
+            ));
         }
         Ok(())
     }
 
-    /// 记录一次自动压缩失败（单调不降级，防止瞬态错误覆盖更高严重度抑制）。
-    pub fn record_failure(&mut self, class: CompactionFailureClass) {
-        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-        let next = match class {
-            CompactionFailureClass::Transient | CompactionFailureClass::RateLimit => {
-                SuppressionState::SuppressedForTurn
+    /// 直接按采样器的错误类型更新抑制状态。取消不计入失败，限流只暂停当前回合。
+    pub fn record_failure(&mut self, kind: CanonicalErrorKind) {
+        let next = match kind {
+            CanonicalErrorKind::Cancelled => return,
+            CanonicalErrorKind::AuthError | CanonicalErrorKind::PermissionDenied => {
+                SuppressionState::SuppressedAuth
             }
-            CompactionFailureClass::SizeOrSchema => SuppressionState::SuppressedSticky,
-            CompactionFailureClass::BillingOrQuota => SuppressionState::SuppressedUntilSuccess,
-            CompactionFailureClass::Auth => SuppressionState::SuppressedAuth,
+            CanonicalErrorKind::QuotaOrBalance => SuppressionState::SuppressedUntilSuccess,
+            CanonicalErrorKind::ContextLength | CanonicalErrorKind::BadRequest => {
+                SuppressionState::SuppressedSticky
+            }
+            CanonicalErrorKind::RateLimit
+            | CanonicalErrorKind::StreamError
+            | CanonicalErrorKind::NotFound
+            | CanonicalErrorKind::ContentPolicy
+            | CanonicalErrorKind::ConflictOrState
+            | CanonicalErrorKind::ServerError
+            | CanonicalErrorKind::Unknown => SuppressionState::SuppressedForTurn,
         };
-        if next.severity() >= self.state.severity() {
+        self.suppress(next);
+    }
+
+    /// 压缩自身的错误按恢复条件处理，不伪造传输错误。
+    pub(crate) fn on_compaction_error(&mut self, error: &CompactionError) {
+        match error {
+            CompactionError::Sampler(error) => self.record_failure(error.canonical_kind()),
+            CompactionError::InvalidSummary(_)
+            | CompactionError::OutputLimit
+            | CompactionError::UnexpectedStop(_)
+            | CompactionError::Timeout
+            | CompactionError::IncompleteResponse => {
+                self.suppress(SuppressionState::SuppressedForTurn)
+            }
+            CompactionError::NotCompactable(_)
+            | CompactionError::OverflowConvergenceFailed(_)
+            | CompactionError::IncompatibleNativeState(_)
+            | CompactionError::Serialization(_) => {
+                self.suppress(SuppressionState::SuppressedSticky)
+            }
+            CompactionError::Cancelled
+            | CompactionError::Suppressed(_)
+            | CompactionError::RapidRefillThrashing(_)
+            | CompactionError::InvalidConfig(_)
+            | CompactionError::Fingerprint(_) => {
+                // 用户取消、已熔断或本地配置错误都不增加模型失败次数。
+            }
+        }
+    }
+
+    /// 较轻的错误不能覆盖更严格的恢复条件。
+    fn suppress(&mut self, next: SuppressionState) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if next >= self.state {
             self.state = next;
         }
     }
@@ -135,21 +129,24 @@ impl CompactionGuard {
     }
 
     pub fn on_context_budget_improved(&mut self) {
-        if matches!(
-            self.state,
-            SuppressionState::Active
-                | SuppressionState::SuppressedSticky
-                | SuppressionState::SuppressedForTurn
-        ) {
+        if [
+            SuppressionState::Active,
+            SuppressionState::SuppressedSticky,
+            SuppressionState::SuppressedForTurn,
+        ]
+        .contains(&self.state)
+        {
             self.record_success();
         }
     }
 
     pub fn on_model_http_200(&mut self) {
-        if matches!(
-            self.state,
-            SuppressionState::SuppressedUntilSuccess | SuppressionState::SuppressedAuth
-        ) {
+        if [
+            SuppressionState::SuppressedUntilSuccess,
+            SuppressionState::SuppressedAuth,
+        ]
+        .contains(&self.state)
+        {
             self.record_success();
         }
     }
@@ -193,10 +190,10 @@ impl RapidRefillTracker {
         if self.has_compacted && self.turns_since_last_compact < self.min_turns_between {
             let next_streak = self.streak.saturating_add(1);
             if next_streak >= self.max_streak {
-                return Err(CompactionError::RapidRefillThrashing {
+                return Err(CompactionError::RapidRefillThrashing(RapidRefill {
                     streak: next_streak,
                     turns_since_last: self.turns_since_last_compact,
-                });
+                }));
             }
         }
         Ok(())
@@ -212,17 +209,6 @@ impl RapidRefillTracker {
         }
         self.has_compacted = true;
         self.turns_since_last_compact = 0;
-    }
-
-    pub fn check_and_record_compaction(&mut self) -> Result<(), CompactionError> {
-        if let Err(err) = self.check_allowed() {
-            if let CompactionError::RapidRefillThrashing { streak, .. } = err {
-                self.streak = streak;
-            }
-            return Err(err);
-        }
-        self.record_compaction_committed();
-        Ok(())
     }
 
     pub fn reset(&mut self) {

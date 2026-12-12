@@ -2,151 +2,114 @@
 
 use std::time::Duration;
 
-use aelita_events::CompactionKind;
 use aelita_types::context::{CompactionItem, Context, ConversationItem};
-use aelita_types::id::{CompactionSummaryText, EndpointUrl, ModelId};
 use aelita_types::protocol::{ApiProtocol, Usage};
-use tokio::sync::oneshot::{self, error::TryRecvError};
+use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::CompactionError;
 use crate::types::{
-    CompactionState, ModelSwitchAction, ModelSwitchReason, ModelWindowSpec, WindowLevel,
+    CompactionKind, CompactionState, ModelSwitchAction, ModelSwitchReason, ModelWindowSpec,
+    NativeCompactionCapability, WindowLevel,
 };
-use crate::util::fingerprint::{PrefixFingerprint, fingerprint_items};
+use crate::util::fingerprint::fingerprint_items;
 use crate::util::grouping::group_conversations;
-use crate::util::token::{estimate_active_tokens, estimate_items_tokens, evaluate_window_status};
+use crate::util::token::{
+    estimate_active_tokens_cached, estimate_items_tokens, evaluate_window_status,
+};
 use crate::v1::config::V1Config;
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct PrefireMeta {
+pub(super) struct PrefireMeta {
     pub context_version: u64,
     pub prefix_len: usize,
-    pub prefix_fingerprint: PrefixFingerprint,
-    pub model_id: ModelId,
-    pub protocol: ApiProtocol,
-    pub endpoint_url: EndpointUrl,
-    pub pre_tokens: u64,
+    pub prefix_fingerprint: blake3::Hash,
+    pub model: ModelWindowSpec,
 }
 
 #[derive(Debug)]
-pub(crate) struct PrefireReady {
+pub(super) struct GeneratedCompaction {
     pub kind: CompactionKind,
-    pub compaction_item: CompactionItem,
-    pub summary: Option<CompactionSummaryText>,
-    pub usage: Usage,
+    pub item: CompactionItem,
 }
 
 #[derive(Debug)]
-struct CancelOnDrop(CancellationToken);
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        self.0.cancel();
-    }
+pub(super) struct PrefireResult {
+    pub generated: Result<GeneratedCompaction, CompactionError>,
+    pub usage: Usage,
+    pub capability: NativeCompactionCapability,
 }
 
 #[derive(Debug)]
 pub struct PrefireSlot {
-    pub meta: PrefireMeta,
-    rx: oneshot::Receiver<Result<PrefireReady, CompactionError>>,
-    cancel: CancelOnDrop,
+    pub(super) meta: PrefireMeta,
+    pub(super) rx: oneshot::Receiver<PrefireResult>,
+    pub(super) cancel: CancellationToken,
+}
+
+impl Drop for PrefireSlot {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
 }
 
 impl PrefireSlot {
-    pub(crate) fn new(
-        meta: PrefireMeta,
-        rx: oneshot::Receiver<Result<PrefireReady, CompactionError>>,
-        cancel: CancellationToken,
-    ) -> Self {
-        Self {
-            meta,
-            rx,
-            cancel: CancelOnDrop(cancel),
-        }
-    }
-
     pub fn cancel(&self) {
-        self.cancel.0.cancel();
+        self.cancel.cancel();
     }
 
-    #[must_use]
     pub fn matches_current(
         &self,
         ctx: &Context,
         state: &CompactionState,
         model: &ModelWindowSpec,
-    ) -> bool {
-        self.meta.context_version == state.context_version
-            && ctx.len() >= self.meta.prefix_len
-            && self.meta.model_id == model.model_id
-            && self.meta.protocol == model.protocol
-            && self.meta.endpoint_url == model.endpoint_url
-            && ctx
-                .conversations()
-                .get(..self.meta.prefix_len)
-                .is_some_and(|p| fingerprint_items(p) == self.meta.prefix_fingerprint)
+    ) -> Result<bool, CompactionError> {
+        let Some(prefix) = ctx.conversations().get(..self.meta.prefix_len) else {
+            return Ok(false);
+        };
+        Ok(!self.cancel.is_cancelled()
+            && self.meta.context_version == state.context_version
+            && self.meta.model == *model
+            && fingerprint_items(prefix)? == self.meta.prefix_fingerprint)
     }
 
-    pub(crate) async fn take_ready(
-        self,
-        wait_timeout: Duration,
+    /// 即使前缀已失效，已完成的后台采样仍需计入主账本。
+    pub(super) fn discard_ready(&mut self, usage_out: &mut Usage) {
+        match self.rx.try_recv() {
+            Ok(result) => *usage_out += result.usage,
+            Err(error) => tracing::debug!(%error, "后台压缩尚无可结算结果"),
+        }
+    }
+
+    pub(super) async fn take_ready(
+        &mut self,
+        wait: Duration,
         external_cancel: &CancellationToken,
-    ) -> Option<(PrefireMeta, PrefireReady)> {
-        let Self {
-            meta,
-            mut rx,
-            cancel,
-        } = self;
-        if external_cancel.is_cancelled() {
-            drop(cancel);
-            return None;
-        }
-        let outcome = if wait_timeout.is_zero() {
-            match rx.try_recv() {
-                Ok(res) => Some(res),
-                Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Closed) => {
-                    tracing::warn!(
-                        prefix_len = meta.prefix_len,
-                        "background prefire channel closed"
-                    );
-                    return None;
-                }
+        usage_out: &mut Usage,
+    ) -> Result<Option<PrefireResult>, CompactionError> {
+        let outcome = tokio::select! {
+            biased;
+            () = external_cancel.cancelled() => {
+                self.discard_ready(usage_out);
+                return Err(CompactionError::Cancelled);
             }
-        } else {
-            tokio::select! {
-                biased;
-                () = external_cancel.cancelled() => {
-                    drop(cancel);
-                    return None;
-                }
-                res = timeout(wait_timeout, &mut rx) => match res {
-                    Ok(Ok(inner)) => Some(inner),
-                    Ok(Err(err)) => {
-                        tracing::warn!(error = %err, prefix_len = meta.prefix_len, "background prefire sender dropped");
-                        return None;
-                    }
-                    Err(_elapsed) => None,
-                }
+            () = self.cancel.cancelled() => {
+                self.discard_ready(usage_out);
+                return Ok(None);
             }
+            result = timeout(wait, &mut self.rx) => result,
         };
-        match outcome {
-            Some(Ok(ready)) => Some((meta, ready)),
-            Some(Err(err)) => {
-                tracing::warn!(error = %err, prefix_len = meta.prefix_len, "background prefire failed");
-                None
+        let result = match outcome {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "后台压缩任务提前退出");
+                return Ok(None);
             }
-            None => {
-                tracing::debug!(
-                    wait_timeout_ms = wait_timeout.as_millis() as u64,
-                    prefix_len = meta.prefix_len,
-                    "background prefire timed out"
-                );
-                drop(cancel);
-                None
-            }
-        }
+            Err(_elapsed) => return Ok(None),
+        };
+        *usage_out += result.usage;
+        Ok(Some(result))
     }
 }
 
@@ -157,7 +120,7 @@ pub fn select_prefire_prefix_len(
     split_fraction: f64,
     bytes_per_token: u64,
 ) -> Option<usize> {
-    if items.len() < 2 || !split_fraction.is_finite() {
+    if items.len() < 2 || !(0.05..=0.95).contains(&split_fraction) {
         return None;
     }
     let groups = group_conversations(items);
@@ -166,15 +129,14 @@ pub fn select_prefire_prefix_len(
     }
     let (mut cumulative, mut total) = (Vec::with_capacity(groups.len()), 0_u64);
     for g in &groups {
-        if let Some(slice) = items.get(g.range.start..g.range.end) {
-            total = total.saturating_add(estimate_items_tokens(slice, bytes_per_token));
-        }
+        let slice = items.get(g.range.clone())?;
+        total = total.saturating_add(estimate_items_tokens(slice, bytes_per_token));
         cumulative.push((g.range.end, total));
     }
     if total == 0 {
         return None;
     }
-    let target = ((total as f64) * split_fraction.clamp(0.05, 0.95)).round() as u64;
+    let target = ((total as f64) * split_fraction).round() as u64;
     let mut chosen_end = 0_usize;
     for &(end, acc) in cumulative.iter().take(cumulative.len().saturating_sub(1)) {
         chosen_end = end;
@@ -194,29 +156,23 @@ pub fn evaluate_model_switch(
     config: &V1Config,
 ) -> ModelSwitchAction {
     if config.require_portable_summary_on_switch
-        && find_incompatible_native_protocol(ctx.conversations(), next_model).is_some()
+        && find_incompatible_native_protocol(ctx, next_model).is_some()
     {
-        return ModelSwitchAction::PreCompactPortable {
-            reason: ModelSwitchReason::IncompatibleNativeState,
-        };
+        return ModelSwitchAction::PreCompactPortable(ModelSwitchReason::IncompatibleNativeState);
     }
     let prev_hash = prev_model
         .compaction_hash
         .as_deref()
         .or(state.last_compaction_hash.as_deref());
-    if let (Some(p), Some(n)) = (prev_hash, next_model.compaction_hash.as_deref())
-        && p != n
+    if prev_hash
+        .zip(next_model.compaction_hash.as_deref())
+        .is_some_and(|(prev, next)| prev != next)
     {
-        return ModelSwitchAction::PreCompactPortable {
-            reason: ModelSwitchReason::CompactionHashChanged,
-        };
+        return ModelSwitchAction::PreCompactPortable(ModelSwitchReason::CompactionHashChanged);
     }
     if next_model.context_window.into_inner() < prev_model.context_window.into_inner() {
-        let active = estimate_active_tokens(
-            ctx.conversations(),
-            &state.tracker,
-            next_model.effective_bytes_per_token(),
-        );
+        let active =
+            estimate_active_tokens_cached(ctx, state, next_model.effective_bytes_per_token());
         let status = evaluate_window_status(
             active,
             state.tracker.prefill_tokens,
@@ -226,9 +182,7 @@ pub fn evaluate_model_switch(
             config.window_thresholds(),
         );
         if status.level >= WindowLevel::Compact {
-            return ModelSwitchAction::PreCompactPortable {
-                reason: ModelSwitchReason::WindowDownshift,
-            };
+            return ModelSwitchAction::PreCompactPortable(ModelSwitchReason::WindowDownshift);
         }
     }
     ModelSwitchAction::None
@@ -236,18 +190,11 @@ pub fn evaluate_model_switch(
 
 #[must_use]
 pub(crate) fn find_incompatible_native_protocol(
-    items: &[ConversationItem],
+    ctx: &Context,
     model: &ModelWindowSpec,
 ) -> Option<ApiProtocol> {
-    items.iter().find_map(|item| {
-        let ConversationItem::Compaction(c) = item else {
-            return None;
-        };
-        let n = c
-            .summary
-            .is_none()
-            .then_some(c.native.as_deref())
-            .flatten()?;
+    ctx.find_native_only_compaction(|c| {
+        let n = c.native.as_deref()?;
         (!n.origin
             .matches_endpoint(model.protocol, &model.endpoint_url))
         .then_some(n.origin.protocol)

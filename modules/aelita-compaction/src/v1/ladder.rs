@@ -1,44 +1,22 @@
-//! V1 本地摘要四阶降级输入构造（`Verbatim` → `VerbatimFitted` → `Lossy`）。
+//! V1 本地摘要的三种模型输入（`Verbatim` → `VerbatimFitted` → `Lossy`）。
 
-use std::borrow::Cow;
-use std::ops::Range;
 use std::slice;
 use std::sync::Arc;
 
 use aelita_types::basic_types::{ContentBlock, ToolExecOutput};
-use aelita_types::context::{
-    AssistantItem, Context, ConversationItem, IMAGE_STRIP_PLACEHOLDER, SyntheticReason,
-};
+use aelita_types::context::{AssistantItem, Context, ConversationItem, SyntheticReason};
 use aelita_types::id::Timestamp;
 use aelita_types::prompt::PromptContent;
 use aelita_types::protocol::ApiProtocol;
 
 use crate::util::grouping::{
-    ensure_valid_head, group_conversations, needs_tool_pair_repair, needs_valid_head_insert,
-    repair_tool_pairs, synthetic_compaction_user,
+    ensure_valid_head, group_conversations, repair_tool_pairs, synthetic_compaction_user,
 };
-use crate::util::projection::strip_vision_images;
-use crate::util::token::{estimate_item_tokens, estimate_items_tokens, estimate_text_tokens};
-use crate::util::truncation::truncate_middle_tokens;
+use crate::util::token::{estimate_items_tokens, estimate_text_tokens, normalize_bpt};
+use crate::util::truncation::{allocate_fair_budgets, truncate_middle_tokens};
 use crate::v1::assemble::is_retained_leading_prefix;
-
-#[inline]
-fn has_anthropic_reasoning(items: &[ConversationItem], protocol: ApiProtocol) -> bool {
-    protocol == ApiProtocol::AnthropicMessages
-        && items
-            .iter()
-            .any(|i| matches!(i, ConversationItem::Reasoning(_)))
-}
-
-#[must_use]
-pub(crate) fn can_serialize_verbatim_in_place(
-    items: &[ConversationItem],
-    protocol: ApiProtocol,
-) -> bool {
-    !has_anthropic_reasoning(items, protocol)
-        && !needs_tool_pair_repair(items)
-        && !needs_valid_head_insert(items)
-}
+use aelita_protocol_serialization::anthropic_types::types::content::ContentBlock as AnthropicBlock;
+use aelita_types::context::strip_all_images;
 
 #[must_use]
 pub fn prepare_verbatim_input(
@@ -62,14 +40,9 @@ pub fn prepare_fitted_input(
     bytes_per_token: u64,
     summary_prompt: &str,
     now: Timestamp,
-) -> Context {
-    let source = if !has_anthropic_reasoning(items, protocol) && !needs_tool_pair_repair(items) {
-        Cow::Borrowed(items)
-    } else {
-        let mut working = clone_filtered_for_protocol(items, protocol, 0);
-        let _repair = repair_tool_pairs(&mut working);
-        Cow::Owned(working)
-    };
+) -> Option<Context> {
+    let mut source = clone_filtered_for_protocol(items, protocol, 0);
+    let _repair = repair_tool_pairs(&mut source);
     fit_items_to_budget(source, budget_tokens, bytes_per_token, summary_prompt, now)
 }
 
@@ -80,20 +53,21 @@ pub fn prepare_lossy_input(
     bytes_per_token: u64,
     summary_prompt: &str,
     now: Timestamp,
-) -> Context {
+) -> Option<Context> {
     let mut lossy = Vec::with_capacity(items.len());
     for item in items {
         match item {
             ConversationItem::System(s) => lossy.push(ConversationItem::System(s.clone())),
             ConversationItem::User(u) => {
                 let mut c = ConversationItem::User(u.clone());
-                let _s = strip_vision_images(slice::from_mut(&mut c));
+                let _s = strip_all_images(slice::from_mut(&mut c));
                 lossy.push(c);
             }
             ConversationItem::Assistant(a) => {
-                if let Some(f) = flatten_assistant_lossy(a) {
-                    lossy.push(ConversationItem::Assistant(f));
-                }
+                let Some(flattened) = flatten_assistant_lossy(a) else {
+                    continue;
+                };
+                lossy.push(ConversationItem::Assistant(flattened));
             }
             ConversationItem::ResponsesOutput(h) => {
                 push_lossy_text(&mut lossy, "lossy_responses", &h.text_content(), false, now)
@@ -102,22 +76,15 @@ pub fn prepare_lossy_input(
                 push_lossy_text(&mut lossy, "lossy_pause", &p.text_content(), false, now)
             }
             ConversationItem::Compaction(c) => {
-                if let Some(t) = c.text_summary() {
-                    push_lossy_text(&mut lossy, "lossy_compaction", t, true, now);
-                }
+                let text = c.text_summary()?;
+                push_lossy_text(&mut lossy, "lossy_compaction", text, true, now);
             }
             ConversationItem::ToolResult(_)
             | ConversationItem::BackendToolCall(_)
-            | ConversationItem::Reasoning(_) => {}
+            | ConversationItem::Reasoning(_) => continue,
         }
     }
-    fit_items_to_budget(
-        Cow::Owned(lossy),
-        budget_tokens,
-        bytes_per_token,
-        summary_prompt,
-        now,
-    )
+    fit_items_to_budget(lossy, budget_tokens, bytes_per_token, summary_prompt, now)
 }
 
 fn clone_filtered_for_protocol(
@@ -128,8 +95,45 @@ fn clone_filtered_for_protocol(
     let strip = protocol == ApiProtocol::AnthropicMessages;
     let mut out = Vec::with_capacity(items.len().saturating_add(extra));
     for item in items {
-        if !(strip && matches!(item, ConversationItem::Reasoning(_))) {
+        if !strip {
             out.push(item.clone());
+            continue;
+        }
+        // Anthropic 的思考签名绑定原轮次。统一块与原生块必须同时清理。
+        match item {
+            ConversationItem::Reasoning(_) => continue,
+            ConversationItem::Assistant(assistant) => {
+                let mut clean = assistant.clone();
+                clean.content.retain(|block| {
+                    let (ContentBlock::Thinking(_) | ContentBlock::RedactedThinking(_)) = block
+                    else {
+                        return true;
+                    };
+                    false
+                });
+                clean.messages_content =
+                    clean.messages_content.as_deref().and_then(without_thinking);
+                if !clean.content.is_empty()
+                    || clean.messages_content.is_some()
+                    || clean.audio.is_some()
+                {
+                    out.push(ConversationItem::Assistant(clean));
+                }
+            }
+            ConversationItem::MessagesPause(pause) => {
+                let Some(blocks) = without_thinking(&pause.content) else {
+                    continue;
+                };
+                let mut clean = pause.clone();
+                clean.content = blocks;
+                out.push(ConversationItem::MessagesPause(clean));
+            }
+            ConversationItem::User(_)
+            | ConversationItem::System(_)
+            | ConversationItem::ToolResult(_)
+            | ConversationItem::BackendToolCall(_)
+            | ConversationItem::Compaction(_)
+            | ConversationItem::ResponsesOutput(_) => out.push(item.clone()),
         }
     }
     out
@@ -159,200 +163,191 @@ fn push_lossy_text(
     ));
 }
 
-struct FitPlan {
-    pinned_end: usize,
-    kept_segments: Vec<(Range<usize>, Option<u64>)>,
+fn without_thinking(blocks: &[AnthropicBlock]) -> Option<Arc<[AnthropicBlock]>> {
+    let filtered: Vec<_> = blocks
+        .iter()
+        .filter(|block| {
+            let (AnthropicBlock::Thinking(_) | AnthropicBlock::RedactedThinking(_)) = block else {
+                return true;
+            };
+            false
+        })
+        .cloned()
+        .collect();
+    (!filtered.is_empty()).then(|| filtered.into())
 }
 
 fn is_compaction_summary_item(item: &ConversationItem) -> bool {
-    match item {
-        ConversationItem::Compaction(_) => true,
-        ConversationItem::User(u) if u.synthetic_reason == SyntheticReason::CompactionMeta => u
-            .prompt
-            .content
-            .iter()
-            .find_map(|p| match p {
-                PromptContent::Text(t) => Some(t.as_str()),
-                _ => None,
-            })
-            .is_some_and(|s| s.starts_with("<conversation_summary>")),
-        _ => false,
+    if item.is_compaction() {
+        return true;
     }
+    let ConversationItem::User(user) = item else {
+        return false;
+    };
+    user.synthetic_reason == SyntheticReason::CompactionMeta
+        && user.prompt.content.iter().any(|part| {
+            let PromptContent::Text(text) = part else {
+                return false;
+            };
+            text.as_str().starts_with("<conversation_summary>")
+        })
 }
 
-fn plan_budget_fit(
-    items: &[ConversationItem],
-    budget_tokens: u64,
+/// 先扣除不可拆的固定前缀及提示词，余量由首个目标、旧摘要与最近完整轮次共享。
+/// 无法容纳不可裁剪的载荷时返回 None，由调用方进入下一阶。
+fn fit_items_to_budget(
+    mut items: Vec<ConversationItem>,
+    budget: u64,
     bpt: u64,
-    summary_prompt: &str,
-) -> FitPlan {
-    let history_budget = budget_tokens.saturating_sub(estimate_text_tokens(summary_prompt, bpt));
-    let groups = group_conversations(items);
-    let (mut pinned_end, mut body_groups) = (0_usize, Vec::with_capacity(groups.len()));
-    for g in groups {
-        let Some(slice) = items.get(g.range.start..g.range.end) else {
-            continue;
-        };
-        if body_groups.is_empty()
-            && !slice.is_empty()
-            && slice.iter().all(is_retained_leading_prefix)
-        {
-            pinned_end = g.range.end;
-        } else {
-            body_groups.push(g);
-        }
-    }
-    let mut rem =
-        history_budget.saturating_sub(estimate_items_tokens(items.split_at(pinned_end).0, bpt));
-    let mut anchors = [
-        body_groups.iter().position(|g| g.has_human_user),
-        body_groups.iter().rposition(|g| {
-            items
-                .get(g.range.start..g.range.end)
-                .is_some_and(|s| s.iter().any(is_compaction_summary_item))
-        }),
-    ];
-    if anchors[0].is_some() && anchors[0] == anchors[1] {
-        anchors[1] = None;
-    }
-    if let (Some(a), Some(b)) = (anchors[0], anchors[1])
-        && a > b
-    {
-        anchors.swap(0, 1);
-    }
-    let n_anchors = usize::from(anchors[0].is_some()) + usize::from(anchors[1].is_some());
-    let mut head_rem = if body_groups.len() > n_anchors {
-        (rem / 2).max(512).min(rem)
+    prompt: &str,
+    now: Timestamp,
+) -> Option<Context> {
+    let bpt = normalize_bpt(bpt);
+    let prefix_len = items
+        .iter()
+        .take_while(|item| is_retained_leading_prefix(item))
+        .count();
+    let (prefix, body) = items.split_at_mut(prefix_len);
+    let mut remaining = budget
+        .checked_sub(estimate_text_tokens(prompt, bpt))?
+        .checked_sub(estimate_items_tokens(prefix, bpt))?;
+    let groups = group_conversations(body);
+    let first = groups.iter().position(|group| group.has_human_user);
+    let checkpoint = groups.iter().rposition(|group| {
+        body.get(group.range.clone())
+            .is_some_and(|turn| turn.iter().any(is_compaction_summary_item))
+    });
+    let mut anchors: Vec<usize> = [first, checkpoint].into_iter().flatten().collect();
+    anchors.sort_unstable();
+    anchors.dedup();
+    // 不需要截断时，保留完整输入，避免将大型首轮无谓缩至半窗。
+    let fits = estimate_items_tokens(body, bpt) <= remaining;
+    let mut anchor_budget = if !fits && groups.len() > anchors.len() {
+        remaining / 2
     } else {
-        rem
+        remaining
     };
-    let (mut kept_segments, mut pinned, mut left) = (Vec::new(), [None; 2], n_anchors as u64);
-    for (slot, anchor_idx) in pinned.iter_mut().zip(anchors) {
-        let Some(idx) = anchor_idx else { continue };
-        let Some(g) = body_groups.get(idx) else {
-            continue;
-        };
-        let Some(slice) = items.get(g.range.start..g.range.end) else {
-            continue;
-        };
-        let (tok, cap) = (estimate_items_tokens(slice, bpt), head_rem / left.max(1));
-        left = left.saturating_sub(1);
-        if tok <= cap {
-            kept_segments.push((g.range.start..g.range.end, None));
-            (head_rem, rem, *slot) = (
-                head_rem.saturating_sub(tok),
-                rem.saturating_sub(tok),
-                Some(idx),
-            );
-        } else if cap > 0 {
-            kept_segments.push((g.range.start..g.range.end, Some(cap.max(256))));
-            (head_rem, rem, *slot) = (
-                head_rem.saturating_sub(cap),
-                rem.saturating_sub(cap),
-                Some(idx),
-            );
-        }
-    }
-    let head_len = kept_segments.len();
-    for (idx, g) in body_groups.iter().enumerate().rev() {
-        if pinned[0] == Some(idx) || pinned[1] == Some(idx) {
-            continue;
-        }
-        let Some(slice) = items.get(g.range.start..g.range.end) else {
-            continue;
-        };
-        let tok = estimate_items_tokens(slice, bpt);
-        if tok <= rem {
-            kept_segments.push((g.range.start..g.range.end, None));
-            rem = rem.saturating_sub(tok);
+    let mut keep = vec![false; groups.len()];
+    for (position, &idx) in anchors.iter().enumerate() {
+        let turn = body.get_mut(groups.get(idx)?.range.clone())?;
+        let cap = if fits {
+            anchor_budget
         } else {
-            if kept_segments.len() == head_len {
-                kept_segments.push((g.range.start..g.range.end, Some(rem.max(256))));
-            }
+            anchor_budget / (anchors.len() - position) as u64
+        };
+        let used = fit_turn(turn, cap, bpt)?;
+        remaining = remaining.checked_sub(used)?;
+        anchor_budget = anchor_budget.checked_sub(used)?;
+        *keep.get_mut(idx)? = true;
+    }
+    let mut kept_recent = false;
+    for (group, selected) in groups.iter().zip(&mut keep).rev() {
+        if *selected {
+            continue;
+        }
+        let turn = body.get_mut(group.range.clone())?;
+        let cost = estimate_items_tokens(turn, bpt);
+        if cost > remaining && kept_recent {
             break;
         }
+        let used = fit_turn(turn, remaining, bpt)?;
+        remaining = remaining.checked_sub(used)?;
+        *selected = true;
+        kept_recent = true;
     }
-    kept_segments.sort_unstable_by_key(|(r, _)| r.start);
-    FitPlan {
-        pinned_end,
-        kept_segments,
+    if !keep.contains(&true) {
+        return None;
     }
+    let mut selected = groups
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(group, yes)| yes.then_some(group.range))
+        .peekable();
+    let mut result = Vec::with_capacity(items.len().saturating_add(2));
+    for (idx, item) in items.into_iter().enumerate() {
+        if idx < prefix_len {
+            result.push(item);
+            continue;
+        }
+        let pos = idx - prefix_len;
+        while selected.peek().is_some_and(|range| pos >= range.end) {
+            selected.next();
+        }
+        if selected.peek().is_some_and(|range| range.contains(&pos)) {
+            result.push(item);
+        }
+    }
+    let _repair = repair_tool_pairs(&mut result);
+    let _head = ensure_valid_head(&mut result, now);
+    result.push(make_summary_prompt_item(prompt, now));
+    (estimate_items_tokens(&result, bpt) <= budget).then(|| Context::from_conversations(result))
 }
 
-fn fit_items_to_budget(
-    source: Cow<'_, [ConversationItem]>,
-    budget_tokens: u64,
-    bpt: u64,
-    summary_prompt: &str,
-    now: Timestamp,
-) -> Context {
-    let plan = plan_budget_fit(&source, budget_tokens, bpt, summary_prompt);
-    let kept: usize = plan
-        .kept_segments
-        .iter()
-        .map(|(r, _)| r.end.saturating_sub(r.start))
-        .sum();
-    let mut final_items =
-        Vec::with_capacity(plan.pinned_end.saturating_add(kept).saturating_add(2));
-    match source {
-        Cow::Borrowed(items) => {
-            if let Some(p) = items.get(..plan.pinned_end) {
-                final_items.extend_from_slice(p);
-            }
-            for (r, trunc) in plan.kept_segments {
-                if let Some(s) = items.get(r) {
-                    let start = final_items.len();
-                    final_items.extend_from_slice(s);
-                    if let Some(b) = trunc
-                        && let Some(dst) = final_items.get_mut(start..)
-                    {
-                        truncate_items_in_place(dst, b, bpt);
-                    }
+/// 文本块共享整组额度。调用参数、图片和推理签名等不可拆数据先按原价扣除。
+fn fit_turn(turn: &mut [ConversationItem], budget: u64, bpt: u64) -> Option<u64> {
+    let cost = estimate_items_tokens(turn, bpt);
+    if cost <= budget {
+        return Some(cost);
+    }
+    let mut texts = Vec::new();
+    for item in &mut *turn {
+        match item {
+            ConversationItem::User(user) => {
+                for part in &mut user.prompt.content {
+                    let PromptContent::Text(text) = part else {
+                        continue;
+                    };
+                    texts.push(&mut text.text);
                 }
             }
-        }
-        Cow::Owned(working) => {
-            let (mut cursor, mut active) = (0_usize, None::<(usize, u64)>);
-            for (idx, item) in working.into_iter().enumerate() {
-                if idx < plan.pinned_end {
-                    final_items.push(item);
-                    continue;
-                }
-                while plan
-                    .kept_segments
-                    .get(cursor)
-                    .is_some_and(|(r, _)| idx >= r.end)
-                {
-                    if let Some((start, b)) = active.take()
-                        && let Some(dst) = final_items.get_mut(start..)
-                    {
-                        truncate_items_in_place(dst, b, bpt);
-                    }
-                    cursor = cursor.saturating_add(1);
-                }
-                if let Some((r, trunc)) = plan.kept_segments.get(cursor)
-                    && idx >= r.start
-                    && idx < r.end
-                {
-                    if active.is_none()
-                        && let Some(b) = *trunc
-                    {
-                        active = Some((final_items.len(), b));
-                    }
-                    final_items.push(item);
+            ConversationItem::Assistant(assistant) if assistant.messages_content.is_none() => {
+                for block in &mut assistant.content {
+                    let ContentBlock::Text(text) = block else {
+                        continue;
+                    };
+                    texts.push(&mut text.text);
                 }
             }
-            if let Some((start, b)) = active
-                && let Some(dst) = final_items.get_mut(start..)
-            {
-                truncate_items_in_place(dst, b, bpt);
+            ConversationItem::ToolResult(result) => {
+                for part in &mut result.content {
+                    let ToolExecOutput::Text(text) = part else {
+                        continue;
+                    };
+                    texts.push(&mut text.text);
+                }
             }
+            ConversationItem::Assistant(_)
+            | ConversationItem::System(_)
+            | ConversationItem::Compaction(_)
+            | ConversationItem::Reasoning(_)
+            | ConversationItem::BackendToolCall(_)
+            | ConversationItem::MessagesPause(_)
+            | ConversationItem::ResponsesOutput(_) => continue,
         }
     }
-    let _repair = repair_tool_pairs(&mut final_items);
-    let _head = ensure_valid_head(&mut final_items, now);
-    final_items.push(make_summary_prompt_item(summary_prompt, now));
-    Context::from_conversations(final_items)
+    let lengths: Vec<usize> = texts
+        .iter()
+        .map(|text| estimate_text_tokens(text, bpt) as usize)
+        .collect();
+    let fixed = lengths
+        .iter()
+        .fold(cost, |total, &len| total.saturating_sub(len as u64));
+    let available = budget.checked_sub(fixed)?;
+    let grants = allocate_fair_budgets(&lengths, available as usize);
+    for (text, granted) in texts.into_iter().zip(grants) {
+        if estimate_text_tokens(text, bpt) <= granted as u64 {
+            continue;
+        }
+        if granted == 0 {
+            return None;
+        }
+        let cut = truncate_middle_tokens(text, granted as u64, bpt);
+        if cut.len() < text.len() {
+            *text = Arc::from(cut.as_ref());
+        }
+    }
+    let after = estimate_items_tokens(turn, bpt);
+    (after <= budget).then_some(after)
 }
 
 fn flatten_assistant_lossy(a: &AssistantItem) -> Option<AssistantItem> {
@@ -382,57 +377,7 @@ fn flatten_assistant_lossy(a: &AssistantItem) -> Option<AssistantItem> {
     })
 }
 
-fn truncate_items_in_place(items: &mut [ConversationItem], budget_tokens: u64, bpt: u64) {
-    if items.is_empty() {
-        return;
-    }
-    let per_item = (budget_tokens / (items.len() as u64)).max(64);
-    for item in items.iter_mut() {
-        if estimate_item_tokens(item, bpt) <= per_item {
-            continue;
-        }
-        match item {
-            ConversationItem::User(u) => {
-                for p in &mut u.prompt.content {
-                    match p {
-                        PromptContent::Text(t) => {
-                            if let Cow::Owned(cut) =
-                                truncate_middle_tokens(t.as_str(), per_item, bpt)
-                            {
-                                *p = PromptContent::text(Arc::<str>::from(cut));
-                            }
-                        }
-                        PromptContent::Image(_) => {
-                            *p = PromptContent::text(Arc::<str>::from(IMAGE_STRIP_PLACEHOLDER))
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            ConversationItem::ToolResult(r) => {
-                for p in &mut r.content {
-                    if let ToolExecOutput::Text(t) = p
-                        && let Cow::Owned(cut) = truncate_middle_tokens(t.as_str(), per_item, bpt)
-                    {
-                        t.text = Arc::from(cut);
-                    }
-                }
-            }
-            ConversationItem::Assistant(a) => {
-                for b in &mut a.content {
-                    if let ContentBlock::Text(t) = b
-                        && let Cow::Owned(cut) = truncate_middle_tokens(t.as_str(), per_item, bpt)
-                    {
-                        t.text = Arc::from(cut);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-pub(crate) fn make_summary_prompt_item(summary_prompt: &str, now: Timestamp) -> ConversationItem {
+fn make_summary_prompt_item(summary_prompt: &str, now: Timestamp) -> ConversationItem {
     synthetic_compaction_user(
         "summary_prompt",
         "v1",

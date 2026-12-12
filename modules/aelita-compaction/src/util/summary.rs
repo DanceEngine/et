@@ -9,6 +9,13 @@ const BOUNDARY_TAG_NAMES: &[&str] = &[
     "summary",
     "analysis",
     "summary_request",
+    "conversation_summary",
+    "system-reminder",
+    "restored-file",
+    "restored-artifact",
+    "restored-skill",
+    "peer-handback",
+    "post-compaction-state",
     "tools-used-before-summary",
 ];
 
@@ -23,33 +30,23 @@ pub struct CleanedSummary {
 pub fn strip_leading_analysis(raw: &str) -> (&str, bool) {
     let trimmed = raw.trim_start();
     let summary_idx = find_ascii_tag_ignore_case(trimmed, "<summary>", false);
-    if let Some(open) = find_ascii_tag_ignore_case(trimmed, "<analysis>", false) {
-        if summary_idx.is_some_and(|s| open > s) {
-            return (trimmed, false);
-        }
-        let after = open.saturating_add("<analysis>".len());
-        let Some(close_rel) = trimmed
-            .get(after..)
-            .and_then(|t| find_ascii_tag_ignore_case(t, "</analysis>", false))
-        else {
-            return (trimmed, false);
-        };
-        let end = after
-            .saturating_add(close_rel)
-            .saturating_add("</analysis>".len());
-        return (trimmed.get(end..).map_or("", str::trim_start), true);
+    let open = find_ascii_tag_ignore_case(trimmed, "<analysis>", false);
+    let close = find_ascii_tag_ignore_case(trimmed, "</analysis>", false);
+    let Some(end) = close else {
+        return (trimmed, false);
+    };
+    let before_summary = summary_idx.is_none_or(|start| end < start);
+    let valid = match open {
+        Some(start) => start < end && before_summary,
+        None => summary_idx.is_some() && before_summary,
+    };
+    if !valid {
+        return (trimmed, false);
     }
-    if let Some(close) = find_ascii_tag_ignore_case(trimmed, "</analysis>", false)
-        && summary_idx.is_some_and(|s| close < s)
-    {
-        return (
-            trimmed
-                .get(close.saturating_add("</analysis>".len())..)
-                .map_or("", str::trim_start),
-            true,
-        );
-    }
-    (trimmed, false)
+    (
+        trimmed.split_at(end + "</analysis>".len()).1.trim_start(),
+        true,
+    )
 }
 
 #[must_use]
@@ -70,29 +67,19 @@ pub fn neutralize_boundary_tags(text: &str) -> Cow<'_, str> {
     let mut out = String::with_capacity(text.len().saturating_add(16));
     let mut rest = text;
     while let Some(lt) = rest.find('<') {
-        if let Some(prefix) = rest.get(..lt) {
-            out.push_str(prefix);
-        }
-        let Some(from_lt) = rest.get(lt..) else {
-            break;
-        };
-        if let Some((closing, tag_len)) = match_boundary_tag_prefix(from_lt) {
-            out.push_str(if closing { "</" } else { "<" });
-            out.push(ZERO_WIDTH_SPACE);
-            if let Some(body) = from_lt.get(if closing { 2 } else { 1 }..tag_len) {
-                out.push_str(body);
-            }
-            let Some(next) = from_lt.get(tag_len..) else {
-                return Cow::Owned(out);
-            };
-            rest = next;
-        } else {
+        let (prefix, from_lt) = rest.split_at(lt);
+        out.push_str(prefix);
+        let Some((closing, tag_len)) = match_boundary_tag_prefix(from_lt) else {
             out.push('<');
-            let Some(next) = from_lt.get(1..) else {
-                return Cow::Owned(out);
-            };
-            rest = next;
-        }
+            rest = from_lt.split_at(1).1;
+            continue;
+        };
+        let (tag, suffix) = from_lt.split_at(tag_len);
+        let (angle, name) = tag.split_at(if closing { 2 } else { 1 });
+        out.push_str(angle);
+        out.push(ZERO_WIDTH_SPACE);
+        out.push_str(name);
+        rest = suffix;
     }
     out.push_str(rest);
     Cow::Owned(out)
@@ -124,20 +111,31 @@ pub fn clean_compaction_summary(
     min_chars: usize,
 ) -> Result<CleanedSummary, CompactionError> {
     let (without_analysis, stripped_analysis) = strip_leading_analysis(raw);
+    let analysis = find_ascii_tag_ignore_case(without_analysis, "<analysis>", false);
+    let start = find_ascii_tag_ignore_case(without_analysis, "<summary>", false);
+    if analysis.is_some_and(|open| start.is_none_or(|summary| open < summary)) {
+        return Err(CompactionError::InvalidSummary("分析段未正确闭合"));
+    }
     let (body, had_summary_tag) = match extract_outermost_summary(without_analysis) {
         Some(inner) => (inner, true),
+        None if ["<analysis>", "<summary>", "</summary>"]
+            .iter()
+            .any(|tag| find_ascii_tag_ignore_case(without_analysis, tag, false).is_some()) =>
+        {
+            return Err(CompactionError::InvalidSummary("摘要或分析标签未闭合"));
+        }
         None => (without_analysis.trim(), false),
     };
     let collapsed = collapse_excess_newlines(body);
     if collapsed.is_empty() {
-        return Err(CompactionError::InvalidSummary {
-            reason: "compaction summary is empty",
-        });
+        return Err(CompactionError::InvalidSummary(
+            "compaction summary is empty",
+        ));
     }
     if min_chars > 0 && collapsed.chars().nth(min_chars.saturating_sub(1)).is_none() {
-        return Err(CompactionError::InvalidSummary {
-            reason: "compaction summary shorter than minimum useful threshold",
-        });
+        return Err(CompactionError::InvalidSummary(
+            "compaction summary shorter than minimum useful threshold",
+        ));
     }
     let text = match neutralize_boundary_tags(collapsed.as_ref()) {
         Cow::Borrowed(_) => collapsed.into_owned(),

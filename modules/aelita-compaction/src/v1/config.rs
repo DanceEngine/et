@@ -30,16 +30,21 @@ pub const DEFAULT_PRUNING_SOFT_TRIM_TAIL_CHARS: usize = 1_500;
 pub const DEFAULT_PRUNING_HARD_CLEAR_AGE_TURNS: usize = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentTurns {
+    pub max_tokens: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum TailRetention {
     LastHumanOnly,
-    RecentTurns { max_tokens: u64 },
+    RecentTurns(RecentTurns),
 }
 impl Default for TailRetention {
     fn default() -> Self {
-        Self::RecentTurns {
+        Self::RecentTurns(RecentTurns {
             max_tokens: DEFAULT_V1_TAIL_RETENTION_TOKENS,
-        }
+        })
     }
 }
 
@@ -105,7 +110,6 @@ pub enum LadderStage {
     Verbatim,
     VerbatimFitted,
     Lossy,
-    DeterministicTruncation,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -162,7 +166,7 @@ impl Default for V1Config {
 impl V1Config {
     pub fn validate(&self) -> Result<(), CompactionError> {
         macro_rules! ensure_cfg {
-            ($cond:expr, $($arg:tt)+) => { if !($cond) { return Err(CompactionError::InvalidConfig { detail: format!($($arg)+) }); } };
+            ($cond:expr, $($arg:tt)+) => { if !($cond) { return Err(CompactionError::InvalidConfig(format!($($arg)+))); } };
         }
         ensure_cfg!(
             (1..=100).contains(&self.trigger_percent),
@@ -187,11 +191,24 @@ impl V1Config {
                 .is_none_or(|c| c >= MIN_IMAGE_BUDGET_CAP_BYTES),
             "image_budget.cap_override_bytes must be >= {MIN_IMAGE_BUDGET_CAP_BYTES}"
         );
+        let cap = self
+            .image_budget
+            .cap_override_bytes
+            .unwrap_or(MIN_IMAGE_BUDGET_CAP_BYTES);
+        ensure_cfg!(
+            !self.image_budget.enabled
+                || self.image_budget.trigger_headroom_bytes < cap.div_ceil(2),
+            "图片驱逐的触发余量必须小于请求上限的一半"
+        );
         ensure_cfg!(
             self.pruning.keep_last_turns <= self.pruning.hard_clear_age_turns,
             "pruning.keep_last_turns ({}) exceeds hard_clear_age_turns ({})",
             self.pruning.keep_last_turns,
             self.pruning.hard_clear_age_turns
+        );
+        ensure_cfg!(
+            self.summary_reserve_tokens > 0,
+            "summary_reserve_tokens 必须大于零"
         );
         ensure_cfg!(
             self.max_summary_attempts >= 1,

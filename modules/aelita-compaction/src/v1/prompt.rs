@@ -76,13 +76,14 @@ pub fn build_v1_summary_prompt(options: V1SummaryPromptOptions<'_>) -> String {
         out.push_str(", plus minimal excerpts to resume");
     }
     out.push_str(V1_SUMMARY_SECTIONS_SUFFIX);
-    if let Some(extra) = options
+    let Some(extra) = options
         .custom_instructions
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        out.push_str("\n\nAdditional Instructions:\n");
-        out.push_str(extra);
-    }
+    else {
+        return out;
+    };
+    out.push_str("\n\nAdditional Instructions:\n");
+    out.push_str(extra);
     out
 }

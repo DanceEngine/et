@@ -2,21 +2,28 @@
 
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
-use aelita_events::CompactionKind;
 use serde::{Deserialize, Serialize};
+
+use crate::types::CompactionKind;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct CustomVersion {
+    pub major: u16,
+    pub minor: u16,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CompactionVersion {
     V1,
-    Custom { major: u16, minor: u16 },
+    Custom(CustomVersion),
 }
 
 impl Display for CompactionVersion {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         match *self {
             Self::V1 => f.write_str("v1"),
-            Self::Custom { major, minor } => write!(f, "v{major}.{minor}"),
+            Self::Custom(CustomVersion { major, minor }) => write!(f, "v{major}.{minor}"),
         }
     }
 }
