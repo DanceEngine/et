@@ -3,10 +3,8 @@
 use serde::{Serialize, ser::Error as SerializeError};
 use serde_json::Value;
 
-use crate::config::{OutputFormat, SchemaName, ServiceTier};
-use crate::json_schema::{
-    SchemaDialect, validate_root_object_schema, validate_value_strict_schema,
-};
+use crate::config::{JsonSchemaFormat, OutputFormat, SchemaName, ServiceTier};
+use crate::json_schema::{SchemaDialect, validate_value_strict_schema};
 
 #[derive(Serialize)]
 pub(crate) struct OpenAiJsonSchemaPayload<'a> {
@@ -34,15 +32,22 @@ pub(crate) fn validate_openai_output_format<E: SerializeError>(
 ) -> Result<(), E> {
     match format {
         OutputFormat::Text | OutputFormat::JsonObject => Ok(()),
-        OutputFormat::JsonSchema {
+        OutputFormat::JsonSchema(JsonSchemaFormat {
             schema,
             strict: true,
             ..
-        } => validate_value_strict_schema(schema, SchemaDialect::OpenAiStrict),
-        OutputFormat::JsonSchema {
+        }) => validate_value_strict_schema(schema, SchemaDialect::OpenAiStrict),
+        OutputFormat::JsonSchema(JsonSchemaFormat {
             schema,
             strict: false,
             ..
-        } => validate_root_object_schema(schema),
+        }) => {
+            if !schema.is_object() {
+                return Err(E::custom(
+                    "structured output json_schema root must be a JSON object",
+                ));
+            }
+            Ok(())
+        }
     }
 }

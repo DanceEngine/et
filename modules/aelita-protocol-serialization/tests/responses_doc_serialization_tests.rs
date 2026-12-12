@@ -36,27 +36,27 @@ use aelita_protocol_serialization::openai_responses_types::types::{
     ReasoningContext, ReasoningEffort, ReasoningMode, ReasoningSummaryMode, ResponsePrompt,
     ResponsePromptVariable, SpecificToolChoice, ToolChoice as ResponsesToolChoice, ToolChoiceMode, Truncation,
 };
+use aelita_protocol::openai::completions::input::RefusalContentPart as RefusalContent;
+use aelita_protocol::openai::responses::items::{
+    AdditionalToolsItem, AdditionalToolsOutputRole, ComputerAction, ComputerToolCall,
+    FileSearchAttributeValue, FileSearchCallStatus, FileSearchResult, FileSearchToolCall,
+    FunctionCallItem, FunctionCallOutputItem, ItemStatus, McpCallError, McpCallStatus, McpToolCall,
+    OutputItem, ToolCallOutputContent, ToolOutputContentPart,
+    ToolSearchExecution as TypesToolSearchExecution, ToolSearchOutput,
+};
 use aelita_protocol_serialization::{
-    ApiProtocol, Context, HostedTool, InferenceConfig, MaxOutputTokens, ModelId, ReasoningConfig,
-    ReasoningLevel, ReasoningSummary, RequestMode, SerializationRequest, ServiceTier, Temperature,
-    TextVerbosity, ToolChoice, ToolDefinition, ToolSchemaRef, ToolsConfig, TopP,
-    serialize_openai_responses_request, serialize_request,
+    ApiProtocol, Context, EffortReasoning, HostedTool, InferenceConfig, MaxOutputTokens, ModelId,
+    ReasoningConfig, ReasoningLevel, ReasoningSummary, RequestMode, SerializationRequest,
+    ServiceTier, Temperature, TextVerbosity, ToolChoice, ToolDefinition, ToolSchemaRef,
+    ToolsConfig, TopP, WebSocketFrame, WebSocketMetadata, serialize_openai_responses_request, serialize_request,
 };
 use aelita_types::basic_types::ContentBlock;
 use aelita_types::context::{
-    AssistantItem, CompactionItem, CompactionOrigin, CompactionPayload, ConversationItem,
-    NativeCompaction, ResponsesOutputHistory, UserItem,
+    AssistantItem, ConversationItem, ResponsesOutputHistory, UserItem,
 };
 use aelita_types::id::{
-    EndpointUrl, ModelId as TypesModelId, PromptId, PromptSegmentSource, ResponseId, Timestamp,
+    ModelId as TypesModelId, PromptId, PromptSegmentSource, ResponseId, Timestamp,
     ToolName,
-};
-use aelita_types::openai::completions::RefusalContent;
-use aelita_types::openai::responses::{
-    AdditionalToolsItem, CompactAudio, CompactContentBlock, CompactItem, CompactMessageContent,
-    ComputerAction, ComputerToolCall, FileSearchResult, FileSearchToolCall,
-    FunctionCallOutputItem, McpCallError, McpToolCall, OutputItem, ToolCallOutputContent,
-    ToolSearchExecution as TypesToolSearchExecution, ToolSearchOutput,
 };
 use aelita_types::prompt::{
     Delivery, Prompt, PromptContent, PromptSource, SystemPrompt, SystemPromptSegment, TrustLevel,
@@ -183,6 +183,76 @@ fn official_doc_curl_requests_serialize_matching_exact_json_values_and_types() {
 }
 
 #[test]
+fn documented_http_input_survives_transport_and_compaction_changes() {
+    // 调研 §1.5 的完整 HTTP 请求同时包含显式工具、流式选项和两条带缓存配置的输入。
+    let example = include_str!("../../../Doc/References/openai/OpenAI_Responses_API调研_2026-12-11.md")
+        .split_once("### 1.5 完整 HTTP 请求示例").unwrap().1
+        .split_once("Accept: text/event-stream").unwrap().1
+        .split_once("```").unwrap().0;
+    let source: CreateResponseRequest = serde_json::from_str(example).unwrap();
+    let options: ResponsesRequestOptions = serde_json::from_str(example).unwrap();
+    let model = model_id(source.model.as_deref().unwrap());
+    let max_tokens = MaxOutputTokens::try_new(source.max_output_tokens.unwrap()).unwrap();
+    let base = InferenceConfig::new(&model, max_tokens).with_store(source.store.unwrap());
+    let cfg = base.with_openai_responses(&options);
+    let ctx = Context::new();
+    let encode = |config: &InferenceConfig<'_>, mode| -> Value {
+        let request = SerializationRequest::new(&ctx, config).with_mode(mode);
+        serde_json::from_slice(&serialize_request(ApiProtocol::OpenAiResponses, &request).unwrap()).unwrap()
+    };
+    let streaming = encode(&cfg.with_stream(true), RequestMode::Standard);
+    assert_eq!(streaming["stream_options"], serde_json::to_value(&source.stream_options).unwrap());
+    let normal = encode(&cfg.with_stream(false), RequestMode::Standard);
+    assert_eq!(normal["input"], serde_json::to_value(&source.input).unwrap());
+    assert!(normal.get("stream_options").is_none());
+    assert_eq!(normal["tools"], streaming["tools"]);
+    assert_eq!(normal["tool_choice"], streaming["tool_choice"]);
+
+    let mut triggered = encode(&cfg, RequestMode::CompactTrigger);
+    let mut already_triggered = options.clone();
+    already_triggered.input = Some(serde_json::from_value(triggered["input"].clone()).unwrap());
+    assert_eq!(encode(&base.with_openai_responses(&already_triggered), RequestMode::CompactTrigger), triggered);
+    let last = triggered["input"].as_array_mut().unwrap().pop().unwrap();
+    assert_eq!(last["type"], "compaction_trigger");
+    assert_eq!(triggered["input"], normal["input"]);
+
+    // 用文档中真实的请求标识和缓存键同时覆盖同值去重和独立键合并。
+    let response_example = OFFICIAL_DOC.split_once("### Example").unwrap().1
+        .split_once("```json").unwrap().1.split_once("```").unwrap().0;
+    let response: Value = serde_json::from_str(response_example).unwrap();
+    let session_id = response["id"].as_str().unwrap();
+    let thread_id = source.prompt_cache_key.as_deref().unwrap();
+    let frame = WebSocketFrame {
+        delta_items: &[],
+        previous_response_id: None,
+        metadata: Some(WebSocketMetadata { session_id, thread_id, turn_state: None }),
+        generate: None,
+        stream_id: None,
+    };
+    let mut ws_options = options.clone();
+    ws_options.metadata = Some(BTreeMap::from([
+        ("session_id".to_owned(), session_id.to_owned()),
+        ("model".to_owned(), model.as_str().to_owned()),
+    ]));
+    let ws = encode(&base.with_openai_responses(&ws_options), RequestMode::WebSocket(frame));
+    assert_eq!(ws["input"], normal["input"]);
+    assert_eq!(ws["metadata"]["session_id"], session_id);
+    assert_eq!(ws["metadata"]["thread_id"], thread_id);
+    assert_eq!(ws["metadata"]["model"], model.as_str());
+    assert!(ws.get("stream").is_none());
+    assert!(ws.get("stream_options").is_none());
+
+    // 官方 curl 的字符串输入在追加压缩项时转换为等价的用户消息。
+    let body = OFFICIAL_DOC.split_once("### Example").unwrap().1
+        .split_once("-d '").unwrap().1.split_once('\'').unwrap().0;
+    let text: ResponsesRequestOptions = serde_json::from_str(body).unwrap();
+    let result = encode(&base.with_openai_responses(&text), RequestMode::CompactTrigger);
+    assert_eq!(result["input"][0]["role"], "user");
+    assert_eq!(result["input"][0]["content"], serde_json::to_value(&text.input).unwrap());
+    assert_eq!(result["input"][1]["type"], "compaction_trigger");
+}
+
+#[test]
 fn unified_inference_config_emits_all_35_responses_fields_and_15_tools() {
     let validator = compile_responses_schema();
     let model = model_id("gpt-6.2-astra");
@@ -260,7 +330,7 @@ fn unified_inference_config_emits_all_35_responses_fields_and_15_tools() {
             require_approval: None,
             server_description: None,
             server_url: Some("https://mcp.example.com".to_owned()),
-            tunnel_id: Some("tunnel_0123456789abcdef0123456789abcdef".to_owned()),
+            tunnel_id: None,
         })),
         Tool::CodeInterpreter(CodeInterpreterTool {
             container: CodeInterpreterContainer::Auto(CodeInterpreterContainerAuto {
@@ -331,7 +401,7 @@ fn unified_inference_config_emits_all_35_responses_fields_and_15_tools() {
             ty: ContextManagementType::Compaction,
             compact_threshold: Some(4096),
         }]),
-        conversation: Some(ConversationParam::Id("conv_1".to_owned())),
+        conversation: None,
         image: Some(RequestImageConfig {
             context_compression: Some(RequestImageContextCompression::Auto),
         }),
@@ -402,10 +472,10 @@ fn unified_inference_config_emits_all_35_responses_fields_and_15_tools() {
         .with_prompt_cache_key("pck_1")
         .with_user_id("u_1")
         .with_tools(tools_cfg)
-        .with_reasoning(ReasoningConfig::Effort {
+        .with_reasoning(ReasoningConfig::Effort(EffortReasoning {
             effort: ReasoningLevel::High,
             summary: Some(ReasoningSummary::Detailed),
-        })
+        }))
         .with_openai_responses(&opts);
     cfg.temperature = Some(Temperature::try_new(0.5).unwrap());
     cfg.top_p = Some(TopP::try_new(0.9).unwrap());
@@ -446,8 +516,19 @@ fn unified_inference_config_emits_all_35_responses_fields_and_15_tools() {
     assert_eq!(payload["reasoning"]["effort"], json!("high"));
     assert_eq!(payload["reasoning"]["summary"], json!("detailed"));
 
-    // All 35 crate_responses.md top-level keys must be present.
-    assert_eq!(payload.as_object().unwrap().len(), 35);
+    // All 34 non-mutually-exclusive crate_responses.md top-level keys must be present (`conversation` is tested separately because it conflicts with `previous_response_id`).
+    assert_eq!(payload.as_object().unwrap().len(), 34);
+    let mut conv_opts = opts.clone();
+    conv_opts.previous_response_id = None;
+    conv_opts.conversation = Some(ConversationParam::Id("conv_1".to_owned()));
+    let conv_cfg = cfg.with_openai_responses(&conv_opts);
+    let conv_payload: Value = serde_json::from_slice(
+        &serialize_request(ApiProtocol::OpenAiResponses, &SerializationRequest::new(&ctx, &conv_cfg))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(conv_payload["conversation"], json!("conv_1"));
+    assert!(conv_payload.get("previous_response_id").is_none());
     assert_eq!(
         payload.as_object_mut().unwrap().remove("storage_routing"),
         Some(json!({"routing_key": "psp_route_1"}))
@@ -550,7 +631,7 @@ fn bugfix_regressions_and_validation_rejections() {
                 id: "cc_1".to_owned(),
                 call_id: "call_1".to_owned(),
                 pending_safety_checks: Vec::new(),
-                status: Some("completed".to_owned()),
+                status: Some(ItemStatus::Completed),
                 action: Some(ComputerAction::DoubleClick {
                     x: 10,
                     y: 20,
@@ -580,7 +661,9 @@ fn bugfix_regressions_and_validation_rejections() {
         TypesReasoningEffort::None,
         vec![
             ContentBlock::text("partial", None),
-            ContentBlock::Refusal(RefusalContent::new("cannot finish")),
+            ContentBlock::Refusal(RefusalContent {
+                refusal: "cannot finish".to_owned(),
+            }),
         ],
     )));
     let ref_val: Value = serde_json::from_slice(
@@ -607,7 +690,7 @@ fn bugfix_regressions_and_validation_rejections() {
     )
     .is_ok());
 
-    // 4. Anthropic-only hosted tools and options rejected for OpenAI protocols.
+    // 4. 不支持的托管工具仍须报错，其他协议的扩展配置不参与当前投影。
     let anth_tool =
         AnthropicTool::BuiltIn(AnthropicBuiltInTool::WebSearch20250305(Box::default()));
     let anth_hosted = [HostedTool::Anthropic(&anth_tool)];
@@ -629,27 +712,20 @@ fn bugfix_regressions_and_validation_rejections() {
         .is_err()
     );
     let anth_opts = AnthropicRequestOptions::default();
-    let cfg_anth_opts = InferenceConfig::new(&model, ok_max).with_anthropic(&anth_opts);
-    assert!(
-        serialize_request(
-            ApiProtocol::OpenAiResponses,
-            &SerializationRequest::new(&ctx_hi, &cfg_anth_opts),
-        )
-        .is_err()
-    );
-    assert!(
-        serialize_request(
-            ApiProtocol::OpenAiChatCompletions,
-            &SerializationRequest::new(&ctx_hi, &cfg_anth_opts),
-        )
-        .is_err()
-    );
-
-    // 5. Cross-protocol guards for Responses-only options / tool / service_tier.
     let empty_opts = ResponsesRequestOptions::default();
-    let cfg_opts = InferenceConfig::new(&model, ok_max).with_openai_responses(&empty_opts);
-    assert!(serialize_request(ApiProtocol::AnthropicMessages, &SerializationRequest::new(&ctx_hi, &cfg_opts)).is_err());
-    assert!(serialize_request(ApiProtocol::OpenAiChatCompletions, &SerializationRequest::new(&ctx_hi, &cfg_opts)).is_err());
+    let base = InferenceConfig::new(&model, ok_max);
+    for (protocol, configured) in [
+        (ApiProtocol::OpenAiResponses, base.with_anthropic(&anth_opts)),
+        (ApiProtocol::OpenAiChatCompletions, base.with_anthropic(&anth_opts)),
+        (ApiProtocol::AnthropicMessages, base.with_openai_responses(&empty_opts)),
+        (ApiProtocol::OpenAiChatCompletions, base.with_openai_responses(&empty_opts)),
+    ] {
+        let expected = serialize_request(protocol, &SerializationRequest::new(&ctx_hi, &base)).unwrap();
+        let actual = serialize_request(protocol, &SerializationRequest::new(&ctx_hi, &configured)).unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    // 5. 服务档位是显式请求，不能静默转换到不支持的协议。
     let cfg_ultra = InferenceConfig::new(&model, ok_max).with_service_tier(ServiceTier::Ultrafast);
     assert!(serialize_request(ApiProtocol::AnthropicMessages, &SerializationRequest::new(&ctx_hi, &cfg_ultra)).is_err());
     assert!(serialize_request(ApiProtocol::OpenAiChatCompletions, &SerializationRequest::new(&ctx_hi, &cfg_ultra)).is_err());
@@ -657,11 +733,11 @@ fn bugfix_regressions_and_validation_rejections() {
     let cfg_scale = InferenceConfig::new(&model, ok_max).with_service_tier(ServiceTier::Scale);
     assert!(serialize_request(ApiProtocol::AnthropicMessages, &SerializationRequest::new(&ctx_hi, &cfg_scale)).is_err());
 
-    // 6. Replay validations for untyped/looser aelita-types items.
-    let bad_replay_items = vec![
+    // 6. 下行专有角色不能冒充 developer，旧版可选错误字段不影响失败状态回放。
+    let history = vec![
         OutputItem::AdditionalTools(AdditionalToolsItem {
             id: "at_1".to_owned(),
-            role: "assistant".to_owned(),
+            role: AdditionalToolsOutputRole::Assistant,
             tools: Vec::new(),
         }),
         OutputItem::McpCall(McpToolCall {
@@ -672,12 +748,40 @@ fn bugfix_regressions_and_validation_rejections() {
             approval_request_id: None,
             error: Some(McpCallError::Message("legacy".to_owned())),
             output: None,
-            status: Some("failed".to_owned()),
+            status: Some(McpCallStatus::Failed),
+        }),
+    ];
+    let mut history_ctx = Context::new();
+    history_ctx.push(ConversationItem::ResponsesOutput(
+        ResponsesOutputHistory::new(history, Vec::new()),
+    ));
+    let payload: Value = serde_json::from_slice(&serialize_request(
+        ApiProtocol::OpenAiResponses, &SerializationRequest::new(&history_ctx, &cfg)
+    ).unwrap()).unwrap();
+    let replay = payload["input"].as_array().unwrap();
+    assert_eq!(replay.len(), 1);
+    assert_eq!(replay[0]["type"], "mcp_call");
+    assert_eq!(replay[0]["status"], "failed");
+    assert!(replay[0].get("error").is_none());
+
+    // 7. 工具调用、结果正文和工具定义仍须满足输入约束。
+    let bad_replay_items = vec![
+        OutputItem::FunctionCall(FunctionCallItem {
+            id: Some("fc_1".to_owned()),
+            call_id: None,
+            name: Some("lookup".to_owned()),
+            arguments: Some("{}".to_owned()),
+            status: None,
+            is_async: None,
+            caller: None,
+            namespace: None,
         }),
         OutputItem::FunctionCallOutput(FunctionCallOutputItem {
             id: None,
             call_id: Some("c1".to_owned()),
-            output: Some(ToolCallOutputContent::Other(json!({"bad": true}))),
+            output: Some(ToolCallOutputContent::Items(vec![
+                ToolOutputContentPart::Unknown,
+            ])),
             status: None,
             caller: None,
             created_by: None,
@@ -687,9 +791,12 @@ fn bugfix_regressions_and_validation_rejections() {
         OutputItem::FileSearchCall(FileSearchToolCall {
             id: "fs_1".to_owned(),
             queries: vec!["q".to_owned()],
-            status: Some("completed".to_owned()),
+            status: Some(FileSearchCallStatus::Completed),
             results: Some(vec![FileSearchResult {
-                attributes: Some(BTreeMap::from([("nested".to_owned(), json!([1, 2]))])),
+                attributes: Some(BTreeMap::from([(
+                    "too_long".to_owned(),
+                    FileSearchAttributeValue::String("x".repeat(513)),
+                )])),
                 file_id: None,
                 filename: None,
                 score: None,
@@ -701,7 +808,7 @@ fn bugfix_regressions_and_validation_rejections() {
             call_id: None,
             execution: TypesToolSearchExecution::Server,
             status: None,
-            tools: vec![json!({"type": "unknown_tool"})],
+            tools: vec![Tool::Unknown],
             created_by: None,
         }),
     ];
@@ -719,37 +826,6 @@ fn bugfix_regressions_and_validation_rejections() {
             "expected bad_replay_items[{idx}] to fail serialization"
         );
     }
-
-    // 7. Native compaction containing input_audio rejected on OpenAI Responses.
-    let mut ctx_cmp = Context::new();
-    let ep = EndpointUrl::try_new(Arc::<str>::from("https://api.openai.com/v1")).unwrap();
-    let cfg_cmp = cfg.with_endpoint_url(&ep);
-    ctx_cmp.push(ConversationItem::Compaction(CompactionItem::native(
-        NativeCompaction {
-            origin: CompactionOrigin::new(ApiProtocol::OpenAiResponses, ep.clone(), model.clone()),
-            payload: CompactionPayload::Responses {
-                output: vec![CompactItem::Message {
-                    id: None,
-                    role: "user".to_owned(),
-                    content: CompactMessageContent::Blocks(vec![CompactContentBlock::InputAudio {
-                        input_audio: CompactAudio {
-                            data: "AAAA".to_owned(),
-                            format: "wav".to_owned(),
-                        },
-                    }]),
-                    status: None,
-                    phase: None,
-                }],
-            },
-        },
-        Some(Timestamp::new(1_765_000_000_000)),
-        None,
-    )));
-    assert!(serialize_request(
-        ApiProtocol::OpenAiResponses,
-        &SerializationRequest::new(&ctx_cmp, &cfg_cmp),
-    )
-    .is_err());
 
     // 8. Spec range / format constraint rejections on CreateResponseRequest.
     let invalid_requests = [

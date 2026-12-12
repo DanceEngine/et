@@ -8,6 +8,7 @@ use std::arch::x86_64::{
     _mm_or_si128, _mm_set1_epi8, _mm_storeu_si128, _mm256_cmpeq_epi8, _mm256_loadu_si256,
     _mm256_max_epu8, _mm256_movemask_epi8, _mm256_or_si256, _mm256_set1_epi8, _mm256_storeu_si256,
 };
+use std::collections::BTreeMap;
 use std::fmt::{self, Display, Formatter, Write as FmtWrite};
 use std::ptr::copy_nonoverlapping;
 use std::str::from_utf8_unchecked;
@@ -23,6 +24,7 @@ use serde::ser::{
 use serde_json::{Error, Value};
 use zmij::Buffer as ZmijBuf;
 
+use crate::common::is_json_ws;
 use crate::config::RAW_VALUE_TOKEN;
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -319,14 +321,17 @@ unsafe fn write_escaped_avx2(buf: &mut Vec<u8>, bytes: &[u8]) {
         i += 32;
     }
     dst.commit();
-    if let Some(tail) = bytes.get(i..)
-        && !tail.is_empty()
-    {
-        if tail.len() >= 16 {
-            // SAFETY: `x86_64` 强制支持 SSE2。
-            unsafe { write_escaped_sse2(buf, tail) };
-        } else {
-            write_escaped_scalar_into(buf, tail, false);
+    match bytes.get(i..) {
+        Some(tail) if !tail.is_empty() => {
+            if tail.len() >= 16 {
+                // SAFETY: `x86_64` 强制支持 SSE2。
+                unsafe { write_escaped_sse2(buf, tail) };
+            } else {
+                write_escaped_scalar_into(buf, tail, false);
+            }
+        }
+        Some(_) | None => {
+            // 无剩余尾部字节需要转义写入。
         }
     }
 }
@@ -357,10 +362,13 @@ unsafe fn write_escaped_sse2(buf: &mut Vec<u8>, bytes: &[u8]) {
         i += 16;
     }
     dst.commit();
-    if let Some(tail) = bytes.get(i..)
-        && !tail.is_empty()
-    {
-        write_escaped_scalar_into(buf, tail, false);
+    match bytes.get(i..) {
+        Some(tail) if !tail.is_empty() => {
+            write_escaped_scalar_into(buf, tail, false);
+        }
+        Some(_) | None => {
+            // 无剩余尾部字节需要转义写入。
+        }
     }
 }
 
@@ -675,10 +683,10 @@ impl<'a> Serializer for &'a mut FastJsonSerializer<'_> {
     #[inline]
     fn serialize_struct(self, name: &'static str, _: usize) -> Result<StructSerializer<'a>, Error> {
         if name == RAW_VALUE_TOKEN {
-            return Ok(StructSerializer::RawJson {
+            return Ok(StructSerializer::RawJson(RawJsonSerializer {
                 buf: self.buf,
                 emitted: false,
-            });
+            }));
         }
         self.buf.push(b'{');
         Ok(StructSerializer::Compound(Compound::new(
@@ -794,9 +802,14 @@ impl SerializeStructVariant for Compound<'_> {
     }
 }
 
+pub(crate) struct RawJsonSerializer<'a> {
+    buf: &'a mut Vec<u8>,
+    emitted: bool,
+}
+
 pub(crate) enum StructSerializer<'a> {
     Compound(Compound<'a>),
-    RawJson { buf: &'a mut Vec<u8>, emitted: bool },
+    RawJson(RawJsonSerializer<'a>),
 }
 
 impl SerializeStruct for StructSerializer<'_> {
@@ -810,12 +823,12 @@ impl SerializeStruct for StructSerializer<'_> {
     ) -> Result<(), Error> {
         match self {
             Self::Compound(c) => c.write_field(key, value),
-            Self::RawJson { buf, emitted } => {
-                if key != RAW_VALUE_TOKEN || *emitted {
+            Self::RawJson(raw) => {
+                if key != RAW_VALUE_TOKEN || raw.emitted {
                     return Err(Error::custom("invalid raw json field"));
                 }
-                *emitted = true;
-                value.serialize(RawJsonBytesSerializer { buf })
+                raw.emitted = true;
+                value.serialize(RawJsonBytesSerializer { buf: raw.buf })
             }
         }
     }
@@ -826,8 +839,8 @@ impl SerializeStruct for StructSerializer<'_> {
                 c.buf.push(b'}');
                 Ok(())
             }
-            Self::RawJson { emitted, .. } => {
-                if emitted {
+            Self::RawJson(raw) => {
+                if raw.emitted {
                     Ok(())
                 } else {
                     Err(Error::custom("empty raw json struct"))
@@ -919,8 +932,8 @@ impl<'a, 'b> StackFmtBuf<'a, 'b> {
     fn flush(&mut self) -> fmt::Result {
         if self.len > 0 {
             // SAFETY: `self.buf[..self.len]` 仅写入完整 `&str` 与 ASCII 字节。
-            self.out
-                .write_str(unsafe { from_utf8_unchecked(&self.buf[..self.len]) })?;
+            let text = unsafe { from_utf8_unchecked(&self.buf[..self.len]) };
+            self.out.write_str(text)?;
             self.len = 0;
         }
         Ok(())
@@ -987,23 +1000,23 @@ impl<'a, 'b> StackFmtBuf<'a, 'b> {
         match value {
             Value::Null => self.push_str("null"),
             Value::Bool(b) => self.push_str(if *b { "true" } else { "false" }),
-            Value::Number(n) => {
-                if let Some(u) = n.as_u64() {
-                    self.push_str(ItoaBuf::new().format(u))
-                } else if let Some(i) = n.as_i64() {
-                    self.push_str(ItoaBuf::new().format(i))
-                } else if let Some(fl) = n.as_f64() {
-                    if fl.is_finite() {
-                        let mut zb = ZmijBuf::new();
-                        self.push_str(zb.format_finite(fl))
-                    } else {
-                        self.push_str("null")
-                    }
-                } else {
-                    self.flush()?;
-                    Display::fmt(n, self.out)
-                }
-            }
+            Value::Number(n) => match n.as_u64() {
+                Some(u) => self.push_str(ItoaBuf::new().format(u)),
+                None => match n.as_i64() {
+                    Some(i) => self.push_str(ItoaBuf::new().format(i)),
+                    None => match n.as_f64() {
+                        Some(fl) if fl.is_finite() => {
+                            let mut zb = ZmijBuf::new();
+                            self.push_str(zb.format_finite(fl))
+                        }
+                        Some(_) => self.push_str("null"),
+                        None => {
+                            self.flush()?;
+                            Display::fmt(n, self.out)
+                        }
+                    },
+                },
+            },
             Value::String(s) => self.push_json_str(s),
             Value::Array(arr) => {
                 self.push_byte(b'[')?;
@@ -1039,6 +1052,26 @@ pub(crate) fn fmt_json_value(value: &Value, f: &mut Formatter<'_>) -> fmt::Resul
         avx2: detect_avx2(),
     };
     b.push_value(value)?;
+    b.flush()
+}
+
+pub(crate) fn fmt_json_map(map: &BTreeMap<String, Value>, f: &mut Formatter<'_>) -> fmt::Result {
+    let mut b = StackFmtBuf {
+        out: f,
+        buf: [0u8; STACK_FMT_CAP],
+        len: 0,
+        avx2: detect_avx2(),
+    };
+    b.push_byte(b'{')?;
+    for (i, (k, v)) in map.iter().enumerate() {
+        if i != 0 {
+            b.push_byte(b',')?;
+        }
+        b.push_json_str(k)?;
+        b.push_byte(b':')?;
+        b.push_value(v)?;
+    }
+    b.push_byte(b'}')?;
     b.flush()
 }
 
@@ -1086,7 +1119,10 @@ unsafe fn find_next_special_avx2(bytes: &[u8]) -> usize {
         }
         i += 32;
     }
-    i + find_next_special_scalar(bytes.get(i..).unwrap_or(&[]))
+    match bytes.get(i..) {
+        Some(tail) => i + find_next_special_scalar(tail),
+        None => bytes.len(),
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1113,7 +1149,10 @@ unsafe fn find_next_special_sse2(bytes: &[u8]) -> usize {
         }
         i += 16;
     }
-    i + find_next_special_scalar(bytes.get(i..).unwrap_or(&[]))
+    match bytes.get(i..) {
+        Some(tail) => i + find_next_special_scalar(tail),
+        None => bytes.len(),
+    }
 }
 
 #[inline]
@@ -1128,10 +1167,7 @@ pub(crate) const MAX_JSON_DEPTH: usize = 128;
 
 #[inline]
 pub(crate) fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
-    while bytes
-        .get(i)
-        .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
-    {
+    while bytes.get(i).copied().is_some_and(is_json_ws) {
         i += 1;
     }
     i
@@ -1217,9 +1253,11 @@ fn parse_json_number(bytes: &[u8], mut i: usize) -> Option<usize> {
     if bytes.get(i) == Some(&b'.') {
         i = parse_digits(bytes, i + 1)?;
     }
-    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+    let exp = bytes.get(i);
+    if exp == Some(&b'e') || exp == Some(&b'E') {
         i += 1;
-        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+        let sign = bytes.get(i);
+        if sign == Some(&b'+') || sign == Some(&b'-') {
             i += 1;
         }
         i = parse_digits(bytes, i)?;

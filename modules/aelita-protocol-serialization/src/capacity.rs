@@ -1,6 +1,6 @@
 //! O(N) 轻量载荷字节容量估算器。
 
-use aelita_types::anthropic::MessagesContentBlock;
+use aelita_protocol::anthropic::types::content::ContentBlock as MessagesContentBlock;
 use aelita_types::basic_types::{ContentBlock, File, Image, ImageSource, ToolExecOutput};
 use aelita_types::context::{CompactionPayload, ConversationItem, ReasoningItem};
 use aelita_types::prompt::PromptContent;
@@ -9,28 +9,44 @@ use crate::config::{RequestMode, SerializationRequest};
 
 pub(crate) fn estimate_request_bytes(req: &SerializationRequest<'_>) -> usize {
     let mut bytes = 256usize + req.config.model.as_str().len();
-    if let Some(sp) = req.config.system {
-        bytes += sp
-            .segments
-            .iter()
-            .map(|s| s.content.len() + 64)
-            .sum::<usize>();
-    }
-    if let Some(tools) = req.config.tools {
-        if let Some(custom) = tools.custom() {
-            for i in 0..custom.tool_len() {
-                let d = custom.tool_at(i);
-                bytes += d.name.as_str().len()
-                    + d.description.map_or(0, str::len)
-                    + d.parameters.raw_len().unwrap_or(256)
-                    + 96;
-            }
+    match req.config.system {
+        Some(sp) => {
+            bytes += sp
+                .segments
+                .iter()
+                .map(|s| s.content.len() + 64)
+                .sum::<usize>();
         }
-        bytes += tools.hosted_len() * 48;
+        None => {
+            // 未配置系统提示词，不追加估算容量。
+        }
+    }
+    match req.config.tools {
+        Some(tools) => {
+            match tools.custom() {
+                Some(custom) => {
+                    for i in 0..custom.tool_len() {
+                        let d = custom.tool_at(i);
+                        let schema_bytes = d.parameters.raw_len().unwrap_or(256);
+                        bytes += d.name.as_str().len()
+                            + d.description.map_or(0, str::len)
+                            + schema_bytes
+                            + 96;
+                    }
+                }
+                None => {
+                    // 无自定义工具定义。
+                }
+            }
+            bytes += tools.hosted_len() * 48;
+        }
+        None => {
+            // 未配置工具列表。
+        }
     }
     let items = match req.mode {
         RequestMode::WebSocket(f) => f.delta_items,
-        _ => req.items,
+        RequestMode::Standard | RequestMode::Compact | RequestMode::CompactTrigger => req.items,
     };
     bytes += items.iter().map(estimate_item_bytes).sum::<usize>();
     bytes + (bytes >> 3)
@@ -45,7 +61,23 @@ fn estimate_messages_blocks(blocks: &[MessagesContentBlock]) -> usize {
                 t.thinking.len() + t.signature.as_deref().map_or(0, str::len) + 64
             }
             MessagesContentBlock::RedactedThinking(rt) => rt.data.len() + 48,
-            _ => 160,
+            MessagesContentBlock::Image(_)
+            | MessagesContentBlock::ToolUse(_)
+            | MessagesContentBlock::ServerToolUse(_)
+            | MessagesContentBlock::WebSearchToolResult(_)
+            | MessagesContentBlock::WebFetchToolResult(_)
+            | MessagesContentBlock::CodeExecutionToolResult(_)
+            | MessagesContentBlock::BashCodeExecutionToolResult(_)
+            | MessagesContentBlock::TextEditorCodeExecutionToolResult(_)
+            | MessagesContentBlock::ToolSearchToolResult(_)
+            | MessagesContentBlock::ContainerUpload(_)
+            | MessagesContentBlock::AdvisorToolResult(_)
+            | MessagesContentBlock::McpToolUse(_)
+            | MessagesContentBlock::McpToolResult(_)
+            | MessagesContentBlock::McpToolListing(_)
+            | MessagesContentBlock::Compaction(_)
+            | MessagesContentBlock::Fallback(_)
+            | MessagesContentBlock::Unknown => 160,
         })
         .sum()
 }
@@ -86,7 +118,10 @@ fn estimate_item_bytes(item: &ConversationItem) -> usize {
                     ContentBlock::Refusal(r) => r.refusal.len() + 48,
                     ContentBlock::Image(img) => estimate_image_bytes(img),
                     ContentBlock::File(f) => estimate_file_bytes(f),
-                    _ => 64,
+                    ContentBlock::Audio(_)
+                    | ContentBlock::Video(_)
+                    | ContentBlock::ToolResult(_)
+                    | ContentBlock::Compaction(_) => 64,
                 })
                 .sum();
             96 + generic.max(

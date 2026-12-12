@@ -1,7 +1,8 @@
-//! 跨协议只读零拷贝 JSON Schema 严格校验器（`Value` 与 `RawJson` 均零 DOM 分配直验）。
+//! 跨协议只读零拷贝 JSON Schema 严格校验器（`Value`、`BTreeMap`、`InputSchema` 与 `RawJson` 均零 DOM 分配直验）。
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
+use aelita_protocol::anthropic::types::tools::InputSchema;
 use serde::ser::Error as SerializeError;
 use serde_json::{Map, Value};
 
@@ -17,13 +18,51 @@ pub(crate) enum SchemaDialect {
     AnthropicStrict,
 }
 
-pub(crate) fn validate_root_object_schema<E: SerializeError>(value: &Value) -> Result<(), E> {
-    let Some(map) = value.as_object() else {
-        return Err(E::custom(
-            "structured output json_schema root must be a JSON object",
-        ));
-    };
-    if map.get("type").and_then(Value::as_str) != Some("object") {
+trait SchemaObjectView {
+    fn field_count(&self) -> usize;
+    fn get_field(&self, key: &str) -> Option<&Value>;
+    fn contains_field(&self, key: &str) -> bool;
+    fn for_each_entry<E>(&self, f: impl FnMut(&str, &Value) -> Result<(), E>) -> Result<(), E>;
+}
+
+impl SchemaObjectView for Map<String, Value> {
+    fn field_count(&self) -> usize {
+        self.len()
+    }
+    fn get_field(&self, key: &str) -> Option<&Value> {
+        self.get(key)
+    }
+    fn contains_field(&self, key: &str) -> bool {
+        self.contains_key(key)
+    }
+    fn for_each_entry<E>(&self, mut f: impl FnMut(&str, &Value) -> Result<(), E>) -> Result<(), E> {
+        for (k, v) in self {
+            f(k.as_str(), v)?;
+        }
+        Ok(())
+    }
+}
+
+impl SchemaObjectView for BTreeMap<String, Value> {
+    fn field_count(&self) -> usize {
+        self.len()
+    }
+    fn get_field(&self, key: &str) -> Option<&Value> {
+        self.get(key)
+    }
+    fn contains_field(&self, key: &str) -> bool {
+        self.contains_key(key)
+    }
+    fn for_each_entry<E>(&self, mut f: impl FnMut(&str, &Value) -> Result<(), E>) -> Result<(), E> {
+        for (k, v) in self {
+            f(k.as_str(), v)?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_object_root_type<E: SerializeError, M: SchemaObjectView>(map: &M) -> Result<(), E> {
+    if map.get_field("type").and_then(Value::as_str) != Some("object") {
         return Err(E::custom(
             "structured output json_schema root must declare \"type\": \"object\"",
         ));
@@ -31,12 +70,59 @@ pub(crate) fn validate_root_object_schema<E: SerializeError>(value: &Value) -> R
     Ok(())
 }
 
+pub(crate) fn validate_root_object_schema<E: SerializeError>(value: &Value) -> Result<(), E> {
+    let Some(map) = value.as_object() else {
+        return Err(E::custom(
+            "structured output json_schema root must be a JSON object",
+        ));
+    };
+    validate_object_root_type(map)
+}
+
 pub(crate) fn validate_value_strict_schema<E: SerializeError>(
     value: &Value,
     dialect: SchemaDialect,
 ) -> Result<(), E> {
-    validate_root_object_schema(value)?;
-    validate_value_node(value, 0, dialect)
+    let Some(map) = value.as_object() else {
+        return Err(E::custom(
+            "structured output json_schema root must be a JSON object",
+        ));
+    };
+    validate_object_root_type(map)?;
+    validate_object_view(map, 0, dialect)
+}
+
+pub(crate) fn validate_map_strict_schema<E: SerializeError>(
+    map: &BTreeMap<String, Value>,
+    dialect: SchemaDialect,
+) -> Result<(), E> {
+    validate_object_root_type(map)?;
+    validate_object_view(map, 0, dialect)
+}
+
+pub(crate) fn validate_anthropic_input_schema<E: SerializeError>(
+    schema: &InputSchema,
+) -> Result<(), E> {
+    if schema
+        .extra
+        .get("additionalProperties")
+        .and_then(Value::as_bool)
+        != Some(false)
+    {
+        return Err(ap_error(SchemaDialect::AnthropicStrict));
+    }
+    validate_object_anthropic_rules(&schema.extra)?;
+    match schema.properties.as_ref() {
+        Some(props) => {
+            for sub in props.values() {
+                validate_value_node(sub, 1, SchemaDialect::AnthropicStrict)?;
+            }
+        }
+        None => {
+            // `properties` 为空时无需递归子属性。
+        }
+    }
+    validate_object_children(&schema.extra, 1, SchemaDialect::AnthropicStrict)
 }
 
 pub(crate) fn validate_raw_strict_schema<E: SerializeError>(
@@ -88,45 +174,47 @@ fn ap_error<E: SerializeError>(dialect: SchemaDialect) -> E {
     })
 }
 
+const ANTHROPIC_FORBIDDEN_KEYWORDS: &[&[u8]] = &[
+    b"minimum",
+    b"maximum",
+    b"exclusiveMinimum",
+    b"exclusiveMaximum",
+    b"multipleOf",
+    b"minLength",
+    b"maxLength",
+    b"maxItems",
+    b"uniqueItems",
+    b"minProperties",
+    b"maxProperties",
+    b"patternProperties",
+    b"unevaluatedProperties",
+    b"propertyNames",
+    b"oneOf",
+    b"not",
+];
+
+const ANTHROPIC_SUPPORTED_FORMATS: &[&[u8]] = &[
+    b"date-time",
+    b"time",
+    b"date",
+    b"duration",
+    b"email",
+    b"hostname",
+    b"uri",
+    b"ipv4",
+    b"ipv6",
+    b"uuid",
+];
+
 fn is_anthropic_forbidden_keyword(key: &[u8]) -> bool {
-    matches!(
-        key,
-        b"minimum"
-            | b"maximum"
-            | b"exclusiveMinimum"
-            | b"exclusiveMaximum"
-            | b"multipleOf"
-            | b"minLength"
-            | b"maxLength"
-            | b"maxItems"
-            | b"uniqueItems"
-            | b"minProperties"
-            | b"maxProperties"
-            | b"patternProperties"
-            | b"unevaluatedProperties"
-            | b"propertyNames"
-            | b"oneOf"
-            | b"not"
-    )
+    ANTHROPIC_FORBIDDEN_KEYWORDS.contains(&key)
 }
 
 fn is_anthropic_supported_format(fmt: &[u8]) -> bool {
-    matches!(
-        fmt,
-        b"date-time"
-            | b"time"
-            | b"date"
-            | b"duration"
-            | b"email"
-            | b"hostname"
-            | b"uri"
-            | b"ipv4"
-            | b"ipv6"
-            | b"uuid"
-    )
+    ANTHROPIC_SUPPORTED_FORMATS.contains(&fmt)
 }
 
-// ── serde_json::Value 只读校验路径 ────────────────────────────────────────
+// ── serde_json::Value / BTreeMap 只读校验路径 ──────────────────────────────
 
 fn validate_value_node<E: SerializeError>(
     value: &Value,
@@ -139,65 +227,103 @@ fn validate_value_node<E: SerializeError>(
     let Some(map) = value.as_object() else {
         return Ok(());
     };
-    let is_obj = match map.get("type") {
+    validate_object_view(map, depth, dialect)
+}
+
+fn validate_object_view<E: SerializeError, M: SchemaObjectView>(
+    map: &M,
+    depth: usize,
+    dialect: SchemaDialect,
+) -> Result<(), E> {
+    if depth >= MAX_SCHEMA_DEPTH {
+        return Err(E::custom("json_schema exceeds maximum nesting depth of 64"));
+    }
+    let is_obj = match map.get_field("type") {
         Some(Value::String(s)) => s == "object",
         Some(Value::Array(arr)) => arr.iter().any(|v| v.as_str() == Some("object")),
-        Some(_) => false,
-        None => map.contains_key("properties"),
+        Some(Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_)) => false,
+        None => map.contains_field("properties"),
     };
-    if is_obj && map.get("additionalProperties").and_then(Value::as_bool) != Some(false) {
+    if is_obj
+        && map
+            .get_field("additionalProperties")
+            .and_then(Value::as_bool)
+            != Some(false)
+    {
         return Err(ap_error(dialect));
     }
     match dialect {
-        SchemaDialect::OpenAiStrict => validate_value_openai_rules(map, is_obj)?,
-        SchemaDialect::AnthropicStrict => validate_value_anthropic_rules(map)?,
+        SchemaDialect::OpenAiStrict => validate_object_openai_rules(map, is_obj)?,
+        SchemaDialect::AnthropicStrict => validate_object_anthropic_rules(map)?,
     }
-    let next = depth + 1;
+    validate_object_children(map, depth + 1, dialect)
+}
+
+fn validate_object_children<E: SerializeError, M: SchemaObjectView>(
+    map: &M,
+    next: usize,
+    dialect: SchemaDialect,
+) -> Result<(), E> {
     for key in ["properties", "$defs", "definitions"] {
-        if let Some(obj) = map.get(key).and_then(Value::as_object) {
-            for sub in obj.values() {
-                validate_value_node(sub, next, dialect)?;
+        match map.get_field(key).and_then(Value::as_object) {
+            Some(obj) => {
+                for sub in obj.values() {
+                    validate_value_node(sub, next, dialect)?;
+                }
+            }
+            None => {
+                // 不含对应映射容器字段时跳过。
             }
         }
     }
-    match map.get("items") {
+    match map.get_field("items") {
         Some(items @ Value::Object(_)) => validate_value_node(items, next, dialect)?,
         Some(Value::Array(arr)) => {
             for sub in arr {
                 validate_value_node(sub, next, dialect)?;
             }
         }
-        _ => {}
+        Some(Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_)) | None => {
+            // `items` 非对象/数组或未声明，无子 Schema 需要递归。
+        }
     }
     for key in ["prefixItems", "anyOf", "allOf"] {
-        if let Some(arr) = map.get(key).and_then(Value::as_array) {
-            for sub in arr {
-                validate_value_node(sub, next, dialect)?;
+        match map.get_field(key).and_then(Value::as_array) {
+            Some(arr) => {
+                for sub in arr {
+                    validate_value_node(sub, next, dialect)?;
+                }
+            }
+            None => {
+                // 不含对应数组容器字段时跳过。
             }
         }
     }
     Ok(())
 }
 
-fn validate_value_openai_rules<E: SerializeError>(
-    map: &Map<String, Value>,
+fn validate_object_openai_rules<E: SerializeError, M: SchemaObjectView>(
+    map: &M,
     is_obj: bool,
 ) -> Result<(), E> {
-    if map.contains_key("$ref") && map.len() > 1 {
+    if map.contains_field("$ref") && map.field_count() > 1 {
         return Err(E::custom(
             "OpenAI strict json_schema forbids sibling keywords alongside \"$ref\"",
         ));
     }
-    if map.contains_key("oneOf") {
+    if map.contains_field("oneOf") {
         return Err(E::custom(
             "OpenAI strict json_schema does not support \"oneOf\"; use \"anyOf\"",
         ));
     }
-    if is_obj
-        && let Some(props) = map.get("properties").and_then(Value::as_object)
-        && !props.is_empty()
-    {
-        let required = map.get("required").and_then(Value::as_array);
+    if !is_obj {
+        return Ok(());
+    }
+    let Some(props) = map.get_field("properties").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    if !props.is_empty() {
+        let required = map.get_field("required").and_then(Value::as_array);
         let req_set = required
             .filter(|a| props.len() > 8 && a.len() > 8)
             .map(|a| {
@@ -220,8 +346,10 @@ fn validate_value_openai_rules<E: SerializeError>(
     Ok(())
 }
 
-fn validate_value_anthropic_rules<E: SerializeError>(map: &Map<String, Value>) -> Result<(), E> {
-    for (key, val) in map {
+fn validate_object_anthropic_rules<E: SerializeError, M: SchemaObjectView>(
+    map: &M,
+) -> Result<(), E> {
+    map.for_each_entry(|key, val| {
         if is_anthropic_forbidden_keyword(key.as_bytes()) {
             return Err(E::custom(format!(
                 "Anthropic json_schema does not support keyword \"{key}\""
@@ -232,16 +360,20 @@ fn validate_value_anthropic_rules<E: SerializeError>(map: &Map<String, Value>) -
                 "Anthropic json_schema only supports \"minItems\" values 0 or 1",
             ));
         }
-        if key == "format"
-            && let Some(fmt) = val.as_str()
-            && !is_anthropic_supported_format(fmt.as_bytes())
-        {
-            return Err(E::custom(format!(
-                "Anthropic json_schema does not support string format \"{fmt}\""
-            )));
+        if key == "format" {
+            match val.as_str() {
+                Some(fmt) if !is_anthropic_supported_format(fmt.as_bytes()) => {
+                    return Err(E::custom(format!(
+                        "Anthropic json_schema does not support string format \"{fmt}\""
+                    )));
+                }
+                Some(_) | None => {
+                    // 受支持的格式值或非字符串值交由上层 Schema 语义处理。
+                }
+            }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 // ── RawJson 零分配流式递归下降严格校验器 ───────────────────────────────────
@@ -266,10 +398,12 @@ impl JsonStr {
             next,
         ))
     }
+
     #[inline]
-    fn raw(self, bytes: &[u8]) -> &[u8] {
-        bytes.get(self.start..self.end).unwrap_or(&[])
+    fn raw(self, bytes: &[u8]) -> Option<&[u8]> {
+        bytes.get(self.start..self.end)
     }
+
     #[inline]
     fn chars(self, bytes: &[u8]) -> JsonChars<'_> {
         JsonChars {
@@ -278,6 +412,7 @@ impl JsonStr {
             end: self.end,
         }
     }
+
     #[inline]
     fn eq_json(self, other: Self, bytes: &[u8]) -> bool {
         if !self.escaped && !other.escaped {
@@ -286,6 +421,7 @@ impl JsonStr {
             self.chars(bytes).eq(other.chars(bytes))
         }
     }
+
     #[inline]
     fn hash(self, bytes: &[u8]) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
@@ -294,8 +430,15 @@ impl JsonStr {
             h = h.wrapping_mul(0x0000_0100_0000_01b3);
         };
         if !self.escaped {
-            for &b in self.raw(bytes) {
-                mix(b);
+            match self.raw(bytes) {
+                Some(raw) => {
+                    for &b in raw {
+                        mix(b);
+                    }
+                }
+                None => {
+                    // 越界片段无法匹配任何已解析键，保持初始 FNV 偏移。
+                }
             }
         } else {
             let mut tmp = [0u8; 4];
@@ -307,6 +450,7 @@ impl JsonStr {
         }
         h
     }
+
     fn decode_short<'b>(self, bytes: &[u8], buf: &'b mut [u8]) -> Option<&'b [u8]> {
         let (mut len, mut tmp) = (0usize, [0u8; 4]);
         for ch in self.chars(bytes) {
@@ -326,6 +470,7 @@ struct JsonChars<'a> {
 
 impl Iterator for JsonChars<'_> {
     type Item = char;
+
     fn next(&mut self) -> Option<char> {
         if self.pos >= self.end {
             return None;
@@ -390,11 +535,11 @@ fn next_delim(bytes: &[u8], pos: usize, close: u8) -> Option<Delim> {
     match bytes.get(a) {
         Some(&b',') => Some(Delim::Next(skip_ws(bytes, a + 1))),
         Some(&c) if c == close => Some(Delim::End(a + 1)),
-        _ => None,
+        Some(_) | None => None,
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum RawTypeState {
     Missing,
     ObjectString,
@@ -417,15 +562,16 @@ impl<'a> RawSchemaValidator<'a> {
     fn skip<E: SerializeError>(&self, pos: usize, depth: usize) -> Result<usize, E> {
         skip_json_value(self.bytes, pos, depth, self.avx2).ok_or_else(bad_raw_json)
     }
+
     #[inline]
-    fn decode<'b>(&self, s: JsonStr, buf: &'b mut [u8]) -> &'b [u8]
+    fn decode<'b>(&self, s: JsonStr, buf: &'b mut [u8]) -> Option<&'b [u8]>
     where
         'a: 'b,
     {
         if !s.escaped {
             s.raw(self.bytes)
         } else {
-            s.decode_short(self.bytes, buf).unwrap_or(b"")
+            s.decode_short(self.bytes, buf)
         }
     }
 
@@ -477,7 +623,7 @@ impl<'a> RawSchemaValidator<'a> {
                 }
                 let vs = skip_ws(self.bytes, colon + 1);
                 let mut key_buf = [0u8; 8];
-                let ve = if self.decode(key, &mut key_buf) == b"type" {
+                let ve = if self.decode(key, &mut key_buf) == Some(b"type") {
                     self.parse_type_field(vs, 1, &mut tstate)?
                 } else {
                     self.skip(vs, 1)?
@@ -494,7 +640,7 @@ impl<'a> RawSchemaValidator<'a> {
         if skip_ws(self.bytes, i) != self.bytes.len() {
             return Err(bad_raw_json());
         }
-        if !matches!(tstate, RawTypeState::ObjectString) {
+        if tstate != RawTypeState::ObjectString {
             return Err(E::custom(
                 "structured output json_schema root must declare \"type\": \"object\"",
             ));
@@ -546,79 +692,89 @@ impl<'a> RawSchemaValidator<'a> {
                 let vs = skip_ws(self.bytes, colon + 1);
                 fields += 1;
                 let mut key_buf = [0u8; 24];
-                let kb = self.decode(key, &mut key_buf);
-                if self.dialect == SchemaDialect::AnthropicStrict
-                    && is_anthropic_forbidden_keyword(kb)
-                {
-                    return Err(E::custom(
-                        "Anthropic json_schema contains an unsupported keyword",
-                    ));
-                }
-                let ve = match kb {
-                    b"type" => self.parse_type_field(vs, cj, &mut tstate)?,
-                    b"additionalProperties" => {
-                        let e = self.skip(vs, cj)?;
-                        ap_false = self.bytes.get(vs..e) == Some(b"false");
-                        e
-                    }
-                    b"properties" => {
-                        has_props = true;
-                        if self.bytes.get(vs) == Some(&b'{') {
-                            props_open = Some(vs);
-                            self.validate_schema_container(vs, cs, cj, true)?
-                        } else {
-                            props_open = None;
-                            self.skip(vs, cj)?
-                        }
-                    }
-                    b"$defs" | b"definitions" if self.bytes.get(vs) == Some(&b'{') => {
-                        self.validate_schema_container(vs, cs, cj, true)?
-                    }
-                    b"required" => {
-                        let e = self.skip(vs, cj)?;
-                        req_open = (self.bytes.get(vs) == Some(&b'[')).then_some(vs);
-                        e
-                    }
-                    b"items" => match self.bytes.get(vs) {
-                        Some(&b'{') => self.validate_node(vs, cs, cj)?,
-                        Some(&b'[') => self.validate_schema_container(vs, cs, cj, false)?,
-                        _ => self.skip(vs, cj)?,
-                    },
-                    b"prefixItems" | b"anyOf" | b"allOf" if self.bytes.get(vs) == Some(&b'[') => {
-                        self.validate_schema_container(vs, cs, cj, false)?
-                    }
-                    b"$ref" => {
-                        has_ref = true;
-                        self.skip(vs, cj)?
-                    }
-                    b"oneOf" => {
-                        has_one_of = true;
-                        self.skip(vs, cj)?
-                    }
-                    b"minItems" if self.dialect == SchemaDialect::AnthropicStrict => {
-                        let e = self.skip(vs, cj)?;
-                        if !matches!(self.bytes.get(vs..e), Some(b"0" | b"1")) {
-                            return Err(E::custom(
-                                "Anthropic json_schema only supports \"minItems\" values 0 or 1",
-                            ));
-                        }
-                        e
-                    }
-                    b"format"
+                let decoded_key = self.decode(key, &mut key_buf);
+                let ve = match decoded_key {
+                    Some(kb) => {
                         if self.dialect == SchemaDialect::AnthropicStrict
-                            && self.bytes.get(vs) == Some(&b'"') =>
-                    {
-                        let (fs, e) =
-                            JsonStr::parse(self.bytes, vs, self.avx2).ok_or_else(bad_raw_json)?;
-                        let mut fbuf = [0u8; 16];
-                        if !is_anthropic_supported_format(self.decode(fs, &mut fbuf)) {
+                            && is_anthropic_forbidden_keyword(kb)
+                        {
                             return Err(E::custom(
-                                "Anthropic json_schema contains an unsupported string format",
+                                "Anthropic json_schema contains an unsupported keyword",
                             ));
                         }
-                        e
+                        match kb {
+                            b"type" => self.parse_type_field(vs, cj, &mut tstate)?,
+                            b"additionalProperties" => {
+                                let e = self.skip(vs, cj)?;
+                                ap_false = self.bytes.get(vs..e) == Some(b"false");
+                                e
+                            }
+                            b"properties" => {
+                                has_props = true;
+                                if self.bytes.get(vs) == Some(&b'{') {
+                                    props_open = Some(vs);
+                                    self.validate_schema_container(vs, cs, cj, true)?
+                                } else {
+                                    props_open = None;
+                                    self.skip(vs, cj)?
+                                }
+                            }
+                            b"$defs" | b"definitions" if self.bytes.get(vs) == Some(&b'{') => {
+                                self.validate_schema_container(vs, cs, cj, true)?
+                            }
+                            b"required" => {
+                                let e = self.skip(vs, cj)?;
+                                req_open = (self.bytes.get(vs) == Some(&b'[')).then_some(vs);
+                                e
+                            }
+                            b"items" => match self.bytes.get(vs) {
+                                Some(&b'{') => self.validate_node(vs, cs, cj)?,
+                                Some(&b'[') => self.validate_schema_container(vs, cs, cj, false)?,
+                                Some(_) | None => self.skip(vs, cj)?,
+                            },
+                            b"prefixItems" | b"anyOf" | b"allOf" if self.bytes.get(vs) == Some(&b'[') => {
+                                self.validate_schema_container(vs, cs, cj, false)?
+                            }
+                            b"$ref" => {
+                                has_ref = true;
+                                self.skip(vs, cj)?
+                            }
+                            b"oneOf" => {
+                                has_one_of = true;
+                                self.skip(vs, cj)?
+                            }
+                            b"minItems" if self.dialect == SchemaDialect::AnthropicStrict => {
+                                let e = self.skip(vs, cj)?;
+                                let raw_num = self.bytes.get(vs..e);
+                                if raw_num != Some(b"0") && raw_num != Some(b"1") {
+                                    return Err(E::custom(
+                                        "Anthropic json_schema only supports \"minItems\" values 0 or 1",
+                                    ));
+                                }
+                                e
+                            }
+                            b"format"
+                                if self.dialect == SchemaDialect::AnthropicStrict
+                                    && self.bytes.get(vs) == Some(&b'"') =>
+                            {
+                                let (fs, e) = JsonStr::parse(self.bytes, vs, self.avx2)
+                                    .ok_or_else(bad_raw_json)?;
+                                let mut fbuf = [0u8; 16];
+                                let supported = match self.decode(fs, &mut fbuf) {
+                                    Some(fmt) => is_anthropic_supported_format(fmt),
+                                    None => false,
+                                };
+                                if !supported {
+                                    return Err(E::custom(
+                                        "Anthropic json_schema contains an unsupported string format",
+                                    ));
+                                }
+                                e
+                            }
+                            _ => self.skip(vs, cj)?,
+                        }
                     }
-                    _ => self.skip(vs, cj)?,
+                    None => self.skip(vs, cj)?,
                 };
                 match next_delim(self.bytes, ve, b'}').ok_or_else(bad_raw_json)? {
                     Delim::Next(n) => i = n,
@@ -629,10 +785,11 @@ impl<'a> RawSchemaValidator<'a> {
                 }
             }
         }
-        let is_obj = matches!(
-            tstate,
-            RawTypeState::ObjectString | RawTypeState::ObjectInArray
-        ) || (matches!(tstate, RawTypeState::Missing) && has_props);
+        let is_obj = match tstate {
+            RawTypeState::ObjectString | RawTypeState::ObjectInArray => true,
+            RawTypeState::Missing => has_props,
+            RawTypeState::Other => false,
+        };
         if is_obj && !ap_false {
             return Err(ap_error(self.dialect));
         }
@@ -647,11 +804,14 @@ impl<'a> RawSchemaValidator<'a> {
                     "OpenAI strict json_schema does not support \"oneOf\"; use \"anyOf\"",
                 ));
             }
-            if is_obj && let Some(ps) = props_open {
-                check_raw_props_required::<E>(self.bytes, ps, req_open, self.avx2)?;
+            match props_open {
+                Some(ps) if is_obj => check_raw_props_required::<E>(self.bytes, ps, req_open, self.avx2)?,
+                Some(_) | None => {
+                    // 非对象节点或未声明 properties。
+                }
             }
         }
-        Ok((i, matches!(tstate, RawTypeState::ObjectString)))
+        Ok((i, tstate == RawTypeState::ObjectString))
     }
 
     fn parse_type_field<E: SerializeError>(
@@ -664,7 +824,7 @@ impl<'a> RawSchemaValidator<'a> {
             Some(&b'"') => {
                 let (s, e) = JsonStr::parse(self.bytes, vs, self.avx2).ok_or_else(bad_raw_json)?;
                 let mut buf = [0u8; 8];
-                *state = if self.decode(s, &mut buf) == b"object" {
+                *state = if self.decode(s, &mut buf) == Some(b"object") {
                     RawTypeState::ObjectString
                 } else {
                     RawTypeState::Other
@@ -684,7 +844,7 @@ impl<'a> RawSchemaValidator<'a> {
                             let (s, end) = JsonStr::parse(self.bytes, i, self.avx2)
                                 .ok_or_else(bad_raw_json)?;
                             let mut buf = [0u8; 8];
-                            if self.decode(s, &mut buf) == b"object" {
+                            if self.decode(s, &mut buf) == Some(b"object") {
                                 has_obj = true;
                             }
                             end
@@ -707,7 +867,7 @@ impl<'a> RawSchemaValidator<'a> {
                 };
                 Ok(i)
             }
-            _ => {
+            Some(_) | None => {
                 *state = RawTypeState::Other;
                 self.skip(vs, jdepth)
             }
@@ -776,7 +936,7 @@ fn for_each_obj_key<E>(
         };
         match next_delim(bytes, ve, b'}') {
             Some(Delim::Next(n)) => i = n,
-            _ => return Ok(()),
+            Some(Delim::End(_)) | None => return Ok(()),
         }
     }
 }
@@ -801,7 +961,7 @@ fn for_each_arr_str(bytes: &[u8], open: usize, avx2: bool, mut f: impl FnMut(Jso
         };
         match next_delim(bytes, end, b']') {
             Some(Delim::Next(n)) => i = n,
-            _ => return,
+            Some(Delim::End(_)) | None => return,
         }
     }
 }

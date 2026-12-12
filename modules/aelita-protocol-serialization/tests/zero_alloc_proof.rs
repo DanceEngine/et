@@ -9,14 +9,22 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use aelita_protocol_serialization::{
-    ApiProtocol, CacheControl, Context, HostedTool, InferenceConfig, MaxOutputTokens, OutputFormat,
-    ReasoningConfig, ReasoningEffort, ReasoningSummary, RequestMode, SchemaName,
-    SerializationRequest, ServiceTier, StopSequences, Temperature, TextVerbosity, ToolChoice,
-    ToolDefinition, ToolSpec, ToolsConfig, TopP, WebSocketFrame, WebSocketMetadata,
-    serialize_request_into,
+use aelita_protocol::anthropic::types::content::{
+    ContentBlock as MessagesContentBlock, TextBlock, ThinkingBlock,
 };
-use aelita_types::anthropic::{MessagesContentBlock, TextBlock, ThinkingBlock};
+use aelita_protocol::openai::completions::input::RefusalContentPart as RefusalContent;
+use aelita_protocol::openai::responses::items::{
+    AssistantPhase, ItemStatus, OutputItem, ReasoningItem as ResponsesReasoningItem,
+    ReasoningTextContent, SummaryTextContent, WebSearchAction, WebSearchCallStatus,
+    WebSearchToolCall,
+};
+use aelita_protocol_serialization::{
+    ApiProtocol, CacheControlEphemeral as CacheControl, Context, HostedTool, InferenceConfig,
+    JsonSchemaFormat, MaxOutputTokens, OutputFormat, ReasoningConfig, ReasoningEffort,
+    ReasoningSummary, RequestMode, SchemaName, SerializationRequest, ServiceTier, StopSequences,
+    Temperature, TextVerbosity, ToolChoice, ToolDefinition, ToolSpec, ToolsConfig, TopP,
+    WebSocketFrame, WebSocketMetadata, serialize_request_into,
+};
 use aelita_types::basic_types::{
     ContentBlock, File, Image, ImageDetail, ImageMediaType, ToolExecOutput, ToolInput, ToolUse,
 };
@@ -29,15 +37,9 @@ use aelita_types::id::{
     CompactionSummaryText, ContainerId, ModelId, PromptId, PromptSegmentSource, ResponseId,
     Timestamp, ToolCallId, ToolName,
 };
-use aelita_types::openai::completions::RefusalContent;
-use aelita_types::openai::responses::{
-    OutputItem, ReasoningItem as ResponsesReasoningItem, ReasoningTextContent, SummaryTextContent,
-    WebSearchAction, WebSearchToolCall,
-};
 use aelita_types::prompt::{
     Delivery, Prompt, PromptContent, PromptSource, SystemPrompt, SystemPromptSegment, TrustLevel,
 };
-use aelita_types::protocol::AssistantPhase;
 use serde_json::{Value, json};
 
 struct CountingAllocator;
@@ -131,7 +133,7 @@ fn zero_heap_allocations_across_all_three_protocols_and_variants() {
             summary: vec![SummaryTextContent::new("summary line")],
             content: vec![ReasoningTextContent::new("detail line")],
             encrypted_content: Some("enc_payload_xyz".to_owned()),
-            status: Some("completed".to_owned()),
+            status: Some(ItemStatus::Completed),
         },
     )));
     ctx.push(ConversationItem::Assistant(
@@ -143,7 +145,9 @@ fn zero_heap_allocations_across_all_three_protocols_and_variants() {
             vec![
                 ContentBlock::text("Assistant part 1", None),
                 ContentBlock::text("Assistant part 2", None),
-                ContentBlock::Refusal(RefusalContent::new("minor refusal")),
+                ContentBlock::Refusal(RefusalContent {
+                    refusal: "minor refusal".to_owned(),
+                }),
                 ContentBlock::ToolUse(
                     ToolUse::new(
                         call_1.clone(),
@@ -184,12 +188,13 @@ fn zero_heap_allocations_across_all_three_protocols_and_variants() {
     ctx.push(ConversationItem::BackendToolCall(BackendToolCallItem::new(
         BackendToolKind::WebSearch(WebSearchToolCall {
             id: "ws_zero".to_owned(),
-            status: Some("completed".to_owned()),
+            status: Some(WebSearchCallStatus::Completed),
             action: Some(WebSearchAction::Search {
                 query: Some("zero alloc serde".to_owned()),
                 queries: Vec::new(),
                 sources: Vec::new(),
             }),
+            results: None,
         }),
     )));
     ctx.push(ConversationItem::ResponsesOutput(
@@ -199,7 +204,7 @@ fn zero_heap_allocations_across_all_three_protocols_and_variants() {
                 summary: vec![SummaryTextContent::new("replay summary")],
                 content: Vec::new(),
                 encrypted_content: Some("enc_2".to_owned()),
-                status: Some("completed".to_owned()),
+                status: Some(ItemStatus::Completed),
             })],
             vec![ConversationItem::Assistant(AssistantItem::new(
                 ResponseId::now_v7(),
@@ -247,12 +252,12 @@ fn zero_heap_allocations_across_all_three_protocols_and_variants() {
         "required": ["answer", "score", "meta", "alt"],
         "additionalProperties": false
     });
-    let output_format = OutputFormat::JsonSchema {
+    let output_format = OutputFormat::JsonSchema(JsonSchemaFormat {
         name: SchemaName::try_new("ans").unwrap(),
         description: Some("Answer schema"),
         schema: &schema,
         strict: true,
-    };
+    });
     let stops = StopSequences::try_from_strs(&["STOP_1", "STOP_2"]).unwrap();
     let model = ModelId::try_new(Arc::<str>::from("test-model")).unwrap();
     let tools_cfg =
@@ -388,6 +393,8 @@ fn zero_heap_allocations_across_all_three_protocols_and_variants() {
             thread_id: "t0",
             turn_state: Some("ts0"),
         }),
+        generate: Some(true),
+        stream_id: Some("main"),
     }));
     buf.clear();
     let allocs_ws = measure_allocs(|| {

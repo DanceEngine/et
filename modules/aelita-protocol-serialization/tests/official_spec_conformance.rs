@@ -48,32 +48,53 @@ use aelita_protocol_serialization::openai_chat_completions_types::tools::{
     ChatCompletionToolChoiceObject, CustomToolDefinition, CustomToolFormat, CustomToolGrammar,
     CustomToolGrammarFormat, GrammarSyntax, NamedCustomToolRef, ToolNameRef,
 };
-use aelita_protocol_serialization::{
-    AnthropicMessageRequestView, AnthropicRequestOptions, ApiProtocol, CacheControl,
-    ChatCompletionRequestOptions, ConfigError, Context, CreateChatCompletionRequest,
-    CreateMessageRequest, HostedTool, InferenceConfig, MaxOutputTokens,
-    OpenAiChatCompletionsRequestView, OutputFormat, ReasoningConfig, ReasoningEffort,
-    ReasoningSummary, RequestMode, SchemaName, SerializationRequest, ServiceTier, StopSequences,
-    Temperature, TextVerbosity, ThinkingBudget, ToolChoice, ToolDefinition, ToolSpec, ToolsConfig,
-    TopP, WebSocketFrame, WebSocketMetadata, serialize_anthropic_messages_request,
-    serialize_openai_chat_completions_request, serialize_request, serialize_request_to_writer,
-};
-use aelita_types::anthropic::CacheScope;
-use aelita_types::anthropic::{
+use aelita_protocol::anthropic::types::content::{
     AdvisorResultBlock, AdvisorToolResultBlock, AdvisorToolResultContent,
-    BashCodeExecutionOutputBlock, BashCodeExecutionResultBlock, BashCodeExecutionToolResultBlock,
-    BashCodeExecutionToolResultContent, CacheTtl, CodeExecutionOutputBlock,
-    CodeExecutionResultBlock, CodeExecutionToolResultBlock, CodeExecutionToolResultContent,
-    CompactionBlock as AnthropicCompactionBlock, ContainerUploadBlock, DocumentBlock,
+    BashCodeExecutionOutputBlock, BashCodeExecutionOutputType, BashCodeExecutionResultBlock,
+    BashCodeExecutionToolResultBlock, BashCodeExecutionToolResultContent, CodeExecutionOutputBlock,
+    CodeExecutionOutputType, CodeExecutionResultBlock, CodeExecutionToolResultBlock,
+    CodeExecutionToolResultContent, CompactionBlock as AnthropicCompactionBlock,
+    ContainerUploadBlock, ContentBlock as MessagesContentBlock, DocumentBlock, DocumentBlockType,
     DocumentSource, FallbackBlock, FallbackInfo, FallbackRefusalTrigger, ImageBlock,
-    ImageSource as AnthImageSource, McpToolDefinition, McpToolListingBlock, McpToolResultBlock,
-    McpToolResultContent, McpToolUseBlock, MessagesContentBlock, RedactedThinkingBlock,
+    ImageSource as AnthImageSource, McpToolListingBlock, McpToolResultBlock, McpToolResultContent,
+    McpToolUseBlock, PlainTextMediaType, RedactedThinkingBlock, RefusalType, ServerToolName,
     ServerToolUseBlock, TextBlock, TextEditorCodeExecutionCreateResultBlock,
     TextEditorCodeExecutionToolResultBlock, TextEditorCodeExecutionToolResultContent,
-    ThinkingBlock, ToolReferenceBlock, ToolSearchToolResultBlock, ToolSearchToolResultContent,
-    ToolSearchToolSearchResultBlock, ToolUseBlock, WebFetchBlock, WebFetchToolResultBlock,
-    WebFetchToolResultContent, WebSearchResultBlock, WebSearchToolResultBlock,
-    WebSearchToolResultContent,
+    ThinkingBlock, ToolCaller, ToolReferenceBlock, ToolReferenceType, ToolSearchToolResultBlock,
+    ToolSearchToolResultContent, ToolSearchToolSearchResultBlock, ToolUseBlock, WebFetchBlock,
+    WebFetchToolResultBlock, WebFetchToolResultContent, WebSearchResultBlock,
+    WebSearchResultType, WebSearchToolResultBlock, WebSearchToolResultContent,
+};
+use aelita_protocol::anthropic::types::tools::{CacheTtl, McpToolDefinition};
+use aelita_protocol::openai::completions::input::{
+    AssistantAudioRef as AudioReference, RefusalContentPart as RefusalContent,
+};
+use aelita_protocol::openai::responses::items::{
+    AdditionalToolsItem, AdditionalToolsOutputRole, AgentInfo, AgentMessageContent,
+    AgentMessageItem, ApplyPatchOperation, ApplyPatchToolCall, ApplyPatchToolCallOutput,
+    AssistantPhase, CodeInterpreterOutput, CodeInterpreterToolCall, CompactionOutputItem,
+    ComputerAction, ComputerCallOutputStatus, ComputerScreenshot, ComputerToolCall,
+    ComputerToolCallOutput, CustomToolCall, CustomToolCallOutput, FileSearchToolCall,
+    FunctionCallItem, FunctionCallOutputItem, ImageGenerationToolCall, ItemStatus,
+    LocalShellAction, LocalShellToolCall, LocalShellToolCallOutput, McpApprovalRequest,
+    McpApprovalResponse, McpCallStatus, McpListTools, McpToolCall, MouseButton, MultiAgentAction,
+    MultiAgentCall, MultiAgentCallOutput, OutputContent, OutputItem, OutputMessageItem,
+    ProgramCall, ProgramOutput, ReasoningItem as ResponsesReasoningItem, ReasoningTextContent,
+    ShellAction, ShellEnvironment, ShellOutcome, ShellOutputChunk, ShellToolCall,
+    ShellToolCallOutput, SummaryTextContent, ToolCallOutputContent, ToolSearchCall,
+    ToolSearchExecution, ToolSearchOutput, WebSearchAction, WebSearchToolCall,
+};
+use aelita_protocol::openai::responses::tools::ResponsesToolCall;
+use aelita_protocol_serialization::{
+    AnthropicMessageRequestView, AnthropicRequestOptions, ApiProtocol,
+    CacheControlEphemeral as CacheControl, ChatCompletionRequestOptions, ConfigError, Context,
+    CreateChatCompletionRequest, CreateMessageRequest, HostedTool, InferenceConfig,
+    JsonSchemaFormat, MaxOutputTokens, OpenAiChatCompletionsRequestView, OutputFormat,
+    ReasoningConfig, ReasoningEffort, ReasoningSummary, RequestMode, SchemaName,
+    SerializationRequest, ServiceTier, StopSequences, Temperature, TextVerbosity, ThinkingBudget,
+    ToolChoice, ToolDefinition, ToolSpec, ToolsConfig, TopP, WebSocketFrame, WebSocketMetadata,
+    serialize_anthropic_messages_request, serialize_openai_chat_completions_request,
+    serialize_request, serialize_request_to_writer,
 };
 use aelita_types::basic_types::{
     Audio, Base64Image, ContentBlock, File, Image, ImageDetail, ImageMediaType, ImageSource, Text,
@@ -88,25 +109,9 @@ use aelita_types::id::{
     CompactionSummaryText, EndpointUrl, FileId, MediaUrl, ModelId, PromptId, PromptSegmentSource,
     ProviderMessageId, ResponseId, Timestamp, ToolCallId, ToolName,
 };
-use aelita_types::openai::completions::{AudioReference, RefusalContent};
-use aelita_types::openai::responses::{
-    AdditionalToolsItem, AgentInfo, AgentMessageContent, AgentMessageItem, ApplyPatchOperation,
-    ApplyPatchToolCall, ApplyPatchToolCallOutput, CodeInterpreterOutput, CodeInterpreterToolCall,
-    CompactionOutputItem, ComputerAction, ComputerScreenshot, ComputerToolCall,
-    ComputerToolCallOutput, CustomToolCall, CustomToolCallOutput, FileSearchToolCall,
-    FunctionCallItem, FunctionCallOutputItem, ImageGenerationToolCall, LocalShellAction,
-    LocalShellToolCall, LocalShellToolCallOutput, McpApprovalRequest, McpApprovalResponse,
-    McpListTools, McpToolCall, MouseButton, MultiAgentAction, MultiAgentCall, MultiAgentCallOutput,
-    OutputContent, OutputItem, OutputMessageItem, ProgramCall, ProgramOutput,
-    ReasoningItem as ResponsesReasoningItem, ReasoningTextContent, ResponsesToolCall, ShellAction,
-    ShellEnvironment, ShellOutcome, ShellOutputChunk, ShellToolCall, ShellToolCallOutput,
-    SummaryTextContent, ToolCallOutputContent, ToolSearchCall, ToolSearchExecution,
-    ToolSearchOutput, WebSearchAction, WebSearchToolCall,
-};
 use aelita_types::prompt::{
     Delivery, Prompt, PromptContent, PromptSource, SystemPrompt, SystemPromptSegment, TrustLevel,
 };
-use aelita_types::protocol::AssistantPhase;
 use jsonschema::Validator;
 use serde_json::{Value, json};
 
@@ -129,8 +134,13 @@ fn compile_schema(raw: &str) -> Validator {
 fn validate_bytes(validator: &Validator, bytes: &[u8], label: &str) -> Value {
     let val: Value = serde_json::from_slice(bytes)
         .unwrap_or_else(|e| panic!("{label}: invalid JSON emitted: {e}"));
+    validate_value(validator, &val, label);
+    val
+}
+
+fn validate_value(validator: &Validator, val: &Value, label: &str) {
     let errors: Vec<String> = validator
-        .iter_errors(&val)
+        .iter_errors(val)
         .take(5)
         .map(|err| format!("{}: {err}", err.instance_path))
         .collect();
@@ -138,9 +148,8 @@ fn validate_bytes(validator: &Validator, bytes: &[u8], label: &str) -> Value {
         errors.is_empty(),
         "{label}: official JSON Schema validation failed:\n{}\nPAYLOAD:\n{}",
         errors.join("\n"),
-        serde_json::to_string_pretty(&val).unwrap()
+        serde_json::to_string_pretty(val).unwrap()
     );
-    val
 }
 
 fn assert_anthropic_semantic_invariants(val: &Value, label: &str) {
@@ -334,7 +343,7 @@ fn full_three_protocol_matrix_validates_against_official_schemas() {
             summary: vec![SummaryTextContent::new("Summary 1")],
             content: vec![ReasoningTextContent::new("Detail 1")],
             encrypted_content: Some("enc_1".to_owned()),
-            status: Some("completed".to_owned()),
+            status: Some(ItemStatus::Completed),
         },
     )));
     ctx.push(ConversationItem::Assistant(
@@ -349,7 +358,9 @@ fn full_three_protocol_matrix_validates_against_official_schemas() {
                 is_error: None,
                 cache_control: None,
             }),
-            ContentBlock::Refusal(RefusalContent::new("Policy note")),
+            ContentBlock::Refusal(RefusalContent {
+                refusal: "Policy note".to_owned(),
+            }),
             ContentBlock::ToolUse(
                 ToolUse::new(
                     call_1.clone(),
@@ -384,7 +395,7 @@ fn full_three_protocol_matrix_validates_against_official_schemas() {
     )));
     ctx.push(ConversationItem::Assistant(
         make_assistant(vec![ContentBlock::text("Partial step", None)])
-            .with_phase(AssistantPhase::PartialAnswer),
+            .with_phase(AssistantPhase::Unknown("partial_answer".to_owned())),
     ));
     ctx.push(ConversationItem::Assistant(
         make_assistant(vec![ContentBlock::text("Final answer", None)])
@@ -415,12 +426,12 @@ fn full_three_protocol_matrix_validates_against_official_schemas() {
         "required": ["name", "age"],
         "additionalProperties": false
     });
-    let fmt_schema = OutputFormat::JsonSchema {
+    let fmt_schema = OutputFormat::JsonSchema(JsonSchemaFormat {
         name: schema_name("result_schema"),
         description: Some("Structured result"),
         schema: &schema,
         strict: true,
-    };
+    });
     let stops = StopSequences::try_from_strs(&["</END>", "</STOP>"]).unwrap();
 
     let test_model = model_id("test-model");
@@ -599,12 +610,12 @@ fn full_three_protocol_matrix_validates_against_official_schemas() {
     }];
     let fmt_text = OutputFormat::Text;
     let fmt_obj = OutputFormat::JsonObject;
-    let fmt_loose = OutputFormat::JsonSchema {
+    let fmt_loose = OutputFormat::JsonSchema(JsonSchemaFormat {
         name: schema_name("loose"),
         description: None,
         schema: &schema,
         strict: false,
-    };
+    });
     for verb in [
         TextVerbosity::Low,
         TextVerbosity::Medium,
@@ -696,6 +707,8 @@ fn full_three_protocol_matrix_validates_against_official_schemas() {
             thread_id: "t1",
             turn_state: Some("ts1"),
         }),
+        generate: Some(true),
+        stream_id: Some("stream_main"),
     };
     validate_bytes(
         &v_resp_ws,
@@ -711,9 +724,7 @@ fn full_three_protocol_matrix_validates_against_official_schemas() {
     ctx_audio_ref.push(make_user(vec![PromptContent::text("hi")]));
     ctx_audio_ref.push(ConversationItem::Assistant(
         make_assistant(vec![ContentBlock::text("hello", None)]).with_audio(AudioReference {
-            id: Arc::from("audio_id_1"),
-            expires_at: None,
-            transcript: None,
+            id: "audio_id_1".to_owned(),
         }),
     ));
     validate_bytes(
@@ -730,6 +741,16 @@ fn full_three_protocol_matrix_validates_against_official_schemas() {
 #[test]
 fn all_30_responses_output_items_and_24_tool_calls_validate_against_official_schema() {
     let v_resp = compile_schema(SCHEMA_OPENAI_RESPONSES);
+    // 官方搜索响应只包含 id、type 和 status。回放不能补造搜索动作。
+    let response = include_str!("../../../Doc/References/openai/crate_responses.md")
+        .split("```json")
+        .filter_map(|block| block.split_once("```").map(|(body, _)| body))
+        .find(|body| body.contains("\"type\": \"web_search_call\""))
+        .unwrap();
+    let sample: Value = serde_json::from_str(response).unwrap();
+    let search = &sample["output"][0];
+    assert_eq!(search["type"], "web_search_call");
+    assert!(search.get("action").is_none());
 
     let all_output_items = vec![
         OutputItem::Compaction(CompactionOutputItem {
@@ -739,7 +760,7 @@ fn all_30_responses_output_items_and_24_tool_calls_validate_against_official_sch
         }),
         OutputItem::Message(OutputMessageItem {
             id: "msg_1".to_owned(),
-            phase: Some(AssistantPhase::PartialAnswer),
+            phase: Some(AssistantPhase::Unknown("partial_answer".to_owned())),
             role: None,
             content: vec![OutputContent::OutputText {
                 text: "hello".to_owned(),
@@ -753,7 +774,7 @@ fn all_30_responses_output_items_and_24_tool_calls_validate_against_official_sch
             call_id: Some("call_fc_1".to_owned()),
             name: Some("read_file".to_owned()),
             arguments: Some("{}".to_owned()),
-            status: Some("completed".to_owned()),
+            status: Some(ItemStatus::Completed),
             is_async: None,
             caller: None,
             namespace: None,
@@ -762,7 +783,7 @@ fn all_30_responses_output_items_and_24_tool_calls_validate_against_official_sch
             id: Some("fco_1".to_owned()),
             call_id: Some("call_fc_1".to_owned()),
             output: Some(ToolCallOutputContent::Text("ok".to_owned())),
-            status: Some("completed".to_owned()),
+            status: Some(ItemStatus::Completed),
             caller: None,
             created_by: Some("server_strip_me".to_owned()),
             name: None,
@@ -773,13 +794,9 @@ fn all_30_responses_output_items_and_24_tool_calls_validate_against_official_sch
             summary: vec![SummaryTextContent::new("sum")],
             content: vec![ReasoningTextContent::new("detail")],
             encrypted_content: Some("enc_rs".to_owned()),
-            status: Some("completed".to_owned()),
+            status: Some(ItemStatus::Completed),
         }),
-        OutputItem::WebSearchCall(WebSearchToolCall {
-            id: "ws_1".to_owned(),
-            status: None,
-            action: None,
-        }),
+        serde_json::from_value(search.clone()).unwrap(),
         OutputItem::FileSearchCall(FileSearchToolCall {
             id: "fs_1".to_owned(),
             queries: vec!["rust".to_owned()],
@@ -807,7 +824,7 @@ fn all_30_responses_output_items_and_24_tool_calls_validate_against_official_sch
                 file_id: Some("file_ss_1".to_owned()),
                 image_url: None,
             },
-            status: Some("completed".to_owned()),
+            status: Some(ComputerCallOutputStatus::Completed),
             acknowledged_safety_checks: None,
             created_by: Some("server_strip_me".to_owned()),
         }),
@@ -847,7 +864,7 @@ fn all_30_responses_output_items_and_24_tool_calls_validate_against_official_sch
         OutputItem::LocalShellCallOutput(LocalShellToolCallOutput {
             id: "lsco_1".to_owned(),
             output: "ok".to_owned(),
-            status: Some("completed".to_owned()),
+            status: Some(ItemStatus::Completed),
         }),
         OutputItem::ShellCall(ShellToolCall {
             id: "sc_1".to_owned(),
@@ -858,7 +875,7 @@ fn all_30_responses_output_items_and_24_tool_calls_validate_against_official_sch
             },
             call_id: "call_sc_1".to_owned(),
             environment: Some(ShellEnvironment::Local),
-            status: Some("completed".to_owned()),
+            status: Some(ItemStatus::Completed),
             caller: None,
             created_by: Some("server_strip_me".to_owned()),
         }),
@@ -872,7 +889,7 @@ fn all_30_responses_output_items_and_24_tool_calls_validate_against_official_sch
                 stdout: "/tmp\n".to_owned(),
                 created_by: Some("server_strip_me".to_owned()),
             }],
-            status: Some("completed".to_owned()),
+            status: Some(ItemStatus::Completed),
             caller: None,
             created_by: Some("server_strip_me".to_owned()),
         }),
@@ -902,7 +919,7 @@ fn all_30_responses_output_items_and_24_tool_calls_validate_against_official_sch
             approval_request_id: None,
             error: None,
             output: Some("[]".to_owned()),
-            status: Some("completed".to_owned()),
+            status: Some(McpCallStatus::Completed),
         }),
         OutputItem::McpListTools(McpListTools {
             id: "mlt_1".to_owned(),
@@ -935,7 +952,7 @@ fn all_30_responses_output_items_and_24_tool_calls_validate_against_official_sch
             id: Some("cto_1".to_owned()),
             call_id: "call_ct_1".to_owned(),
             output: ToolCallOutputContent::Text("res".to_owned()),
-            status: Some("completed_strip_me".to_owned()),
+            status: Some(ItemStatus::Unknown("completed_strip_me".to_owned())),
             caller: None,
             created_by: Some("server_strip_me".to_owned()),
         }),
@@ -956,20 +973,20 @@ fn all_30_responses_output_items_and_24_tool_calls_validate_against_official_sch
             arguments: json!({"query": "files"}),
             call_id: Some("call_tsc_1".to_owned()),
             execution: ToolSearchExecution::Server,
-            status: Some("completed".to_owned()),
+            status: Some(ItemStatus::Completed),
             created_by: Some("server_strip_me".to_owned()),
         }),
         OutputItem::ToolSearchOutput(ToolSearchOutput {
             id: "tso_1".to_owned(),
             call_id: Some("call_tsc_1".to_owned()),
             execution: ToolSearchExecution::Server,
-            status: Some("completed".to_owned()),
+            status: Some(ItemStatus::Completed),
             tools: Vec::new(),
             created_by: Some("server_strip_me".to_owned()),
         }),
         OutputItem::AdditionalTools(AdditionalToolsItem {
             id: "at_1".to_owned(),
-            role: "developer".to_owned(),
+            role: AdditionalToolsOutputRole::Developer,
             tools: Vec::new(),
         }),
         // Non-ResponseInputItem internal items -> must be filtered cleanly
@@ -1007,8 +1024,9 @@ fn all_30_responses_output_items_and_24_tool_calls_validate_against_official_sch
             status: None,
             action: Some(WebSearchAction::FindInPage {
                 pattern: "fn".to_owned(),
-                url: "https://example.com".to_owned(),
+                url: Some("https://example.com".to_owned()),
             }),
+            results: None,
         }),
         ResponsesToolCall::FileSearchCall(FileSearchToolCall {
             id: "b_fs".to_owned(),
@@ -1039,7 +1057,7 @@ fn all_30_responses_output_items_and_24_tool_calls_validate_against_official_sch
         ResponsesToolCall::CodeInterpreterCall(CodeInterpreterToolCall {
             id: "b_ci".to_owned(),
             code: None,
-            container_id: None,
+            container_id: Some("cntr_backend_1".to_owned()),
             outputs: Some(vec![CodeInterpreterOutput::Logs {
                 logs: "ok".to_owned(),
             }]),
@@ -1158,7 +1176,7 @@ fn all_30_responses_output_items_and_24_tool_calls_validate_against_official_sch
             id: None,
             call_id: "b_call_ct".to_owned(),
             output: ToolCallOutputContent::Text("y".to_owned()),
-            status: Some("strip".to_owned()),
+            status: Some(ItemStatus::Unknown("strip".to_owned())),
             caller: None,
             created_by: Some("strip".to_owned()),
         }),
@@ -1221,17 +1239,21 @@ fn all_30_responses_output_items_and_24_tool_calls_validate_against_official_sch
 
     let gpt5 = model_id("gpt-5.4");
     let cfg = InferenceConfig::new(&gpt5, max_tok(4096));
-    let val = validate_bytes(
-        &v_resp,
-        &serialize_request(
-            ApiProtocol::OpenAiResponses,
-            &SerializationRequest::new(&ctx, &cfg),
-        )
-        .unwrap(),
-        "responses_all_30_output_and_24_backend_calls",
-    );
+    let bytes = serialize_request(
+        ApiProtocol::OpenAiResponses,
+        &SerializationRequest::new(&ctx, &cfg),
+    )
+    .unwrap();
+    let mut val: Value = serde_json::from_slice(&bytes).unwrap();
     // 28 valid OutputItems + 22 valid ResponsesToolCalls = 50 items (AgentMessage/MultiAgent*/Unknown filtered)
     assert_eq!(val["input"].as_array().unwrap().len(), 50);
+    // SDK 7.69 将 action 标为必填。该项逐字段对比 HTTP 原文，其余仍按 SDK 校验。
+    assert_eq!(&val["input"].as_array_mut().unwrap().remove(5), search);
+    validate_value(
+        &v_resp,
+        &val,
+        "responses_all_30_output_and_24_backend_calls",
+    );
     let sco = val["input"]
         .as_array()
         .unwrap()
@@ -1263,23 +1285,25 @@ fn all_19_anthropic_messages_content_blocks_validate_against_official_beta_schem
         MessagesContentBlock::RedactedThinking(RedactedThinkingBlock::new("opaque")),
         MessagesContentBlock::ToolUse(ToolUseBlock {
             id: "tu_1".to_owned(),
-            input: json!({"k": "v"}),
+            input: serde_json::from_value(json!({"k": "v"})).unwrap(),
             name: "read_file".to_owned(),
+            partial_json: String::new(),
             caller: None,
             toolset_name: None,
             cache_control: None,
         }),
         MessagesContentBlock::ServerToolUse(ServerToolUseBlock {
             id: "stu_1".to_owned(),
-            input: json!({"query": "rust"}),
-            name: "web_search".to_owned(),
+            input: serde_json::from_value(json!({"query": "rust"})).unwrap(),
+            name: ServerToolName::WebSearch,
+            partial_json: String::new(),
             caller: None,
             cache_control: None,
         }),
         MessagesContentBlock::WebSearchToolResult(WebSearchToolResultBlock {
             tool_use_id: "stu_1".to_owned(),
             content: WebSearchToolResultContent::Results(vec![WebSearchResultBlock {
-                ty: Some("web_search_result".to_owned()),
+                ty: WebSearchResultType::WebSearchResult,
                 encrypted_content: "enc".to_owned(),
                 title: "Rust".to_owned(),
                 url: "https://rust-lang.org".to_owned(),
@@ -1292,11 +1316,11 @@ fn all_19_anthropic_messages_content_blocks_validate_against_official_beta_schem
             tool_use_id: "stu_2".to_owned(),
             content: WebFetchToolResultContent::Result(WebFetchBlock {
                 content: DocumentBlock {
-                    ty: Some("document".to_owned()),
+                    ty: DocumentBlockType::Document,
                     citations: None,
                     source: DocumentSource::Text {
                         data: "body".to_owned(),
-                        media_type: "text/plain".to_owned(),
+                        media_type: PlainTextMediaType::TextPlain,
                     },
                     title: Some("doc".to_owned()),
                 },
@@ -1310,7 +1334,7 @@ fn all_19_anthropic_messages_content_blocks_validate_against_official_beta_schem
             tool_use_id: "stu_3".to_owned(),
             content: CodeExecutionToolResultContent::Result(CodeExecutionResultBlock {
                 content: vec![CodeExecutionOutputBlock {
-                    ty: Some("code_execution_output".to_owned()),
+                    ty: CodeExecutionOutputType::CodeExecutionOutput,
                     file_id: "file_1".to_owned(),
                 }],
                 return_code: 0,
@@ -1323,7 +1347,7 @@ fn all_19_anthropic_messages_content_blocks_validate_against_official_beta_schem
             tool_use_id: "stu_4".to_owned(),
             content: BashCodeExecutionToolResultContent::Result(BashCodeExecutionResultBlock {
                 content: vec![BashCodeExecutionOutputBlock {
-                    ty: Some("bash_code_execution_output".to_owned()),
+                    ty: BashCodeExecutionOutputType::BashCodeExecutionOutput,
                     file_id: "file_2".to_owned(),
                 }],
                 return_code: 0,
@@ -1347,7 +1371,7 @@ fn all_19_anthropic_messages_content_blocks_validate_against_official_beta_schem
             tool_use_id: "stu_6".to_owned(),
             content: ToolSearchToolResultContent::Result(ToolSearchToolSearchResultBlock {
                 tool_references: vec![ToolReferenceBlock {
-                    ty: Some("tool_reference".to_owned()),
+                    ty: ToolReferenceType::ToolReference,
                     tool_name: "read_file".to_owned(),
                 }],
             }),
@@ -1367,8 +1391,9 @@ fn all_19_anthropic_messages_content_blocks_validate_against_official_beta_schem
         }),
         MessagesContentBlock::McpToolUse(McpToolUseBlock {
             id: "mtu_1".to_owned(),
-            input: json!({}),
+            input: serde_json::from_value(json!({})).unwrap(),
             name: "ping".to_owned(),
+            partial_json: String::new(),
             server_name: "srv".to_owned(),
             cache_control: None,
         }),
@@ -1381,7 +1406,7 @@ fn all_19_anthropic_messages_content_blocks_validate_against_official_beta_schem
         MessagesContentBlock::McpToolListing(McpToolListingBlock {
             mcp_server_name: "srv".to_owned(),
             tools: vec![McpToolDefinition {
-                input_schema: json!({"type": "object"}),
+                input_schema: serde_json::from_value(json!({"type": "object"})).unwrap(),
                 name: "ping".to_owned(),
                 description: None,
             }],
@@ -1400,7 +1425,7 @@ fn all_19_anthropic_messages_content_blocks_validate_against_official_beta_schem
                 model: "claude-sonnet-4-6".to_owned(),
             },
             trigger: FallbackRefusalTrigger {
-                ty: "refusal".to_owned(),
+                ty: RefusalType::Refusal,
                 category: None,
             },
         }),
@@ -1671,6 +1696,142 @@ fn assert_exact_json(expected: &Value, actual: &Value, path: &str) {
 }
 
 #[test]
+fn anthropic_thread_continuation_reuses_tools_and_allows_empty_pause_turn_delta() {
+    use aelita_protocol::anthropic::types::request::ThreadParam;
+    use aelita_protocol::anthropic::types::tools::ToolChoice as MessagesChoice;
+
+    // 调研 §1.4 的请求与 §1.5 的消息 ID 用于校验续传正文。工具和系统提示由首轮保存。
+    let survey = include_str!(
+        "../../../Doc/References/Anthropic/Anthropic_Messages_API调研_2026-12-11.md"
+    );
+    let http = survey.split_once("```http").unwrap().1;
+    let http = http.split_once("```").unwrap().0;
+    let expected: Value = serde_json::from_str(&http[http.find("\n{").unwrap()..]).unwrap();
+    let response = survey.split_once("```json").unwrap().1;
+    let response = response.split_once("```").unwrap().0;
+    let response: Value = serde_json::from_str(response).unwrap();
+    let mut req: CreateMessageRequest = serde_json::from_value(expected.clone()).unwrap();
+    let validator = compile_schema(SCHEMA_ANTHROPIC_BETA);
+    let original = serialize_anthropic_messages_request(&req).unwrap();
+    assert_exact_json(&expected, &validate_bytes(&validator, &original, "首轮"), "首轮");
+
+    // 空摘要仍要回传签名；未收到签名的流式分片不得转成普通助手文本。
+    let model = model_id(&req.model);
+    let mut history = Context::new();
+    let prompt = expected["messages"][0]["content"][0]["text"].as_str().unwrap();
+    history.push(make_user(vec![PromptContent::text(prompt)]));
+    let mut blocks: Vec<MessagesContentBlock> =
+        serde_json::from_value(response["content"].clone()).unwrap();
+    blocks.push(MessagesContentBlock::Thinking(ThinkingBlock {
+        thinking: response["content"][1]["text"].as_str().unwrap().to_owned(),
+        signature: None,
+    }));
+    history.push(ConversationItem::Assistant(
+        make_assistant(Vec::new()).with_messages_content(blocks),
+    ));
+    let config = InferenceConfig::new(&model, max_tok(req.max_tokens));
+    let replay = serialize_request(
+        ApiProtocol::AnthropicMessages,
+        &SerializationRequest::new(&history, &config),
+    )
+    .unwrap();
+    let replay = validate_bytes(&validator, &replay, "思考块回放");
+    assert_eq!(replay["messages"][1]["content"], response["content"]);
+
+    let tool_name = expected["tools"][0]["name"].as_str().unwrap();
+    req.tool_choice = Some(MessagesChoice::Tool {
+        name: tool_name.to_owned(),
+        disable_parallel_tool_use: None,
+    });
+    req.thread = Some(ThreadParam::Continue {
+        previous_message_id: response["id"].as_str().unwrap().to_owned(),
+    });
+    req.betas = Some(vec!["message-threads-2026-08-12".to_owned()]);
+    req.messages.clear();
+    assert!(serialize_anthropic_messages_request(&req).is_err());
+    req.system = None;
+    req.tools = None;
+    let bytes = serialize_anthropic_messages_request(&req).unwrap();
+    let continued = validate_bytes(&validator, &bytes, "续传");
+    assert_eq!(continued["messages"], json!([]));
+    assert_eq!(continued["tool_choice"], json!({"type": "tool", "name": tool_name}));
+    assert_eq!(continued["thread"]["previous_message_id"], response["id"]);
+    for key in ["tools", "system", "betas"] {
+        assert!(continued.get(key).is_none(), "续传正文包含 {key}");
+    }
+
+    // 显式给空增量和从空上下文投影两条路径都应与原生请求完全相同。
+    let context = Context::new();
+    for messages in [Some(req.messages.clone()), None] {
+        let opts = AnthropicRequestOptions {
+            betas: req.betas.clone(),
+            cache_control: req.cache_control,
+            messages,
+            output_config: req.output_config.clone(),
+            thinking: req.thinking,
+            thread: req.thread.clone(),
+            tool_choice: req.tool_choice.clone(),
+            ..AnthropicRequestOptions::default()
+        };
+        let config = InferenceConfig::new(&model, max_tok(req.max_tokens))
+            .with_stream(req.stream.unwrap())
+            .with_anthropic(&opts);
+        let unified = serialize_request(
+            ApiProtocol::AnthropicMessages,
+            &SerializationRequest::new(&context, &config),
+        )
+        .unwrap();
+        let actual = validate_bytes(&validator, &unified, "统一入口续传");
+        assert_exact_json(&continued, &actual, "统一入口续传");
+    }
+}
+
+#[test]
+fn anthropic_replay_projects_citations_to_request_fields_only() {
+    use aelita_protocol::anthropic::types::content::{Citation, CitationCharLocation};
+
+    // Anthropic 官方 citations 示例的第一处引用。以 Files API 示例 ID 和无标题文档验证回传差异。
+    // https://platform.claude.com/docs/en/build-with-claude/citations
+    // https://platform.claude.com/docs/en/build-with-claude/files
+    let citation = Citation::CharLocation(CitationCharLocation {
+        cited_text: "The grass is green. ".to_owned(),
+        document_index: 0,
+        document_title: None,
+        start_char_index: 0,
+        end_char_index: 20,
+        file_id: Some("file_011CNha8iCJcU1wXNR6q4V8w".to_owned()),
+    });
+    let assistant = make_assistant(Vec::new()).with_messages_content(vec![
+        MessagesContentBlock::Text(TextBlock {
+            text: "green".to_owned(),
+            citations: Some(vec![Citation::Unknown, citation]),
+            cache_control: None,
+        }),
+    ]);
+    let mut context = Context::new();
+    context.push(make_user(vec![PromptContent::text(
+        "Extract these fields from the document: grass_color, sky_color.",
+    )]));
+    context.push(ConversationItem::Assistant(assistant));
+    let requests = extract_anthropic_doc_curl_requests(OFFICIAL_ANTHROPIC_DOC);
+    let template: CreateMessageRequest = serde_json::from_value(requests[0].clone()).unwrap();
+    let model = model_id(&template.model);
+    let config = InferenceConfig::new(&model, max_tok(template.max_tokens));
+    let bytes = serialize_request(
+        ApiProtocol::AnthropicMessages,
+        &SerializationRequest::new(&context, &config),
+    )
+    .unwrap();
+    let body = validate_bytes(&compile_schema(SCHEMA_ANTHROPIC_GA), &bytes, "回放引用");
+    let citations = body["messages"][1]["content"][0]["citations"].as_array().unwrap();
+    assert_eq!(citations.len(), 1);
+    assert_eq!(citations[0]["type"], "char_location");
+    assert_eq!(citations[0]["cited_text"], "The grass is green. ");
+    assert_eq!(citations[0].get("document_title"), Some(&Value::Null));
+    assert!(citations[0].get("file_id").is_none());
+}
+
+#[test]
 fn official_anthropic_messages_md_requests_serialize_and_match_schema_and_live() {
     let v_anth_ga = compile_schema(SCHEMA_ANTHROPIC_GA);
     let doc_requests = extract_anthropic_doc_curl_requests(OFFICIAL_ANTHROPIC_DOC);
@@ -1733,10 +1894,20 @@ fn official_anthropic_messages_md_requests_serialize_and_match_schema_and_live()
         assert!(verified > 0, "expected at least one HTTP 200 live request capture");
     }
 
-    // Regression checks derived from real messages.md requests (T5).
+    // Regression checks derived from real messages.md requests (T5):
+    // POST /v1/messages permits max_tokens: 0 for Prompt Cache prewarming.
     let mut zero_max: CreateMessageRequest =
         serde_json::from_value(doc_requests[0].clone()).unwrap();
     zero_max.max_tokens = 0;
+    let zero_max_json: Value =
+        serde_json::from_slice(&serialize_anthropic_messages_request(&zero_max).unwrap()).unwrap();
+    assert_eq!(zero_max_json["max_tokens"], 0);
+    use aelita_protocol::anthropic::types::request::ThinkingConfig;
+    zero_max.thinking = Some(ThinkingConfig::Enabled {
+        budget_tokens: 1024,
+        block_binding: None,
+        display: None,
+    });
     assert!(serialize_anthropic_messages_request(&zero_max).is_err());
 
     let mut mid_system: CreateMessageRequest =
@@ -1748,6 +1919,16 @@ fn official_anthropic_messages_md_requests_serialize_and_match_schema_and_live()
     });
     let mid_bytes = serialize_anthropic_messages_request(&mid_system).unwrap();
     validate_bytes(&v_anth_ga, &mid_bytes, "anthropic_mid_conversation_system");
+    // 连续填写 system 时逐条原样写入。
+    mid_system.messages.push(MessageParam::System {
+        content: Some(SystemMessageContent::Text(
+            doc_requests[3]["system"].as_str().unwrap().to_owned(),
+        )),
+        clear_at: None,
+        output_config: None,
+    });
+    let grouped = serialize_anthropic_messages_request(&mid_system).unwrap();
+    validate_bytes(&v_anth_ga, &grouped, "anthropic_consecutive_system");
 
     let mut leading_system: CreateMessageRequest =
         serde_json::from_value(doc_requests[0].clone()).unwrap();
@@ -1843,18 +2024,6 @@ fn official_anthropic_messages_md_requests_serialize_and_match_schema_and_live()
         .is_err()
     );
 
-    let scoped_cc = CacheControl::ephemeral().with_scope(CacheScope::Global);
-    let scoped_tool = [ToolDefinition::new(&tool_name, None, &ok_params).with_cache_control(&scoped_cc)];
-    let cfg_scoped =
-        InferenceConfig::new(&model, max_tok(1024)).with_tools(ToolsConfig::from_custom(&scoped_tool));
-    assert!(
-        serialize_request(
-            ApiProtocol::AnthropicMessages,
-            &SerializationRequest::new(&ctx_user, &cfg_scoped),
-        )
-        .is_err()
-    );
-
     // Unsupported raw un-prefixed file extension must not be emitted as application/pdf.
     let mut ctx_zip = Context::new();
     ctx_zip.push(make_user(vec![PromptContent::File(
@@ -1869,31 +2038,35 @@ fn official_anthropic_messages_md_requests_serialize_and_match_schema_and_live()
         .is_err()
     );
 
-    // Replay validation rejects malformed aelita-types blocks before emitting any bytes.
-    let mut ctx_bad_replay = Context::new();
-    ctx_bad_replay.push(make_user(vec![PromptContent::text("Hello, Claude")]));
-    ctx_bad_replay.push(ConversationItem::Assistant(
+    // 不能回放的可选 caller 不应阻止工具调用和输入原样回传。
+    let mut ctx_replay = Context::new();
+    ctx_replay.push(make_user(vec![PromptContent::text("Hello, Claude")]));
+    ctx_replay.push(ConversationItem::Assistant(
         make_assistant(Vec::new()).with_messages_content(vec![MessagesContentBlock::ToolUse(
             ToolUseBlock {
                 id: "toolu_1".to_owned(),
-                input: json!("not_an_object"),
+                input: serde_json::from_value(json!({})).unwrap(),
                 name: "get_weather".to_owned(),
-                caller: None,
+                partial_json: String::new(),
+                caller: Some(ToolCaller::Unknown),
                 toolset_name: None,
                 cache_control: None,
             },
         )]),
     ));
     let mut sink = Vec::new();
-    assert!(
-        serialize_request_to_writer(
-            ApiProtocol::AnthropicMessages,
-            &SerializationRequest::new(&ctx_bad_replay, &cfg_plain),
-            &mut sink,
-        )
-        .is_err()
-    );
-    assert!(sink.is_empty());
+    serialize_request_to_writer(
+        ApiProtocol::AnthropicMessages,
+        &SerializationRequest::new(&ctx_replay, &cfg_plain),
+        &mut sink,
+    )
+    .unwrap();
+    let replay = validate_bytes(&v_anth_ga, &sink, "anthropic_optional_caller");
+    let call = &replay["messages"][1]["content"][0];
+    assert_eq!(call["id"], "toolu_1");
+    assert_eq!(call["name"], "get_weather");
+    assert_eq!(call["input"], json!({}));
+    assert!(call.get("caller").is_none());
 
     // Conflicting InferenceConfig and AnthropicRequestOptions fail fast.
     let conflict_opts = AnthropicRequestOptions {
@@ -2089,7 +2262,7 @@ fn official_openai_completion_md_requests_serialize_and_match_schema_and_live() 
     let custom_bytes = serialize_openai_chat_completions_request(&custom_tool_req).unwrap();
     validate_bytes(&v_chat, &custom_bytes, "completion_custom_tool_allowed");
 
-    // Unified ToolDefinition regressions: non-object parameters and unsupported cross-protocol flags rejected.
+    // 非对象参数会破坏工具定义，显式关闭的扩展选项不影响直接调用。
     let mut ctx_user = Context::new();
     ctx_user.push(make_user(vec![PromptContent::text("Hello!")]));
     let tool_name = ToolName::try_new(Arc::<str>::from("get_current_weather")).unwrap();
@@ -2117,40 +2290,56 @@ fn official_openai_completion_md_requests_serialize_and_match_schema_and_live() 
     );
 
     let ok_params = json!({"type": "object"});
-    let defer_tools = [ToolDefinition::new(&tool_name, None, &ok_params).with_defer_loading(false)];
+    let defer_tools = [ToolDefinition::new(&tool_name, None, &ok_params)
+        .with_defer_loading(false)
+        .with_async(false)];
     let cfg_defer = InferenceConfig::new(&model, max_tok(512))
         .with_tools(ToolsConfig::from_custom(&defer_tools));
+    let direct = serialize_request(
+        ApiProtocol::OpenAiChatCompletions,
+        &SerializationRequest::new(&ctx_user, &cfg_defer),
+    )
+    .unwrap();
+    let direct = validate_bytes(&v_chat, &direct, "chat_direct_tool");
+    assert_eq!(direct["tools"][0]["function"]["name"], tool_name.as_str());
+    assert!(direct["tools"][0]["function"].get("defer_loading").is_none());
+    assert!(direct["tools"][0]["function"].get("async").is_none());
+    let deferred = [defer_tools[0].with_defer_loading(true)];
+    let cfg = InferenceConfig::new(&model, max_tok(512))
+        .with_tools(ToolsConfig::from_custom(&deferred));
     assert!(
         serialize_request(
             ApiProtocol::OpenAiChatCompletions,
-            &SerializationRequest::new(&ctx_user, &cfg_defer),
+            &SerializationRequest::new(&ctx_user, &cfg),
         )
         .is_err()
     );
 
-    // Cross-protocol rejection of openai_chat_completions options & conflict rollback with 0 bytes written.
+    // 切换协议不需要调用方清除闲置选项。目标协议内互相矛盾的采样值仍在写出前拒绝。
     let empty_opts = ChatCompletionRequestOptions::default();
     let cfg_other = InferenceConfig::new(&model, max_tok(512))
         .with_openai_chat_completions(&empty_opts);
-    assert!(
-        serialize_request(
-            ApiProtocol::OpenAiResponses,
-            &SerializationRequest::new(&ctx_user, &cfg_other),
-        )
-        .is_err()
-    );
-    assert!(
-        serialize_request(
-            ApiProtocol::AnthropicMessages,
-            &SerializationRequest::new(&ctx_user, &cfg_other),
-        )
-        .is_err()
-    );
+    let plain = InferenceConfig::new(&model, max_tok(512));
+    for protocol in [ApiProtocol::OpenAiResponses, ApiProtocol::AnthropicMessages] {
+        assert_eq!(
+            serialize_request(protocol, &SerializationRequest::new(&ctx_user, &cfg_other)).unwrap(),
+            serialize_request(protocol, &SerializationRequest::new(&ctx_user, &plain)).unwrap(),
+        );
+    }
 
     let conflict_opts = ChatCompletionRequestOptions {
         temperature: Some(WireNumber::Float(0.5)),
         ..ChatCompletionRequestOptions::default()
     };
+    let same = InferenceConfig::new(&model, max_tok(512))
+        .with_temperature(temp(0.5))
+        .with_openai_chat_completions(&conflict_opts);
+    let same_bytes = serialize_request(
+        ApiProtocol::OpenAiChatCompletions,
+        &SerializationRequest::new(&ctx_user, &same),
+    )
+    .unwrap();
+    assert_eq!(validate_bytes(&v_chat, &same_bytes, "chat_same_sampling")["temperature"], 0.5);
     let cfg_conflict = InferenceConfig::new(&model, max_tok(512))
         .with_temperature(temp(0.2))
         .with_openai_chat_completions(&conflict_opts);
@@ -2168,6 +2357,42 @@ fn official_openai_completion_md_requests_serialize_and_match_schema_and_live() 
 
 const OSS_RECORDED_CHAT_CASSETTES: &str =
     include_str!("../../aelita-protocol/tests/fixtures/openai_chat_recorded_cassettes.json");
+
+#[test]
+fn chat_recorded_web_search_and_stream_options() {
+    let entries: Vec<Value> = serde_json::from_str(OSS_RECORDED_CHAT_CASSETTES).unwrap();
+    // 从流式录制切到非流式时不发送 stream_options，搜索选项仍走顶层字段。
+    let entry = entries.iter()
+        .find(|entry| entry["name"] == "web_search_options_low" && entry["status"] == 200)
+        .unwrap();
+    let search: CreateChatCompletionRequest = serde_json::from_value(entry["request"].clone()).unwrap();
+    let model = model_id(&search.model);
+    let hosted = [HostedTool::WebSearch];
+    let mut options = ChatCompletionRequestOptions {
+        messages: Some(search.messages),
+        stream_options: Some(ChatCompletionStreamOptions {
+            include_usage: Some(true),
+            include_obfuscation: None,
+        }),
+        ..ChatCompletionRequestOptions::default()
+    };
+    for expected in [json!({}), json!({"search_context_size": "low"})] {
+        let config = InferenceConfig::new(&model, max_tok(512))
+            .with_stream(false)
+            .with_tools(ToolsConfig::from_hosted(&hosted))
+            .with_openai_chat_completions(&options);
+        let bytes = serialize_request(
+            ApiProtocol::OpenAiChatCompletions,
+            &SerializationRequest::from_items(&[], &config),
+        )
+        .unwrap();
+        let out: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(out["web_search_options"], expected);
+        assert!(out.get("stream_options").is_none());
+        assert!(out.get("tools").is_none());
+        options.web_search_options = search.web_search_options.clone();
+    }
+}
 
 #[test]
 fn oss_recorded_openai_chat_cassettes_serialize_and_match_schema() {
@@ -2203,4 +2428,419 @@ fn oss_recorded_openai_chat_cassettes_serialize_and_match_schema() {
         verified += 1;
     }
     assert_eq!(verified, 19);
+}
+
+#[test]
+fn official_doc_audit_regressions() {
+    use aelita_types::context::CompactionPayload;
+    use aelita_protocol::anthropic::types::input::{InputContentBlock, SystemPromptParam};
+    use aelita_protocol::anthropic::types::request::{
+        JsonOutputFormat, JsonOutputFormatType, OutputConfig, ThreadParam,
+    };
+    use aelita_protocol::openai::completions::input::StandaloneTextContentPart;
+    use aelita_protocol::openai::completions::request::ChatReasoningEffort;
+    use aelita_protocol::openai::responses::compaction::CompactItem;
+    use aelita_protocol::openai::responses::input::{InputCompactionTrigger, InputItem};
+    use aelita_protocol::openai::responses::request::{
+        BackgroundCompletionWindow, BackgroundOptions, ConversationParam, ResponseInput,
+        ResponsesRequestOptions,
+    };
+    use aelita_protocol::openai::responses::tools::{McpTool, Tool as ResponsesTool};
+
+    // 1. Anthropic real doc request regressions.
+    let anth_docs = extract_anthropic_doc_curl_requests(OFFICIAL_ANTHROPIC_DOC);
+    let base_anth: CreateMessageRequest = serde_json::from_value(anth_docs[0].clone()).unwrap();
+
+    // 1a. Mid-conversation role: "system" allowed immediately after assistant ending in server tool result.
+    let mut after_server_tool = base_anth.clone();
+    let srv_res: InputContentBlock = serde_json::from_value(json!({
+        "type": "web_search_tool_result",
+        "tool_use_id": "srvtoolu_1",
+        "content": []
+    }))
+    .unwrap();
+    after_server_tool.messages.push(MessageParam::Assistant {
+        content: MessageContent::Blocks(vec![srv_res.clone()]),
+    });
+    after_server_tool.messages.push(MessageParam::System {
+        content: Some(SystemMessageContent::Text("Keep answer concise.".to_owned())),
+        clear_at: None,
+        output_config: None,
+    });
+    assert!(serialize_anthropic_messages_request(&after_server_tool).is_ok());
+
+    // 1b. Trailing assistant ending with server tool result (pause_turn) is NOT rejected with output_config.format.
+    let mut pause_with_schema = base_anth.clone();
+    pause_with_schema.messages.push(MessageParam::Assistant {
+        content: MessageContent::Blocks(vec![srv_res]),
+    });
+    pause_with_schema.output_config = Some(OutputConfig {
+        effort: None,
+        format: Some(JsonOutputFormat {
+            ty: JsonOutputFormatType::JsonSchema,
+            schema: serde_json::from_value(json!({
+                "type": "object",
+                "properties": { "ok": { "type": "boolean" } },
+                "additionalProperties": false
+            }))
+            .unwrap(),
+        }),
+        task_budget: None,
+    });
+    assert!(serialize_anthropic_messages_request(&pause_with_schema).is_ok());
+
+    // 1c. Forward-compatible non-empty unknown ServerToolName accepted; empty rejected.
+    let mut unknown_srv = base_anth.clone();
+    unknown_srv.messages.push(MessageParam::Assistant {
+        content: MessageContent::Blocks(vec![
+            serde_json::from_value(json!({
+                "type": "server_tool_use",
+                "id": "srvtoolu_new",
+                "name": "future_search_2027",
+                "input": {}
+            }))
+            .unwrap(),
+        ]),
+    });
+    assert!(serialize_anthropic_messages_request(&unknown_srv).is_ok());
+    let mut empty_srv = base_anth.clone();
+    empty_srv.messages.push(MessageParam::Assistant {
+        content: MessageContent::Blocks(vec![
+            serde_json::from_value(json!({
+                "type": "server_tool_use",
+                "id": "srvtoolu_empty",
+                "name": "",
+                "input": {}
+            }))
+            .unwrap(),
+        ]),
+    });
+    assert!(serialize_anthropic_messages_request(&empty_srv).is_err());
+
+    // 1d. thread.continue rejects empty previous_message_id, system, or tools.
+    let mut thread_cont = base_anth.clone();
+    thread_cont.system = None;
+    thread_cont.tools = None;
+    thread_cont.thread = Some(ThreadParam::Continue {
+        previous_message_id: "msg_prev_1".to_owned(),
+    });
+    assert!(serialize_anthropic_messages_request(&thread_cont).is_ok());
+    let mut thread_with_sys = thread_cont.clone();
+    thread_with_sys.system = Some(SystemPromptParam::Text("sys".to_owned()));
+    assert!(serialize_anthropic_messages_request(&thread_with_sys).is_err());
+    let mut thread_empty_id = thread_cont;
+    thread_empty_id.thread = Some(ThreadParam::Continue {
+        previous_message_id: String::new(),
+    });
+    assert!(serialize_anthropic_messages_request(&thread_empty_id).is_err());
+
+    // 1e. 2026-10-21 rejects non-empty citations inside user message text block.
+    let mut user_cite = base_anth;
+    user_cite.messages = vec![
+        serde_json::from_value(json!({
+            "role": "user",
+            "content": [{
+                "type": "text",
+                "text": "hello",
+                "citations": [{
+                    "type": "char_location",
+                    "cited_text": "h",
+                    "document_index": 0,
+                    "document_title": null,
+                    "start_char_index": 0,
+                    "end_char_index": 1
+                }]
+            }]
+        }))
+        .unwrap(),
+    ];
+    assert!(serialize_anthropic_messages_request(&user_cite).is_err());
+
+    // 1f. Anthropic projection preserves tool_result inner cache_control, hoists error File, projects Refusal, keeps seam newline, ignores unused compaction in a.content when messages_content is sendable.
+    let m = model_id("claude-opus-5-5");
+    let ep_other = EndpointUrl::try_new(Arc::<str>::from("https://api.openai.com/v1")).unwrap();
+    let call_ok = ToolCallId::try_new(Arc::<str>::from("toolu_ok")).unwrap();
+    let call_err = ToolCallId::try_new(Arc::<str>::from("toolu_err")).unwrap();
+    let mut ctx_anth = Context::new();
+    ctx_anth.push(ConversationItem::ToolResult(ToolResultItem::with_outputs(
+        call_ok,
+        vec![ToolExecOutput::Text(Text::new(
+            "cached output",
+            Some(CacheControl::ephemeral()),
+        ))],
+        false,
+    )));
+    ctx_anth.push(ConversationItem::ToolResult(ToolResultItem::with_outputs(
+        call_err,
+        vec![
+            ToolExecOutput::Text(Text::new("failed", None)),
+            ToolExecOutput::File(File::new().with_file_data("plain err doc", "err.txt")),
+        ],
+        true,
+    )));
+    ctx_anth.push(ConversationItem::Assistant(
+        make_assistant(vec![
+            ContentBlock::text("first", None),
+            ContentBlock::Image(Image::base64_png("AAAA", None)),
+            ContentBlock::Refusal(RefusalContent {
+                refusal: "declined".to_owned(),
+            }),
+        ]),
+    ));
+    ctx_anth.push(make_user(vec![PromptContent::text("next")]));
+    ctx_anth.push(ConversationItem::Assistant(
+        make_assistant(vec![ContentBlock::Compaction(Box::new(NativeCompaction {
+            origin: CompactionOrigin::new(ApiProtocol::OpenAiResponses, ep_other.clone(), m.clone()),
+            payload: CompactionPayload::Responses {
+                output: vec![CompactItem::Compaction {
+                    id: None,
+                    encrypted_content: "enc".to_owned(),
+                }],
+            },
+        }))])
+        .with_messages_content(vec![MessagesContentBlock::Text(TextBlock {
+            text: "native answer".to_owned(),
+            citations: None,
+            cache_control: None,
+        })]),
+    ));
+    let anth_out: Value = serde_json::from_slice(
+        &serialize_request(
+            ApiProtocol::AnthropicMessages,
+            &SerializationRequest::new(&ctx_anth, &InferenceConfig::new(&m, max_tok(1024))),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        anth_out["messages"][0]["content"][0]["content"][0]["cache_control"]["type"],
+        "ephemeral"
+    );
+    assert_eq!(anth_out["messages"][0]["content"][2]["type"], "document");
+    assert_eq!(anth_out["messages"][1]["content"][0]["text"], "first\n");
+    assert_eq!(anth_out["messages"][1]["content"][1]["text"], "declined");
+    assert_eq!(anth_out["messages"][3]["content"][0]["text"], "native answer");
+
+    // 2. OpenAI Chat Completions regressions grounded in recorded HTTP-200 cassette.
+    let cassettes: Vec<Value> = serde_json::from_str(include_str!(
+        "../../aelita-protocol/tests/fixtures/openai_chat_recorded_cassettes.json"
+    ))
+    .unwrap();
+    let first_ok_req = cassettes
+        .iter()
+        .find(|entry| entry["status"].as_i64() == Some(200))
+        .unwrap()["request"]
+        .clone();
+    let mut many_bp: CreateChatCompletionRequest =
+        serde_json::from_value(first_ok_req).unwrap();
+    let bp_part: StandaloneTextContentPart = serde_json::from_value(json!({
+        "type": "text",
+        "text": "seg",
+        "prompt_cache_breakpoint": { "mode": "explicit" }
+    }))
+    .unwrap();
+    many_bp.messages.insert(
+        0,
+        serde_json::from_value(json!({
+            "role": "system",
+            "content": vec![bp_part; 85]
+        }))
+        .unwrap(),
+    );
+    assert!(serialize_openai_chat_completions_request(&many_bp).is_ok());
+
+    // 2b. tool_choice & parallel_tool_calls preserved when tools are passed through opts.tools; opts.max_tokens suppresses max_completion_tokens; opts.reasoning_effort switches system role to developer; empty file_data is stripped.
+    let chat_tool = serde_json::from_value(json!({
+        "type": "function",
+        "function": { "name": "lookup", "parameters": { "type": "object" } }
+    }))
+    .unwrap();
+    let chat_opts = ChatCompletionRequestOptions {
+        tools: Some(vec![chat_tool]),
+        max_tokens: Some(256),
+        reasoning_effort: Some(ChatReasoningEffort::High),
+        ..ChatCompletionRequestOptions::default()
+    };
+    let hosted_placeholder = [HostedTool::WebSearch];
+    let tc_req = ToolChoice::Required;
+    let tools_cfg =
+        ToolsConfig::try_new(None, &hosted_placeholder, Some(&tc_req), Some(false)).unwrap();
+    let mut ctx_chat = Context::new();
+    ctx_chat.push(ConversationItem::System(SystemItem::primary("Be precise.")));
+    let mut file_with_empty_data = File::new();
+    file_with_empty_data.file_id = Some(FileId::try_new(Arc::<str>::from("file_123")).unwrap());
+    file_with_empty_data.file_data = Some(Arc::<str>::from(""));
+    ctx_chat.push(make_user(vec![PromptContent::File(file_with_empty_data)]));
+    let chat_model = model_id("gpt-5.4");
+    let chat_cfg = InferenceConfig::new(&chat_model, max_tok(1024))
+        .with_tools(tools_cfg)
+        .with_openai_chat_completions(&chat_opts);
+    let chat_out: Value = serde_json::from_slice(
+        &serialize_request(
+            ApiProtocol::OpenAiChatCompletions,
+            &SerializationRequest::new(&ctx_chat, &chat_cfg),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(chat_out["tool_choice"], "required");
+    assert_eq!(chat_out["parallel_tool_calls"], false);
+    assert_eq!(chat_out["max_tokens"], 256);
+    assert!(chat_out.get("max_completion_tokens").is_none());
+    assert_eq!(chat_out["messages"][0]["role"], "developer");
+    assert!(chat_out["messages"][1]["content"][0]["file"].get("file_data").is_none());
+
+    // 3. OpenAI Responses regressions: WebSocket omits HTTP-only background/background_options and writes generate/stream_id; multiple refusals kept; opts.input override skips unused compaction; conversation + previous_response_id, non-final compaction_trigger, and ambiguous mcp target rejected.
+    let resp_model = model_id("gpt-5.4");
+    let mut ctx_ref = Context::new();
+    ctx_ref.push(ConversationItem::Assistant(make_assistant(vec![
+        ContentBlock::Refusal(RefusalContent {
+            refusal: "reason 1".to_owned(),
+        }),
+        ContentBlock::Refusal(RefusalContent {
+            refusal: "reason 2".to_owned(),
+        }),
+    ])));
+    let ref_out: Value = serde_json::from_slice(
+        &serialize_request(
+            ApiProtocol::OpenAiResponses,
+            &SerializationRequest::new(&ctx_ref, &InferenceConfig::new(&resp_model, max_tok(1024))),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ref_out["input"][0]["content"].as_array().unwrap().len(), 2);
+    assert_eq!(ref_out["input"][0]["content"][0]["refusal"], "reason 1");
+    assert_eq!(ref_out["input"][0]["content"][1]["refusal"], "reason 2");
+
+    let ws_opts = ResponsesRequestOptions {
+        background: Some(true),
+        background_options: Some(BackgroundOptions {
+            completion_window: Some(BackgroundCompletionWindow::Hours2),
+            continuation_id: None,
+        }),
+        ..ResponsesRequestOptions::default()
+    };
+    let ws_cfg = InferenceConfig::new(&resp_model, max_tok(1024))
+        .with_stream(true)
+        .with_openai_responses(&ws_opts);
+    let ws_out: Value = serde_json::from_slice(
+        &serialize_request(
+            ApiProtocol::OpenAiResponses,
+            &SerializationRequest::new(&ctx_ref, &ws_cfg).with_mode(RequestMode::WebSocket(
+                WebSocketFrame {
+                    delta_items: &[],
+                    previous_response_id: Some("resp_1"),
+                    metadata: None,
+                    generate: Some(false),
+                    stream_id: Some("fork_a"),
+                },
+            )),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ws_out["generate"], false);
+    assert_eq!(ws_out["stream_id"], "fork_a");
+    assert!(ws_out.get("stream").is_none());
+    assert!(ws_out.get("background").is_none());
+    assert!(ws_out.get("background_options").is_none());
+
+    let mut ctx_override = Context::new();
+    ctx_override.push(ConversationItem::Compaction(CompactionItem::native(
+        NativeCompaction {
+            origin: CompactionOrigin::new(
+                ApiProtocol::AnthropicMessages,
+                ep_other,
+                m,
+            ),
+            payload: CompactionPayload::Anthropic(AnthropicCompactionBlock {
+                content: Some("anth".to_owned()),
+                encrypted_content: None,
+                signature: None,
+                tool_changes: None,
+            }),
+        },
+        None,
+        None,
+    )));
+    let override_opts = ResponsesRequestOptions {
+        input: Some(ResponseInput::Text("override".to_owned())),
+        ..ResponsesRequestOptions::default()
+    };
+    assert!(
+        serialize_request(
+            ApiProtocol::OpenAiResponses,
+            &SerializationRequest::new(
+                &ctx_override,
+                &InferenceConfig::new(&resp_model, max_tok(1024))
+                    .with_openai_responses(&override_opts),
+            ),
+        )
+        .is_ok()
+    );
+
+    let conflict_conv = ResponsesRequestOptions {
+        previous_response_id: Some("resp_1".to_owned()),
+        conversation: Some(ConversationParam::Id("conv_1".to_owned())),
+        ..ResponsesRequestOptions::default()
+    };
+    assert!(
+        serialize_request(
+            ApiProtocol::OpenAiResponses,
+            &SerializationRequest::new(
+                &ctx_ref,
+                &InferenceConfig::new(&resp_model, max_tok(1024))
+                    .with_openai_responses(&conflict_conv),
+            ),
+        )
+        .is_err()
+    );
+
+    let non_final_trigger = ResponsesRequestOptions {
+        input: Some(ResponseInput::Items(vec![
+            InputItem::CompactionTrigger(InputCompactionTrigger::default()),
+            serde_json::from_value(json!({"role": "user", "content": "after"})).unwrap(),
+        ])),
+        ..ResponsesRequestOptions::default()
+    };
+    assert!(
+        serialize_request(
+            ApiProtocol::OpenAiResponses,
+            &SerializationRequest::new(
+                &ctx_ref,
+                &InferenceConfig::new(&resp_model, max_tok(1024))
+                    .with_openai_responses(&non_final_trigger),
+            ),
+        )
+        .is_err()
+    );
+
+    let mcp_no_target = ResponsesRequestOptions {
+        tools: Some(vec![ResponsesTool::Mcp(Box::new(McpTool {
+            server_label: "srv".to_owned(),
+            allowed_callers: None,
+            allowed_tools: None,
+            authorization: None,
+            connector_id: None,
+            defer_loading: None,
+            headers: None,
+            require_approval: None,
+            server_description: None,
+            server_url: None,
+            tunnel_id: None,
+        }))]),
+        ..ResponsesRequestOptions::default()
+    };
+    assert!(
+        serialize_request(
+            ApiProtocol::OpenAiResponses,
+            &SerializationRequest::new(
+                &ctx_ref,
+                &InferenceConfig::new(&resp_model, max_tok(1024))
+                    .with_openai_responses(&mcp_no_target),
+            ),
+        )
+        .is_err()
+    );
 }

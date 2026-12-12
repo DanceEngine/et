@@ -7,27 +7,23 @@ use aelita_protocol::openai::completions::input::{
     RequestToolCall, StandaloneTextContentPart, TextOrParts, UserContentPart, UserMessageContent,
 };
 use aelita_protocol::openai::completions::request::{
-    AudioVoice, ChatCompletionAudioParam, ChatCompletionRequestOptions,
+    AudioOutputFormat, AudioVoice, ChatCompletionAudioParam, ChatCompletionRequestOptions,
     ChatCompletionStreamOptions, ChatModality, CreateChatCompletionRequest, MAX_CHOICES_N,
     MAX_FUNCTIONS, MAX_LOGIT_BIAS, MAX_METADATA_ENTRIES, MAX_METADATA_KEY_LEN,
-    MAX_METADATA_VALUE_LEN, MAX_PENALTY, MAX_PROMPT_CACHE_BREAKPOINTS_MATCHED,
-    MAX_SAFETY_IDENTIFIER_LEN, MAX_STOP_SEQUENCES, MAX_TEMPERATURE, MAX_TOOL_NAME_LEN,
-    MAX_TOP_LOGPROBS, MAX_TOP_P, MIN_CHOICES_N, MIN_LOGIT_BIAS, MIN_MESSAGES, MIN_PENALTY,
-    MIN_TEMPERATURE, MIN_TOP_P, StopParam,
+    MAX_METADATA_VALUE_LEN, MAX_PENALTY, MAX_SAFETY_IDENTIFIER_LEN, MAX_STOP_SEQUENCES,
+    MAX_TEMPERATURE, MAX_TOOL_NAME_LEN, MAX_TOP_LOGPROBS, MAX_TOP_P, MIN_CHOICES_N, MIN_LOGIT_BIAS,
+    MIN_MESSAGES, MIN_PENALTY, MIN_TEMPERATURE, MIN_TOP_P, StopParam,
 };
-use aelita_protocol::openai::utils::WireNumber;
 use aelita_protocol::openai::completions::tools::{
     AllowedToolRef, AllowedToolsMode, ChatCompletionTool, ChatCompletionToolChoice,
     ChatCompletionToolChoiceObject, ChatResponseFormat, CustomToolFormat, LegacyFunctionCallOption,
     LegacyFunctionDefinition, ToolChoiceMode,
 };
+use aelita_protocol::openai::utils::WireNumber;
 use serde::ser::Error as SerializeError;
-use serde_json::Value;
 
 use crate::config::SchemaName;
-use crate::json_schema::{
-    SchemaDialect, validate_root_object_schema, validate_value_strict_schema,
-};
+use crate::json_schema::{SchemaDialect, validate_map_strict_schema};
 
 pub(super) fn is_valid_openai_tool_name(name: &str) -> bool {
     !name.is_empty()
@@ -55,25 +51,34 @@ fn require_valid_tool_name<E: SerializeError>(name: &str, field: &str) -> Result
     Ok(())
 }
 
-#[allow(clippy::cast_precision_loss)]
-fn wire_number_as_f64(value: WireNumber) -> f64 {
-    match value {
-        WireNumber::Int(n) => n as f64,
-        WireNumber::Uint(n) => n as f64,
-        WireNumber::Float(n) => n,
-    }
+struct WireRange {
+    min_int: i64,
+    max_int: i64,
+    min_float: f64,
+    max_float: f64,
 }
 
 fn validate_wire_range<E: SerializeError>(
     value: WireNumber,
-    min: f64,
-    max: f64,
+    range: WireRange,
     field: &str,
 ) -> Result<(), E> {
-    let num = wire_number_as_f64(value);
-    if !num.is_finite() || num < min || num > max {
+    let in_bounds = match value {
+        WireNumber::Int(n) => (range.min_int..=range.max_int).contains(&n),
+        WireNumber::Uint(n) => {
+            let below_max = u64::try_from(range.max_int).is_ok_and(|hi| n <= hi);
+            let above_min = match u64::try_from(range.min_int) {
+                Ok(lo) => n >= lo,
+                Err(_) => true,
+            };
+            below_max && above_min
+        }
+        WireNumber::Float(n) => n.is_finite() && (range.min_float..=range.max_float).contains(&n),
+    };
+    if !in_bounds {
         return Err(E::custom(format!(
-            "OpenAI Chat Completions {field} must be finite and within [{min}, {max}]"
+            "OpenAI Chat Completions {field} must be finite and within [{}, {}]",
+            range.min_float, range.max_float
         )));
     }
     Ok(())
@@ -82,36 +87,34 @@ fn validate_wire_range<E: SerializeError>(
 fn validate_standalone_parts<E: SerializeError>(
     parts: &[StandaloneTextContentPart],
     field: &str,
-    breakpoints: &mut usize,
 ) -> Result<(), E> {
     if parts.is_empty() {
         return Err(E::custom(format!(
             "OpenAI Chat Completions {field} must contain at least one item"
         )));
     }
-    for part in parts {
-        if part.prompt_cache_breakpoint.is_some() {
-            *breakpoints += 1;
-        }
-    }
     Ok(())
 }
 
-fn validate_text_or_parts<E: SerializeError>(
-    content: &TextOrParts,
-    field: &str,
-    breakpoints: &mut usize,
-) -> Result<(), E> {
-    if let TextOrParts::Parts(parts) = content {
-        validate_standalone_parts(parts, field, breakpoints)?;
+fn validate_text_or_parts<E: SerializeError>(content: &TextOrParts, field: &str) -> Result<(), E> {
+    match content {
+        TextOrParts::Text(_) => Ok(()),
+        TextOrParts::Parts(parts) => validate_standalone_parts(parts, field),
     }
-    Ok(())
 }
 
 fn validate_file_input<E: SerializeError>(file: &FileInput) -> Result<(), E> {
-    let has_id = file.file_id.as_deref().is_some_and(|s| !s.is_empty());
-    let has_data = file.file_data.as_deref().is_some_and(|s| !s.is_empty());
-    if !has_id && !has_data {
+    if file.file_id.as_deref() == Some("") {
+        return Err(E::custom(
+            "OpenAI Chat Completions file.file_id must not be empty when specified",
+        ));
+    }
+    if file.file_data.as_deref() == Some("") {
+        return Err(E::custom(
+            "OpenAI Chat Completions file.file_data must not be empty when specified",
+        ));
+    }
+    if file.file_id.is_none() && file.file_data.is_none() {
         return Err(E::custom(
             "OpenAI Chat Completions file content part requires non-empty file_id or file_data",
         ));
@@ -119,35 +122,26 @@ fn validate_file_input<E: SerializeError>(file: &FileInput) -> Result<(), E> {
     Ok(())
 }
 
-fn validate_user_content<E: SerializeError>(
-    content: &UserMessageContent,
-    breakpoints: &mut usize,
-) -> Result<(), E> {
-    if let UserMessageContent::Parts(parts) = content {
-        if parts.is_empty() {
-            return Err(E::custom(
-                "OpenAI Chat Completions user message content array must contain at least one item",
-            ));
-        }
-        for part in parts {
-            let has_bp = match part {
-                UserContentPart::Text(p) => p.prompt_cache_breakpoint.is_some(),
-                UserContentPart::ImageUrl(p) => {
-                    require_non_empty(&p.image_url.url, "image_url.url")?;
-                    p.prompt_cache_breakpoint.is_some()
-                }
-                UserContentPart::InputAudio(p) => {
-                    require_non_empty(&p.input_audio.data, "input_audio.data")?;
-                    p.prompt_cache_breakpoint.is_some()
-                }
-                UserContentPart::File(p) => {
-                    validate_file_input(&p.file)?;
-                    p.prompt_cache_breakpoint.is_some()
-                }
-            };
-            if has_bp {
-                *breakpoints += 1;
+fn validate_user_content<E: SerializeError>(content: &UserMessageContent) -> Result<(), E> {
+    let parts = match content {
+        UserMessageContent::Text(_) => return Ok(()),
+        UserMessageContent::Parts(parts) => parts,
+    };
+    if parts.is_empty() {
+        return Err(E::custom(
+            "OpenAI Chat Completions user message content array must contain at least one item",
+        ));
+    }
+    for part in parts {
+        match part {
+            UserContentPart::Text(_) => {
+                // 文本内容由协议类型直接表达。
             }
+            UserContentPart::ImageUrl(p) => require_non_empty(&p.image_url.url, "image_url.url")?,
+            UserContentPart::InputAudio(p) => {
+                require_non_empty(&p.input_audio.data, "input_audio.data")?
+            }
+            UserContentPart::File(p) => validate_file_input(&p.file)?,
         }
     }
     Ok(())
@@ -155,58 +149,48 @@ fn validate_user_content<E: SerializeError>(
 
 fn validate_assistant_content<E: SerializeError>(
     content: &AssistantMessageContent,
-    breakpoints: &mut usize,
 ) -> Result<(), E> {
-    if let AssistantMessageContent::Parts(parts) = content {
-        if parts.is_empty() {
-            return Err(E::custom(
-                "OpenAI Chat Completions assistant message content array must contain at least one item",
-            ));
+    let parts = match content {
+        AssistantMessageContent::Text(_) => return Ok(()),
+        AssistantMessageContent::Parts(parts) => parts,
+    };
+    if parts.is_empty() {
+        return Err(E::custom(
+            "OpenAI Chat Completions assistant message content array must contain at least one item",
+        ));
+    }
+    let mut refusal_count = 0usize;
+    let mut text_count = 0usize;
+    for part in parts {
+        match part {
+            AssistantContentPart::Text(_) => text_count += 1,
+            AssistantContentPart::Refusal(_) => refusal_count += 1,
         }
-        let mut refusal_count = 0usize;
-        let mut text_count = 0usize;
-        for part in parts {
-            match part {
-                AssistantContentPart::Text(p) => {
-                    text_count += 1;
-                    if p.prompt_cache_breakpoint.is_some() {
-                        *breakpoints += 1;
-                    }
-                }
-                AssistantContentPart::Refusal(_) => {
-                    refusal_count += 1;
-                }
-            }
-        }
-        if refusal_count > 1 || (refusal_count == 1 && text_count > 0) {
-            return Err(E::custom(
-                "OpenAI Chat Completions assistant content array must contain either text parts or a single refusal part",
-            ));
-        }
+    }
+    if refusal_count > 1 || (refusal_count == 1 && text_count > 0) {
+        return Err(E::custom(
+            "OpenAI Chat Completions assistant content array must contain either text parts or a single refusal part",
+        ));
     }
     Ok(())
 }
 
-fn validate_messages<E: SerializeError>(
-    messages: &[ChatCompletionMessageParam],
-    breakpoints: &mut usize,
-) -> Result<(), E> {
+fn validate_messages<E: SerializeError>(messages: &[ChatCompletionMessageParam]) -> Result<(), E> {
     if messages.len() < MIN_MESSAGES {
         return Err(E::custom(
             "OpenAI Chat Completions requires at least one message",
         ));
     }
+    // 依据 `completion.md`，服务端自动仅考察最近 80 个 `prompt_cache_breakpoint` 并忽略更早断点，不因超过 80 个而报错。
     for message in messages {
         match message {
             ChatCompletionMessageParam::Developer(msg) => {
-                validate_text_or_parts(&msg.content, "developer message content", breakpoints)?;
+                validate_text_or_parts(&msg.content, "developer message content")?;
             }
             ChatCompletionMessageParam::System(msg) => {
-                validate_text_or_parts(&msg.content, "system message content", breakpoints)?;
+                validate_text_or_parts(&msg.content, "system message content")?;
             }
-            ChatCompletionMessageParam::User(msg) => {
-                validate_user_content(&msg.content, breakpoints)?;
-            }
+            ChatCompletionMessageParam::User(msg) => validate_user_content(&msg.content)?,
             ChatCompletionMessageParam::Assistant(msg) => {
                 if msg.audio.is_none()
                     && msg.content.is_none()
@@ -218,39 +202,53 @@ fn validate_messages<E: SerializeError>(
                         "OpenAI Chat Completions assistant message requires content, tool_calls, function_call, refusal, or audio",
                     ));
                 }
-                if let Some(a) = msg.audio.as_ref() {
-                    require_non_empty(&a.id, "assistant.audio.id")?;
+                match msg.audio.as_ref() {
+                    Some(a) => require_non_empty(&a.id, "assistant.audio.id")?,
+                    None => {
+                        // 未携带历史音频引用。
+                    }
                 }
-                if let Some(c) = msg.content.as_ref() {
-                    validate_assistant_content(c, breakpoints)?;
+                match msg.content.as_ref() {
+                    Some(c) => validate_assistant_content(c)?,
+                    None => {
+                        // 未携带 content 字段。
+                    }
                 }
-                if let Some(fc) = msg.function_call.as_ref() {
-                    require_non_empty(&fc.name, "assistant.function_call.name")?;
+                match msg.function_call.as_ref() {
+                    Some(fc) => require_non_empty(&fc.name, "assistant.function_call.name")?,
+                    None => {
+                        // 未携带旧版 function_call。
+                    }
                 }
-                if let Some(calls) = msg.tool_calls.as_ref() {
-                    for call in calls {
-                        match call {
-                            RequestToolCall::Function(fc) => {
-                                require_non_empty(&fc.id, "assistant.tool_calls[].id")?;
-                                require_non_empty(
-                                    &fc.function.name,
-                                    "assistant.tool_calls[].function.name",
-                                )?;
-                            }
-                            RequestToolCall::Custom(cc) => {
-                                require_non_empty(&cc.id, "assistant.tool_calls[].id")?;
-                                require_non_empty(
-                                    &cc.custom.name,
-                                    "assistant.tool_calls[].custom.name",
-                                )?;
+                match msg.tool_calls.as_ref() {
+                    Some(calls) => {
+                        for call in calls {
+                            match call {
+                                RequestToolCall::Function(fc) => {
+                                    require_non_empty(&fc.id, "assistant.tool_calls[].id")?;
+                                    require_non_empty(
+                                        &fc.function.name,
+                                        "assistant.tool_calls[].function.name",
+                                    )?;
+                                }
+                                RequestToolCall::Custom(cc) => {
+                                    require_non_empty(&cc.id, "assistant.tool_calls[].id")?;
+                                    require_non_empty(
+                                        &cc.custom.name,
+                                        "assistant.tool_calls[].custom.name",
+                                    )?;
+                                }
                             }
                         }
+                    }
+                    None => {
+                        // 未携带 tool_calls。
                     }
                 }
             }
             ChatCompletionMessageParam::Tool(msg) => {
                 require_non_empty(&msg.tool_call_id, "tool.tool_call_id")?;
-                validate_text_or_parts(&msg.content, "tool message content", breakpoints)?;
+                validate_text_or_parts(&msg.content, "tool message content")?;
             }
             ChatCompletionMessageParam::Function(msg) => {
                 require_non_empty(&msg.name, "function.name")?;
@@ -263,31 +261,27 @@ fn validate_messages<E: SerializeError>(
 fn validate_audio<E: SerializeError>(
     audio: Option<&ChatCompletionAudioParam>,
     modalities: Option<&[ChatModality]>,
+    effective_stream: bool,
 ) -> Result<(), E> {
-    if modalities.is_some_and(|m| m.contains(&ChatModality::Audio)) && audio.is_none() {
+    let wants_audio = modalities.is_some_and(|m| m.contains(&ChatModality::Audio));
+    if wants_audio && audio.is_none() {
         return Err(E::custom(
             "OpenAI Chat Completions requires audio parameters when modalities includes \"audio\"",
         ));
     }
-    if let Some(cfg) = audio {
-        match &cfg.voice {
-            AudioVoice::Named(voice) => require_non_empty(voice.as_str(), "audio.voice")?,
-            AudioVoice::Custom(custom) => require_non_empty(&custom.id, "audio.voice.id")?,
+    match audio {
+        Some(cfg) => {
+            if effective_stream && wants_audio && cfg.format != AudioOutputFormat::Pcm16 {
+                return Err(E::custom(
+                    "OpenAI Chat Completions streaming audio output requires audio.format \"pcm16\"",
+                ));
+            }
+            match &cfg.voice {
+                AudioVoice::Named(voice) => require_non_empty(voice.as_str(), "audio.voice"),
+                AudioVoice::Custom(custom) => require_non_empty(&custom.id, "audio.voice.id"),
+            }
         }
-    }
-    Ok(())
-}
-
-fn validate_schema_map<E: SerializeError>(
-    schema: &BTreeMap<String, Value>,
-    strict: bool,
-) -> Result<(), E> {
-    let val = serde_json::to_value(schema)
-        .map_err(|err| E::custom(format!("invalid JSON schema object: {err}")))?;
-    if strict {
-        validate_value_strict_schema(&val, SchemaDialect::OpenAiStrict)
-    } else {
-        validate_root_object_schema(&val)
+        None => Ok(()),
     }
 }
 
@@ -297,23 +291,28 @@ fn validate_tools<E: SerializeError>(tools: &[ChatCompletionTool]) -> Result<(),
             ChatCompletionTool::Function(entry) => {
                 let function = &entry.function;
                 require_valid_tool_name(&function.name, "tools[].function.name")?;
-                if function.strict == Some(true) {
-                    let Some(params) = function.parameters.as_ref() else {
-                        return Err(E::custom(
-                            "OpenAI Chat Completions strict function tool requires parameters schema",
-                        ));
-                    };
-                    validate_schema_map(params, true)?;
+                match function.parameters.as_ref() {
+                    Some(params) if function.strict == Some(true) => {
+                        validate_map_strict_schema(params, SchemaDialect::OpenAiStrict)?;
+                    }
+                    Some(_) | None => {
+                        // parameters 可省略，表示无参数函数。非严格模式只需对象类型。
+                    }
                 }
             }
             ChatCompletionTool::Custom(entry) => {
                 let custom = &entry.custom;
                 require_non_empty(&custom.name, "tools[].custom.name")?;
-                if let Some(CustomToolFormat::Grammar(fmt)) = custom.format.as_ref() {
-                    require_non_empty(
-                        &fmt.grammar.definition,
-                        "tools[].custom.format.grammar.definition",
-                    )?;
+                match custom.format.as_ref() {
+                    Some(CustomToolFormat::Grammar(fmt)) => {
+                        require_non_empty(
+                            &fmt.grammar.definition,
+                            "tools[].custom.format.grammar.definition",
+                        )?;
+                    }
+                    Some(CustomToolFormat::Text) | None => {
+                        // 纯文本或省略格式的 custom 工具无需校验 grammar。
+                    }
                 }
             }
         }
@@ -359,7 +358,7 @@ fn validate_tool_choice<E: SerializeError>(
                     }
                 }
             }
-            matches!(allowed_tools.mode, AllowedToolsMode::Required)
+            allowed_tools.mode == AllowedToolsMode::Required
         }
     };
     if forced && !has_tools {
@@ -374,25 +373,33 @@ fn validate_legacy_functions<E: SerializeError>(
     functions: Option<&[LegacyFunctionDefinition]>,
     function_call: Option<&LegacyFunctionCallOption>,
 ) -> Result<(), E> {
-    if let Some(list) = functions {
-        if list.is_empty() || list.len() > MAX_FUNCTIONS {
-            return Err(E::custom(format!(
-                "OpenAI Chat Completions functions length must be within 1..={MAX_FUNCTIONS}"
-            )));
+    match functions {
+        Some(list) => {
+            if list.is_empty() || list.len() > MAX_FUNCTIONS {
+                return Err(E::custom(format!(
+                    "OpenAI Chat Completions functions length must be within 1..={MAX_FUNCTIONS}"
+                )));
+            }
+            for func in list {
+                require_valid_tool_name(&func.name, "functions[].name")?;
+            }
         }
-        for func in list {
-            require_valid_tool_name(&func.name, "functions[].name")?;
-        }
-    }
-    if let Some(LegacyFunctionCallOption::Function(target)) = function_call {
-        require_non_empty(&target.name, "function_call.name")?;
-        if functions.is_none_or(<[LegacyFunctionDefinition]>::is_empty) {
-            return Err(E::custom(
-                "OpenAI Chat Completions forced function_call requires functions",
-            ));
+        None => {
+            // 未传入旧版 functions 列表。
         }
     }
-    Ok(())
+    match function_call {
+        Some(LegacyFunctionCallOption::Function(target)) => {
+            require_non_empty(&target.name, "function_call.name")?;
+            if functions.is_none_or(<[LegacyFunctionDefinition]>::is_empty) {
+                return Err(E::custom(
+                    "OpenAI Chat Completions forced function_call requires functions",
+                ));
+            }
+            Ok(())
+        }
+        Some(LegacyFunctionCallOption::Mode(_)) | None => Ok(()),
+    }
 }
 
 fn validate_metadata<E: SerializeError>(metadata: &BTreeMap<String, String>) -> Result<(), E> {
@@ -434,23 +441,27 @@ fn validate_stop<E: SerializeError>(stop: &StopParam) -> Result<(), E> {
 }
 
 fn validate_response_format<E: SerializeError>(format: &ChatResponseFormat) -> Result<(), E> {
-    if let ChatResponseFormat::JsonSchema(wrapper) = format {
-        let json_schema = &wrapper.json_schema;
-        let _ = SchemaName::try_new(&json_schema.name).map_err(|err| {
-            E::custom(format!(
-                "OpenAI Chat Completions response_format.json_schema.name invalid: {err}"
-            ))
-        })?;
-        let strict = json_schema.strict == Some(true);
-        if let Some(schema) = json_schema.schema.as_ref() {
-            validate_schema_map(schema, strict)?;
-        } else if strict {
-            return Err(E::custom(
-                "OpenAI Chat Completions strict response_format.json_schema requires schema",
-            ));
+    match format {
+        ChatResponseFormat::JsonSchema(wrapper) => {
+            let json_schema = &wrapper.json_schema;
+            let _ = SchemaName::try_new(&json_schema.name).map_err(|err| {
+                E::custom(format!(
+                    "OpenAI Chat Completions response_format.json_schema.name invalid: {err}"
+                ))
+            })?;
+            if json_schema.strict == Some(true) {
+                let Some(schema) = json_schema.schema.as_ref() else {
+                    return Err(E::custom(
+                        "OpenAI Chat Completions strict response_format.json_schema requires schema",
+                    ));
+                };
+                validate_map_strict_schema(schema, SchemaDialect::OpenAiStrict)?;
+            }
+            // 非 strict 模式下 `BTreeMap<String, Value>` 已保证为 JSON 对象，不强行要求根部 `"type": "object"`。
+            Ok(())
         }
+        ChatResponseFormat::Text | ChatResponseFormat::JsonObject => Ok(()),
     }
-    Ok(())
 }
 
 fn validate_stream_and_logprobs<E: SerializeError>(
@@ -464,69 +475,111 @@ fn validate_stream_and_logprobs<E: SerializeError>(
             "OpenAI Chat Completions stream_options is only allowed when stream is true",
         ));
     }
-    if let Some(top) = top_logprobs {
-        if top > MAX_TOP_LOGPROBS {
-            return Err(E::custom(format!(
-                "OpenAI Chat Completions top_logprobs must be within 0..={MAX_TOP_LOGPROBS}"
-            )));
+    match top_logprobs {
+        Some(top) => {
+            if top > MAX_TOP_LOGPROBS {
+                return Err(E::custom(format!(
+                    "OpenAI Chat Completions top_logprobs must be within 0..={MAX_TOP_LOGPROBS}"
+                )));
+            }
+            if !effective_logprobs {
+                return Err(E::custom(
+                    "OpenAI Chat Completions top_logprobs requires logprobs: true",
+                ));
+            }
+            Ok(())
         }
-        if !effective_logprobs {
-            return Err(E::custom(
-                "OpenAI Chat Completions top_logprobs requires logprobs: true",
-            ));
-        }
+        None => Ok(()),
     }
-    Ok(())
 }
 
-pub(super) struct CommonParams<'a> {
-    pub(super) audio: Option<&'a ChatCompletionAudioParam>,
-    pub(super) frequency_penalty: Option<WireNumber>,
-    pub(super) function_call: Option<&'a LegacyFunctionCallOption>,
-    pub(super) functions: Option<&'a [LegacyFunctionDefinition]>,
-    pub(super) logit_bias: Option<&'a BTreeMap<String, WireNumber>>,
-    pub(super) max_completion_tokens: Option<u64>,
-    pub(super) max_tokens: Option<u64>,
-    pub(super) metadata: Option<&'a BTreeMap<String, String>>,
-    pub(super) modalities: Option<&'a [ChatModality]>,
-    pub(super) moderation_model: Option<&'a str>,
-    pub(super) n: Option<u16>,
-    pub(super) prediction_content: Option<&'a TextOrParts>,
-    pub(super) presence_penalty: Option<WireNumber>,
-    pub(super) response_format: Option<&'a ChatResponseFormat>,
-    pub(super) safety_identifier: Option<&'a str>,
-    pub(super) stop: Option<&'a StopParam>,
-    pub(super) stream_options: Option<ChatCompletionStreamOptions>,
-    pub(super) effective_stream: bool,
-    pub(super) temperature: Option<WireNumber>,
-    pub(super) tool_choice: Option<&'a ChatCompletionToolChoice>,
-    pub(super) tools: Option<&'a [ChatCompletionTool]>,
-    pub(super) effective_has_tools: bool,
-    pub(super) top_logprobs: Option<u8>,
-    pub(super) effective_logprobs: bool,
-    pub(super) top_p: Option<WireNumber>,
+const PENALTY_RANGE: WireRange = WireRange {
+    min_int: -2,
+    max_int: 2,
+    min_float: MIN_PENALTY,
+    max_float: MAX_PENALTY,
+};
+const TEMPERATURE_RANGE: WireRange = WireRange {
+    min_int: 0,
+    max_int: 2,
+    min_float: MIN_TEMPERATURE,
+    max_float: MAX_TEMPERATURE,
+};
+const TOP_P_RANGE: WireRange = WireRange {
+    min_int: 0,
+    max_int: 1,
+    min_float: MIN_TOP_P,
+    max_float: MAX_TOP_P,
+};
+const LOGIT_BIAS_RANGE: WireRange = WireRange {
+    min_int: -100,
+    max_int: 100,
+    min_float: MIN_LOGIT_BIAS,
+    max_float: MAX_LOGIT_BIAS,
+};
+
+struct CommonParams<'a> {
+    audio: Option<&'a ChatCompletionAudioParam>,
+    frequency_penalty: Option<WireNumber>,
+    function_call: Option<&'a LegacyFunctionCallOption>,
+    functions: Option<&'a [LegacyFunctionDefinition]>,
+    logit_bias: Option<&'a BTreeMap<String, WireNumber>>,
+    max_completion_tokens: Option<u64>,
+    max_tokens: Option<u64>,
+    metadata: Option<&'a BTreeMap<String, String>>,
+    modalities: Option<&'a [ChatModality]>,
+    moderation_model: Option<&'a str>,
+    n: Option<u16>,
+    prediction_content: Option<&'a TextOrParts>,
+    presence_penalty: Option<WireNumber>,
+    response_format: Option<&'a ChatResponseFormat>,
+    safety_identifier: Option<&'a str>,
+    stop: Option<&'a StopParam>,
+    stream_options: Option<ChatCompletionStreamOptions>,
+    effective_stream: bool,
+    temperature: Option<WireNumber>,
+    tool_choice: Option<&'a ChatCompletionToolChoice>,
+    tools: Option<&'a [ChatCompletionTool]>,
+    effective_has_tools: bool,
+    top_logprobs: Option<u8>,
+    effective_logprobs: bool,
+    top_p: Option<WireNumber>,
 }
 
-fn validate_common_params<E: SerializeError>(
-    params: &CommonParams<'_>,
-    breakpoints: &mut usize,
-) -> Result<(), E> {
-    validate_audio(params.audio, params.modalities)?;
-    if let Some(fp) = params.frequency_penalty {
-        validate_wire_range(fp, MIN_PENALTY, MAX_PENALTY, "frequency_penalty")?;
+fn validate_common_params<E: SerializeError>(params: &CommonParams<'_>) -> Result<(), E> {
+    validate_audio(params.audio, params.modalities, params.effective_stream)?;
+    match params.frequency_penalty {
+        Some(fp) => validate_wire_range(fp, PENALTY_RANGE, "frequency_penalty")?,
+        None => {
+            // 未设置 frequency_penalty。
+        }
     }
-    if let Some(pp) = params.presence_penalty {
-        validate_wire_range(pp, MIN_PENALTY, MAX_PENALTY, "presence_penalty")?;
+    match params.presence_penalty {
+        Some(pp) => validate_wire_range(pp, PENALTY_RANGE, "presence_penalty")?,
+        None => {
+            // 未设置 presence_penalty。
+        }
     }
-    if let Some(temp) = params.temperature {
-        validate_wire_range(temp, MIN_TEMPERATURE, MAX_TEMPERATURE, "temperature")?;
+    match params.temperature {
+        Some(temp) => validate_wire_range(temp, TEMPERATURE_RANGE, "temperature")?,
+        None => {
+            // 未设置 temperature。
+        }
     }
-    if let Some(tp) = params.top_p {
-        validate_wire_range(tp, MIN_TOP_P, MAX_TOP_P, "top_p")?;
+    match params.top_p {
+        Some(tp) => validate_wire_range(tp, TOP_P_RANGE, "top_p")?,
+        None => {
+            // 未设置 top_p。
+        }
     }
-    if let Some(bias) = params.logit_bias {
-        for value in bias.values() {
-            validate_wire_range(*value, MIN_LOGIT_BIAS, MAX_LOGIT_BIAS, "logit_bias entry")?;
+    match params.logit_bias {
+        Some(bias) => {
+            for value in bias.values() {
+                validate_wire_range(*value, LOGIT_BIAS_RANGE, "logit_bias entry")?;
+            }
+        }
+        None => {
+            // 未设置 logit_bias。
         }
     }
     if params.max_completion_tokens == Some(0) {
@@ -537,46 +590,73 @@ fn validate_common_params<E: SerializeError>(
     if params.max_tokens == Some(0) {
         return Err(E::custom("OpenAI Chat Completions max_tokens must be >= 1"));
     }
-    if let Some(meta) = params.metadata {
-        validate_metadata(meta)?;
+    if params.max_completion_tokens.is_some() && params.max_tokens.is_some() {
+        return Err(E::custom(
+            "OpenAI Chat Completions cannot specify both max_completion_tokens and deprecated max_tokens",
+        ));
     }
-    if let Some(model) = params.moderation_model {
-        require_non_empty(model, "moderation.model")?;
+    match params.metadata {
+        Some(meta) => validate_metadata(meta)?,
+        None => {
+            // 未设置 metadata。
+        }
     }
-    if let Some(n) = params.n
-        && !(MIN_CHOICES_N..=MAX_CHOICES_N).contains(&n)
-    {
-        return Err(E::custom(format!(
-            "OpenAI Chat Completions n must be within {MIN_CHOICES_N}..={MAX_CHOICES_N}"
-        )));
+    match params.moderation_model {
+        Some(model) => require_non_empty(model, "moderation.model")?,
+        None => {
+            // 未设置 moderation。
+        }
     }
-    if let Some(pred) = params.prediction_content {
-        validate_text_or_parts(pred, "prediction.content", breakpoints)?;
+    match params.n {
+        Some(n) if !(MIN_CHOICES_N..=MAX_CHOICES_N).contains(&n) => {
+            return Err(E::custom(format!(
+                "OpenAI Chat Completions n must be within {MIN_CHOICES_N}..={MAX_CHOICES_N}"
+            )));
+        }
+        Some(_) | None => {
+            // 候选条数在合法范围内或未设置。
+        }
     }
-    if *breakpoints > MAX_PROMPT_CACHE_BREAKPOINTS_MATCHED {
-        return Err(E::custom(format!(
-            "OpenAI Chat Completions supports at most {MAX_PROMPT_CACHE_BREAKPOINTS_MATCHED} prompt_cache_breakpoint entries"
-        )));
+    match params.prediction_content {
+        Some(pred) => validate_text_or_parts(pred, "prediction.content")?,
+        None => {
+            // 未设置 prediction。
+        }
     }
-    if let Some(sid) = params.safety_identifier
-        && sid.chars().count() > MAX_SAFETY_IDENTIFIER_LEN
-    {
-        return Err(E::custom(format!(
-            "OpenAI Chat Completions safety_identifier exceeds {MAX_SAFETY_IDENTIFIER_LEN} characters"
-        )));
+    match params.safety_identifier {
+        Some(sid) if sid.chars().count() > MAX_SAFETY_IDENTIFIER_LEN => {
+            return Err(E::custom(format!(
+                "OpenAI Chat Completions safety_identifier exceeds {MAX_SAFETY_IDENTIFIER_LEN} characters"
+            )));
+        }
+        Some(_) | None => {
+            // `safety_identifier` 长度合法或未设置。
+        }
     }
-    if let Some(stop) = params.stop {
-        validate_stop(stop)?;
+    match params.stop {
+        Some(stop) => validate_stop(stop)?,
+        None => {
+            // 未设置停止序列。
+        }
     }
-    if let Some(fmt) = params.response_format {
-        validate_response_format(fmt)?;
+    match params.response_format {
+        Some(fmt) => validate_response_format(fmt)?,
+        None => {
+            // 未设置 response_format。
+        }
     }
     validate_legacy_functions(params.functions, params.function_call)?;
-    if let Some(tools) = params.tools {
-        validate_tools(tools)?;
+    match params.tools {
+        Some(tools) => validate_tools(tools)?,
+        None => {
+            // 未声明工具列表。
+        }
     }
-    if let Some(choice) = params.tool_choice {
-        validate_tool_choice(choice, params.effective_has_tools)?;
+    match params.tool_choice {
+        Some(choice) => validate_tool_choice(choice, params.effective_has_tools)?,
+        None => {
+            // 未设置 tool_choice。
+        }
     }
     validate_stream_and_logprobs(
         params.stream_options,
@@ -590,39 +670,35 @@ pub(super) fn validate_create_request<E: SerializeError>(
     req: &CreateChatCompletionRequest,
 ) -> Result<(), E> {
     require_non_empty(&req.model, "model")?;
-    let mut breakpoints = 0usize;
-    validate_messages(&req.messages, &mut breakpoints)?;
-    let has_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
-    validate_common_params(
-        &CommonParams {
-            audio: req.audio.as_ref(),
-            frequency_penalty: req.frequency_penalty,
-            function_call: req.function_call.as_ref(),
-            functions: req.functions.as_deref(),
-            logit_bias: req.logit_bias.as_ref(),
-            max_completion_tokens: req.max_completion_tokens,
-            max_tokens: req.max_tokens,
-            metadata: req.metadata.as_ref(),
-            modalities: req.modalities.as_deref(),
-            moderation_model: req.moderation.as_ref().map(|m| m.model.as_str()),
-            n: req.n,
-            prediction_content: req.prediction.as_ref().map(|p| &p.content),
-            presence_penalty: req.presence_penalty,
-            response_format: req.response_format.as_ref(),
-            safety_identifier: req.safety_identifier.as_deref(),
-            stop: req.stop.as_ref(),
-            stream_options: req.stream_options,
-            effective_stream: req.stream == Some(true),
-            temperature: req.temperature,
-            tool_choice: req.tool_choice.as_ref(),
-            tools: req.tools.as_deref(),
-            effective_has_tools: has_tools,
-            top_logprobs: req.top_logprobs,
-            effective_logprobs: req.logprobs == Some(true),
-            top_p: req.top_p,
-        },
-        &mut breakpoints,
-    )
+    validate_messages(&req.messages)?;
+    let has_tools = req.tools.as_ref().is_some_and(|tools| !tools.is_empty());
+    validate_common_params(&CommonParams {
+        audio: req.audio.as_ref(),
+        frequency_penalty: req.frequency_penalty,
+        function_call: req.function_call.as_ref(),
+        functions: req.functions.as_deref(),
+        logit_bias: req.logit_bias.as_ref(),
+        max_completion_tokens: req.max_completion_tokens,
+        max_tokens: req.max_tokens,
+        metadata: req.metadata.as_ref(),
+        modalities: req.modalities.as_deref(),
+        moderation_model: req.moderation.as_ref().map(|m| m.model.as_str()),
+        n: req.n,
+        prediction_content: req.prediction.as_ref().map(|p| &p.content),
+        presence_penalty: req.presence_penalty,
+        response_format: req.response_format.as_ref(),
+        safety_identifier: req.safety_identifier.as_deref(),
+        stop: req.stop.as_ref(),
+        stream_options: req.stream_options,
+        effective_stream: req.stream == Some(true),
+        temperature: req.temperature,
+        tool_choice: req.tool_choice.as_ref(),
+        tools: req.tools.as_deref(),
+        effective_has_tools: has_tools,
+        top_logprobs: req.top_logprobs,
+        effective_logprobs: req.logprobs == Some(true),
+        top_p: req.top_p,
+    })
 }
 
 pub(super) fn validate_request_options<E: SerializeError>(
@@ -630,38 +706,37 @@ pub(super) fn validate_request_options<E: SerializeError>(
     effective_stream: bool,
     effective_has_tools: bool,
 ) -> Result<(), E> {
-    let mut breakpoints = 0usize;
-    if let Some(messages) = opts.messages.as_deref() {
-        validate_messages(messages, &mut breakpoints)?;
+    match opts.messages.as_deref() {
+        Some(messages) => validate_messages(messages)?,
+        None => {
+            // 未覆写消息列表。
+        }
     }
-    validate_common_params(
-        &CommonParams {
-            audio: opts.audio.as_ref(),
-            frequency_penalty: opts.frequency_penalty,
-            function_call: opts.function_call.as_ref(),
-            functions: opts.functions.as_deref(),
-            logit_bias: opts.logit_bias.as_ref(),
-            max_completion_tokens: None,
-            max_tokens: opts.max_tokens,
-            metadata: opts.metadata.as_ref(),
-            modalities: opts.modalities.as_deref(),
-            moderation_model: opts.moderation.as_ref().map(|m| m.model.as_str()),
-            n: opts.n,
-            prediction_content: opts.prediction.as_ref().map(|p| &p.content),
-            presence_penalty: opts.presence_penalty,
-            response_format: opts.response_format.as_ref(),
-            safety_identifier: opts.safety_identifier.as_deref(),
-            stop: opts.stop.as_ref(),
-            stream_options: opts.stream_options,
-            effective_stream,
-            temperature: opts.temperature,
-            tool_choice: opts.tool_choice.as_ref(),
-            tools: opts.tools.as_deref(),
-            effective_has_tools,
-            top_logprobs: opts.top_logprobs,
-            effective_logprobs: opts.logprobs == Some(true),
-            top_p: opts.top_p,
-        },
-        &mut breakpoints,
-    )
+    validate_common_params(&CommonParams {
+        audio: opts.audio.as_ref(),
+        frequency_penalty: opts.frequency_penalty,
+        function_call: opts.function_call.as_ref(),
+        functions: opts.functions.as_deref(),
+        logit_bias: opts.logit_bias.as_ref(),
+        max_completion_tokens: None,
+        max_tokens: opts.max_tokens,
+        metadata: opts.metadata.as_ref(),
+        modalities: opts.modalities.as_deref(),
+        moderation_model: opts.moderation.as_ref().map(|m| m.model.as_str()),
+        n: opts.n,
+        prediction_content: opts.prediction.as_ref().map(|p| &p.content),
+        presence_penalty: opts.presence_penalty,
+        response_format: opts.response_format.as_ref(),
+        safety_identifier: opts.safety_identifier.as_deref(),
+        stop: opts.stop.as_ref(),
+        stream_options: opts.stream_options.filter(|_| effective_stream),
+        effective_stream,
+        temperature: opts.temperature,
+        tool_choice: opts.tool_choice.as_ref(),
+        tools: opts.tools.as_deref(),
+        effective_has_tools,
+        top_logprobs: opts.top_logprobs,
+        effective_logprobs: opts.logprobs == Some(true),
+        top_p: opts.top_p,
+    })
 }

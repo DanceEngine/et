@@ -1,16 +1,17 @@
 //! `OpenAI` Chat Completions 助手轮次统一迭代与零拷贝序列化视图。
 
+use std::collections::BTreeMap;
 use std::fmt::{self, Display, Formatter};
 
-use aelita_types::anthropic::MessagesContentBlock;
+use aelita_protocol::anthropic::types::content::ContentBlock as MessagesContentBlock;
+use aelita_protocol::openai::completions::input::AssistantAudioRef;
 use aelita_types::basic_types::{ContentBlock, ToolUse};
 use aelita_types::context::{AssistantItem, BackendToolCallItem, ConversationItem};
-use aelita_types::openai::completions::AudioReference;
 use serde::{Serialize, Serializer, ser::SerializeSeq};
 use serde_json::Value;
 
 use crate::common::{
-    BackendToolSummaryView, FlatItemIter, JsonArgumentsView, ToolArgumentsView, join_text,
+    BackendToolSummaryView, FlatItemIter, JsonMapArgumentsView, ToolArgumentsView, join_text,
     non_blank,
 };
 
@@ -19,7 +20,7 @@ pub(super) struct TurnSummary<'a> {
     has_text: bool,
     has_refusal: bool,
     has_tool_calls: bool,
-    audio: Option<&'a AudioReference>,
+    audio: Option<&'a AssistantAudioRef>,
 }
 
 impl<'a> TurnSummary<'a> {
@@ -35,13 +36,17 @@ impl<'a> TurnSummary<'a> {
                 AssistantBlock::Text(_) | AssistantBlock::Backend(_) => s.has_text = true,
                 AssistantBlock::Refusal(_) => s.has_refusal = true,
                 AssistantBlock::ToolCall(_) => s.has_tool_calls = true,
-                AssistantBlock::Audio(a) => {
+                AssistantBlock::Audio(a) if !a.id.is_empty() => {
                     s.audio.get_or_insert(a);
+                }
+                AssistantBlock::Audio(_) => {
+                    // 空引用无法重放音频，仍保留同轮的文本与工具调用。
                 }
             }
         }
         s
     }
+
     pub(super) const fn is_sendable(&self) -> bool {
         self.has_text || self.has_tool_calls || self.has_refusal || self.audio.is_some()
     }
@@ -87,7 +92,10 @@ impl Serialize for AssistantTurnView<'_> {
             join_text(
                 AssistantBlockIter::new(self.start.clone(), self.len).filter_map(|b| match b {
                     AssistantBlock::Refusal(t) => Some(t),
-                    _ => None,
+                    AssistantBlock::Text(_)
+                    | AssistantBlock::Backend(_)
+                    | AssistantBlock::ToolCall(_)
+                    | AssistantBlock::Audio(_) => None,
                 }),
                 "\n",
             )
@@ -96,7 +104,7 @@ impl Serialize for AssistantTurnView<'_> {
             role: "assistant",
             content,
             refusal,
-            audio: s.audio.map(|a| AudioRefIdView { id: a.id.as_ref() }),
+            audio: s.audio.map(|a| AudioRefIdView { id: a.id.as_str() }),
             tool_calls: s
                 .has_tool_calls
                 .then(|| OpenAIToolCallsSeqView(self.start.clone(), self.len)),
@@ -111,13 +119,16 @@ struct AudioRefIdView<'a> {
 }
 
 #[derive(Clone, Copy)]
+struct AnthropicNativeToolCall<'a> {
+    id: &'a str,
+    name: &'a str,
+    input: &'a BTreeMap<String, Value>,
+}
+
+#[derive(Clone, Copy)]
 enum TurnToolCall<'a> {
     Generic(&'a ToolUse),
-    AnthropicNative {
-        id: &'a str,
-        name: &'a str,
-        input: &'a Value,
-    },
+    AnthropicNative(AnthropicNativeToolCall<'a>),
 }
 
 #[derive(Clone, Copy)]
@@ -126,7 +137,7 @@ enum AssistantBlock<'a> {
     Backend(&'a BackendToolCallItem),
     Refusal(&'a str),
     ToolCall(TurnToolCall<'a>),
-    Audio(&'a AudioReference),
+    Audio(&'a AssistantAudioRef),
 }
 
 #[derive(Clone, Copy)]
@@ -158,12 +169,20 @@ fn assistant_has_chat_generic_block(a: &AssistantItem) -> bool {
         ContentBlock::Text(t) => non_blank(&t.text).is_some(),
         ContentBlock::Refusal(r) => !r.refusal.is_empty(),
         ContentBlock::ToolUse(_) => true,
-        _ => false,
+        ContentBlock::Image(_)
+        | ContentBlock::Audio(_)
+        | ContentBlock::Video(_)
+        | ContentBlock::File(_)
+        | ContentBlock::Thinking(_)
+        | ContentBlock::RedactedThinking(_)
+        | ContentBlock::ToolResult(_)
+        | ContentBlock::Compaction(_) => false,
     })
 }
 
 impl<'a> Iterator for AssistantBlockIter<'a> {
     type Item = AssistantBlock<'a>;
+
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             match self.source {
@@ -171,18 +190,29 @@ impl<'a> Iterator for AssistantBlockIter<'a> {
                     while let Some(block) = slice.get(*idx) {
                         *idx += 1;
                         match block {
-                            ContentBlock::Text(t) => {
-                                if let Some(text) = non_blank(&t.text) {
-                                    return Some(AssistantBlock::Text(text));
+                            ContentBlock::Text(t) => match non_blank(&t.text) {
+                                Some(text) => return Some(AssistantBlock::Text(text)),
+                                None => {
+                                    // 忽略空白文本块。
                                 }
-                            }
+                            },
                             ContentBlock::Refusal(r) if !r.refusal.is_empty() => {
-                                return Some(AssistantBlock::Refusal(r.as_str()));
+                                return Some(AssistantBlock::Refusal(r.refusal.as_str()));
                             }
                             ContentBlock::ToolUse(tu) => {
                                 return Some(AssistantBlock::ToolCall(TurnToolCall::Generic(tu)));
                             }
-                            _ => {}
+                            ContentBlock::Refusal(_)
+                            | ContentBlock::Image(_)
+                            | ContentBlock::Audio(_)
+                            | ContentBlock::Video(_)
+                            | ContentBlock::File(_)
+                            | ContentBlock::Thinking(_)
+                            | ContentBlock::RedactedThinking(_)
+                            | ContentBlock::ToolResult(_)
+                            | ContentBlock::Compaction(_) => {
+                                // Chat Completions 助手消息仅携带文本、拒绝与工具调用。
+                            }
                         }
                     }
                     self.source = BlockSource::Empty;
@@ -191,26 +221,48 @@ impl<'a> Iterator for AssistantBlockIter<'a> {
                     while let Some(block) = slice.get(*idx) {
                         *idx += 1;
                         match block {
-                            MessagesContentBlock::Text(tb) => {
-                                if let Some(text) = non_blank(&tb.text) {
-                                    return Some(AssistantBlock::Text(text));
+                            MessagesContentBlock::Text(tb) => match non_blank(&tb.text) {
+                                Some(text) => return Some(AssistantBlock::Text(text)),
+                                None => {
+                                    // 忽略空白文本块。
                                 }
-                            }
+                            },
                             MessagesContentBlock::ToolUse(tu) => {
                                 return Some(AssistantBlock::ToolCall(
-                                    TurnToolCall::AnthropicNative {
+                                    TurnToolCall::AnthropicNative(AnthropicNativeToolCall {
                                         id: &tu.id,
                                         name: &tu.name,
                                         input: &tu.input,
-                                    },
+                                    }),
                                 ));
                             }
-                            _ => {}
+                            MessagesContentBlock::Image(_)
+                            | MessagesContentBlock::Thinking(_)
+                            | MessagesContentBlock::RedactedThinking(_)
+                            | MessagesContentBlock::ServerToolUse(_)
+                            | MessagesContentBlock::WebSearchToolResult(_)
+                            | MessagesContentBlock::WebFetchToolResult(_)
+                            | MessagesContentBlock::CodeExecutionToolResult(_)
+                            | MessagesContentBlock::BashCodeExecutionToolResult(_)
+                            | MessagesContentBlock::TextEditorCodeExecutionToolResult(_)
+                            | MessagesContentBlock::ToolSearchToolResult(_)
+                            | MessagesContentBlock::ContainerUpload(_)
+                            | MessagesContentBlock::AdvisorToolResult(_)
+                            | MessagesContentBlock::McpToolUse(_)
+                            | MessagesContentBlock::McpToolResult(_)
+                            | MessagesContentBlock::McpToolListing(_)
+                            | MessagesContentBlock::Compaction(_)
+                            | MessagesContentBlock::Fallback(_)
+                            | MessagesContentBlock::Unknown => {
+                                // Anthropic 专属原生块在投影到 Chat Completions 时按协议忽略。
+                            }
                         }
                     }
                     self.source = BlockSource::Empty;
                 }
-                BlockSource::Empty => {}
+                BlockSource::Empty => {
+                    // 当前条目块切片已遍历完，拉取下一条会话项。
+                }
             }
             if self.remaining_items == 0 {
                 return None;
@@ -219,24 +271,35 @@ impl<'a> Iterator for AssistantBlockIter<'a> {
             self.remaining_items -= 1;
             match item {
                 ConversationItem::Assistant(a) => {
-                    self.source = if !assistant_has_chat_generic_block(a)
-                        && let Some(native) = a.messages_content.as_deref()
-                    {
-                        BlockSource::Native(native, 0)
-                    } else {
+                    self.source = if assistant_has_chat_generic_block(a) {
                         BlockSource::Generic(&a.content, 0)
+                    } else {
+                        match a.messages_content.as_deref() {
+                            Some(native) => BlockSource::Native(native, 0),
+                            None => BlockSource::Generic(&a.content, 0),
+                        }
                     };
-                    if let Some(audio) = a.audio.as_ref() {
-                        return Some(AssistantBlock::Audio(audio));
+                    match a.audio.as_ref() {
+                        Some(audio) => return Some(AssistantBlock::Audio(audio)),
+                        None => {
+                            // 无音频引用时继续读取块切片。
+                        }
                     }
                 }
                 ConversationItem::MessagesPause(p) => {
-                    self.source = BlockSource::Native(&p.content, 0)
+                    self.source = BlockSource::Native(&p.content, 0);
                 }
                 ConversationItem::BackendToolCall(btc) => {
                     return Some(AssistantBlock::Backend(btc));
                 }
-                _ => {}
+                ConversationItem::System(_)
+                | ConversationItem::User(_)
+                | ConversationItem::ToolResult(_)
+                | ConversationItem::Reasoning(_)
+                | ConversationItem::Compaction(_)
+                | ConversationItem::ResponsesOutput(_) => {
+                    // 非助手输出条目不在助手轮次内展开。
+                }
             }
         }
     }
@@ -263,7 +326,9 @@ impl<'a> TurnTextView<'a> {
         AssistantBlockIter::new(self.0.clone(), self.1).filter_map(|b| match b {
             AssistantBlock::Text(t) => Some(TextPiece::Str(t)),
             AssistantBlock::Backend(btc) => Some(TextPiece::Backend(btc)),
-            _ => None,
+            AssistantBlock::Refusal(_) | AssistantBlock::ToolCall(_) | AssistantBlock::Audio(_) => {
+                None
+            }
         })
     }
 }
@@ -283,12 +348,10 @@ impl Display for TurnTextView<'_> {
 impl Serialize for TurnTextView<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut pieces = self.pieces();
-        if let Some(TextPiece::Str(first)) = pieces.next()
-            && pieces.next().is_none()
-        {
-            return serializer.serialize_str(first);
+        match (pieces.next(), pieces.next()) {
+            (Some(TextPiece::Str(first)), None) => serializer.serialize_str(first),
+            _ => serializer.collect_str(self),
         }
-        serializer.collect_str(self)
     }
 }
 
@@ -298,26 +361,32 @@ impl Serialize for OpenAIToolCallsSeqView<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut seq = serializer.serialize_seq(None)?;
         for block in AssistantBlockIter::new(self.0.clone(), self.1) {
-            if let AssistantBlock::ToolCall(call) = block {
-                match call {
-                    TurnToolCall::Generic(tu) => seq.serialize_element(&OpenAIToolCallView {
+            match block {
+                AssistantBlock::ToolCall(TurnToolCall::Generic(tu)) => {
+                    seq.serialize_element(&OpenAIToolCallView {
                         id: tu.id.as_str(),
                         kind: "function",
                         function: ToolFnView {
                             name: tu.name.as_str(),
                             arguments: ToolArgumentsView(tu),
                         },
-                    })?,
-                    TurnToolCall::AnthropicNative { id, name, input } => {
-                        seq.serialize_element(&OpenAIToolCallView {
-                            id,
-                            kind: "function",
-                            function: ToolFnView {
-                                name,
-                                arguments: JsonArgumentsView(input),
-                            },
-                        })?
-                    }
+                    })?;
+                }
+                AssistantBlock::ToolCall(TurnToolCall::AnthropicNative(native)) => {
+                    seq.serialize_element(&OpenAIToolCallView {
+                        id: native.id,
+                        kind: "function",
+                        function: ToolFnView {
+                            name: native.name,
+                            arguments: JsonMapArgumentsView(native.input),
+                        },
+                    })?;
+                }
+                AssistantBlock::Text(_)
+                | AssistantBlock::Backend(_)
+                | AssistantBlock::Refusal(_)
+                | AssistantBlock::Audio(_) => {
+                    // 仅序列化工具调用块。
                 }
             }
         }

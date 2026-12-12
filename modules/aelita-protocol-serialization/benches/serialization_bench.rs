@@ -8,14 +8,17 @@
 use std::hint::black_box;
 use std::sync::Arc;
 
-use aelita_protocol_serialization::{
-    ApiProtocol, CacheControl, Context, HostedTool, InferenceConfig, MaxOutputTokens, ModelId,
-    OutputFormat, ReasoningConfig, ReasoningEffort, ReasoningSummary, RequestMode, SchemaName,
-    SerializationRequest, ServiceTier, StopSequences, Temperature, TextVerbosity, ToolChoice,
-    ToolName, ToolSpec, ToolsConfig, TopP, WebSocketFrame, WebSocketMetadata, serialize_request,
-    serialize_request_into,
+use aelita_protocol::anthropic::types::content::ThinkingBlock;
+use aelita_protocol::openai::responses::items::{
+    AssistantPhase, ItemStatus, ReasoningItem as ResponsesReasoningItem, SummaryTextContent,
 };
-use aelita_types::anthropic::ThinkingBlock;
+use aelita_protocol_serialization::{
+    ApiProtocol, CacheControlEphemeral as CacheControl, Context, HostedTool, InferenceConfig,
+    JsonSchemaFormat, MaxOutputTokens, ModelId, OutputFormat, ReasoningConfig, ReasoningEffort,
+    ReasoningSummary, RequestMode, SchemaName, SerializationRequest, ServiceTier, StopSequences,
+    Temperature, TextVerbosity, ToolChoice, ToolName, ToolSpec, ToolsConfig, TopP, WebSocketFrame,
+    WebSocketMetadata, serialize_request, serialize_request_into,
+};
 use aelita_types::basic_types::{
     ContentBlock, File, Image, ImageDetail, ImageMediaType, ToolExecOutput, ToolInput, ToolUse,
 };
@@ -23,13 +26,9 @@ use aelita_types::context::{
     AssistantItem, ConversationItem, ReasoningItem, SystemItem, ToolResultItem, UserItem,
 };
 use aelita_types::id::{PromptId, PromptSegmentSource, ResponseId, Timestamp, ToolCallId};
-use aelita_types::openai::responses::{
-    ReasoningItem as ResponsesReasoningItem, SummaryTextContent,
-};
 use aelita_types::prompt::{
     Delivery, Prompt, PromptContent, PromptSource, SystemPrompt, SystemPromptSegment, TrustLevel,
 };
-use aelita_types::protocol::AssistantPhase;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use serde_json::json;
 
@@ -150,7 +149,7 @@ fn build_agent_100_turns_context(model: &ModelId) -> Context {
                 summary: vec![SummaryTextContent::new(format!("Turn {turn} analysis"))],
                 content: Vec::new(),
                 encrypted_content: Some(format!("enc_blob_turn_{turn}_payload_0123456789abcdef")),
-                status: Some("completed".to_owned()),
+                status: Some(ItemStatus::Completed),
             },
         )));
 
@@ -252,12 +251,12 @@ fn bench_serialization(c: &mut Criterion) {
         "required": ["summary", "files_touched"],
         "additionalProperties": false
     });
-    let output_format = OutputFormat::JsonSchema {
+    let output_format = OutputFormat::JsonSchema(JsonSchemaFormat {
         name: SchemaName::try_new("turn_summary").unwrap(),
         description: Some("Structured agent turn summary"),
         schema: &schema,
         strict: true,
-    };
+    });
     let stops = StopSequences::try_from_strs(&["</END>"]).unwrap();
 
     let protocols = [
@@ -395,6 +394,8 @@ fn bench_serialization(c: &mut Criterion) {
                     thread_id: "thread_1",
                     turn_state: Some("ts_999"),
                 }),
+                generate: None,
+                stream_id: Some("main"),
             },
         ));
         let mut group = c.benchmark_group("responses_ws_delta_into");

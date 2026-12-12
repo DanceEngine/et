@@ -4,6 +4,7 @@
 
 ## 内部依赖
 
+- `aelita-protocol`
 - `aelita-types`
 
 ## 职责与模块

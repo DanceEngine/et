@@ -14,17 +14,30 @@ use aelita_protocol::openai::responses::types::{
     ResponseTextConfig as WireResponseTextConfig, ResponseTextFormat as WireResponseTextFormat,
     ServiceTier as WireServiceTier, ToolChoice as WireResponsesToolChoice,
 };
-use aelita_protocol_serialization::{
-    ApiProtocol, CacheControl, ConfigError, Context, HostedTool, InferenceConfig, MaxOutputTokens,
-    OutputFormat, ReasoningConfig, ReasoningEffort, ReasoningSummary, RequestMode, SchemaName,
-    SerializationRequest, ServiceTier, StopSequences, Temperature, TextVerbosity, ThinkingBudget,
-    ToolChoice, ToolDefSource, ToolDefinition, ToolSpec, ToolsConfig, TopP, WebSocketFrame,
-    WebSocketMetadata, serialize_request, serialize_request_bytes, serialize_request_into,
-    serialize_request_to_writer,
+use aelita_protocol::anthropic::types::content::{
+    CompactionBlock as AnthropicCompactionBlock, ContentBlock as MessagesContentBlock,
+    RedactedThinkingBlock, TextBlock, ThinkingBlock, ToolUseBlock,
 };
-use aelita_types::anthropic::{
-    CompactionBlock as AnthropicCompactionBlock, MessagesContentBlock, RedactedThinkingBlock,
-    TextBlock, ThinkingBlock, ToolUseBlock,
+use aelita_protocol::openai::completions::input::{
+    AssistantAudioRef as AudioReference, RefusalContentPart as RefusalContent,
+};
+use aelita_protocol::openai::responses::compaction::{
+    CompactItem, CompactMessageContent, CompactMessageRole,
+};
+use aelita_protocol::openai::responses::items::{
+    AssistantPhase, AssistantRole, CodeInterpreterToolCall, CustomToolCall, ItemStatus, OutputItem,
+    OutputMessageItem, ReasoningItem as ResponsesReasoningItem, ReasoningTextContent, ShellOutcome,
+    ShellOutputChunk, ShellToolCallOutput, SummaryTextContent, WebSearchAction,
+    WebSearchCallStatus, WebSearchToolCall,
+};
+use aelita_protocol_serialization::{
+    ApiProtocol, CacheControlEphemeral as CacheControl, ConfigError, Context, HostedTool,
+    InferenceConfig, JsonSchemaFormat, MaxOutputTokens, OutputFormat, ReasoningConfig,
+    ReasoningEffort, ReasoningSummary, RequestMode, SchemaName, SerializationRequest, ServiceTier,
+    StopSequences, Temperature, TextVerbosity, ThinkingBudget, ToolChoice, ToolDefSource,
+    ToolDefinition, ToolSpec, ToolsConfig, TopP, WebSocketFrame, WebSocketMetadata,
+    serialize_request, serialize_request_bytes, serialize_request_into,
+    serialize_request_to_writer,
 };
 use aelita_types::basic_types::{
     Audio, ContentBlock, File, Image, ImageDetail, ImageMediaType, ImageSource, Thinking,
@@ -39,16 +52,9 @@ use aelita_types::id::{
     CompactionSummaryText, ContainerId, EndpointUrl, FileId, MediaUrl, ModelId, PromptId,
     PromptSegmentSource, ResponseId, Timestamp, ToolCallId, ToolName,
 };
-use aelita_types::openai::completions::{AudioReference, RefusalContent};
-use aelita_types::openai::responses::{
-    CodeInterpreterToolCall, CompactItem, CompactMessageContent, CustomToolCall, OutputItem,
-    OutputMessageItem, ReasoningItem as ResponsesReasoningItem, ReasoningTextContent, ShellOutcome,
-    ShellOutputChunk, ShellToolCallOutput, SummaryTextContent, WebSearchAction, WebSearchToolCall,
-};
 use aelita_types::prompt::{
     Delivery, Prompt, PromptContent, PromptSource, SystemPrompt, SystemPromptSegment, TrustLevel,
 };
-use aelita_types::protocol::AssistantPhase;
 use serde_json::{Value, json};
 
 fn parse_bytes(bytes: &[u8]) -> Value {
@@ -165,12 +171,12 @@ fn unified_protocol_switch_requires_only_protocol_enum() {
         "required": ["ok"],
         "additionalProperties": false
     });
-    let output_format = OutputFormat::JsonSchema {
+    let output_format = OutputFormat::JsonSchema(JsonSchemaFormat {
         name: schema_name("result_schema"),
         description: Some("Structured output"),
         schema: &schema,
         strict: true,
-    };
+    });
     let stops = StopSequences::try_from_strs(&["END"]).unwrap();
     let model = model_id("unified-model");
     let tools_cfg =
@@ -540,7 +546,9 @@ fn chat_completions_developer_role_tool_media_extraction_and_standard_fields() {
         make_assistant(vec![
             ContentBlock::text("part 1", None),
             ContentBlock::text("part 2", None),
-            ContentBlock::Refusal(RefusalContent::new("refused once")),
+            ContentBlock::Refusal(RefusalContent {
+                refusal: "refused once".to_owned(),
+            }),
             ContentBlock::ToolUse(ToolUse::new(
                 call_1.clone(),
                 tool_name.clone(),
@@ -553,9 +561,7 @@ fn chat_completions_developer_role_tool_media_extraction_and_standard_fields() {
             )),
         ])
         .with_audio(AudioReference {
-            id: Arc::<str>::from("aud_123"),
-            expires_at: None,
-            transcript: None,
+            id: "aud_123".to_owned(),
         }),
     ));
     // Two consecutive tool results containing both image & file outputs:
@@ -658,18 +664,19 @@ fn responses_modes_compact_trigger_websocket_and_native_replay() {
             summary: vec![SummaryTextContent::new("plan")],
             content: vec![ReasoningTextContent::new("detail")],
             encrypted_content: Some("enc_blob".to_owned()),
-            status: Some("completed".to_owned()),
+            status: Some(ItemStatus::Completed),
         },
     )));
     ctx.push(ConversationItem::BackendToolCall(BackendToolCallItem::new(
         BackendToolKind::WebSearch(WebSearchToolCall {
             id: "ws_1".to_owned(),
-            status: Some("completed".to_owned()),
+            status: Some(WebSearchCallStatus::Completed),
             action: Some(WebSearchAction::Search {
                 query: Some("zero copy rust".to_owned()),
                 queries: Vec::new(),
                 sources: Vec::new(),
             }),
+            results: None,
         }),
     )));
     ctx.push(ConversationItem::ResponsesOutput(
@@ -680,14 +687,14 @@ fn responses_modes_compact_trigger_websocket_and_native_replay() {
                     summary: vec![SummaryTextContent::new("step 2")],
                     content: Vec::new(),
                     encrypted_content: Some("enc_2".to_owned()),
-                    status: Some("completed".to_owned()),
+                    status: Some(ItemStatus::Completed),
                 }),
                 OutputItem::Message(OutputMessageItem {
                     id: "msg_1".to_owned(),
                     phase: Some(AssistantPhase::FinalAnswer),
-                    role: Some("assistant".to_owned()),
+                    role: Some(AssistantRole::Assistant),
                     content: Vec::new(),
-                    status: Some("completed".to_owned()),
+                    status: Some(ItemStatus::Completed),
                 }),
             ],
             vec![ConversationItem::Assistant(make_assistant(vec![
@@ -721,24 +728,26 @@ fn responses_modes_compact_trigger_websocket_and_native_replay() {
     assert_eq!(out_resp["reasoning"]["effort"], "xhigh");
     assert_eq!(out_resp["reasoning"]["summary"], "detailed");
     assert_eq!(out_resp["text"]["verbosity"], "high");
-    assert_eq!(out_resp["tools"][0]["type"], "web_search_preview");
+    assert_eq!(out_resp["tools"][0]["type"], "web_search");
     assert_eq!(out_resp["tools"][1]["type"], "code_interpreter");
-    // Reasoning items must have output-only `status` stripped without cloning!
+    // 两种来源的原生推理项都应保留服务端给出的状态。
     assert_eq!(out_resp["input"][1]["type"], "reasoning");
-    assert!(out_resp["input"][1].get("status").is_none());
+    assert_eq!(out_resp["input"][1]["status"], "completed");
     assert_eq!(out_resp["input"][2]["type"], "web_search_call");
     assert_eq!(out_resp["input"][3]["type"], "reasoning");
-    assert!(out_resp["input"][3].get("status").is_none());
+    assert_eq!(out_resp["input"][3]["status"], "completed");
 
-    // 2. Compact mode -> only model / input / instructions
+    // 2. Compact mode -> includes model / input / instructions / prompt_cache_key / service_tier
     let req_compact = req.with_mode(RequestMode::Compact);
     let out_compact =
         parse_bytes(&serialize_request(ApiProtocol::OpenAiResponses, &req_compact).unwrap());
     let obj = out_compact.as_object().unwrap();
-    assert_eq!(obj.len(), 3);
+    assert_eq!(obj.len(), 5);
     assert!(obj.contains_key("model"));
     assert!(obj.contains_key("input"));
     assert!(obj.contains_key("instructions"));
+    assert_eq!(obj["prompt_cache_key"], "cache-key-1");
+    assert_eq!(obj["service_tier"], "default");
 
     // 3. CompactTrigger mode -> appends compaction_trigger item
     let req_trigger = req.with_mode(RequestMode::CompactTrigger);
@@ -759,6 +768,8 @@ fn responses_modes_compact_trigger_websocket_and_native_replay() {
             thread_id: "thread_1",
             turn_state: Some("ts_abc"),
         }),
+        generate: None,
+        stream_id: None,
     }));
     let out_ws = parse_bytes(&serialize_request(ApiProtocol::OpenAiResponses, &req_ws).unwrap());
     assert_eq!(out_ws["type"], "response.create");
@@ -797,7 +808,7 @@ fn compaction_cross_protocol_fallback_and_rejection_and_buffer_rollback() {
             },
             CompactItem::Message {
                 id: None,
-                role: "user".to_owned(),
+                role: CompactMessageRole::User,
                 content: CompactMessageContent::Text("kept".to_owned()),
                 status: None,
                 phase: None,
@@ -910,7 +921,7 @@ fn custom_tool_def_source_and_writer_and_bytes_helpers() {
         BackendToolKind::CodeInterpreter(CodeInterpreterToolCall {
             id: "ci_1".to_owned(),
             code: Some("print(1 + 1)".to_owned()),
-            container_id: None,
+            container_id: Some("cntr_1".to_owned()),
             outputs: None,
             status: None,
         }),
@@ -981,7 +992,8 @@ fn invalid_raw_arguments_fall_back_to_structured_input_and_anthropic_compaction_
         vec![MessagesContentBlock::ToolUse(ToolUseBlock {
             id: "tu_pause".to_owned(),
             name: "bash".to_owned(),
-            input: json!({"cmd": "ls"}),
+            input: serde_json::from_value(json!({"cmd": "ls"})).unwrap(),
+            partial_json: String::new(),
             caller: None,
             toolset_name: None,
             cache_control: None,
@@ -1259,12 +1271,12 @@ fn structured_output_json_schema_validation_and_protocol_wire_cross_check() {
     assert!(serialize_request(ApiProtocol::OpenAiChatCompletions, &req_anth).is_err());
     assert!(serialize_request(ApiProtocol::OpenAiResponses, &req_anth).is_err());
     // OpenAI strict: false accepts it verbatim
-    let fmt_loose = OutputFormat::JsonSchema {
+    let fmt_loose = OutputFormat::JsonSchema(JsonSchemaFormat {
         name: schema_name("anth_opt"),
         description: None,
         schema: &anthropic_optional_schema,
         strict: false,
-    };
+    });
     let cfg_loose = InferenceConfig::new(&m, max_tok(4096)).with_output_format(&fmt_loose);
     let out_loose = parse_bytes(
         &serialize_request(
@@ -1571,7 +1583,7 @@ fn shell_output_chunk_strips_created_by_on_replay() {
                     stdout: "ok\n".to_owned(),
                     created_by: Some("chunk_server_field".to_owned()),
                 }],
-                status: Some("completed".to_owned()),
+                status: Some(ItemStatus::Completed),
                 caller: None,
                 created_by: Some("outer_server_field".to_owned()),
             })],

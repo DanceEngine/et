@@ -4,11 +4,10 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use aelita_protocol::anthropic::types::request::AnthropicRequestOptions;
-use aelita_protocol::anthropic::types::tools::Tool as AnthropicTool;
+use aelita_protocol::anthropic::types::tools::{CacheControlEphemeral, Tool as AnthropicTool};
 use aelita_protocol::openai::completions::request::ChatCompletionRequestOptions;
 use aelita_protocol::openai::responses::request::ResponsesRequestOptions;
 use aelita_protocol::openai::responses::tools::{Tool as OpenAiResponsesTool, ToolCallerKind};
-use aelita_types::anthropic::CacheControl;
 use aelita_types::basic_types::{ToolChoice, ToolSpec};
 use aelita_types::context::{Context, ConversationItem};
 use aelita_types::id::{ContainerId, EndpointUrl, MaxOutputTokens, ModelId, ToolName};
@@ -90,6 +89,7 @@ impl<'a> SchemaName<'a> {
         ok.then_some(Self(raw))
             .ok_or(ConfigError::InvalidSchemaName)
     }
+
     #[must_use]
     pub const fn as_str(self) -> &'a str {
         self.0
@@ -142,26 +142,25 @@ impl ReasoningLevel {
             Self::Max => "max",
         }
     }
-    #[must_use]
-    pub const fn to_anthropic_effort(self) -> Option<&'static str> {
-        match self {
-            Self::Minimal => None,
-            _ => Some(self.as_str()),
-        }
-    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffortReasoning {
+    pub effort: ReasoningLevel,
+    pub summary: Option<ReasoningSummary>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BudgetReasoning {
+    pub budget_tokens: ThinkingBudget,
+    pub summary: Option<ReasoningSummary>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReasoningConfig {
     Disabled,
-    Effort {
-        effort: ReasoningLevel,
-        summary: Option<ReasoningSummary>,
-    },
-    Budget {
-        budget_tokens: ThinkingBudget,
-        summary: Option<ReasoningSummary>,
-    },
+    Effort(EffortReasoning),
+    Budget(BudgetReasoning),
 }
 
 impl ReasoningConfig {
@@ -176,21 +175,26 @@ impl ReasoningConfig {
             ReasoningEffort::Xhigh => ReasoningLevel::Xhigh,
             ReasoningEffort::Max => ReasoningLevel::Max,
         };
-        Self::Effort {
+        Self::Effort(EffortReasoning {
             effort: level,
             summary,
-        }
+        })
     }
+
     #[must_use]
     pub const fn budget(budget_tokens: ThinkingBudget, summary: Option<ReasoningSummary>) -> Self {
-        Self::Budget {
+        Self::Budget(BudgetReasoning {
             budget_tokens,
             summary,
-        }
+        })
     }
+
     #[must_use]
     pub const fn is_active(self) -> bool {
-        matches!(self, Self::Effort { .. } | Self::Budget { .. })
+        match self {
+            Self::Disabled => false,
+            Self::Effort(_) | Self::Budget(_) => true,
+        }
     }
 }
 
@@ -210,6 +214,7 @@ impl<'a> ToolSchemaRef<'a> {
             Self::RawJson(_) => None,
         }
     }
+
     #[must_use]
     pub const fn raw_len(self) -> Option<usize> {
         match self {
@@ -266,7 +271,7 @@ pub struct ToolDefinition<'a> {
     pub name: &'a ToolName,
     pub description: Option<&'a str>,
     pub parameters: ToolSchemaRef<'a>,
-    pub cache_control: Option<&'a CacheControl>,
+    pub cache_control: Option<&'a CacheControlEphemeral>,
     pub strict: Option<bool>,
     pub defer_loading: Option<bool>,
     pub allowed_callers: Option<&'a [ToolCallerKind]>,
@@ -293,6 +298,7 @@ impl<'a> ToolDefinition<'a> {
             output_schema: None,
         }
     }
+
     #[must_use]
     pub const fn from_raw_schema(
         name: &'a ToolName,
@@ -311,13 +317,14 @@ impl<'a> ToolDefinition<'a> {
             output_schema: None,
         }
     }
+
     #[must_use]
     pub fn from_spec(spec: &'a ToolSpec) -> Self {
         Self::new(&spec.name, spec.description.as_deref(), &spec.parameters)
     }
 
     opt_with!(
-        with_cache_control(cc: &'a CacheControl) => cache_control,
+        with_cache_control(cc: &'a CacheControlEphemeral) => cache_control,
         with_strict(s: bool) => strict,
         with_defer_loading(d: bool) => defer_loading,
         with_allowed_callers(callers: &'a [ToolCallerKind]) => allowed_callers,
@@ -374,6 +381,13 @@ pub enum HostedTool<'a> {
     OpenAiResponses(&'a OpenAiResponsesTool),
 }
 
+const fn is_forced_tool_choice(choice: Option<&ToolChoice>) -> bool {
+    match choice {
+        Some(ToolChoice::Required | ToolChoice::Function { .. }) => true,
+        Some(ToolChoice::Auto | ToolChoice::None) | None => false,
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ToolsConfig<'a> {
     custom: Option<&'a dyn ToolDefSource>,
@@ -390,11 +404,7 @@ impl<'a> ToolsConfig<'a> {
         parallel: Option<bool>,
     ) -> Result<Self, ConfigError> {
         let total = custom.map_or(0, ToolDefSource::tool_len) + hosted.len();
-        if matches!(
-            choice,
-            Some(ToolChoice::Required | ToolChoice::Function { .. })
-        ) && total == 0
-        {
+        if is_forced_tool_choice(choice) && total == 0 {
             return Err(ConfigError::ForcedToolChoiceWithoutTools);
         }
         Ok(Self {
@@ -404,6 +414,7 @@ impl<'a> ToolsConfig<'a> {
             parallel,
         })
     }
+
     #[must_use]
     pub fn from_custom(custom: &'a dyn ToolDefSource) -> Self {
         Self {
@@ -413,6 +424,7 @@ impl<'a> ToolsConfig<'a> {
             parallel: None,
         }
     }
+
     #[must_use]
     pub const fn from_hosted(hosted: &'a [HostedTool<'a>]) -> Self {
         Self {
@@ -422,64 +434,72 @@ impl<'a> ToolsConfig<'a> {
             parallel: None,
         }
     }
+
     #[must_use]
     pub fn custom_len(&self) -> usize {
         self.custom.map_or(0, ToolDefSource::tool_len)
     }
+
     #[must_use]
     pub const fn hosted_len(&self) -> usize {
         self.hosted.len()
     }
+
     #[must_use]
     pub fn total_len(&self) -> usize {
         self.custom_len() + self.hosted.len()
     }
+
     #[must_use]
     pub const fn custom(&self) -> Option<&'a dyn ToolDefSource> {
         self.custom
     }
+
     #[must_use]
     pub const fn hosted(&self) -> &'a [HostedTool<'a>] {
         self.hosted
     }
+
     #[must_use]
     pub const fn choice(&self) -> Option<&'a ToolChoice> {
         self.choice
     }
+
     #[must_use]
     pub const fn parallel(&self) -> Option<bool> {
         self.parallel
     }
+
     #[must_use]
     pub const fn has_forced_choice(&self) -> bool {
-        matches!(
-            self.choice,
-            Some(ToolChoice::Required | ToolChoice::Function { .. })
-        )
+        is_forced_tool_choice(self.choice)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JsonSchemaFormat<'a> {
+    pub name: SchemaName<'a>,
+    pub description: Option<&'a str>,
+    pub schema: &'a Value,
+    pub strict: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputFormat<'a> {
     Text,
     JsonObject,
-    JsonSchema {
-        name: SchemaName<'a>,
-        description: Option<&'a str>,
-        schema: &'a Value,
-        strict: bool,
-    },
+    JsonSchema(JsonSchemaFormat<'a>),
 }
 
 impl<'a> OutputFormat<'a> {
     #[must_use]
     pub const fn json_schema(name: SchemaName<'a>, schema: &'a Value) -> Self {
-        Self::JsonSchema {
+        Self::JsonSchema(JsonSchemaFormat {
             name,
             description: None,
             schema,
             strict: true,
-        }
+        })
     }
 }
 
@@ -540,14 +560,17 @@ impl<'a> StopSequences<'a> {
         check_stops(slice)?;
         Ok(Self::Strs(slice))
     }
+
     pub fn try_from_strings(slice: &'a [String]) -> Result<Self, ConfigError> {
         check_stops(slice)?;
         Ok(Self::Strings(slice))
     }
+
     pub fn try_from_arcs(slice: &'a [Arc<str>]) -> Result<Self, ConfigError> {
         check_stops(slice)?;
         Ok(Self::Arcs(slice))
     }
+
     #[must_use]
     pub fn len(self) -> usize {
         match self {
@@ -556,6 +579,7 @@ impl<'a> StopSequences<'a> {
             Self::Arcs(s) => s.len(),
         }
     }
+
     #[must_use]
     pub fn is_empty(self) -> bool {
         self.len() == 0
@@ -585,6 +609,8 @@ pub struct WebSocketFrame<'a> {
     pub delta_items: &'a [ConversationItem],
     pub previous_response_id: Option<&'a str>,
     pub metadata: Option<WebSocketMetadata<'a>>,
+    pub generate: Option<bool>,
+    pub stream_id: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -646,6 +672,7 @@ impl<'a> InferenceConfig<'a> {
             openai_responses: None,
         }
     }
+
     #[must_use]
     pub const fn with_stream(mut self, stream: bool) -> Self {
         self.stream = stream;
@@ -653,13 +680,20 @@ impl<'a> InferenceConfig<'a> {
     }
 
     opt_with! {
-        with_system(v: &'a SystemPrompt) => system, with_tools(v: ToolsConfig<'a>) => tools,
-        with_temperature(v: Temperature) => temperature, with_top_p(v: TopP) => top_p,
-        with_stop_sequences(v: StopSequences<'a>) => stop_sequences, with_reasoning(v: ReasoningConfig) => reasoning,
-        with_output_format(v: &'a OutputFormat<'a>) => output_format, with_text_verbosity(v: TextVerbosity) => text_verbosity,
-        with_service_tier(v: ServiceTier) => service_tier, with_prompt_cache_key(v: &'a str) => prompt_cache_key,
-        with_store(v: bool) => store, with_user_id(v: &'a str) => user_id,
-        with_container_id(v: &'a ContainerId) => container_id, with_endpoint_url(v: &'a EndpointUrl) => endpoint_url,
+        with_system(v: &'a SystemPrompt) => system,
+        with_tools(v: ToolsConfig<'a>) => tools,
+        with_temperature(v: Temperature) => temperature,
+        with_top_p(v: TopP) => top_p,
+        with_stop_sequences(v: StopSequences<'a>) => stop_sequences,
+        with_reasoning(v: ReasoningConfig) => reasoning,
+        with_output_format(v: &'a OutputFormat<'a>) => output_format,
+        with_text_verbosity(v: TextVerbosity) => text_verbosity,
+        with_service_tier(v: ServiceTier) => service_tier,
+        with_prompt_cache_key(v: &'a str) => prompt_cache_key,
+        with_store(v: bool) => store,
+        with_user_id(v: &'a str) => user_id,
+        with_container_id(v: &'a ContainerId) => container_id,
+        with_endpoint_url(v: &'a EndpointUrl) => endpoint_url,
         with_anthropic(v: &'a AnthropicRequestOptions) => anthropic,
         with_openai_chat_completions(v: &'a ChatCompletionRequestOptions) => openai_chat_completions,
         with_openai_responses(v: &'a ResponsesRequestOptions) => openai_responses,
@@ -678,6 +712,7 @@ impl<'a> SerializationRequest<'a> {
     pub fn new(context: &'a Context, config: &'a InferenceConfig<'a>) -> Self {
         Self::from_items(context.conversations(), config)
     }
+
     #[must_use]
     pub const fn from_items(
         items: &'a [ConversationItem],
@@ -689,6 +724,7 @@ impl<'a> SerializationRequest<'a> {
             mode: RequestMode::Standard,
         }
     }
+
     #[must_use]
     pub const fn with_mode(mut self, mode: RequestMode<'a>) -> Self {
         self.mode = mode;

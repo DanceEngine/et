@@ -2,38 +2,33 @@
 
 use aelita_protocol::anthropic::types::content::{
     AdvisorToolResultContent, BashCodeExecutionToolResultContent, CodeExecutionToolResultContent,
-    ServerToolName, TextEditorCodeExecutionToolResultContent,
+    CompactionBlock, ContentBlock as MessagesContentBlock, DocumentSource, McpToolResultContent,
+    TextEditorCodeExecutionToolResultContent, ToolSearchToolResultContent,
+    WebFetchToolResultContent,
 };
 use aelita_protocol::anthropic::types::input::{
     ContentBlockSourceContent, ContentBlockSourceItem, DocumentBlockBody, DocumentSourceParam,
-    ImageSourceParam, InputContentBlock, MessageContent, MessageParam, SystemContentBlock,
-    SystemMessageContent, SystemPromptParam, ToolResultContent, ToolResultContentBlock,
-    ToolSearchToolResultContentParam, WebFetchToolResultContentParam,
+    ImageSourceParam, InputContentBlock, McpToolResultContentParam, MessageContent, MessageParam,
+    RequestCitation, SearchResultBlockBody, SystemContentBlock, SystemMessageContent,
+    SystemPromptParam, ToolResultContent, ToolResultContentBlock, ToolSearchToolResultContentParam,
+    WebFetchToolResultContentParam,
 };
 use aelita_protocol::anthropic::types::request::{
-    AnthropicRequestOptions, ContainerParam, CreateMessageRequest, FallbackSpec, FallbacksParam,
-    JsonOutputFormat, MIN_MAX_TOKENS, MIN_THINKING_BUDGET_TOKENS, OutputConfig, ThinkingConfig,
+    AnthropicRequestOptions, ContainerParam, CreateMessageRequest, DiagnosticsParam,
+    FallbackCreditTokenParam, FallbackSpec, FallbacksParam, JsonOutputFormat,
+    MIN_THINKING_BUDGET_TOKENS, McpServerUrlDefinition, OutputConfig, ThinkingConfig, ThreadParam,
     TokenTaskBudget,
 };
 use aelita_protocol::anthropic::types::tools::{
-    BuiltInTool, InputSchema, Tool, ToolAdditionTarget, ToolChangeBlock, ToolChoice,
-    ToolRemovalTarget, WebFetchTool, WebFetchUrlSourceRule, WebFetchUrlSources,
-};
-use aelita_types::anthropic::{
-    AdvisorToolResultContent as ReplayAdvisorContent,
-    BashCodeExecutionToolResultContent as ReplayBashContent, CacheControl,
-    Citation as ReplayCitation, CodeExecutionToolResultContent as ReplayCodeExecContent,
-    CompactionBlock as ReplayCompactionBlock, DocumentSource as ReplayDocumentSource,
-    McpToolResultContent as ReplayMcpResultContent, MessagesContentBlock,
-    TextEditorCodeExecutionToolResultContent as ReplayTextEditorContent,
-    ToolCaller as ReplayToolCaller, ToolSearchToolResultContent as ReplayToolSearchContent,
-    WebFetchToolResultContent as ReplayWebFetchContent,
-    WebSearchToolResultContent as ReplayWebSearchContent,
+    BuiltInTool, Tool, ToolAdditionTarget, ToolChangeBlock, ToolChoice, ToolRemovalTarget,
+    WebFetchUrlSourceRule, WebFetchUrlSources,
 };
 use serde::ser::Error as SerializeError;
 use serde_json::Value;
 
-use crate::json_schema::{SchemaDialect, validate_value_strict_schema};
+use crate::json_schema::{
+    SchemaDialect, validate_anthropic_input_schema, validate_map_strict_schema,
+};
 
 fn require_non_empty<E: SerializeError>(value: &str, field: &str) -> Result<(), E> {
     if value.is_empty() {
@@ -42,60 +37,135 @@ fn require_non_empty<E: SerializeError>(value: &str, field: &str) -> Result<(), 
     Ok(())
 }
 
+fn reject_user_citations<E: SerializeError>(
+    citations: Option<&[RequestCitation]>,
+    field: &str,
+) -> Result<(), E> {
+    match citations {
+        Some(list) if !list.is_empty() => Err(E::custom(format!(
+            "Anthropic 2026-10-21 forbids non-empty {field} inside user messages"
+        ))),
+        Some(_) | None => Ok(()),
+    }
+}
+
+pub(super) const fn is_continuation(thread: Option<&ThreadParam>) -> bool {
+    match thread {
+        Some(ThreadParam::Continue { .. }) => true,
+        Some(ThreadParam::Create) | None => false,
+    }
+}
+
+pub(super) fn validate_thread<E: SerializeError>(
+    thread: &ThreadParam,
+    has_system: bool,
+    has_tools: bool,
+) -> Result<(), E> {
+    match thread {
+        ThreadParam::Create => Ok(()),
+        ThreadParam::Continue {
+            previous_message_id,
+        } => {
+            require_non_empty(previous_message_id, "thread.previous_message_id")?;
+            if has_system {
+                return Err(E::custom(
+                    "Anthropic thread.continue forbids carrying top-level system prompt",
+                ));
+            }
+            if has_tools {
+                return Err(E::custom(
+                    "Anthropic thread.continue forbids carrying top-level tools",
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
 pub(super) fn validate_create_request<E: SerializeError>(
     req: &CreateMessageRequest,
 ) -> Result<(), E> {
     require_non_empty(&req.model, "model")?;
-    if req.max_tokens < MIN_MAX_TOKENS {
-        return Err(E::custom(format!(
-            "Anthropic max_tokens must be >= {MIN_MAX_TOKENS}"
-        )));
-    }
-    let has_output_format = req
+    // `POST /v1/messages` 允许 `max_tokens: 0` 用于 Prompt Cache 预热；若同时启用手动 thinking，下方 `validate_thinking` 会拒绝 `budget_tokens >= max_tokens`。
+    let has_config_format = req
         .output_config
         .as_ref()
-        .is_some_and(|cfg| cfg.format.is_some())
-        || req.output_format.is_some();
-    validate_messages(&req.messages, has_output_format, true)?;
-    if let Some(system) = req.system.as_ref() {
-        validate_system_prompt(system)?;
+        .is_some_and(|cfg| cfg.format.is_some());
+    if has_config_format && req.output_format.is_some() {
+        return Err(E::custom(
+            "Anthropic output_config.format cannot be combined with deprecated output_format",
+        ));
     }
-    if let Some(stops) = req.stop_sequences.as_ref() {
-        for stop in stops {
-            require_non_empty(stop, "stop_sequences entry")?;
+    let has_output_format = has_config_format || req.output_format.is_some();
+    let continuing = is_continuation(req.thread.as_ref());
+    validate_messages(&req.messages, has_output_format, continuing)?;
+    match req.thread.as_ref() {
+        Some(thread) => validate_thread(thread, req.system.is_some(), req.tools.is_some())?,
+        None => {
+            // 未启用服务端 thread 续传。
         }
     }
-    if let Some(tools) = req.tools.as_ref() {
-        for tool in tools {
-            validate_tool(tool)?;
+    match req.system.as_ref() {
+        Some(system) => validate_system_prompt(system)?,
+        None => {
+            // 未设置顶层 system prompt。
         }
     }
-    if let Some(thinking) = req.thinking {
-        validate_thinking(thinking, req.max_tokens)?;
-    }
-    let has_tools = req.tools.as_ref().is_some_and(|tools| !tools.is_empty());
-    if let Some(choice) = req.tool_choice.as_ref() {
-        validate_tool_choice(choice, has_tools, req.thinking)?;
-    }
-    if let Some(output_config) = req.output_config.as_ref() {
-        validate_output_config(output_config)?;
-    }
-    if let Some(output_format) = req.output_format.as_ref() {
-        validate_json_output_format(output_format)?;
-    }
-    if let Some(fallbacks) = req.fallbacks.as_ref() {
-        validate_fallbacks(fallbacks, req.max_tokens)?;
-    }
-    if let Some(servers) = req.mcp_servers.as_ref() {
-        for server in servers {
-            require_non_empty(&server.name, "mcp_servers[].name")?;
-            require_non_empty(&server.url, "mcp_servers[].url")?;
+    match req.stop_sequences.as_ref() {
+        Some(stops) => {
+            for stop in stops {
+                require_non_empty(stop, "stop_sequences entry")?;
+            }
+        }
+        None => {
+            // 未设置停止序列。
         }
     }
-    if let Some(ContainerParam::Id(id)) = req.container.as_ref() {
-        require_non_empty(id, "container")?;
+    match req.tools.as_ref() {
+        Some(tools) => {
+            for tool in tools {
+                validate_tool(tool)?;
+            }
+        }
+        None => {
+            // 未声明工具列表。
+        }
     }
-    Ok(())
+    let has_tools = continuing || req.tools.as_ref().is_some_and(|tools| !tools.is_empty());
+    match req.thinking {
+        Some(thinking) => validate_thinking(thinking, req.max_tokens)?,
+        None => {
+            // 未显式配置 thinking。
+        }
+    }
+    match req.tool_choice.as_ref() {
+        Some(choice) => validate_tool_choice(choice, has_tools, req.thinking)?,
+        None => {
+            // 未显式配置 tool_choice。
+        }
+    }
+    match req.output_config.as_ref() {
+        Some(output_config) => validate_output_config(output_config)?,
+        None => {
+            // 未配置 output_config。
+        }
+    }
+    match req.output_format.as_ref() {
+        Some(output_format) => validate_json_output_format(output_format)?,
+        None => {
+            // 未配置旧版 output_format。
+        }
+    }
+    match req.fallbacks.as_ref() {
+        Some(fallbacks) => validate_fallbacks(fallbacks, req.max_tokens)?,
+        None => {
+            // 未配置回退模型列表。
+        }
+    }
+    validate_diagnostics(req.diagnostics.as_ref())?;
+    validate_fallback_credit_token(req.fallback_credit_token.as_ref())?;
+    validate_mcp_servers(req.mcp_servers.as_deref())?;
+    validate_container(req.container.as_ref())
 }
 
 pub(super) fn validate_request_options<E: SerializeError>(
@@ -103,34 +173,106 @@ pub(super) fn validate_request_options<E: SerializeError>(
     max_tokens: u32,
     has_output_format: bool,
 ) -> Result<(), E> {
-    if let Some(system) = opts.system.as_ref() {
-        validate_system_prompt(system)?;
-    }
-    if let Some(messages) = opts.messages.as_ref() {
-        validate_messages(messages, has_output_format, true)?;
-    }
-    if let Some(thinking) = opts.thinking {
-        validate_thinking(thinking, max_tokens)?;
-    }
-    if let Some(output_config) = opts.output_config.as_ref() {
-        validate_output_config(output_config)?;
-    }
-    if let Some(output_format) = opts.output_format.as_ref() {
-        validate_json_output_format(output_format)?;
-    }
-    if let Some(fallbacks) = opts.fallbacks.as_ref() {
-        validate_fallbacks(fallbacks, max_tokens)?;
-    }
-    if let Some(servers) = opts.mcp_servers.as_ref() {
-        for server in servers {
-            require_non_empty(&server.name, "mcp_servers[].name")?;
-            require_non_empty(&server.url, "mcp_servers[].url")?;
+    match opts.system.as_ref() {
+        Some(system) => validate_system_prompt(system)?,
+        None => {
+            // 未覆写顶层 system prompt。
         }
     }
-    if let Some(ContainerParam::Id(id)) = opts.container.as_ref() {
-        require_non_empty(id, "container")?;
+    match opts.messages.as_ref() {
+        Some(messages) => validate_messages(
+            messages,
+            has_output_format,
+            is_continuation(opts.thread.as_ref()),
+        )?,
+        None => {
+            // 未覆写消息列表。
+        }
     }
-    Ok(())
+    match opts.output_config.as_ref() {
+        Some(output_config) => validate_output_config(output_config)?,
+        None => {
+            // 未在 options 中配置 output_config。
+        }
+    }
+    match opts.output_format.as_ref() {
+        Some(output_format) => validate_json_output_format(output_format)?,
+        None => {
+            // 未在 options 中配置旧版 output_format。
+        }
+    }
+    match opts.fallbacks.as_ref() {
+        Some(fallbacks) => validate_fallbacks(fallbacks, max_tokens)?,
+        None => {
+            // 未在 options 中配置回退模型列表。
+        }
+    }
+    validate_diagnostics(opts.diagnostics.as_ref())?;
+    validate_fallback_credit_token(opts.fallback_credit_token.as_ref())?;
+    validate_mcp_servers(opts.mcp_servers.as_deref())?;
+    validate_container(opts.container.as_ref())
+}
+
+fn validate_diagnostics<E: SerializeError>(diag: Option<&DiagnosticsParam>) -> Result<(), E> {
+    match diag.and_then(|d| d.previous_message_id.as_deref()) {
+        Some(id) => require_non_empty(id, "diagnostics.previous_message_id"),
+        None => Ok(()),
+    }
+}
+
+fn validate_fallback_credit_token<E: SerializeError>(
+    token: Option<&FallbackCreditTokenParam>,
+) -> Result<(), E> {
+    match token {
+        Some(FallbackCreditTokenParam::Token(tok)) => {
+            require_non_empty(tok, "fallback_credit_token")
+        }
+        Some(FallbackCreditTokenParam::Config(cfg)) => {
+            require_non_empty(&cfg.token, "fallback_credit_token.token")
+        }
+        None => Ok(()),
+    }
+}
+
+fn validate_mcp_servers<E: SerializeError>(
+    servers: Option<&[McpServerUrlDefinition]>,
+) -> Result<(), E> {
+    match servers {
+        Some(list) => {
+            for server in list {
+                require_non_empty(&server.name, "mcp_servers[].name")?;
+                require_non_empty(&server.url, "mcp_servers[].url")?;
+            }
+            Ok(())
+        }
+        None => Ok(()),
+    }
+}
+
+fn validate_container<E: SerializeError>(container: Option<&ContainerParam>) -> Result<(), E> {
+    match container {
+        Some(ContainerParam::Id(id)) => require_non_empty(id, "container"),
+        Some(ContainerParam::Config(cfg)) => {
+            match cfg.id.as_deref() {
+                Some(id) => require_non_empty(id, "container.id")?,
+                None => {
+                    // 未指定容器 ID。
+                }
+            }
+            match cfg.skills.as_deref() {
+                Some(skills) => {
+                    for skill in skills {
+                        require_non_empty(&skill.skill_id, "container.skills[].skill_id")?;
+                    }
+                }
+                None => {
+                    // 未挂载容器技能。
+                }
+            }
+            Ok(())
+        }
+        None => Ok(()),
+    }
 }
 
 fn validate_system_prompt<E: SerializeError>(system: &SystemPromptParam) -> Result<(), E> {
@@ -148,13 +290,93 @@ fn validate_system_prompt<E: SerializeError>(system: &SystemPromptParam) -> Resu
     }
 }
 
+const fn is_server_tool_result_block(block: &InputContentBlock) -> bool {
+    match block {
+        InputContentBlock::WebSearchToolResult(_)
+        | InputContentBlock::WebFetchToolResult(_)
+        | InputContentBlock::CodeExecutionToolResult(_)
+        | InputContentBlock::BashCodeExecutionToolResult(_)
+        | InputContentBlock::TextEditorCodeExecutionToolResult(_)
+        | InputContentBlock::ToolSearchToolResult(_)
+        | InputContentBlock::AdvisorToolResult(_)
+        | InputContentBlock::McpToolResult(_) => true,
+        InputContentBlock::Text(_)
+        | InputContentBlock::Image(_)
+        | InputContentBlock::Document(_)
+        | InputContentBlock::SearchResult(_)
+        | InputContentBlock::Thinking(_)
+        | InputContentBlock::RedactedThinking(_)
+        | InputContentBlock::ToolUse(_)
+        | InputContentBlock::ToolResult(_)
+        | InputContentBlock::ServerToolUse(_)
+        | InputContentBlock::ContainerUpload(_)
+        | InputContentBlock::McpToolUse(_)
+        | InputContentBlock::McpToolListing(_)
+        | InputContentBlock::Compaction(_)
+        | InputContentBlock::Fallback(_)
+        | InputContentBlock::ToolAddition(_)
+        | InputContentBlock::ToolRemoval(_) => false,
+    }
+}
+
+fn can_precede_mid_system_message(prev: Option<&MessageParam>) -> bool {
+    match prev {
+        Some(MessageParam::User { .. } | MessageParam::System { .. }) => true,
+        Some(MessageParam::Assistant { content }) => match content {
+            MessageContent::Blocks(blocks) => {
+                blocks.last().is_some_and(is_server_tool_result_block)
+            }
+            MessageContent::Text(_) => false,
+        },
+        None => false,
+    }
+}
+
+fn trailing_assistant_prefill_text(content: &MessageContent) -> Option<&str> {
+    match content {
+        MessageContent::Text(text) => Some(text.as_str()),
+        MessageContent::Blocks(blocks) => match blocks.last() {
+            Some(InputContentBlock::Text(tb)) => Some(tb.text.as_str()),
+            Some(
+                InputContentBlock::Image(_)
+                | InputContentBlock::Document(_)
+                | InputContentBlock::SearchResult(_)
+                | InputContentBlock::Thinking(_)
+                | InputContentBlock::RedactedThinking(_)
+                | InputContentBlock::ToolUse(_)
+                | InputContentBlock::ToolResult(_)
+                | InputContentBlock::ServerToolUse(_)
+                | InputContentBlock::WebSearchToolResult(_)
+                | InputContentBlock::WebFetchToolResult(_)
+                | InputContentBlock::CodeExecutionToolResult(_)
+                | InputContentBlock::BashCodeExecutionToolResult(_)
+                | InputContentBlock::TextEditorCodeExecutionToolResult(_)
+                | InputContentBlock::ToolSearchToolResult(_)
+                | InputContentBlock::ContainerUpload(_)
+                | InputContentBlock::AdvisorToolResult(_)
+                | InputContentBlock::McpToolUse(_)
+                | InputContentBlock::McpToolResult(_)
+                | InputContentBlock::McpToolListing(_)
+                | InputContentBlock::Compaction(_)
+                | InputContentBlock::Fallback(_)
+                | InputContentBlock::ToolAddition(_)
+                | InputContentBlock::ToolRemoval(_),
+            )
+            | None => None,
+        },
+    }
+}
+
 fn validate_messages<E: SerializeError>(
     messages: &[MessageParam],
     has_output_format: bool,
-    check_prefill_output_format: bool,
+    continuing: bool,
 ) -> Result<(), E> {
-    if messages.is_empty() {
-        return Err(E::custom("Anthropic Messages requires at least one message"));
+    // thread.continue 可用空增量恢复上一轮 pause_turn。
+    if messages.is_empty() && !continuing {
+        return Err(E::custom(
+            "Anthropic Messages requires at least one message",
+        ));
     }
     for (idx, message) in messages.iter().enumerate() {
         match message {
@@ -170,9 +392,9 @@ fn validate_messages<E: SerializeError>(
                         "Anthropic system role message cannot be the first entry in messages",
                     ));
                 }
-                if !matches!(messages.get(idx - 1), Some(MessageParam::User { .. })) {
+                if !can_precede_mid_system_message(messages.get(idx - 1)) {
                     return Err(E::custom(
-                        "Anthropic mid-conversation system role message must immediately follow a user message",
+                        "Anthropic mid-conversation system role message must follow a user message or an assistant message ending with a server tool result",
                     ));
                 }
                 if content.is_none() && clear_at.is_none() && output_config.is_none() {
@@ -180,30 +402,42 @@ fn validate_messages<E: SerializeError>(
                         "Anthropic system role message must specify content, clear_at, or output_config",
                     ));
                 }
-                if let Some(sys_content) = content.as_ref() {
-                    validate_system_message_content(sys_content)?;
+                let effort_only = output_config.is_some_and(|cfg| cfg.effort.is_some());
+                match content.as_ref() {
+                    Some(SystemMessageContent::Blocks(blocks))
+                        if blocks.is_empty() && effort_only =>
+                    {
+                        // 仅变更输出强度的中段系统消息允许 `content: []`。
+                    }
+                    Some(sys_content) => validate_system_message_content(sys_content)?,
+                    None => {
+                        // 仅携带 `clear_at` 或 `output_config` 的中段系统消息合法。
+                    }
                 }
             }
         }
     }
-    if let Some(MessageParam::Assistant { content }) = messages.last() {
-        let ends_with_ws = match content {
-            MessageContent::Text(text) => text.chars().last().is_some_and(char::is_whitespace),
-            MessageContent::Blocks(blocks) => matches!(
-                blocks.last(),
-                Some(InputContentBlock::Text(tb))
-                    if tb.text.chars().last().is_some_and(char::is_whitespace)
-            ),
-        };
-        if ends_with_ws {
-            return Err(E::custom(
-                "Anthropic assistant prefill must not end with whitespace",
-            ));
-        }
-        if check_prefill_output_format && has_output_format {
-            return Err(E::custom(
-                "Anthropic assistant prefill cannot be combined with output_config.format",
-            ));
+    match messages.last() {
+        Some(MessageParam::Assistant { content }) => match trailing_assistant_prefill_text(content)
+        {
+            Some(prefill) => {
+                if prefill.chars().last().is_some_and(char::is_whitespace) {
+                    return Err(E::custom(
+                        "Anthropic assistant prefill must not end with whitespace",
+                    ));
+                }
+                if has_output_format {
+                    return Err(E::custom(
+                        "Anthropic assistant prefill cannot be combined with output_config.format",
+                    ));
+                }
+            }
+            None => {
+                // 非文本预填（如 `pause_turn` 续传结尾的服务端工具块）不受预填限制。
+            }
+        },
+        Some(MessageParam::User { .. } | MessageParam::System { .. }) | None => {
+            // 末尾非 assistant 消息，无预填约束。
         }
     }
     Ok(())
@@ -242,15 +476,14 @@ fn validate_user_content<E: SerializeError>(content: &MessageContent) -> Result<
                 ));
             }
             for block in blocks {
-                if matches!(
-                    block,
-                    InputContentBlock::Thinking(_) | InputContentBlock::RedactedThinking(_)
-                ) {
-                    return Err(E::custom(
-                        "Anthropic user message cannot contain thinking or redacted_thinking blocks",
-                    ));
+                match block {
+                    InputContentBlock::Thinking(_) | InputContentBlock::RedactedThinking(_) => {
+                        return Err(E::custom(
+                            "Anthropic user message cannot contain thinking or redacted_thinking blocks",
+                        ));
+                    }
+                    other => validate_input_block(other, true)?,
                 }
-                validate_input_block(block)?;
             }
             Ok(())
         }
@@ -267,17 +500,16 @@ fn validate_assistant_content<E: SerializeError>(content: &MessageContent) -> Re
                 ));
             }
             for block in blocks {
-                if matches!(
-                    block,
+                match block {
                     InputContentBlock::Image(_)
-                        | InputContentBlock::Document(_)
-                        | InputContentBlock::ToolResult(_)
-                ) {
-                    return Err(E::custom(
-                        "Anthropic assistant message cannot contain image, document, or tool_result blocks",
-                    ));
+                    | InputContentBlock::Document(_)
+                    | InputContentBlock::ToolResult(_) => {
+                        return Err(E::custom(
+                            "Anthropic assistant message cannot contain image, document, or tool_result blocks",
+                        ));
+                    }
+                    other => validate_input_block(other, false)?,
                 }
-                validate_input_block(block)?;
             }
             Ok(())
         }
@@ -292,7 +524,10 @@ fn validate_image_source<E: SerializeError>(source: &ImageSourceParam) -> Result
     }
 }
 
-fn validate_document_source<E: SerializeError>(source: &DocumentSourceParam) -> Result<(), E> {
+fn validate_document_source<E: SerializeError>(
+    source: &DocumentSourceParam,
+    forbid_citations: bool,
+) -> Result<(), E> {
     match source {
         DocumentSourceParam::Base64 { data, .. } | DocumentSourceParam::Text { data, .. } => {
             require_non_empty(data, "document.source.data")
@@ -315,6 +550,12 @@ fn validate_document_source<E: SerializeError>(source: &DocumentSourceParam) -> 
                     match item {
                         ContentBlockSourceItem::Text(tb) => {
                             require_non_empty(&tb.text, "document.source.content[].text")?;
+                            if forbid_citations {
+                                reject_user_citations(
+                                    tb.citations.as_deref(),
+                                    "document.source.content[].citations",
+                                )?;
+                            }
                         }
                         ContentBlockSourceItem::Image(img) => validate_image_source(&img.source)?,
                     }
@@ -325,19 +566,46 @@ fn validate_document_source<E: SerializeError>(source: &DocumentSourceParam) -> 
     }
 }
 
-fn validate_document_body<E: SerializeError>(doc: &DocumentBlockBody) -> Result<(), E> {
-    validate_document_source(&doc.source)
+fn validate_document_body<E: SerializeError>(
+    doc: &DocumentBlockBody,
+    forbid_citations: bool,
+) -> Result<(), E> {
+    validate_document_source(&doc.source, forbid_citations)
 }
 
-fn validate_input_block<E: SerializeError>(block: &InputContentBlock) -> Result<(), E> {
-    match block {
-        InputContentBlock::Text(tb) => require_non_empty(&tb.text, "text.text"),
-        InputContentBlock::Image(img) => validate_image_source(&img.source),
-        InputContentBlock::Document(doc) => validate_document_body(doc),
-        InputContentBlock::SearchResult(sr) => {
-            require_non_empty(&sr.source, "search_result.source")?;
-            require_non_empty(&sr.title, "search_result.title")
+fn validate_search_result<E: SerializeError>(
+    sr: &SearchResultBlockBody,
+    forbid_citations: bool,
+) -> Result<(), E> {
+    require_non_empty(&sr.source, "search_result.source")?;
+    require_non_empty(&sr.title, "search_result.title")?;
+    for text_block in &sr.content {
+        require_non_empty(&text_block.text, "search_result.content[].text")?;
+        if forbid_citations {
+            reject_user_citations(
+                text_block.citations.as_deref(),
+                "search_result.content[].citations",
+            )?;
         }
+    }
+    Ok(())
+}
+
+fn validate_input_block<E: SerializeError>(
+    block: &InputContentBlock,
+    forbid_citations: bool,
+) -> Result<(), E> {
+    match block {
+        InputContentBlock::Text(tb) => {
+            require_non_empty(&tb.text, "text.text")?;
+            if forbid_citations {
+                reject_user_citations(tb.citations.as_deref(), "text.citations")?;
+            }
+            Ok(())
+        }
+        InputContentBlock::Image(img) => validate_image_source(&img.source),
+        InputContentBlock::Document(doc) => validate_document_body(doc, forbid_citations),
+        InputContentBlock::SearchResult(sr) => validate_search_result(sr, forbid_citations),
         InputContentBlock::Thinking(tb) => require_non_empty(&tb.signature, "thinking.signature"),
         InputContentBlock::RedactedThinking(rt) => {
             require_non_empty(&rt.data, "redacted_thinking.data")
@@ -348,100 +616,125 @@ fn validate_input_block<E: SerializeError>(block: &InputContentBlock) -> Result<
         }
         InputContentBlock::ToolResult(tr) => {
             require_non_empty(&tr.tool_use_id, "tool_result.tool_use_id")?;
-            if let Some(ToolResultContent::Blocks(items)) = tr.content.as_ref() {
-                for item in items {
-                    match item {
-                        ToolResultContentBlock::Text(tb) => {
-                            require_non_empty(&tb.text, "tool_result.content[].text")?;
+            match tr.content.as_ref() {
+                Some(ToolResultContent::Blocks(items)) => {
+                    for item in items {
+                        match item {
+                            ToolResultContentBlock::Text(tb) => {
+                                require_non_empty(&tb.text, "tool_result.content[].text")?;
+                                if forbid_citations {
+                                    reject_user_citations(
+                                        tb.citations.as_deref(),
+                                        "tool_result.content[].citations",
+                                    )?;
+                                }
+                            }
+                            ToolResultContentBlock::Image(img) => {
+                                validate_image_source(&img.source)?;
+                            }
+                            ToolResultContentBlock::Document(doc) => {
+                                validate_document_body(doc, forbid_citations)?;
+                            }
+                            ToolResultContentBlock::SearchResult(sr) => {
+                                validate_search_result(sr, forbid_citations)?;
+                            }
+                            ToolResultContentBlock::ToolReference(r) => {
+                                require_non_empty(&r.tool_name, "tool_reference.tool_name")?;
+                            }
+                            ToolResultContentBlock::BrowserState(_) => {
+                                // `BrowserState` 字段均由类型结构约束。
+                            }
                         }
-                        ToolResultContentBlock::Image(img) => validate_image_source(&img.source)?,
-                        ToolResultContentBlock::Document(doc) => validate_document_body(doc)?,
-                        ToolResultContentBlock::SearchResult(sr) => {
-                            require_non_empty(&sr.source, "search_result.source")?;
-                            require_non_empty(&sr.title, "search_result.title")?;
-                        }
-                        ToolResultContentBlock::ToolReference(r) => {
-                            require_non_empty(&r.tool_name, "tool_reference.tool_name")?;
-                        }
-                        ToolResultContentBlock::BrowserState(_) => {}
                     }
+                }
+                Some(ToolResultContent::Text(_)) | None => {
+                    // 纯文本或未提供内容的工具结果无需遍历块。
                 }
             }
             Ok(())
         }
         InputContentBlock::ServerToolUse(stu) => {
             require_non_empty(&stu.id, "server_tool_use.id")?;
-            if let ServerToolName::Unknown(name) = &stu.name {
-                return Err(E::custom(format!(
-                    "Anthropic server_tool_use has unsupported server tool name \"{name}\""
-                )));
-            }
-            Ok(())
+            // `ServerToolName` 为开放字符串枚举，保留非空未知名称以向前兼容新增服务端工具。
+            require_non_empty(stu.name.as_str(), "server_tool_use.name")
         }
         InputContentBlock::WebSearchToolResult(ws) => {
             require_non_empty(&ws.tool_use_id, "web_search_tool_result.tool_use_id")
         }
         InputContentBlock::WebFetchToolResult(wf) => {
             require_non_empty(&wf.tool_use_id, "web_fetch_tool_result.tool_use_id")?;
-            if let WebFetchToolResultContentParam::Result(res) = &wf.content {
-                require_non_empty(&res.url, "web_fetch_result.url")?;
-                validate_document_source(&res.content.source)?;
+            match &wf.content {
+                WebFetchToolResultContentParam::Result(res) => {
+                    require_non_empty(&res.url, "web_fetch_result.url")?;
+                    validate_document_source(&res.content.source, forbid_citations)
+                }
+                WebFetchToolResultContentParam::Error(_) => Ok(()),
             }
-            Ok(())
         }
         InputContentBlock::CodeExecutionToolResult(ce) => {
             require_non_empty(&ce.tool_use_id, "code_execution_tool_result.tool_use_id")?;
-            if matches!(ce.content, CodeExecutionToolResultContent::Unknown) {
-                return Err(E::custom(
+            match ce.content {
+                CodeExecutionToolResultContent::Unknown => Err(E::custom(
                     "Anthropic code_execution_tool_result content variant is unknown",
-                ));
+                )),
+                CodeExecutionToolResultContent::Error(_)
+                | CodeExecutionToolResultContent::Result(_)
+                | CodeExecutionToolResultContent::EncryptedResult(_) => Ok(()),
             }
-            Ok(())
         }
         InputContentBlock::BashCodeExecutionToolResult(b) => {
             require_non_empty(
                 &b.tool_use_id,
                 "bash_code_execution_tool_result.tool_use_id",
             )?;
-            if matches!(b.content, BashCodeExecutionToolResultContent::Unknown) {
-                return Err(E::custom(
+            match b.content {
+                BashCodeExecutionToolResultContent::Unknown => Err(E::custom(
                     "Anthropic bash_code_execution_tool_result content variant is unknown",
-                ));
+                )),
+                BashCodeExecutionToolResultContent::Error(_)
+                | BashCodeExecutionToolResultContent::Result(_) => Ok(()),
             }
-            Ok(())
         }
         InputContentBlock::TextEditorCodeExecutionToolResult(te) => {
             require_non_empty(
                 &te.tool_use_id,
                 "text_editor_code_execution_tool_result.tool_use_id",
             )?;
-            if matches!(te.content, TextEditorCodeExecutionToolResultContent::Unknown) {
-                return Err(E::custom(
+            match te.content {
+                TextEditorCodeExecutionToolResultContent::Unknown => Err(E::custom(
                     "Anthropic text_editor_code_execution_tool_result content variant is unknown",
-                ));
+                )),
+                TextEditorCodeExecutionToolResultContent::Error(_)
+                | TextEditorCodeExecutionToolResultContent::ViewResult(_)
+                | TextEditorCodeExecutionToolResultContent::CreateResult(_)
+                | TextEditorCodeExecutionToolResultContent::StrReplaceResult(_) => Ok(()),
             }
-            Ok(())
         }
         InputContentBlock::ToolSearchToolResult(ts) => {
             require_non_empty(&ts.tool_use_id, "tool_search_tool_result.tool_use_id")?;
-            if let ToolSearchToolResultContentParam::Result(res) = &ts.content {
-                for item in &res.tool_references {
-                    require_non_empty(&item.tool_name, "tool_reference.tool_name")?;
+            match &ts.content {
+                ToolSearchToolResultContentParam::Result(res) => {
+                    for item in &res.tool_references {
+                        require_non_empty(&item.tool_name, "tool_reference.tool_name")?;
+                    }
+                    Ok(())
                 }
+                ToolSearchToolResultContentParam::Error(_) => Ok(()),
             }
-            Ok(())
         }
         InputContentBlock::ContainerUpload(cu) => {
             require_non_empty(&cu.file_id, "container_upload.file_id")
         }
         InputContentBlock::AdvisorToolResult(adv) => {
             require_non_empty(&adv.tool_use_id, "advisor_tool_result.tool_use_id")?;
-            if matches!(adv.content, AdvisorToolResultContent::Unknown) {
-                return Err(E::custom(
+            match adv.content {
+                AdvisorToolResultContent::Unknown => Err(E::custom(
                     "Anthropic advisor_tool_result content variant is unknown",
-                ));
+                )),
+                AdvisorToolResultContent::Error(_)
+                | AdvisorToolResultContent::Result(_)
+                | AdvisorToolResultContent::RedactedResult(_) => Ok(()),
             }
-            Ok(())
         }
         InputContentBlock::McpToolUse(m) => {
             require_non_empty(&m.id, "mcp_tool_use.id")?;
@@ -449,15 +742,35 @@ fn validate_input_block<E: SerializeError>(block: &InputContentBlock) -> Result<
             require_non_empty(&m.server_name, "mcp_tool_use.server_name")
         }
         InputContentBlock::McpToolResult(mr) => {
-            require_non_empty(&mr.tool_use_id, "mcp_tool_result.tool_use_id")
+            require_non_empty(&mr.tool_use_id, "mcp_tool_result.tool_use_id")?;
+            match mr.content.as_ref() {
+                Some(McpToolResultContentParam::Blocks(blocks)) => {
+                    for tb in blocks {
+                        require_non_empty(&tb.text, "mcp_tool_result.content[].text")?;
+                        if forbid_citations {
+                            reject_user_citations(
+                                tb.citations.as_deref(),
+                                "mcp_tool_result.content[].citations",
+                            )?;
+                        }
+                    }
+                    Ok(())
+                }
+                Some(McpToolResultContentParam::Text(_)) | None => Ok(()),
+            }
         }
         InputContentBlock::McpToolListing(ml) => {
             require_non_empty(&ml.mcp_server_name, "mcp_tool_listing.mcp_server_name")
         }
         InputContentBlock::Compaction(c) => {
-            if let Some(changes) = c.tool_changes.as_ref() {
-                for change in changes {
-                    validate_tool_change(change)?;
+            match c.tool_changes.as_ref() {
+                Some(changes) => {
+                    for change in changes {
+                        validate_tool_change(change)?;
+                    }
+                }
+                None => {
+                    // 未附带工具变更列表。
                 }
             }
             Ok(())
@@ -549,30 +862,29 @@ fn validate_url_sources<E: SerializeError>(sources: Option<&WebFetchUrlSources>)
     let Some(sources) = sources else {
         return Ok(());
     };
-    if let Some(rule) = sources.client_tool_results.as_ref() {
-        validate_url_source_rule(rule)?;
+    match sources.client_tool_results.as_ref() {
+        Some(rule) => validate_url_source_rule(rule)?,
+        None => {
+            // 未配置客户端工具结果 URL 规则。
+        }
     }
-    if let Some(rule) = sources.server_tool_results.as_ref() {
-        validate_url_source_rule(rule)?;
+    match sources.server_tool_results.as_ref() {
+        Some(rule) => validate_url_source_rule(rule),
+        None => Ok(()),
     }
-    Ok(())
 }
 
-fn validate_web_fetch_common<E: SerializeError>(tool: &WebFetchTool) -> Result<(), E> {
-    validate_domains(
-        tool.allowed_domains.as_deref(),
-        tool.blocked_domains.as_deref(),
-        "web_fetch",
-    )?;
-    validate_positive_u32(tool.max_uses, "web_fetch.max_uses")?;
-    validate_positive_u64(tool.max_content_tokens, "web_fetch.max_content_tokens")?;
-    validate_url_sources(tool.url_sources.as_ref())
-}
-
-fn validate_strict_input_schema<E: SerializeError>(schema: &InputSchema) -> Result<(), E> {
-    let value = serde_json::to_value(schema)
-        .map_err(|err| E::custom(format!("invalid Anthropic tool input_schema: {err}")))?;
-    validate_value_strict_schema(&value, SchemaDialect::AnthropicStrict)
+fn validate_web_fetch_fields<E: SerializeError>(
+    allowed_domains: Option<&[String]>,
+    blocked_domains: Option<&[String]>,
+    max_uses: Option<u32>,
+    max_content_tokens: Option<u64>,
+    url_sources: Option<&WebFetchUrlSources>,
+) -> Result<(), E> {
+    validate_domains(allowed_domains, blocked_domains, "web_fetch")?;
+    validate_positive_u32(max_uses, "web_fetch.max_uses")?;
+    validate_positive_u64(max_content_tokens, "web_fetch.max_content_tokens")?;
+    validate_url_sources(url_sources)
 }
 
 pub(super) fn validate_tool<E: SerializeError>(tool: &Tool) -> Result<(), E> {
@@ -580,7 +892,7 @@ pub(super) fn validate_tool<E: SerializeError>(tool: &Tool) -> Result<(), E> {
         Tool::Custom(custom) => {
             require_non_empty(&custom.name, "tool.name")?;
             if custom.strict == Some(true) {
-                validate_strict_input_schema(&custom.input_schema)?;
+                validate_anthropic_input_schema(&custom.input_schema)?;
             }
             Ok(())
         }
@@ -600,9 +912,14 @@ pub(super) fn validate_tool<E: SerializeError>(tool: &Tool) -> Result<(), E> {
             }
             BuiltInTool::McpToolset(set) => {
                 require_non_empty(&set.mcp_server_name, "mcp_toolset.mcp_server_name")?;
-                if let Some(tools) = set.tools.as_ref() {
-                    for entry in tools {
-                        require_non_empty(&entry.name, "mcp_toolset.tools[].name")?;
+                match set.tools.as_ref() {
+                    Some(tools) => {
+                        for entry in tools {
+                            require_non_empty(&entry.name, "mcp_toolset.tools[].name")?;
+                        }
+                    }
+                    None => {
+                        // 未指定子工具覆写列表。
                     }
                 }
                 Ok(())
@@ -611,28 +928,28 @@ pub(super) fn validate_tool<E: SerializeError>(tool: &Tool) -> Result<(), E> {
                 validate_positive_u64(ed.max_characters, "text_editor.max_characters")
             }
             BuiltInTool::WebFetch20250910(wf) | BuiltInTool::WebFetch20260209(wf) => {
-                validate_web_fetch_common(wf)
-            }
-            BuiltInTool::WebFetch20260309(wf) => {
-                validate_domains(
+                validate_web_fetch_fields(
                     wf.allowed_domains.as_deref(),
                     wf.blocked_domains.as_deref(),
-                    "web_fetch",
-                )?;
-                validate_positive_u32(wf.max_uses, "web_fetch.max_uses")?;
-                validate_positive_u64(wf.max_content_tokens, "web_fetch.max_content_tokens")?;
-                validate_url_sources(wf.url_sources.as_ref())
+                    wf.max_uses,
+                    wf.max_content_tokens,
+                    wf.url_sources.as_ref(),
+                )
             }
-            BuiltInTool::WebFetch20260318(wf) => {
-                validate_domains(
-                    wf.allowed_domains.as_deref(),
-                    wf.blocked_domains.as_deref(),
-                    "web_fetch",
-                )?;
-                validate_positive_u32(wf.max_uses, "web_fetch.max_uses")?;
-                validate_positive_u64(wf.max_content_tokens, "web_fetch.max_content_tokens")?;
-                validate_url_sources(wf.url_sources.as_ref())
-            }
+            BuiltInTool::WebFetch20260309(wf) => validate_web_fetch_fields(
+                wf.allowed_domains.as_deref(),
+                wf.blocked_domains.as_deref(),
+                wf.max_uses,
+                wf.max_content_tokens,
+                wf.url_sources.as_ref(),
+            ),
+            BuiltInTool::WebFetch20260318(wf) => validate_web_fetch_fields(
+                wf.allowed_domains.as_deref(),
+                wf.blocked_domains.as_deref(),
+                wf.max_uses,
+                wf.max_content_tokens,
+                wf.url_sources.as_ref(),
+            ),
             BuiltInTool::WebSearch20250305(ws) | BuiltInTool::WebSearch20260209(ws) => {
                 validate_domains(
                     ws.allowed_domains.as_deref(),
@@ -649,7 +966,22 @@ pub(super) fn validate_tool<E: SerializeError>(tool: &Tool) -> Result<(), E> {
                 )?;
                 validate_positive_u32(ws.max_uses, "web_search.max_uses")
             }
-            _ => Ok(()),
+            BuiltInTool::Bash20241022(_)
+            | BuiltInTool::Bash20250124(_)
+            | BuiltInTool::BrowserToolset20260801(_)
+            | BuiltInTool::CodeExecution20250522(_)
+            | BuiltInTool::CodeExecution20250825(_)
+            | BuiltInTool::CodeExecution20260120(_)
+            | BuiltInTool::CodeExecution20260521(_)
+            | BuiltInTool::ComputerToolset20260801(_)
+            | BuiltInTool::Memory20250818(_)
+            | BuiltInTool::TextEditor20241022(_)
+            | BuiltInTool::TextEditor20250124(_)
+            | BuiltInTool::TextEditor20250429(_)
+            | BuiltInTool::ToolSearchToolBm25(_)
+            | BuiltInTool::ToolSearchToolBm2520251119(_)
+            | BuiltInTool::ToolSearchToolRegex(_)
+            | BuiltInTool::ToolSearchToolRegex20251119(_) => Ok(()),
         },
     }
 }
@@ -658,19 +990,24 @@ pub(super) fn validate_thinking<E: SerializeError>(
     thinking: ThinkingConfig,
     max_tokens: u32,
 ) -> Result<(), E> {
-    if let ThinkingConfig::Enabled { budget_tokens, .. } = thinking {
-        if budget_tokens < MIN_THINKING_BUDGET_TOKENS {
-            return Err(E::custom(format!(
-                "Anthropic thinking budget {budget_tokens} must be >= {MIN_THINKING_BUDGET_TOKENS}"
-            )));
+    match thinking {
+        ThinkingConfig::Enabled { budget_tokens, .. } => {
+            if budget_tokens < MIN_THINKING_BUDGET_TOKENS {
+                return Err(E::custom(format!(
+                    "Anthropic thinking budget {budget_tokens} must be >= {MIN_THINKING_BUDGET_TOKENS}"
+                )));
+            }
+            if budget_tokens >= max_tokens {
+                return Err(E::custom(format!(
+                    "Anthropic thinking budget {budget_tokens} must be < max_tokens {max_tokens}"
+                )));
+            }
+            Ok(())
         }
-        if budget_tokens >= max_tokens {
-            return Err(E::custom(format!(
-                "Anthropic thinking budget {budget_tokens} must be < max_tokens {max_tokens}"
-            )));
-        }
+        ThinkingConfig::Adaptive { .. }
+        | ThinkingConfig::BetweenTools
+        | ThinkingConfig::Disabled => Ok(()),
     }
-    Ok(())
 }
 
 pub(super) fn validate_tool_choice<E: SerializeError>(
@@ -691,7 +1028,7 @@ pub(super) fn validate_tool_choice<E: SerializeError>(
             "Anthropic forced tool_choice requires at least one tool definition",
         ));
     }
-    if forced && matches!(thinking, Some(ThinkingConfig::Enabled { .. })) {
+    if forced && super::is_manual_thinking(thinking) {
         return Err(E::custom(
             "Anthropic forced tool_choice is incompatible with manual budget thinking",
         ));
@@ -701,32 +1038,33 @@ pub(super) fn validate_tool_choice<E: SerializeError>(
 
 fn validate_task_budget<E: SerializeError>(budget: TokenTaskBudget) -> Result<(), E> {
     if budget.total == 0 {
-        return Err(E::custom("Anthropic output_config.task_budget.total must be >= 1"));
-    }
-    if let Some(remaining) = budget.remaining
-        && remaining > budget.total
-    {
         return Err(E::custom(
-            "Anthropic output_config.task_budget.remaining cannot exceed total",
+            "Anthropic output_config.task_budget.total must be >= 1",
         ));
     }
-    Ok(())
+    match budget.remaining {
+        Some(remaining) if remaining > budget.total => Err(E::custom(
+            "Anthropic output_config.task_budget.remaining cannot exceed total",
+        )),
+        Some(_) | None => Ok(()),
+    }
 }
 
 fn validate_output_config<E: SerializeError>(cfg: &OutputConfig) -> Result<(), E> {
-    if let Some(format) = cfg.format.as_ref() {
-        validate_json_output_format(format)?;
+    match cfg.format.as_ref() {
+        Some(format) => validate_json_output_format(format)?,
+        None => {
+            // 未配置结构化输出格式。
+        }
     }
-    if let Some(budget) = cfg.task_budget {
-        validate_task_budget(budget)?;
+    match cfg.task_budget {
+        Some(budget) => validate_task_budget(budget),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 fn validate_json_output_format<E: SerializeError>(fmt: &JsonOutputFormat) -> Result<(), E> {
-    let value = serde_json::to_value(&fmt.schema)
-        .map_err(|err| E::custom(format!("invalid Anthropic output schema: {err}")))?;
-    validate_value_strict_schema(&value, SchemaDialect::AnthropicStrict)
+    validate_map_strict_schema(&fmt.schema, SchemaDialect::AnthropicStrict)
 }
 
 fn validate_fallback_spec<E: SerializeError>(
@@ -734,45 +1072,35 @@ fn validate_fallback_spec<E: SerializeError>(
     base_max_tokens: u32,
 ) -> Result<(), E> {
     require_non_empty(&spec.model, "fallbacks[].model")?;
-    let effective_max = spec.max_tokens.unwrap_or(base_max_tokens);
-    if effective_max < MIN_MAX_TOKENS {
-        return Err(E::custom(format!(
-            "Anthropic fallbacks[].max_tokens must be >= {MIN_MAX_TOKENS}"
-        )));
+    let effective_max = match spec.max_tokens {
+        Some(limit) => limit,
+        None => base_max_tokens,
+    };
+    match spec.thinking {
+        Some(thinking) => validate_thinking(thinking, effective_max)?,
+        None => {
+            // 回退项未覆写 thinking 配置。
+        }
     }
-    if let Some(thinking) = spec.thinking {
-        validate_thinking(thinking, effective_max)?;
+    match spec.output_config.as_ref() {
+        Some(output_config) => validate_output_config(output_config),
+        None => Ok(()),
     }
-    if let Some(output_config) = spec.output_config.as_ref() {
-        validate_output_config(output_config)?;
-    }
-    Ok(())
 }
 
 fn validate_fallbacks<E: SerializeError>(
     fallbacks: &FallbacksParam,
     base_max_tokens: u32,
 ) -> Result<(), E> {
-    if let FallbacksParam::List(list) = fallbacks {
-        for spec in list {
-            validate_fallback_spec(spec, base_max_tokens)?;
+    match fallbacks {
+        FallbacksParam::Default(_) => Ok(()),
+        FallbacksParam::List(list) => {
+            for spec in list {
+                validate_fallback_spec(spec, base_max_tokens)?;
+            }
+            Ok(())
         }
     }
-    Ok(())
-}
-
-#[inline]
-pub(super) fn validate_cache_control<E: SerializeError>(
-    cc: Option<&CacheControl>,
-) -> Result<(), E> {
-    if let Some(ctrl) = cc
-        && ctrl.scope.is_some()
-    {
-        return Err(E::custom(
-            "Anthropic cache_control does not support the scope field in 2026-10-21 schema",
-        ));
-    }
-    Ok(())
 }
 
 #[inline]
@@ -785,54 +1113,14 @@ pub(super) fn validate_json_object<E: SerializeError>(value: &Value, field: &str
     Ok(())
 }
 
-fn validate_replay_caller<E: SerializeError>(caller: Option<&ReplayToolCaller>) -> Result<(), E> {
-    if matches!(caller, Some(ReplayToolCaller::Unknown)) {
-        return Err(E::custom(
-            "Anthropic replayed content block has unknown tool caller type",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_replay_citations<E: SerializeError>(
-    citations: Option<&[ReplayCitation]>,
-) -> Result<(), E> {
-    if let Some(list) = citations
-        && list.iter().any(|c| matches!(c, ReplayCitation::Unknown))
-    {
-        return Err(E::custom(
-            "Anthropic replayed text block contains unknown citation type",
-        ));
-    }
-    Ok(())
-}
-
-fn require_tag<E: SerializeError>(
-    actual: Option<&str>,
-    expected: &'static str,
-    field: &str,
-) -> Result<(), E> {
-    if actual != Some(expected) {
-        return Err(E::custom(format!(
-            "Anthropic replayed {field} requires type \"{expected}\""
-        )));
-    }
-    Ok(())
-}
-
 pub(super) fn validate_native_compaction_block<E: SerializeError>(
-    block: &ReplayCompactionBlock,
+    block: &CompactionBlock,
 ) -> Result<(), E> {
     let Some(changes) = block.tool_changes.as_ref() else {
         return Ok(());
     };
-    for raw in changes {
-        let parsed: ToolChangeBlock = serde_json::from_value(raw.clone()).map_err(|err| {
-            E::custom(format!(
-                "Anthropic replayed compaction.tool_changes entry is invalid: {err}"
-            ))
-        })?;
-        validate_tool_change(&parsed)?;
+    for change in changes {
+        validate_tool_change(change)?;
     }
     Ok(())
 }
@@ -841,205 +1129,144 @@ pub(super) fn validate_native_messages_block<E: SerializeError>(
     block: &MessagesContentBlock,
 ) -> Result<(), E> {
     match block {
-        MessagesContentBlock::Text(tb) => {
-            validate_cache_control(tb.cache_control.as_ref())?;
-            validate_replay_citations(tb.citations.as_deref())
-        }
+        MessagesContentBlock::Text(_) => Ok(()),
         MessagesContentBlock::ToolUse(tu) => {
-            validate_cache_control(tu.cache_control.as_ref())?;
-            validate_replay_caller(tu.caller.as_ref())?;
-            validate_json_object(&tu.input, "tool_use.input")
+            require_non_empty(&tu.id, "replayed tool_use.id")?;
+            require_non_empty(&tu.name, "replayed tool_use.name")
         }
         MessagesContentBlock::ServerToolUse(stu) => {
-            validate_cache_control(stu.cache_control.as_ref())?;
-            validate_replay_caller(stu.caller.as_ref())?;
-            if !matches!(
-                stu.name.as_str(),
-                "advisor"
-                    | "bash_code_execution"
-                    | "code_execution"
-                    | "text_editor_code_execution"
-                    | "tool_search_tool_bm25"
-                    | "tool_search_tool_regex"
-                    | "web_fetch"
-                    | "web_search"
-            ) {
-                return Err(E::custom(format!(
-                    "Anthropic replayed server_tool_use has unsupported name \"{}\"",
-                    stu.name
-                )));
-            }
-            validate_json_object(&stu.input, "server_tool_use.input")
+            require_non_empty(&stu.id, "replayed server_tool_use.id")?;
+            require_non_empty(stu.name.as_str(), "replayed server_tool_use.name")
         }
-        MessagesContentBlock::WebSearchToolResult(ws) => {
-            validate_cache_control(ws.cache_control.as_ref())?;
-            validate_replay_caller(ws.caller.as_ref())?;
-            match &ws.content {
-                ReplayWebSearchContent::Error(err) => require_tag(
-                    err.ty.as_deref(),
-                    "web_search_tool_result_error",
-                    "web_search_tool_result.content",
-                ),
-                ReplayWebSearchContent::Results(results) => {
-                    for item in results {
-                        require_tag(
-                            item.ty.as_deref(),
-                            "web_search_result",
-                            "web_search_tool_result.content[]",
-                        )?;
-                    }
-                    Ok(())
-                }
-            }
-        }
+        MessagesContentBlock::WebSearchToolResult(ws) => require_non_empty(
+            &ws.tool_use_id,
+            "replayed web_search_tool_result.tool_use_id",
+        ),
         MessagesContentBlock::WebFetchToolResult(wf) => {
-            validate_cache_control(wf.cache_control.as_ref())?;
-            validate_replay_caller(wf.caller.as_ref())?;
+            require_non_empty(
+                &wf.tool_use_id,
+                "replayed web_fetch_tool_result.tool_use_id",
+            )?;
             match &wf.content {
-                ReplayWebFetchContent::Error(_) => Ok(()),
-                ReplayWebFetchContent::Result(res) => {
-                    require_tag(
-                        res.content.ty.as_deref(),
-                        "document",
-                        "web_fetch_result.content",
-                    )?;
+                WebFetchToolResultContent::Error(_) => Ok(()),
+                WebFetchToolResultContent::Result(res) => {
+                    require_non_empty(&res.url, "replayed web_fetch_result.url")?;
                     match &res.content.source {
-                        ReplayDocumentSource::Base64 { media_type, .. }
-                            if media_type == "application/pdf" =>
-                        {
-                            Ok(())
+                        DocumentSource::Base64 { data, .. } | DocumentSource::Text { data, .. } => {
+                            require_non_empty(data, "replayed web_fetch_result.content.source.data")
                         }
-                        ReplayDocumentSource::Text { media_type, .. }
-                            if media_type == "text/plain" =>
-                        {
-                            Ok(())
-                        }
-                        _ => Err(E::custom(
-                            "Anthropic replayed web_fetch_result document source has unsupported type or media_type",
+                        DocumentSource::Unknown => Err(E::custom(
+                            "Anthropic replayed web_fetch_result document source has unsupported type",
                         )),
                     }
                 }
-                ReplayWebFetchContent::Unknown => Err(E::custom(
+                WebFetchToolResultContent::Unknown => Err(E::custom(
                     "Anthropic replayed web_fetch_tool_result has unknown content variant",
                 )),
             }
         }
         MessagesContentBlock::CodeExecutionToolResult(ce) => {
-            validate_cache_control(ce.cache_control.as_ref())?;
+            require_non_empty(
+                &ce.tool_use_id,
+                "replayed code_execution_tool_result.tool_use_id",
+            )?;
             match &ce.content {
-                ReplayCodeExecContent::Error(_) => Ok(()),
-                ReplayCodeExecContent::Result(r) => {
-                    for item in &r.content {
-                        require_tag(
-                            item.ty.as_deref(),
-                            "code_execution_output",
-                            "code_execution_result.content[]",
-                        )?;
-                    }
-                    Ok(())
-                }
-                ReplayCodeExecContent::EncryptedResult(r) => {
-                    for item in &r.content {
-                        require_tag(
-                            item.ty.as_deref(),
-                            "code_execution_output",
-                            "encrypted_code_execution_result.content[]",
-                        )?;
-                    }
-                    Ok(())
-                }
-                ReplayCodeExecContent::Unknown => Err(E::custom(
+                CodeExecutionToolResultContent::Error(_)
+                | CodeExecutionToolResultContent::Result(_)
+                | CodeExecutionToolResultContent::EncryptedResult(_) => Ok(()),
+                CodeExecutionToolResultContent::Unknown => Err(E::custom(
                     "Anthropic replayed code_execution_tool_result has unknown content variant",
                 )),
             }
         }
         MessagesContentBlock::BashCodeExecutionToolResult(b) => {
-            validate_cache_control(b.cache_control.as_ref())?;
+            require_non_empty(
+                &b.tool_use_id,
+                "replayed bash_code_execution_tool_result.tool_use_id",
+            )?;
             match &b.content {
-                ReplayBashContent::Error(_) => Ok(()),
-                ReplayBashContent::Result(r) => {
-                    for item in &r.content {
-                        require_tag(
-                            item.ty.as_deref(),
-                            "bash_code_execution_output",
-                            "bash_code_execution_result.content[]",
-                        )?;
-                    }
-                    Ok(())
-                }
-                ReplayBashContent::Unknown => Err(E::custom(
+                BashCodeExecutionToolResultContent::Error(_)
+                | BashCodeExecutionToolResultContent::Result(_) => Ok(()),
+                BashCodeExecutionToolResultContent::Unknown => Err(E::custom(
                     "Anthropic replayed bash_code_execution_tool_result has unknown content variant",
                 )),
             }
         }
         MessagesContentBlock::TextEditorCodeExecutionToolResult(te) => {
-            validate_cache_control(te.cache_control.as_ref())?;
-            if matches!(te.content, ReplayTextEditorContent::Unknown) {
-                return Err(E::custom(
+            require_non_empty(
+                &te.tool_use_id,
+                "replayed text_editor_code_execution_tool_result.tool_use_id",
+            )?;
+            match &te.content {
+                TextEditorCodeExecutionToolResultContent::Error(_)
+                | TextEditorCodeExecutionToolResultContent::ViewResult(_)
+                | TextEditorCodeExecutionToolResultContent::CreateResult(_)
+                | TextEditorCodeExecutionToolResultContent::StrReplaceResult(_) => Ok(()),
+                TextEditorCodeExecutionToolResultContent::Unknown => Err(E::custom(
                     "Anthropic replayed text_editor_code_execution_tool_result has unknown content variant",
-                ));
+                )),
             }
-            Ok(())
         }
         MessagesContentBlock::ToolSearchToolResult(ts) => {
-            validate_cache_control(ts.cache_control.as_ref())?;
+            require_non_empty(
+                &ts.tool_use_id,
+                "replayed tool_search_tool_result.tool_use_id",
+            )?;
             match &ts.content {
-                ReplayToolSearchContent::Error(_) => Ok(()),
-                ReplayToolSearchContent::Result(r) => {
-                    for item in &r.tool_references {
-                        require_tag(
-                            item.ty.as_deref(),
-                            "tool_reference",
-                            "tool_search_tool_search_result.tool_references[]",
+                ToolSearchToolResultContent::Error(_) => Ok(()),
+                ToolSearchToolResultContent::Result(res) => {
+                    for item in &res.tool_references {
+                        require_non_empty(
+                            &item.tool_name,
+                            "replayed tool_search_tool_result.tool_name",
                         )?;
                     }
                     Ok(())
                 }
-                ReplayToolSearchContent::Unknown => Err(E::custom(
+                ToolSearchToolResultContent::Unknown => Err(E::custom(
                     "Anthropic replayed tool_search_tool_result has unknown content variant",
                 )),
             }
         }
         MessagesContentBlock::ContainerUpload(cu) => {
-            validate_cache_control(cu.cache_control.as_ref())
+            require_non_empty(&cu.file_id, "replayed container_upload.file_id")
         }
         MessagesContentBlock::AdvisorToolResult(adv) => {
-            validate_cache_control(adv.cache_control.as_ref())?;
-            if matches!(adv.content, ReplayAdvisorContent::Unknown) {
-                return Err(E::custom(
+            require_non_empty(&adv.tool_use_id, "replayed advisor_tool_result.tool_use_id")?;
+            match &adv.content {
+                AdvisorToolResultContent::Error(_)
+                | AdvisorToolResultContent::Result(_)
+                | AdvisorToolResultContent::RedactedResult(_) => Ok(()),
+                AdvisorToolResultContent::Unknown => Err(E::custom(
                     "Anthropic replayed advisor_tool_result has unknown content variant",
-                ));
+                )),
             }
-            Ok(())
         }
         MessagesContentBlock::McpToolUse(m) => {
-            validate_cache_control(m.cache_control.as_ref())?;
-            validate_json_object(&m.input, "mcp_tool_use.input")
+            require_non_empty(&m.id, "replayed mcp_tool_use.id")?;
+            require_non_empty(&m.name, "replayed mcp_tool_use.name")?;
+            require_non_empty(&m.server_name, "replayed mcp_tool_use.server_name")
         }
         MessagesContentBlock::McpToolResult(mr) => {
-            validate_cache_control(mr.cache_control.as_ref())?;
-            if let ReplayMcpResultContent::Blocks(blocks) = &mr.content {
-                for item in blocks {
-                    require_tag(item.ty.as_deref(), "text", "mcp_tool_result.content[]")?;
-                    validate_replay_citations(item.citations.as_deref())?;
+            require_non_empty(&mr.tool_use_id, "replayed mcp_tool_result.tool_use_id")?;
+            match &mr.content {
+                McpToolResultContent::Text(_) => Ok(()),
+                McpToolResultContent::Blocks(blocks) => {
+                    for item in blocks {
+                        require_non_empty(&item.text, "replayed mcp_tool_result.content[].text")?;
+                    }
+                    Ok(())
                 }
             }
-            Ok(())
         }
-        MessagesContentBlock::McpToolListing(ml) => {
-            for tool in &ml.tools {
-                validate_json_object(&tool.input_schema, "mcp_tool_listing.tools[].input_schema")?;
-            }
-            Ok(())
-        }
+        MessagesContentBlock::McpToolListing(ml) => require_non_empty(
+            &ml.mcp_server_name,
+            "replayed mcp_tool_listing.mcp_server_name",
+        ),
         MessagesContentBlock::Compaction(c) => validate_native_compaction_block(c),
         MessagesContentBlock::Fallback(fb) => {
-            if fb.trigger.ty != "refusal" {
-                return Err(E::custom(
-                    "Anthropic replayed fallback.trigger requires type \"refusal\"",
-                ));
-            }
-            Ok(())
+            require_non_empty(&fb.from.model, "replayed fallback.from.model")?;
+            require_non_empty(&fb.to.model, "replayed fallback.to.model")
         }
         MessagesContentBlock::Thinking(_)
         | MessagesContentBlock::RedactedThinking(_)
