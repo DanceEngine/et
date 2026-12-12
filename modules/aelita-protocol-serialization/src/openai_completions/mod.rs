@@ -6,6 +6,7 @@ mod validate;
 
 use std::collections::BTreeMap;
 
+use aelita_json::{SchemaDialect, validate_raw_json_object};
 use aelita_protocol::openai::completions::request::{
     ChatCompletionAudioParam, ChatCompletionPredictionContent, ChatCompletionStreamOptions,
     ChatModality, ChatModerationConfig, ChatPromptCacheOptions, ChatPromptCacheRetention,
@@ -30,7 +31,6 @@ use crate::config::{
     ReasoningLevel, RequestMode, SerializationRequest, ServiceTier, StopSequences, TextVerbosity,
     ToolDefSource, ToolDefinition, ToolSchemaRef, ToolsConfig, has_function_named,
 };
-use crate::json_schema::{SchemaDialect, validate_raw_json_object};
 use crate::openai_common::{
     OpenAiJsonSchemaPayload, validate_openai_output_format, validate_prompt_cache_key,
 };
@@ -664,7 +664,9 @@ impl Serialize for OpenAIToolFunctionView<'_> {
                 ToolSchemaRef::Value(_) => {
                     // 非 strict 模式仅要求参数 Schema 为 JSON 对象。
                 }
-                ToolSchemaRef::RawJson(raw) => validate_raw_json_object::<S::Error>(raw)?,
+                ToolSchemaRef::RawJson(raw) => {
+                    validate_raw_json_object(raw).map_err(S::Error::custom)?
+                }
             }
         }
         OpenAIToolFunctionPayload {

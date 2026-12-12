@@ -1,0 +1,17 @@
+[package]
+name = "aelita-json"
+version = "0.1.0"
+edition.workspace = true
+description = "JSON 快速序列化、紧凑格式化、语法与结构化输出 Schema 校验"
+
+[dependencies]
+aelita-protocol.workspace = true
+itoa = "1.0.19"
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+smallvec.workspace = true
+thiserror.workspace = true
+zmij = "1.0.23"
+
+[lints]
+workspace = true

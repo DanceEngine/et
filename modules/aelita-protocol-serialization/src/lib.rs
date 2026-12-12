@@ -5,8 +5,6 @@ mod capacity;
 mod common;
 mod config;
 mod error;
-mod fast_json;
-mod json_schema;
 mod openai_common;
 mod openai_completions;
 mod openai_responses;
@@ -48,7 +46,6 @@ pub use openai_completions::CreateChatCompletionRequestView as OpenAiChatComplet
 pub use openai_responses::CreateResponseRequestView as OpenAiResponsesRequestView;
 
 use anthropic::{AnthropicView, CreateMessageRequestView};
-use fast_json::FastJsonSerializer;
 use openai_completions::{CreateChatCompletionRequestView, OpenAICompletionView};
 use openai_responses::{CreateResponseRequestView, OpenAIResponsesView};
 
@@ -93,32 +90,6 @@ impl<'a> SerializationRequest<'a> {
     }
 }
 
-struct TruncateOnDrop<'a> {
-    buf: &'a mut Vec<u8>,
-    start_len: usize,
-    armed: bool,
-}
-
-impl Drop for TruncateOnDrop<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            self.buf.truncate(self.start_len);
-        }
-    }
-}
-
-fn serialize_view_into<T: Serialize>(view: &T, buf: &mut Vec<u8>) -> Result<(), SerializationError> {
-    let mut guard = TruncateOnDrop {
-        start_len: buf.len(),
-        buf,
-        armed: true,
-    };
-    let mut ser = FastJsonSerializer::new(guard.buf);
-    view.serialize(&mut ser)?;
-    guard.armed = false;
-    Ok(())
-}
-
 pub fn serialize_request(
     protocol: ApiProtocol,
     request: &SerializationRequest<'_>,
@@ -140,7 +111,8 @@ pub fn serialize_request_into(
     request: &SerializationRequest<'_>,
     buf: &mut Vec<u8>,
 ) -> Result<(), SerializationError> {
-    serialize_view_into(&ProtocolRequestView::new(protocol, request), buf)
+    aelita_json::serialize_into(&ProtocolRequestView::new(protocol, request), buf)
+        .map_err(SerializationError::from)
 }
 
 pub fn serialize_request_to_writer<W: Write>(
@@ -148,8 +120,8 @@ pub fn serialize_request_to_writer<W: Write>(
     request: &SerializationRequest<'_>,
     writer: W,
 ) -> Result<(), SerializationError> {
-    serde_json::to_writer(writer, &ProtocolRequestView::new(protocol, request))?;
-    Ok(())
+    aelita_json::to_writer(writer, &ProtocolRequestView::new(protocol, request))
+        .map_err(SerializationError::from)
 }
 
 pub fn serialize_openai_responses_request(
@@ -164,7 +136,8 @@ pub fn serialize_openai_responses_request_into(
     request: &CreateResponseRequest,
     buf: &mut Vec<u8>,
 ) -> Result<(), SerializationError> {
-    serialize_view_into(&CreateResponseRequestView::new(request), buf)
+    aelita_json::serialize_into(&CreateResponseRequestView::new(request), buf)
+        .map_err(SerializationError::from)
 }
 
 pub fn serialize_anthropic_messages_request(
@@ -179,7 +152,8 @@ pub fn serialize_anthropic_messages_request_into(
     request: &CreateMessageRequest,
     buf: &mut Vec<u8>,
 ) -> Result<(), SerializationError> {
-    serialize_view_into(&CreateMessageRequestView::new(request), buf)
+    aelita_json::serialize_into(&CreateMessageRequestView::new(request), buf)
+        .map_err(SerializationError::from)
 }
 
 pub fn serialize_openai_chat_completions_request(
@@ -194,5 +168,6 @@ pub fn serialize_openai_chat_completions_request_into(
     request: &CreateChatCompletionRequest,
     buf: &mut Vec<u8>,
 ) -> Result<(), SerializationError> {
-    serialize_view_into(&CreateChatCompletionRequestView::new(request), buf)
+    aelita_json::serialize_into(&CreateChatCompletionRequestView::new(request), buf)
+        .map_err(SerializationError::from)
 }

@@ -6,6 +6,7 @@ mod validate;
 
 use std::collections::BTreeMap;
 
+use aelita_json::{SchemaDialect, validate_raw_json_object};
 use aelita_protocol::openai::responses::request::{
     BackgroundOptions, ContextManagementEntry, ConversationParam, CreateResponseRequest,
     MAX_METADATA_ENTRIES, MAX_METADATA_VALUE_LEN, MAX_SAFETY_IDENTIFIER_LEN, RequestAccessPrograms,
@@ -35,7 +36,6 @@ use crate::config::{
     ServiceTier, Temperature, TextVerbosity, ToolDefinition, ToolSchemaRef, ToolsConfig, TopP,
     WebSocketFrame, WebSocketMetadata, has_function_named,
 };
-use crate::json_schema::{SchemaDialect, validate_raw_json_object};
 use crate::openai_common::{
     OpenAiJsonSchemaPayload, OpenAiTextPart, openai_service_tier_wire,
     validate_openai_output_format, validate_prompt_cache_key,
@@ -997,7 +997,7 @@ fn validate_schema_ref_is_object<E: SerializeError>(
             "OpenAI Responses function tool {field} must be a JSON object"
         ))),
         ToolSchemaRef::Value(_) => Ok(()),
-        ToolSchemaRef::RawJson(raw) => validate_raw_json_object::<E>(raw),
+        ToolSchemaRef::RawJson(raw) => validate_raw_json_object(raw).map_err(E::custom),
     }
 }
 

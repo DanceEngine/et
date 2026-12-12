@@ -9,7 +9,7 @@
 
 - **静默吞功能**：初版在 Anthropic 协议下直接忽略 `OutputFormat::JsonObject`，未返回错误，导致调用方请求 JSON 输出却静默退化为普通文本。
 - **擅自篡改用户输入**：被指出后新增 `StrictSchemaView`，在序列化阶段私自改写调用方传入的 JSON Schema，而非按协议约束做只读校验。
-- **当前状态**：已删除 `StrictSchemaView`，改为只读前置校验（[json_schema.rs](src/json_schema.rs)），Anthropic 遇到 `JsonObject` 显式报错。
+- **当前状态**：已删除 `StrictSchemaView`，改为只读前置校验（[json_schema.rs](../aelita-json/src/json_schema.rs)），Anthropic 遇到 `JsonObject` 显式报错。
 
 ---
 

@@ -5,6 +5,7 @@
     clippy::str_to_string
 )]
 
+use std::io::ErrorKind;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
@@ -33,7 +34,8 @@ use aelita_protocol::openai::responses::items::{
 use aelita_protocol_serialization::{
     ApiProtocol, CacheControlEphemeral as CacheControl, ConfigError, Context, HostedTool,
     InferenceConfig, JsonSchemaFormat, MaxOutputTokens, OutputFormat, ReasoningConfig,
-    ReasoningEffort, ReasoningSummary, RequestMode, SchemaName, SerializationRequest, ServiceTier,
+    ReasoningEffort, ReasoningSummary, RequestMode, SchemaName, SerializationError,
+    SerializationRequest, ServiceTier,
     StopSequences, Temperature, TextVerbosity, ThinkingBudget, ToolChoice, ToolDefSource,
     ToolDefinition, ToolSpec, ToolsConfig, TopP, WebSocketFrame, WebSocketMetadata,
     serialize_request, serialize_request_bytes, serialize_request_into,
@@ -1638,7 +1640,7 @@ fn fast_json_escape_simd_boundaries_and_surrogate_rfc8259_parity() {
     let dense = "fn a() { let s = \"hello\\nworld\"; }\n".repeat(16);
 
     for len in [
-        0usize, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 257,
+        0usize, 1, 15, 16, 17, 31, 32, 33, 39, 40, 41, 63, 64, 65, 71, 72, 73, 127, 128, 129, 257,
     ] {
         let clean = "A".repeat(len);
         let tail = format!("{clean}\n");
@@ -1650,6 +1652,41 @@ fn fast_json_escape_simd_boundaries_and_surrogate_rfc8259_parity() {
             let fast = serialize_request(ApiProtocol::OpenAiResponses, &req).unwrap();
             let reference = serde_json::to_vec(&req.view(ApiProtocol::OpenAiResponses)).unwrap();
             assert_eq!(fast, reference, "SIMD/escape drift at len={len}");
+        }
+    }
+
+    // 用真实协议文档和请求定义覆盖跨块 UTF-8、连续引号和换行。
+    // 分别覆盖重新扩容、少一个字节和容量恰好够用的缓冲区，核对前缀及全部正文。
+    let mut ctx = Context::new();
+    for document in [
+        include_str!("../Doc/序列化契约.md"),
+        include_str!("official_schemas/openai_chat_completions.schema.json"),
+    ] {
+        ctx.push(make_user_item(vec![PromptContent::text(document)]));
+    }
+    let req = SerializationRequest::new(&ctx, &cfg);
+    for protocol in [
+        ApiProtocol::OpenAiResponses,
+        ApiProtocol::OpenAiChatCompletions,
+        ApiProtocol::AnthropicMessages,
+    ] {
+        let expected = serde_json::to_vec(&req.view(protocol)).unwrap();
+        // 使用标准库的定长切片作为输出流，写到正文中途耗尽容量时应返回原始 I/O 错误。
+        let mut stream = vec![0; expected.len()];
+        let short = expected.len() / 2;
+        let SerializationError::Json(error) =
+            serialize_request_to_writer(protocol, &req, &mut stream[..short]).unwrap_err();
+        assert_eq!(error.io_error_kind(), Some(ErrorKind::WriteZero));
+        assert_eq!(stream[..short], expected[..short]);
+        serialize_request_to_writer(protocol, &req, stream.as_mut_slice()).unwrap();
+        assert_eq!(stream, expected);
+        for spare in [0, expected.len() - 1, expected.len()] {
+            let mut buffer = Vec::with_capacity(expected.len() + spare);
+            buffer.extend_from_slice(&expected);
+            serialize_request_into(protocol, &req, &mut buffer).unwrap();
+            let (prefix, appended) = buffer.split_at(expected.len());
+            assert_eq!(prefix, expected);
+            assert_eq!(appended, expected);
         }
     }
 

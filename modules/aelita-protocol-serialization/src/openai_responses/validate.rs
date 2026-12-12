@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use aelita_json::{SchemaDialect, validate_map_strict_schema, validate_value_strict_schema};
 use aelita_protocol::openai::responses::input::{
     AdditionalToolsInputRole, ConfigurationUpdateTextFormat, EasyInputMessageContent, InputItem,
     InputShellEnvironment, ResponseInputContent, ResponseOutputMessageContent,
@@ -30,7 +31,6 @@ use serde::ser::Error as SerializeError;
 
 use super::input::ResponsesContextScan;
 use crate::config::SchemaName;
-use crate::json_schema::{SchemaDialect, validate_map_strict_schema, validate_value_strict_schema};
 use crate::openai_common::validate_prompt_cache_key;
 
 const MAX_FILE_SEARCH_ATTRIBUTE_STR_LEN: usize = 512;
@@ -415,7 +415,8 @@ pub(super) fn validate_tool<E: SerializeError>(tool: &Tool) -> Result<(), E> {
                         "OpenAI Responses strict function tool requires parameters schema",
                     ));
                 };
-                validate_map_strict_schema(params, SchemaDialect::OpenAiStrict)?;
+                validate_map_strict_schema(params, SchemaDialect::OpenAiStrict)
+                    .map_err(E::custom)?;
             }
         }
         Tool::FileSearch(fs) => match fs.max_num_results {
@@ -632,7 +633,8 @@ pub(super) fn validate_tool<E: SerializeError>(tool: &Tool) -> Result<(), E> {
                                     "OpenAI Responses strict namespace function tool requires parameters schema",
                                 ));
                             };
-                            validate_value_strict_schema(params, SchemaDialect::OpenAiStrict)?;
+                            validate_value_strict_schema(params, SchemaDialect::OpenAiStrict)
+                                .map_err(E::custom)?;
                         }
                     }
                     NamespaceTool::Custom(custom) => {
@@ -868,7 +870,8 @@ fn validate_input_item<E: SerializeError>(
                     ))
                 })?;
                 if *strict == Some(true) {
-                    validate_map_strict_schema(schema, SchemaDialect::OpenAiStrict)?;
+                    validate_map_strict_schema(schema, SchemaDialect::OpenAiStrict)
+                        .map_err(E::custom)?;
                 }
             }
             Some(ConfigurationUpdateTextFormat::Unknown) => {
@@ -1209,7 +1212,8 @@ pub(super) fn validate_create_request<E: SerializeError>(
                 E::custom(format!("OpenAI Responses text.format.name invalid: {err}"))
             })?;
             if *strict == Some(true) {
-                validate_map_strict_schema(schema, SchemaDialect::OpenAiStrict)?;
+                validate_map_strict_schema(schema, SchemaDialect::OpenAiStrict)
+                    .map_err(E::custom)?;
             }
         }
         Some(ResponseTextFormat::Unknown) => {

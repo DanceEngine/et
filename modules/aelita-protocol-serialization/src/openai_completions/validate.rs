@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use aelita_json::{SchemaDialect, validate_map_strict_schema};
 use aelita_protocol::openai::completions::input::{
     AssistantContentPart, AssistantMessageContent, ChatCompletionMessageParam, FileInput,
     RequestToolCall, StandaloneTextContentPart, TextOrParts, UserContentPart, UserMessageContent,
@@ -24,7 +25,6 @@ use serde::ser::Error as SerializeError;
 
 use super::OpenAIToolSeqView;
 use crate::config::SchemaName;
-use crate::json_schema::{SchemaDialect, validate_map_strict_schema};
 use crate::openai_common::validate_prompt_cache_key;
 
 pub(super) fn is_valid_openai_tool_name(name: &str) -> bool {
@@ -337,7 +337,8 @@ fn validate_tools<E: SerializeError>(tools: &[ChatCompletionTool]) -> Result<(),
                 require_valid_tool_name(&function.name, "tools[].function.name")?;
                 match function.parameters.as_ref() {
                     Some(params) if function.strict == Some(true) => {
-                        validate_map_strict_schema(params, SchemaDialect::OpenAiStrict)?;
+                        validate_map_strict_schema(params, SchemaDialect::OpenAiStrict)
+                            .map_err(E::custom)?;
                     }
                     Some(_) | None => {
                         // parameters 可省略，表示无参数函数。非严格模式只需对象类型。
@@ -485,7 +486,8 @@ fn validate_response_format<E: SerializeError>(format: &ChatResponseFormat) -> R
                         "OpenAI Chat Completions strict response_format.json_schema requires schema",
                     ));
                 };
-                validate_map_strict_schema(schema, SchemaDialect::OpenAiStrict)?;
+                validate_map_strict_schema(schema, SchemaDialect::OpenAiStrict)
+                    .map_err(E::custom)?;
             }
             // 非 strict 模式下 `BTreeMap<String, Value>` 已保证为 JSON 对象，不强行要求根部 `"type": "object"`。
             Ok(())

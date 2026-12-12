@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt::{self, Display, Formatter};
 
+use aelita_json::{fmt_json_map, fmt_json_value, is_valid_json};
 use aelita_protocol::anthropic::types::content::CompactionBlock as AnthropicCompactionBlock;
 use aelita_protocol::openai::responses::compaction::CompactItem as ResponsesCompactItem;
 use aelita_protocol::openai::responses::items::WebSearchAction;
@@ -16,8 +17,6 @@ use aelita_types::protocol::ApiProtocol;
 use aelita_types::truncate_bytes;
 use serde::{Serialize, Serializer};
 use serde_json::Value;
-
-use crate::fast_json::{fmt_json_map, fmt_json_value, is_valid_json};
 
 pub(crate) const fn is_json_ws(byte: u8) -> bool {
     byte == b' ' || byte == b'\t' || byte == b'\n' || byte == b'\r'

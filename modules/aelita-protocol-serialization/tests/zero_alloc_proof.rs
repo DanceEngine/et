@@ -23,7 +23,7 @@ use aelita_protocol_serialization::{
     JsonSchemaFormat, MaxOutputTokens, OutputFormat, ReasoningConfig, ReasoningEffort,
     ReasoningSummary, RequestMode, SchemaName, SerializationRequest, ServiceTier, StopSequences,
     Temperature, TextVerbosity, ToolChoice, ToolDefinition, ToolSpec, ToolsConfig, TopP,
-    WebSocketFrame, WebSocketMetadata, serialize_request_into,
+    WebSocketFrame, WebSocketMetadata, serialize_request_into, serialize_request_to_writer,
 };
 use aelita_types::basic_types::{
     ContentBlock, File, Image, ImageDetail, ImageMediaType, ToolExecOutput, ToolInput, ToolUse,
@@ -458,5 +458,13 @@ fn zero_heap_allocations_across_all_three_protocols_and_variants() {
             serde_json::to_vec(&req_raw.view(proto)).unwrap(),
             "FastJsonSerializer drifted on RawJson strict:true for {proto:?}"
         );
+
+        // 外部流只有恰好容纳正文的空间，编码期间不能分配中间请求体。
+        let mut stream = vec![0; buf.len()];
+        let allocs = measure_allocs(|| {
+            serialize_request_to_writer(proto, &req_raw, stream.as_mut_slice()).unwrap();
+        });
+        assert_eq!(allocs, 0, "{proto:?} 写入外部流时产生了堆分配");
+        assert_eq!(stream, buf);
     }
 }

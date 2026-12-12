@@ -5,6 +5,7 @@ members = [
     "modules/aelita-compaction",
     "modules/aelita-events",
     "modules/aelita-hooks",
+    "modules/aelita-json",
     "modules/aelita-path-uri",
     "modules/aelita-permission",
     "modules/aelita-protocol",
@@ -211,6 +212,7 @@ aelita-apply-patch = { path = "modules/agent-builtin -tools/aelita-apply-patch" 
 aelita-compaction = { path = "modules/aelita-compaction" }
 aelita-events = { path = "modules/aelita-events" }
 aelita-hooks = { path = "modules/aelita-hooks" }
+aelita-json = { path = "modules/aelita-json" }
 aelita-path-uri = { path = "modules/aelita-path-uri" }
 aelita-permission = { path = "modules/aelita-permission" }
 aelita-protocol = { path = "modules/aelita-protocol" }

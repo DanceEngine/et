@@ -6,6 +6,10 @@ mod document;
 mod messages;
 mod validate;
 
+use aelita_json::{
+    SchemaDialect, validate_raw_root_object_schema, validate_root_object_schema,
+    validate_value_strict_schema,
+};
 use aelita_protocol::anthropic::types::content::ContentBlock as MessagesContentBlock;
 use aelita_protocol::anthropic::types::input::{
     InputContentBlock, MessageContent, MessageParam, SystemPromptParam,
@@ -40,10 +44,6 @@ use crate::config::{
     JsonSchemaFormat, OutputFormat, ReasoningConfig, ReasoningLevel, RequestMode,
     SerializationRequest, ServiceTier, StopSequences, ToolDefinition, ToolSchemaRef, ToolsConfig,
     has_function_named,
-};
-use crate::json_schema::{
-    SchemaDialect, validate_raw_root_object_schema, validate_root_object_schema,
-    validate_value_strict_schema,
 };
 
 use messages::{AnthropicMessagesView, item_anthropic_role, messages_block_is_sendable};
@@ -495,7 +495,8 @@ impl Serialize for AnthropicView<'_> {
             // Messages 只支持带显式 Schema 的结构化输出。
             None | Some(OutputFormat::Text | OutputFormat::JsonObject) => None,
             Some(OutputFormat::JsonSchema(JsonSchemaFormat { schema, .. })) => {
-                validate_value_strict_schema::<S::Error>(schema, SchemaDialect::AnthropicStrict)?;
+                validate_value_strict_schema(schema, SchemaDialect::AnthropicStrict)
+                    .map_err(S::Error::custom)?;
                 Some(*schema)
             }
         };
@@ -1274,8 +1275,12 @@ impl Serialize for AnthropicToolDefView<'_> {
                 .validate_strict::<S::Error>(SchemaDialect::AnthropicStrict)?;
         } else {
             match self.0.parameters {
-                ToolSchemaRef::Value(v) => validate_root_object_schema::<S::Error>(v)?,
-                ToolSchemaRef::RawJson(raw) => validate_raw_root_object_schema::<S::Error>(raw)?,
+                ToolSchemaRef::Value(v) => {
+                    validate_root_object_schema(v).map_err(S::Error::custom)?
+                }
+                ToolSchemaRef::RawJson(raw) => {
+                    validate_raw_root_object_schema(raw).map_err(S::Error::custom)?
+                }
             }
         }
         AnthropicToolDefPayload {

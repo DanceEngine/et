@@ -3,6 +3,9 @@
 use std::fmt::Debug;
 use std::sync::Arc;
 
+use aelita_json::{
+    SchemaDialect, is_valid_json, validate_raw_strict_schema, validate_value_strict_schema,
+};
 use aelita_protocol::anthropic::types::request::AnthropicRequestOptions;
 use aelita_protocol::anthropic::types::tools::{CacheControlEphemeral, Tool as AnthropicTool};
 use aelita_protocol::openai::completions::request::ChatCompletionRequestOptions;
@@ -21,8 +24,6 @@ use serde::{
 use serde_json::Value;
 
 use crate::error::ConfigError;
-use crate::fast_json::is_valid_json;
-use crate::json_schema::{SchemaDialect, validate_raw_strict_schema, validate_value_strict_schema};
 
 #[nutype(
     validate(finite, greater_or_equal = 0.0, less_or_equal = 2.0),
@@ -231,6 +232,7 @@ impl<'a> ToolSchemaRef<'a> {
             Self::Value(v) => validate_value_strict_schema(v, dialect),
             Self::RawJson(raw) => validate_raw_strict_schema(raw, dialect),
         }
+        .map_err(E::custom)
     }
 }
 

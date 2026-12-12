@@ -1,10 +1,10 @@
 //! `OpenAI` Chat Completions 与 Responses 共享的线协议映射与结构化输出视图。
 
+use aelita_json::{SchemaDialect, validate_value_strict_schema};
 use serde::{Serialize, ser::Error as SerializeError};
 use serde_json::Value;
 
 use crate::config::{JsonSchemaFormat, OutputFormat, SchemaName, ServiceTier};
-use crate::json_schema::{SchemaDialect, validate_value_strict_schema};
 
 // 原生请求可在流式与普通 HTTP 之间复用。只在需要去掉 stream_options 时
 // 借用各字段直接写出，完整解构使新增的协议字段在编译时得到检查。
@@ -105,7 +105,7 @@ pub(crate) fn validate_openai_output_format<E: SerializeError>(
             schema,
             strict: true,
             ..
-        }) => validate_value_strict_schema(schema, SchemaDialect::OpenAiStrict),
+        }) => validate_value_strict_schema(schema, SchemaDialect::OpenAiStrict).map_err(E::custom),
         OutputFormat::JsonSchema(JsonSchemaFormat {
             schema,
             strict: false,

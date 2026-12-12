@@ -1,5 +1,6 @@
 //! Anthropic Messages (`2026-10-21`) 请求与历史回放块边界校验。
 
+use aelita_json::{SchemaDialect, validate_anthropic_input_schema, validate_map_strict_schema};
 use aelita_protocol::anthropic::types::content::{
     AdvisorToolResultContent, BashCodeExecutionToolResultContent, CodeExecutionToolResultContent,
     CompactionBlock, ContentBlock as MessagesContentBlock, DocumentSource, McpToolResultContent,
@@ -25,10 +26,6 @@ use aelita_protocol::anthropic::types::tools::{
 };
 use serde::ser::Error as SerializeError;
 use serde_json::Value;
-
-use crate::json_schema::{
-    SchemaDialect, validate_anthropic_input_schema, validate_map_strict_schema,
-};
 
 fn require_non_empty<E: SerializeError>(value: &str, field: &str) -> Result<(), E> {
     if value.is_empty() {
@@ -961,7 +958,7 @@ pub(super) fn validate_tool<E: SerializeError>(tool: &Tool) -> Result<(), E> {
         Tool::Custom(custom) => {
             require_non_empty(&custom.name, "tool.name")?;
             if custom.strict == Some(true) {
-                validate_anthropic_input_schema(&custom.input_schema)?;
+                validate_anthropic_input_schema(&custom.input_schema).map_err(E::custom)?;
             }
             Ok(())
         }
@@ -1197,7 +1194,7 @@ fn validate_output_config<E: SerializeError>(
 }
 
 fn validate_json_output_format<E: SerializeError>(fmt: &JsonOutputFormat) -> Result<(), E> {
-    validate_map_strict_schema(&fmt.schema, SchemaDialect::AnthropicStrict)
+    validate_map_strict_schema(&fmt.schema, SchemaDialect::AnthropicStrict).map_err(E::custom)
 }
 
 fn validate_fallback_spec<E: SerializeError>(
