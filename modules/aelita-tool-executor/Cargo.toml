@@ -2,29 +2,33 @@
 name = "aelita-tool-executor"
 version = "0.1.0"
 edition.workspace = true
-description = "Zero-lock eager streaming barrier ToolExecutor, Hook pipeline, O(1) truncation/spilling, and 1:1 pairing runtime for Aelita"
+description = "强类型工具绑定、流式并发与独占执行、按添加顺序交付结果"
 
 [dependencies]
-aelita-events = { workspace = true }
-aelita-protocol-serialization = { workspace = true }
-aelita-tool-search = { workspace = true }
-aelita-tools = { workspace = true }
-aelita-types = { workspace = true }
-ahash = { workspace = true }
-futures = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-smallvec = { workspace = true }
-tokio = { workspace = true, features = ["rt", "time", "macros"] }
-tokio-util = { workspace = true }
-uuid = { workspace = true }
+aelita-tools.workspace = true
+aelita-types.workspace = true
+futures-util.workspace = true
+jsonschema.workspace = true
+serde_path_to_error.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "time", "sync"] }
+tokio-util = { workspace = true, features = ["rt"] }
+tempfile.workspace = true
 
 [dev-dependencies]
-aelita-sampler = { workspace = true }
-bytes = { workspace = true }
-schemars = { workspace = true }
-serde = { workspace = true, features = ["derive"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
+aelita-sampler.workspace = true
+dotenvy = "0.15.7"
+schemars.workspace = true
+serde.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "process", "io-util", "fs"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }
+
+[[bench]]
+name = "concurrent_tools"
+harness = false
 
 [lints]
 workspace = true
