@@ -84,21 +84,39 @@ pub(super) fn validate_thread<E: SerializeError>(
 
 pub(super) fn validate_create_request<E: SerializeError>(
     req: &CreateMessageRequest,
+    mode: super::CompactionMode,
+    choice: Option<&ToolChoice>,
 ) -> Result<(), E> {
     require_non_empty(&req.model, "model")?;
-    // `POST /v1/messages` 允许 `max_tokens: 0` 用于 Prompt Cache 预热；若同时启用手动 thinking，下方 `validate_thinking` 会拒绝 `budget_tokens >= max_tokens`。
     let has_config_format = req
         .output_config
         .as_ref()
-        .is_some_and(|cfg| cfg.format.is_some());
-    if has_config_format && req.output_format.is_some() {
+        .is_some_and(|cfg| !mode.summarize && cfg.format.is_some());
+    let legacy_format = req.output_format.as_ref().filter(|_| !mode.summarize);
+    if has_config_format && legacy_format.is_some() {
         return Err(E::custom(
             "Anthropic output_config.format cannot be combined with deprecated output_format",
         ));
     }
-    let has_output_format = has_config_format || req.output_format.is_some();
+    let has_output_format = has_config_format || legacy_format.is_some();
+    // 零预算只预热缓存。手动 thinking 的预算限制由下方 validate_thinking 统一检查。
+    if req.max_tokens == 0 {
+        if req.stream == Some(true) || has_output_format {
+            return Err(E::custom(
+                "Messages cache prewarm cannot stream or request structured output",
+            ));
+        }
+        match choice {
+            Some(ToolChoice::Any { .. } | ToolChoice::Tool { .. }) => {
+                return Err(E::custom("Messages cache prewarm cannot force a tool call"));
+            }
+            Some(ToolChoice::Auto { .. } | ToolChoice::None) | None => {
+                // 未要求生成工具调用。
+            }
+        }
+    }
     let continuing = is_continuation(req.thread.as_ref());
-    validate_messages(&req.messages, has_output_format, continuing)?;
+    validate_messages(&req.messages, has_output_format, req.thread.as_ref(), mode)?;
     match req.thread.as_ref() {
         Some(thread) => validate_thread(thread, req.system.is_some(), req.tools.is_some())?,
         None => {
@@ -111,7 +129,7 @@ pub(super) fn validate_create_request<E: SerializeError>(
             // 未设置顶层 system prompt。
         }
     }
-    match req.stop_sequences.as_ref() {
+    match req.stop_sequences.as_ref().filter(|_| !mode.summarize) {
         Some(stops) => {
             for stop in stops {
                 require_non_empty(stop, "stop_sequences entry")?;
@@ -131,35 +149,39 @@ pub(super) fn validate_create_request<E: SerializeError>(
             // 未声明工具列表。
         }
     }
-    let has_tools = continuing || req.tools.as_ref().is_some_and(|tools| !tools.is_empty());
-    match req.thinking {
-        Some(thinking) => validate_thinking(thinking, req.max_tokens)?,
-        None => {
-            // 未显式配置 thinking。
+    let dynamic_tools = continuing || has_inline_tools(&req.messages);
+    let has_tools = dynamic_tools || req.tools.as_ref().is_some_and(|tools| !tools.is_empty());
+    validate_thinking_options(
+        req.thinking,
+        req.max_tokens,
+        req.fallbacks.as_ref(),
+        req.betas.as_deref(),
+        has_tools,
+    )?;
+    match choice {
+        Some(ToolChoice::Tool { name, .. })
+            if !dynamic_tools
+                && req.tools.as_deref().is_none_or(|tools| {
+                    !tools.iter().any(|tool| tool_provides_name(tool, name))
+                }) =>
+        {
+            return Err(E::custom("Anthropic tool_choice names an unavailable tool"));
         }
-    }
-    match req.tool_choice.as_ref() {
         Some(choice) => validate_tool_choice(choice, has_tools, req.thinking)?,
         None => {
             // 未显式配置 tool_choice。
         }
     }
     match req.output_config.as_ref() {
-        Some(output_config) => validate_output_config(output_config)?,
+        Some(output_config) => validate_output_config(output_config, mode)?,
         None => {
             // 未配置 output_config。
         }
     }
-    match req.output_format.as_ref() {
+    match legacy_format {
         Some(output_format) => validate_json_output_format(output_format)?,
         None => {
             // 未配置旧版 output_format。
-        }
-    }
-    match req.fallbacks.as_ref() {
-        Some(fallbacks) => validate_fallbacks(fallbacks, req.max_tokens)?,
-        None => {
-            // 未配置回退模型列表。
         }
     }
     validate_diagnostics(req.diagnostics.as_ref())?;
@@ -170,8 +192,8 @@ pub(super) fn validate_create_request<E: SerializeError>(
 
 pub(super) fn validate_request_options<E: SerializeError>(
     opts: &AnthropicRequestOptions,
-    max_tokens: u32,
     has_output_format: bool,
+    mode: super::CompactionMode,
 ) -> Result<(), E> {
     match opts.system.as_ref() {
         Some(system) => validate_system_prompt(system)?,
@@ -180,31 +202,23 @@ pub(super) fn validate_request_options<E: SerializeError>(
         }
     }
     match opts.messages.as_ref() {
-        Some(messages) => validate_messages(
-            messages,
-            has_output_format,
-            is_continuation(opts.thread.as_ref()),
-        )?,
+        Some(messages) => {
+            validate_messages(messages, has_output_format, opts.thread.as_ref(), mode)?
+        }
         None => {
             // 未覆写消息列表。
         }
     }
     match opts.output_config.as_ref() {
-        Some(output_config) => validate_output_config(output_config)?,
+        Some(output_config) => validate_output_config(output_config, mode)?,
         None => {
             // 未在 options 中配置 output_config。
         }
     }
-    match opts.output_format.as_ref() {
+    match opts.output_format.as_ref().filter(|_| !mode.summarize) {
         Some(output_format) => validate_json_output_format(output_format)?,
         None => {
             // 未在 options 中配置旧版 output_format。
-        }
-    }
-    match opts.fallbacks.as_ref() {
-        Some(fallbacks) => validate_fallbacks(fallbacks, max_tokens)?,
-        None => {
-            // 未在 options 中配置回退模型列表。
         }
     }
     validate_diagnostics(opts.diagnostics.as_ref())?;
@@ -370,18 +384,30 @@ fn trailing_assistant_prefill_text(content: &MessageContent) -> Option<&str> {
 fn validate_messages<E: SerializeError>(
     messages: &[MessageParam],
     has_output_format: bool,
-    continuing: bool,
+    thread: Option<&ThreadParam>,
+    mode: super::CompactionMode,
 ) -> Result<(), E> {
     // thread.continue 可用空增量恢复上一轮 pause_turn。
-    if messages.is_empty() && !continuing {
+    if messages.is_empty() && !is_continuation(thread) {
         return Err(E::custom(
             "Anthropic Messages requires at least one message",
         ));
     }
     for (idx, message) in messages.iter().enumerate() {
+        // 签名绑定摘要前缀。不能挪动它或静默删除前面的真实消息。
+        for (position, block) in super::message_blocks(message).iter().enumerate() {
+            let InputContentBlock::Compaction(summary) = block else {
+                continue;
+            };
+            super::check_summary_position(
+                summary.signature.is_some(),
+                idx == 0 && position == 0,
+                mode.signed_history,
+            )?;
+        }
         match message {
-            MessageParam::User { content } => validate_user_content(content)?,
-            MessageParam::Assistant { content } => validate_assistant_content(content)?,
+            MessageParam::User { content } => validate_user_content(content, thread)?,
+            MessageParam::Assistant { content } => validate_assistant_content(content, thread)?,
             MessageParam::System {
                 content,
                 clear_at,
@@ -418,6 +444,15 @@ fn validate_messages<E: SerializeError>(
         }
     }
     match messages.last() {
+        Some(MessageParam::Assistant {
+            content: MessageContent::Blocks(blocks),
+        }) if mode.summarize
+            && let Some(InputContentBlock::ToolUse(_)) = blocks.last() =>
+        {
+            return Err(E::custom(
+                "Messages compaction requires the pending tool result",
+            ));
+        }
         Some(MessageParam::Assistant { content }) => match trailing_assistant_prefill_text(content)
         {
             Some(prefill) => {
@@ -466,7 +501,10 @@ fn validate_system_message_content<E: SerializeError>(
     }
 }
 
-fn validate_user_content<E: SerializeError>(content: &MessageContent) -> Result<(), E> {
+fn validate_user_content<E: SerializeError>(
+    content: &MessageContent,
+    thread: Option<&ThreadParam>,
+) -> Result<(), E> {
     match content {
         MessageContent::Text(text) => require_non_empty(text, "user message content"),
         MessageContent::Blocks(blocks) => {
@@ -475,22 +513,61 @@ fn validate_user_content<E: SerializeError>(content: &MessageContent) -> Result<
                     "Anthropic user message content blocks must not be empty",
                 ));
             }
+            // 原生消息保留调用方的块顺序，客户端工具结果必须连续放在正文之前。
+            let mut has_body = false;
             for block in blocks {
                 match block {
-                    InputContentBlock::Thinking(_) | InputContentBlock::RedactedThinking(_) => {
+                    InputContentBlock::ToolResult(_) if has_body => {
                         return Err(E::custom(
-                            "Anthropic user message cannot contain thinking or redacted_thinking blocks",
+                            "Anthropic user tool_result blocks must precede other content",
                         ));
                     }
-                    other => validate_input_block(other, true)?,
+                    InputContentBlock::ToolResult(_) => {
+                        // 仍在本轮并行工具结果的前缀中。
+                    }
+                    InputContentBlock::Thinking(_)
+                    | InputContentBlock::RedactedThinking(_)
+                    | InputContentBlock::ToolUse(_)
+                    | InputContentBlock::ServerToolUse(_)
+                    | InputContentBlock::McpToolUse(_)
+                    | InputContentBlock::McpToolListing(_) => {
+                        return Err(E::custom(
+                            "Anthropic user message contains an assistant block",
+                        ));
+                    }
+                    InputContentBlock::WebSearchToolResult(_)
+                    | InputContentBlock::WebFetchToolResult(_)
+                    | InputContentBlock::CodeExecutionToolResult(_)
+                    | InputContentBlock::BashCodeExecutionToolResult(_)
+                    | InputContentBlock::TextEditorCodeExecutionToolResult(_)
+                    | InputContentBlock::ToolSearchToolResult(_)
+                    | InputContentBlock::AdvisorToolResult(_)
+                    | InputContentBlock::McpToolResult(_) => {
+                        return Err(E::custom(
+                            "Anthropic server tool results belong to the assistant",
+                        ));
+                    }
+                    InputContentBlock::Text(_)
+                    | InputContentBlock::Image(_)
+                    | InputContentBlock::Document(_)
+                    | InputContentBlock::SearchResult(_)
+                    | InputContentBlock::ContainerUpload(_)
+                    | InputContentBlock::Compaction(_)
+                    | InputContentBlock::Fallback(_)
+                    | InputContentBlock::ToolAddition(_)
+                    | InputContentBlock::ToolRemoval(_) => has_body = true,
                 }
+                validate_input_block(block, true, thread)?;
             }
             Ok(())
         }
     }
 }
 
-fn validate_assistant_content<E: SerializeError>(content: &MessageContent) -> Result<(), E> {
+fn validate_assistant_content<E: SerializeError>(
+    content: &MessageContent,
+    thread: Option<&ThreadParam>,
+) -> Result<(), E> {
     match content {
         MessageContent::Text(text) => require_non_empty(text, "assistant message content"),
         MessageContent::Blocks(blocks) => {
@@ -508,7 +585,7 @@ fn validate_assistant_content<E: SerializeError>(content: &MessageContent) -> Re
                             "Anthropic assistant message cannot contain image, document, or tool_result blocks",
                         ));
                     }
-                    other => validate_input_block(other, false)?,
+                    other => validate_input_block(other, false, thread)?,
                 }
             }
             Ok(())
@@ -594,6 +671,7 @@ fn validate_search_result<E: SerializeError>(
 fn validate_input_block<E: SerializeError>(
     block: &InputContentBlock,
     forbid_citations: bool,
+    thread: Option<&ThreadParam>,
 ) -> Result<(), E> {
     match block {
         InputContentBlock::Text(tb) => {
@@ -763,24 +841,15 @@ fn validate_input_block<E: SerializeError>(
             require_non_empty(&ml.mcp_server_name, "mcp_tool_listing.mcp_server_name")
         }
         InputContentBlock::Compaction(c) => {
-            match c.tool_changes.as_ref() {
-                Some(changes) => {
-                    for change in changes {
-                        validate_tool_change(change)?;
-                    }
-                }
-                None => {
-                    // 未附带工具变更列表。
-                }
-            }
-            Ok(())
+            validate_compaction(c.signature.as_deref(), c.tool_changes.as_deref(), thread)
         }
         InputContentBlock::Fallback(fb) => {
             require_non_empty(&fb.from.model, "fallback.from.model")?;
             require_non_empty(&fb.to.model, "fallback.to.model")
         }
-        InputContentBlock::ToolAddition(add) => validate_tool_addition(&add.tool),
-        InputContentBlock::ToolRemoval(rem) => validate_tool_removal(&rem.tool),
+        InputContentBlock::ToolAddition(_) | InputContentBlock::ToolRemoval(_) => {
+            Err(E::custom("Anthropic tool changes require a system message"))
+        }
     }
 }
 
@@ -986,9 +1055,10 @@ pub(super) fn validate_tool<E: SerializeError>(tool: &Tool) -> Result<(), E> {
     }
 }
 
-pub(super) fn validate_thinking<E: SerializeError>(
+fn validate_thinking<E: SerializeError>(
     thinking: ThinkingConfig,
     max_tokens: u32,
+    interleaved: bool,
 ) -> Result<(), E> {
     match thinking {
         ThinkingConfig::Enabled { budget_tokens, .. } => {
@@ -997,7 +1067,7 @@ pub(super) fn validate_thinking<E: SerializeError>(
                     "Anthropic thinking budget {budget_tokens} must be >= {MIN_THINKING_BUDGET_TOKENS}"
                 )));
             }
-            if budget_tokens >= max_tokens {
+            if budget_tokens >= max_tokens && (!interleaved || max_tokens == 0) {
                 return Err(E::custom(format!(
                     "Anthropic thinking budget {budget_tokens} must be < max_tokens {max_tokens}"
                 )));
@@ -1008,6 +1078,66 @@ pub(super) fn validate_thinking<E: SerializeError>(
         | ThinkingConfig::BetweenTools
         | ThinkingConfig::Disabled => Ok(()),
     }
+}
+
+// 中途增加的工具及服务端工具集没有完整的本地名称表。
+pub(super) fn has_inline_tools(messages: &[MessageParam]) -> bool {
+    messages.iter().any(|message| {
+        let MessageParam::System {
+            content: Some(SystemMessageContent::Blocks(blocks)),
+            ..
+        } = message
+        else {
+            return false;
+        };
+        blocks.iter().any(|block| match block {
+            SystemContentBlock::ToolAddition(_) => true,
+            SystemContentBlock::Text(_) | SystemContentBlock::ToolRemoval(_) => false,
+        })
+    })
+}
+
+pub(super) fn tool_provides_name(tool: &Tool, name: &str) -> bool {
+    let builtin = match tool {
+        Tool::Custom(custom) => return custom.name == name,
+        Tool::BuiltIn(builtin) => builtin,
+    };
+    // 内置工具的版本号属于 type，tool_choice 使用不带版本号的 name。
+    let provided = match builtin {
+        BuiltInTool::Advisor20260301(_) => "advisor",
+        BuiltInTool::Bash20241022(_) | BuiltInTool::Bash20250124(_) => "bash",
+        BuiltInTool::CodeExecution20250522(_)
+        | BuiltInTool::CodeExecution20250825(_)
+        | BuiltInTool::CodeExecution20260120(_)
+        | BuiltInTool::CodeExecution20260521(_) => "code_execution",
+        BuiltInTool::Computer20241022(_)
+        | BuiltInTool::Computer20250124(_)
+        | BuiltInTool::Computer20251124(_) => "computer",
+        BuiltInTool::Memory20250818(_) => "memory",
+        BuiltInTool::TextEditor20241022(_) | BuiltInTool::TextEditor20250124(_) => {
+            "str_replace_editor"
+        }
+        BuiltInTool::TextEditor20250429(_) | BuiltInTool::TextEditor20250728(_) => {
+            "str_replace_based_edit_tool"
+        }
+        BuiltInTool::ToolSearchToolBm25(_) | BuiltInTool::ToolSearchToolBm2520251119(_) => {
+            "tool_search_tool_bm25"
+        }
+        BuiltInTool::ToolSearchToolRegex(_) | BuiltInTool::ToolSearchToolRegex20251119(_) => {
+            "tool_search_tool_regex"
+        }
+        BuiltInTool::WebFetch20250910(_)
+        | BuiltInTool::WebFetch20260209(_)
+        | BuiltInTool::WebFetch20260309(_)
+        | BuiltInTool::WebFetch20260318(_) => "web_fetch",
+        BuiltInTool::WebSearch20250305(_)
+        | BuiltInTool::WebSearch20260209(_)
+        | BuiltInTool::WebSearch20260318(_) => "web_search",
+        BuiltInTool::BrowserToolset20260801(_)
+        | BuiltInTool::ComputerToolset20260801(_)
+        | BuiltInTool::McpToolset(_) => return true,
+    };
+    name == provided
 }
 
 pub(super) fn validate_tool_choice<E: SerializeError>(
@@ -1050,14 +1180,17 @@ fn validate_task_budget<E: SerializeError>(budget: TokenTaskBudget) -> Result<()
     }
 }
 
-fn validate_output_config<E: SerializeError>(cfg: &OutputConfig) -> Result<(), E> {
-    match cfg.format.as_ref() {
+fn validate_output_config<E: SerializeError>(
+    cfg: &OutputConfig,
+    mode: super::CompactionMode,
+) -> Result<(), E> {
+    match cfg.format.as_ref().filter(|_| !mode.summarize) {
         Some(format) => validate_json_output_format(format)?,
         None => {
             // 未配置结构化输出格式。
         }
     }
-    match cfg.task_budget {
+    match mode.task_budget(cfg) {
         Some(budget) => validate_task_budget(budget),
         None => Ok(()),
     }
@@ -1070,6 +1203,7 @@ fn validate_json_output_format<E: SerializeError>(fmt: &JsonOutputFormat) -> Res
 fn validate_fallback_spec<E: SerializeError>(
     spec: &FallbackSpec,
     base_max_tokens: u32,
+    interleaved: bool,
 ) -> Result<(), E> {
     require_non_empty(&spec.model, "fallbacks[].model")?;
     let effective_max = match spec.max_tokens {
@@ -1077,30 +1211,43 @@ fn validate_fallback_spec<E: SerializeError>(
         None => base_max_tokens,
     };
     match spec.thinking {
-        Some(thinking) => validate_thinking(thinking, effective_max)?,
+        Some(thinking) => validate_thinking(thinking, effective_max, interleaved)?,
         None => {
             // 回退项未覆写 thinking 配置。
         }
     }
     match spec.output_config.as_ref() {
-        Some(output_config) => validate_output_config(output_config),
+        Some(output_config) => {
+            validate_output_config(output_config, super::CompactionMode::new(false, false))
+        }
         None => Ok(()),
     }
 }
 
-fn validate_fallbacks<E: SerializeError>(
-    fallbacks: &FallbacksParam,
+// 交错思考的手动预算覆盖多次工具往返。只有工具请求显式启用该 beta 才放宽单次上限。
+pub(super) fn validate_thinking_options<E: SerializeError>(
+    thinking: Option<ThinkingConfig>,
     base_max_tokens: u32,
+    fallbacks: Option<&FallbacksParam>,
+    betas: Option<&[String]>,
+    has_tools: bool,
 ) -> Result<(), E> {
-    match fallbacks {
-        FallbacksParam::Default(_) => Ok(()),
-        FallbacksParam::List(list) => {
-            for spec in list {
-                validate_fallback_spec(spec, base_max_tokens)?;
-            }
-            Ok(())
-        }
+    let interleaved = has_tools
+        && betas.is_some_and(|values| {
+            values
+                .iter()
+                .any(|beta| beta == "interleaved-thinking-2025-05-14")
+        });
+    for config in thinking.iter() {
+        validate_thinking(*config, base_max_tokens, interleaved)?;
     }
+    let Some(FallbacksParam::List(list)) = fallbacks else {
+        return Ok(());
+    };
+    for spec in list {
+        validate_fallback_spec(spec, base_max_tokens, interleaved)?;
+    }
+    Ok(())
 }
 
 #[inline]
@@ -1113,20 +1260,37 @@ pub(super) fn validate_json_object<E: SerializeError>(value: &Value, field: &str
     Ok(())
 }
 
-pub(super) fn validate_native_compaction_block<E: SerializeError>(
-    block: &CompactionBlock,
+// 签名属于按需压缩历史，在线程内丢弃它会改变上文。阈值压缩块没有签名。
+fn validate_compaction<E: SerializeError>(
+    signature: Option<&str>,
+    changes: Option<&[ToolChangeBlock]>,
+    thread: Option<&ThreadParam>,
 ) -> Result<(), E> {
-    let Some(changes) = block.tool_changes.as_ref() else {
-        return Ok(());
-    };
-    for change in changes {
+    if thread.is_some() && signature.is_some() {
+        return Err(E::custom(
+            "Anthropic thread cannot replay compaction with a signature",
+        ));
+    }
+    for change in changes.into_iter().flatten() {
         validate_tool_change(change)?;
     }
     Ok(())
 }
 
+pub(super) fn validate_native_compaction_block<E: SerializeError>(
+    block: &CompactionBlock,
+    thread: Option<&ThreadParam>,
+) -> Result<(), E> {
+    validate_compaction(
+        block.signature.as_deref(),
+        block.tool_changes.as_deref(),
+        thread,
+    )
+}
+
 pub(super) fn validate_native_messages_block<E: SerializeError>(
     block: &MessagesContentBlock,
+    thread: Option<&ThreadParam>,
 ) -> Result<(), E> {
     match block {
         MessagesContentBlock::Text(_) => Ok(()),
@@ -1263,7 +1427,7 @@ pub(super) fn validate_native_messages_block<E: SerializeError>(
             &ml.mcp_server_name,
             "replayed mcp_tool_listing.mcp_server_name",
         ),
-        MessagesContentBlock::Compaction(c) => validate_native_compaction_block(c),
+        MessagesContentBlock::Compaction(c) => validate_native_compaction_block(c, thread),
         MessagesContentBlock::Fallback(fb) => {
             require_non_empty(&fb.from.model, "replayed fallback.from.model")?;
             require_non_empty(&fb.to.model, "replayed fallback.to.model")

@@ -2,7 +2,7 @@
 
 use aelita_protocol::openai::completions::input::ChatCompletionMessageParam;
 use aelita_types::basic_types::{
-    ContentBlock, File, Image, ImageDetail, ImageSource, ToolExecOutput,
+    Audio, ContentBlock, File, Image, ImageDetail, ImageSource, ToolExecOutput,
 };
 use aelita_types::context::{ConversationItem, ToolResultItem};
 use aelita_types::id::{EndpointUrl, FileId};
@@ -18,6 +18,7 @@ use crate::common::{
 };
 
 use super::assistant::{AssistantTurnView, TurnSummary};
+use crate::openai_common::{OpenAiTextPart, PromptCacheBreakpoint};
 
 pub(super) struct OpenAIMessagesView<'a> {
     pub(super) body: ChatMessagesBody<'a>,
@@ -47,16 +48,15 @@ fn is_compaction_block(block: &ContentBlock) -> bool {
     }
 }
 
-fn validate_image<E: SerializeError>(image: &Image) -> Result<(), E> {
+// Chat 的 image_url 只接受 URL 或内联图片。其他附件不影响同条消息里的文本。
+fn chat_image_is_sendable(image: &Image) -> bool {
     match &image.source {
-        ImageSource::FileId(_) => Err(E::custom(
-            "OpenAI Chat Completions image_url does not support bare file_id",
-        )),
-        ImageSource::Base64(_) | ImageSource::Url(_) => Ok(()),
+        ImageSource::FileId(_) => false,
+        ImageSource::Base64(_) | ImageSource::Url(_) => true,
     }
 }
 
-/// 检查已有消息能否投影到 Chat，工具调用与回执由上层会话维护。
+/// 按实际发送的消息检查 Chat 历史，连续工具回执与调用按 ID 配对。
 pub(super) fn validate_and_check_chat_items<E: SerializeError>(
     items: &[ConversationItem],
     endpoint_url: Option<&EndpointUrl>,
@@ -87,37 +87,26 @@ pub(super) fn validate_and_check_chat_items<E: SerializeError>(
             ConversationItem::Assistant(_)
             | ConversationItem::MessagesPause(_)
             | ConversationItem::BackendToolCall(_) => {
-                if !has_message {
-                    has_message = TurnSummary::scan(&start, 1).is_sendable();
+                let summary = TurnSummary::scan(&start, 1);
+                has_message |= summary.is_sendable();
+                if summary.has_tool_calls {
+                    let replies = iter.clone();
+                    let len = collect_tool_result_run(&mut iter, endpoint_url);
+                    let ids = replies
+                        .take(len)
+                        .filter_map(tool_result)
+                        .map(|tr| tr.tool_call_id.as_str());
+                    super::validate::validate_tool_exchange::<E>(
+                        TurnSummary::tool_ids(start),
+                        ids,
+                    )?;
                 }
             }
-            ConversationItem::ToolResult(result) => {
-                has_message = true;
-                for part in &result.content {
-                    match part {
-                        ToolExecOutput::Image(image) => validate_image(image)?,
-                        ToolExecOutput::Text(_) | ToolExecOutput::File(_) => {}
-                    }
-                }
+            ConversationItem::ToolResult(_) => {
+                return Err(E::custom("Chat tool reply has no preceding assistant call"));
             }
             ConversationItem::User(user) => {
-                for part in &user.prompt.content {
-                    match part {
-                        PromptContent::Image(image) => validate_image(image)?,
-                        PromptContent::Audio(audio)
-                            if audio.format.as_ref() != "wav" && audio.format.as_ref() != "mp3" =>
-                        {
-                            return Err(E::custom(
-                                "OpenAI Chat Completions input_audio.format must be \"wav\" or \"mp3\"",
-                            ));
-                        }
-                        PromptContent::Text(_)
-                        | PromptContent::Audio(_)
-                        | PromptContent::Video(_)
-                        | PromptContent::File(_) => {}
-                    }
-                    has_message |= chat_user_part_is_sendable(part);
-                }
+                has_message |= user.prompt.content.iter().any(chat_user_part_is_sendable);
             }
             ConversationItem::Reasoning(_) | ConversationItem::ResponsesOutput(_) => {}
         }
@@ -128,15 +117,13 @@ pub(super) fn validate_and_check_chat_items<E: SerializeError>(
 impl Serialize for OpenAIMessagesView<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut seq = serializer.serialize_seq(None)?;
-        for text in self
-            .system
-            .into_iter()
-            .flat_map(|sp| sp.segments.iter())
-            .filter_map(|segment| non_blank(&segment.content))
-        {
+        for segment in self.system.into_iter().flat_map(|sp| sp.segments.iter()) {
+            let Some(text) = non_blank(&segment.content) else {
+                continue;
+            };
             seq.serialize_element(&RoleMessageView {
                 role: self.system_role,
-                content: [ChatPartView::Text(ChatTextPart { text })],
+                content: [OpenAiTextPart::chat(text, segment.cache_control.is_some())],
             })?;
         }
         let items = match &self.body {
@@ -157,7 +144,7 @@ impl Serialize for OpenAIMessagesView<'_> {
                     };
                     seq.serialize_element(&RoleMessageView {
                         role: self.system_role,
-                        content: [ChatPartView::Text(ChatTextPart { text })],
+                        content: [OpenAiTextPart::chat(text, sys.cache_control.is_some())],
                     })?;
                 }
                 ConversationItem::Compaction(c) => {
@@ -170,9 +157,7 @@ impl Serialize for OpenAIMessagesView<'_> {
                     };
                     seq.serialize_element(&RoleMessageView {
                         role: self.system_role,
-                        content: [ChatPartView::Text(ChatTextPart {
-                            text: summary.as_str(),
-                        })],
+                        content: [OpenAiTextPart::chat(summary.as_str(), false)],
                     })?;
                 }
                 ConversationItem::User(user) => {
@@ -185,31 +170,24 @@ impl Serialize for OpenAIMessagesView<'_> {
                 }
                 ConversationItem::ToolResult(_) => {
                     // 连续的工具回执先输出文本，媒体统一附在随后的用户消息中。
-                    let len = collect_tool_result_run(&mut iter);
+                    let len = 1 + collect_tool_result_run(&mut iter, self.endpoint_url);
                     let mut has_media = false;
                     for result in start.clone().take(len).filter_map(tool_result) {
+                        let media = result.content.iter().any(tool_output_is_chat_media);
                         seq.serialize_element(&ToolMessageView {
                             role: "tool",
                             tool_call_id: result.tool_call_id.as_str(),
-                            content: ToolTextContentView(&result.content),
+                            content: ToolTextContentView {
+                                parts: &result.content,
+                                mark_end: !media && result.cache_control.is_some(),
+                            },
                         })?;
-                        has_media |= result.content.iter().any(tool_output_is_chat_media);
+                        has_media |= media;
                     }
                     if has_media {
                         seq.serialize_element(&RoleMessageView {
                             role: "user",
                             content: ToolResultMediaSeqView(start, len),
-                        })?;
-                    }
-                }
-                ConversationItem::Reasoning(_) => {
-                    let len = collect_reasoning_turn(&mut iter);
-                    let summary = TurnSummary::scan(&start, len);
-                    if summary.is_sendable() {
-                        seq.serialize_element(&AssistantTurnView {
-                            start,
-                            len,
-                            summary,
                         })?;
                     }
                 }
@@ -225,7 +203,9 @@ impl Serialize for OpenAIMessagesView<'_> {
                         })?;
                     }
                 }
-                ConversationItem::ResponsesOutput(_) => {}
+                ConversationItem::Reasoning(_) | ConversationItem::ResponsesOutput(_) => {
+                    // Chat 不发送独立推理项，原生历史已由 FlatItemIter 展开。
+                }
             }
         }
         seq.end()
@@ -246,31 +226,48 @@ fn tool_result(item: &ConversationItem) -> Option<&ToolResultItem> {
     }
 }
 
-fn collect_tool_result_run(iter: &mut FlatItemIter<'_>) -> usize {
-    let mut len = 1;
+fn collect_tool_result_run(
+    iter: &mut FlatItemIter<'_>,
+    endpoint_url: Option<&EndpointUrl>,
+) -> usize {
+    let mut len = 0;
     while let Some((checkpoint, item)) = iter.next_with_checkpoint() {
-        if tool_result(item).is_none() {
-            *iter = checkpoint;
-            break;
-        }
-        len += 1;
-    }
-    len
-}
-
-fn collect_reasoning_turn(iter: &mut FlatItemIter<'_>) -> usize {
-    let mut len = 1;
-    while let Some((checkpoint, item)) = iter.next_with_checkpoint() {
+        // 两条工具回执间不可见的推理项不能让附图提前插入并行工具结果之间。
         match item {
-            ConversationItem::Reasoning(_) => len += 1,
-            ConversationItem::Assistant(_) | ConversationItem::MessagesPause(_) => {
-                len += 1;
-                break;
+            ConversationItem::ToolResult(_) | ConversationItem::Reasoning(_) => len += 1,
+            ConversationItem::System(sys) if non_blank(&sys.content).is_none() => len += 1,
+            ConversationItem::User(user)
+                if !user.prompt.content.iter().any(chat_user_part_is_sendable) =>
+            {
+                len += 1
+            }
+            ConversationItem::Assistant(a)
+                if !a.content.iter().any(is_compaction_block)
+                    && !TurnSummary::scan(&checkpoint, 1).is_sendable() =>
+            {
+                len += 1
+            }
+            ConversationItem::MessagesPause(_)
+                if !TurnSummary::scan(&checkpoint, 1).is_sendable() =>
+            {
+                len += 1
+            }
+            ConversationItem::Compaction(c) => {
+                match resolve_compaction(c, ApiProtocol::OpenAiChatCompletions, endpoint_url) {
+                    CompactionResolution::Empty => len += 1,
+                    CompactionResolution::Summary(_)
+                    | CompactionResolution::NativeAnthropic(_)
+                    | CompactionResolution::NativeResponses(_)
+                    | CompactionResolution::IncompatibleNative => {
+                        *iter = checkpoint;
+                        break;
+                    }
+                }
             }
             ConversationItem::System(_)
             | ConversationItem::User(_)
-            | ConversationItem::ToolResult(_)
-            | ConversationItem::Compaction(_)
+            | ConversationItem::Assistant(_)
+            | ConversationItem::MessagesPause(_)
             | ConversationItem::BackendToolCall(_)
             | ConversationItem::ResponsesOutput(_) => {
                 *iter = checkpoint;
@@ -291,9 +288,16 @@ fn chat_file_is_sendable(file: &File) -> bool {
             .is_some_and(|data| !data.is_empty())
 }
 
+// 通用输入还可能带有其他编码。Chat 只接收 WAV 和 MP3，跳过其余附件并保留同轮正文。
+fn chat_audio_is_sendable(audio: &Audio) -> bool {
+    !audio.data.is_empty() && (audio.format.as_ref() == "wav" || audio.format.as_ref() == "mp3")
+}
+
 fn chat_user_part_is_sendable(part: &PromptContent) -> bool {
     match part {
-        PromptContent::Text(_) | PromptContent::Image(_) | PromptContent::Audio(_) => true,
+        PromptContent::Text(_) => true,
+        PromptContent::Audio(audio) => chat_audio_is_sendable(audio),
+        PromptContent::Image(image) => chat_image_is_sendable(image),
         PromptContent::File(f) => chat_file_is_sendable(f),
         PromptContent::Video(_) => false,
     }
@@ -301,7 +305,7 @@ fn chat_user_part_is_sendable(part: &PromptContent) -> bool {
 
 fn tool_output_is_chat_media(part: &ToolExecOutput) -> bool {
     match part {
-        ToolExecOutput::Image(_) => true,
+        ToolExecOutput::Image(image) => chat_image_is_sendable(image),
         ToolExecOutput::File(f) => chat_file_is_sendable(f),
         ToolExecOutput::Text(_) => false,
     }
@@ -321,14 +325,15 @@ impl Serialize for UserContentSeqView<'_> {
         for part in self.0 {
             match part {
                 PromptContent::Text(t) => {
-                    seq.serialize_element(&ChatPartView::Text(ChatTextPart { text: &t.text }))?;
+                    seq.serialize_element(&OpenAiTextPart::chat(
+                        &t.text,
+                        t.cache_control.is_some(),
+                    ))?;
                 }
-                PromptContent::Image(img) => {
-                    seq.serialize_element(&ChatPartView::ImageUrl(ChatImageUrlPart {
-                        image_url: ImageUrlView(img),
-                    }))?;
+                PromptContent::Image(img) if chat_image_is_sendable(img) => {
+                    seq.serialize_element(&ChatPartView::from_image(img, false))?;
                 }
-                PromptContent::Audio(a) => {
+                PromptContent::Audio(a) if chat_audio_is_sendable(a) => {
                     seq.serialize_element(&ChatPartView::InputAudio(ChatInputAudioPart {
                         input_audio: AudioPayloadView {
                             data: a.data.as_ref(),
@@ -337,10 +342,13 @@ impl Serialize for UserContentSeqView<'_> {
                     }))?;
                 }
                 PromptContent::File(f) if chat_file_is_sendable(f) => {
-                    seq.serialize_element(&ChatPartView::from_file(f))?;
+                    seq.serialize_element(&ChatPartView::from_file(f, false))?;
                 }
-                PromptContent::File(_) | PromptContent::Video(_) => {
-                    // 无有效 `file_id`/`file_data` 的文件及视频输入在 Chat Completions 中跳过。
+                PromptContent::Image(_)
+                | PromptContent::File(_)
+                | PromptContent::Audio(_)
+                | PromptContent::Video(_) => {
+                    // 不可发送的附件不占内容块。
                 }
             }
         }
@@ -349,13 +357,10 @@ impl Serialize for UserContentSeqView<'_> {
 }
 
 #[derive(Serialize)]
-struct ChatTextPart<'a> {
-    text: &'a str,
-}
-
-#[derive(Serialize)]
 struct ChatImageUrlPart<'a> {
     image_url: ImageUrlView<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_breakpoint: Option<PromptCacheBreakpoint>,
 }
 
 #[derive(Serialize)]
@@ -366,20 +371,30 @@ struct ChatInputAudioPart<'a> {
 #[derive(Serialize)]
 struct ChatFilePart<'a> {
     file: FilePayloadView<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_breakpoint: Option<PromptCacheBreakpoint>,
 }
 
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ChatPartView<'a> {
-    Text(ChatTextPart<'a>),
     ImageUrl(ChatImageUrlPart<'a>),
     InputAudio(ChatInputAudioPart<'a>),
     File(ChatFilePart<'a>),
 }
 
 impl<'a> ChatPartView<'a> {
-    fn from_file(f: &'a File) -> Self {
+    fn from_image(image: &'a Image, mark_end: bool) -> Self {
+        Self::ImageUrl(ChatImageUrlPart {
+            image_url: ImageUrlView(image),
+            prompt_cache_breakpoint: (image.cache_control.is_some() || mark_end)
+                .then_some(PromptCacheBreakpoint::Explicit),
+        })
+    }
+
+    fn from_file(f: &'a File, mark_end: bool) -> Self {
         Self::File(ChatFilePart {
+            prompt_cache_breakpoint: mark_end.then_some(PromptCacheBreakpoint::Explicit),
             file: FilePayloadView {
                 file_id: f
                     .file_id
@@ -448,22 +463,32 @@ struct ToolMessageView<'a> {
     content: ToolTextContentView<'a>,
 }
 
-struct ToolTextContentView<'a>(&'a [ToolExecOutput]);
+struct ToolTextContentView<'a> {
+    parts: &'a [ToolExecOutput],
+    mark_end: bool,
+}
 
 impl Serialize for ToolTextContentView<'_> {
     #[inline]
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self.0 {
-            [ToolExecOutput::Text(t)] => serializer.serialize_str(t.as_str()),
-            _ => join_text(
-                self.0.iter().filter_map(|p| match p {
-                    ToolExecOutput::Text(t) => Some(t.as_str()),
-                    ToolExecOutput::Image(_) | ToolExecOutput::File(_) => None,
-                }),
-                "\n",
-            )
-            .serialize(serializer),
+        let texts = self.parts.iter().filter_map(|p| match p {
+            ToolExecOutput::Text(t) => Some(t),
+            ToolExecOutput::Image(_) | ToolExecOutput::File(_) => None,
+        });
+        // 无标记时沿用字符串回执。断点只能写入数组里的文本块。
+        if !self.mark_end && !texts.clone().any(|t| t.cache_control.is_some()) {
+            return join_text(texts.map(|t| t.as_str()), "\n").serialize(serializer);
         }
+        let mut texts = texts.peekable();
+        if texts.peek().is_none() {
+            return serializer.serialize_str("");
+        }
+        let mut seq = serializer.serialize_seq(None)?;
+        while let Some(text) = texts.next() {
+            let marked = text.cache_control.is_some() || self.mark_end && texts.peek().is_none();
+            seq.serialize_element(&OpenAiTextPart::chat(text.as_str(), marked))?;
+        }
+        seq.end()
     }
 }
 
@@ -473,18 +498,23 @@ impl Serialize for ToolResultMediaSeqView<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut seq = serializer.serialize_seq(None)?;
         for tr in self.0.clone().take(self.1).filter_map(tool_result) {
-            for part in &tr.content {
+            // 媒体在工具文本之后发送，回执级断点落在最后一个可用附件上。
+            let mut parts = tr
+                .content
+                .iter()
+                .filter(|part| tool_output_is_chat_media(part))
+                .peekable();
+            while let Some(part) = parts.next() {
+                let mark_end = tr.cache_control.is_some() && parts.peek().is_none();
                 match part {
                     ToolExecOutput::Image(img) => {
-                        seq.serialize_element(&ChatPartView::ImageUrl(ChatImageUrlPart {
-                            image_url: ImageUrlView(img),
-                        }))?;
+                        seq.serialize_element(&ChatPartView::from_image(img, mark_end))?;
                     }
-                    ToolExecOutput::File(f) if chat_file_is_sendable(f) => {
-                        seq.serialize_element(&ChatPartView::from_file(f))?;
+                    ToolExecOutput::File(f) => {
+                        seq.serialize_element(&ChatPartView::from_file(f, mark_end))?;
                     }
-                    ToolExecOutput::Text(_) | ToolExecOutput::File(_) => {
-                        // 文本已在 `tool` 消息发出；空来源文件跳过。
+                    ToolExecOutput::Text(_) => {
+                        // 文本已随工具结果发送。
                     }
                 }
             }

@@ -69,129 +69,18 @@ const SCHEMA_ANTHROPIC_BETA: &str =
 
 const REAL_PNG_1X1_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
-const REAL_PDF_HELLO_DATA_URL: &str = "data:application/pdf;base64,JVBERi0xLjQKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyAvUGFnZXMgMiAwIFIgPj4KZW5kb2JqCjIgMCBvYmoKPDwgL1R5cGUgL1BhZ2VzIC9LaWRzIFszIDAgUl0gL0NvdW50IDEgPj4KZW5kb2JqCjMgMCBvYmoKPDwgL1R5cGUgL1BhZ2UgL1BhcmVudCAyIDAgUiAvTWVkaWFCb3ggWzAgMCAyMDAgMTAwXSAvQ29udGVudHMgNCAwIFIgL1Jlc291cmNlcyA8PCAvRm9udCA8PCAvRjEgNSAwIFIgPj4gPj4gPj4KZW5kb2JqCjQgMCBvYmoKPDwgL0xlbmd0aCA0MyA+PgpzdHJlYW0KQlQgL0YxIDE4IFRmIDIwIDUwIFRkIChIZWxsbyBBZWxpdGEpIFRqIEVUCmVuZHN0cmVhbQplbmRvYmoKNSAwIG9iago8PCAvVHlwZSAvRm9udCAvU3VidHlwZSAvVHlwZTEgL0Jhc2VGb250IC9IZWx2ZXRpY2EgPj4KZW5kb2JqCnhyZWYKMCA2CjAwMDAwMDAwMDAgNjU1MzUgZiAKMDAwMDAwMDAwOSAwMDAwMCBuIAowMDAwMDAwMDU4IDAwMDAwIG4gCjAwMDAwMDAxMTUgMDAwMDAgbiAKMDAwMDAwMDI0MSAwMDAwMCBuIAowMDAwMDAwMzMzIDAwMDAwIG4gCnRyYWlsZXIKPDwgL1NpemUgNiAvUm9vdCAxIDAgUiA+PgpzdGFydHhyZWYKNDAzCiUlRU9GCg==";
+const REAL_PDF_HELLO_DATA_URL: &str = include_str!("official_spec_conformance/hello_pdf.data");
 
-const ANTHROPIC_ALL_TOP_LEVEL_KEYS: &[&str] = &[
-    "billing_policy",
-    "cache_control",
-    "compaction",
-    "container",
-    "context_management",
-    "diagnostics",
-    "fallback_credit_token",
-    "fallbacks",
-    "inference_geo",
-    "max_tokens",
-    "mcp_servers",
-    "messages",
-    "metadata",
-    "model",
-    "output_config",
-    "output_format",
-    "service_tier",
-    "speed",
-    "stop_sequences",
-    "stream",
-    "system",
-    "thinking",
-    "thread",
-    "tool_choice",
-    "tools",
-];
-
-const CHAT_ALL_TOP_LEVEL_KEYS: &[&str] = &[
-    "audio",
-    "frequency_penalty",
-    "function_call",
-    "functions",
-    "logit_bias",
-    "logprobs",
-    "max_completion_tokens",
-    "max_tokens",
-    "messages",
-    "metadata",
-    "modalities",
-    "model",
-    "moderation",
-    "n",
-    "parallel_tool_calls",
-    "prediction",
-    "presence_penalty",
-    "prompt_cache_key",
-    "prompt_cache_options",
-    "prompt_cache_retention",
-    "reasoning_effort",
-    "response_format",
-    "safety_identifier",
-    "seed",
-    "service_tier",
-    "stop",
-    "store",
-    "stream",
-    "stream_options",
-    "temperature",
-    "tool_choice",
-    "tools",
-    "top_logprobs",
-    "top_p",
-    "user",
-    "verbosity",
-    "web_search_options",
-];
-
-const RESPONSES_ALL_TOP_LEVEL_KEYS: &[&str] = &[
-    "access_programs",
-    "background",
-    "background_options",
-    "context_management",
-    "conversation",
-    "generate",
-    "image",
-    "include",
-    "input",
-    "instructions",
-    "max_output_tokens",
-    "max_tool_calls",
-    "metadata",
-    "model",
-    "moderation",
-    "parallel_tool_calls",
-    "previous_response_id",
-    "prompt",
-    "prompt_cache_key",
-    "prompt_cache_options",
-    "prompt_cache_retention",
-    "reasoning",
-    "safety_identifier",
-    "service_tier",
-    "storage_routing",
-    "store",
-    "stream",
-    "stream_id",
-    "stream_options",
-    "temperature",
-    "text",
-    "tool_choice",
-    "tools",
-    "top_logprobs",
-    "top_p",
-    "truncation",
-    "type",
-    "user",
-];
-
-const RESPONSES_COMPACT_ALL_KEYS: &[&str] = &[
-    "image",
-    "input",
-    "instructions",
-    "model",
-    "previous_response_id",
-    "prompt_cache_key",
-    "prompt_cache_options",
-    "prompt_cache_retention",
-    "safety_identifier",
-    "service_tier",
-];
+// 直接从 SDK 各请求定义取得字段集合，升级快照后新增字段不会被手写列表漏掉。
+fn request_keys(raw: &str, definitions: &[&str]) -> BTreeSet<String> {
+    let schema: Value = serde_json::from_str(raw).unwrap();
+    let mut keys = BTreeSet::new();
+    for definition in definitions {
+        let fields = schema["$defs"][definition]["properties"].as_object().unwrap();
+        keys.extend(fields.keys().cloned());
+    }
+    keys
+}
 
 fn compile_schema(raw: &str) -> Validator {
     let schema: Value = serde_json::from_str(raw).unwrap();
@@ -226,6 +115,36 @@ fn assert_schema(validator: &Validator, value: &Value, label: &str) {
     );
 }
 
+// 用同一份完整正文走原生创建入口，检查两条路径的校验与字段投影是否一致。
+fn assert_native_projection(
+    protocol: ApiProtocol,
+    mode: RequestMode<'_>,
+    bytes: &[u8],
+    val: &Value,
+    label: &str,
+) {
+    let native = match (protocol, mode) {
+        (ApiProtocol::OpenAiChatCompletions, _) => {
+            let request = serde_json::from_slice(bytes).unwrap();
+            serialize_openai_chat_completions_request(&request)
+        }
+        (ApiProtocol::AnthropicMessages, _) => {
+            let request = serde_json::from_slice(bytes).unwrap();
+            serialize_anthropic_messages_request(&request)
+        }
+        (ApiProtocol::OpenAiResponses, RequestMode::Standard | RequestMode::CompactTrigger) => {
+            let request = serde_json::from_slice(bytes).unwrap();
+            serialize_openai_responses_request(&request)
+        }
+        (ApiProtocol::OpenAiResponses, RequestMode::Compact | RequestMode::WebSocket(_)) => {
+            // 压缩端点与 WebSocket 帧有独立的请求类型，按各自的字段集合检查。
+            return;
+        }
+    }
+    .unwrap_or_else(|err| panic!("{label}: 原生请求被拒绝，{err}"));
+    assert_eq!(serde_json::from_slice::<Value>(&native).unwrap(), *val, "{label}");
+}
+
 fn serialize_checked(
     protocol: ApiProtocol,
     req: &SerializationRequest<'_>,
@@ -236,6 +155,7 @@ fn serialize_checked(
     let bytes = serialize_request(protocol, req)
         .unwrap_or_else(|err| panic!("{label}: serialize_request failed: {err}"));
     let val = assert_parity_and_parse(&bytes, &req.view(protocol), label);
+    assert_native_projection(protocol, req.mode, &bytes, &val, label);
     if let Some(obj) = val.as_object() {
         for key in obj.keys() {
             seen_keys.insert(key.clone());
@@ -262,13 +182,11 @@ fn serialize_checked(
     val
 }
 
-fn assert_all_keys_covered(expected: &[&str], seen: &BTreeSet<String>, label: &str) {
-    let missing: Vec<&str> = expected
-        .iter()
-        .copied()
-        .filter(|key| !seen.contains(*key))
-        .collect();
-    assert!(missing.is_empty(), "{label}: missing serialized keys: {missing:?}");
+// 从反序列化前的调用方输入取期望值，捕获可选项丢失、显式 false 被改写和嵌套结构变化。
+fn assert_wire_fields(body: &Value, expected: &Value, label: &str) {
+    for (name, value) in expected.as_object().unwrap() {
+        assert_eq!(body.get(name), Some(value), "{label}.{name}");
+    }
 }
 
 fn model_id(raw: &str) -> ModelId {
@@ -418,7 +336,7 @@ fn anthropic_body_fields_and_combinations() {
     let stops = StopSequences::try_from_strs(&["END_TURN", "</answer>"]).unwrap();
     let items = make_roundtrip_items("claude-opus-5-5", true);
 
-    let full_opts: AnthropicRequestOptions = serde_json::from_value(json!({
+    let mut messages_fields = json!({
         "betas": ["compact-2026-01-12", "mcp-client-2025-11-20"],
         "billing_policy": { "type": "billing_policy", "bill_to": "self" },
         "cache_control": { "type": "ephemeral", "ttl": "5m" },
@@ -454,8 +372,9 @@ fn anthropic_body_fields_and_combinations() {
         "thread": { "type": "create" },
         "user_profile_id": "up_123",
         "workspace_id": "ws_456"
-    }))
-    .unwrap();
+    });
+    let full_opts: AnthropicRequestOptions =
+        serde_json::from_value(messages_fields.clone()).unwrap();
 
     let choice_auto = ToolChoice::Auto;
     let tools_auto_par = ToolsConfig::try_new(Some(&defs), &[], Some(&choice_auto), Some(true)).unwrap();
@@ -472,11 +391,56 @@ fn anthropic_body_fields_and_combinations() {
         &mut seen,
         "anthropic_full_beta",
     );
-    // SDK 的请求头参数不属于 Messages 的 JSON 请求体。
-    for header in ["betas", "user_profile_id", "workspace_id"] {
-        assert!(val_full.get(header).is_none(), "{header}");
+    // 头参数不写入正文，线程模式不发送按需压缩。其余选项逐值核对。
+    for excluded in ["betas", "user_profile_id", "workspace_id", "compaction"] {
+        assert!(messages_fields.as_object_mut().unwrap().remove(excluded).is_some());
+        assert!(val_full.get(excluded).is_none(), "{excluded}");
     }
+    assert_wire_fields(&val_full, &messages_fields, "anthropic_full_beta");
+    assert_eq!(val_full["model"], model.as_str());
+    assert_eq!(val_full["max_tokens"], 1024);
+    assert_eq!(val_full["stream"], false);
+    assert_eq!(val_full["stop_sequences"], json!(["END_TURN", "</answer>"]));
+    assert_eq!(val_full["system"], json!([{
+        "type":"text", "text":sys.segments[0].content.as_ref(), "cache_control":cc_5m
+    }]));
+    assert_eq!(val_full["tools"], json!([{
+        "name":weather_name.as_str(), "description":"Fetch weather", "input_schema":weather_schema,
+        "strict":true, "cache_control":cc_5m
+    }]));
     assert_eq!(val_full["tool_choice"], json!({"type": "auto", "disable_parallel_tool_use": false}));
+    // 线程保留支持的编辑，按需压缩仅在普通请求上发送。
+    assert_eq!(val_full["context_management"]["edits"][0]["keep"], "all");
+    let mut unthreaded = full_opts.clone();
+    unthreaded.thread = None;
+    let cfg_without_thread = cfg_full.with_anthropic(&unthreaded);
+    let ordinary = serialize_checked(
+        ApiProtocol::AnthropicMessages,
+        &SerializationRequest::from_items(&items, &cfg_without_thread),
+        Some(&v_beta),
+        &mut seen,
+        "anthropic_compaction_without_thread",
+    );
+    assert_eq!(ordinary["compaction"]["instructions"], "Keep tool results.");
+    assert!(ordinary.get("thread").is_none());
+    // 按需压缩沿用本轮的系统提示、工具定义、思考和任务总预算，不能携带生成专属设置。
+    assert!(ordinary.get("context_management").is_none());
+    assert!(ordinary.get("stop_sequences").is_none());
+    assert!(ordinary["output_config"].get("format").is_none());
+    assert_eq!(ordinary["output_config"]["task_budget"], json!({"type":"tokens","total":4096}));
+    assert_eq!(ordinary["output_config"]["effort"], "high");
+    for field in ["system", "tools", "thinking"] {
+        assert_eq!(ordinary[field], val_full[field]);
+    }
+    assert_eq!(val_full["output_config"]["task_budget"]["remaining"], 2048);
+    assert!(val_full["output_config"]["format"].is_object());
+    assert!(val_full["stop_sequences"].is_array());
+    let mut native: CreateMessageRequest = serde_json::from_value(val_full.clone()).unwrap();
+    native.thread = None;
+    native.compaction.clone_from(&unthreaded.compaction);
+    let native_body: Value = serde_json::from_slice(&serialize_anthropic_messages_request(&native).unwrap()).unwrap();
+    assert_eq!(native_body, ordinary);
+
     // Inner cache_control preserved on non-error text tool_result and error image hoisted after tool_results.
     let user_blocks = val_full["messages"][2]["content"].as_array().unwrap();
     assert_eq!(user_blocks[0]["content"][0]["cache_control"], json!({"type": "ephemeral"}));
@@ -535,6 +499,28 @@ fn anthropic_body_fields_and_combinations() {
     let choice_req = ToolChoice::Required;
     let choice_fn = ToolChoice::Function { name: weather_name.clone() };
     let choice_none = ToolChoice::None;
+    // 显式压缩和原生 compaction 使用同一字段规则。强制工具选择不影响工具定义。
+    let mut generation = unthreaded.clone();
+    generation.compaction = None;
+    for choice in [&choice_req, &choice_fn] {
+        let forced = ToolsConfig::try_new(Some(&defs), &[], Some(choice), Some(false)).unwrap();
+        let cfg = cfg_full.with_anthropic(&generation).with_tools(forced);
+        let request = SerializationRequest::from_items(&items, &cfg).with_mode(RequestMode::Compact);
+        let summary = serialize_checked(
+            ApiProtocol::AnthropicMessages,
+            &request,
+            Some(&v_beta),
+            &mut seen,
+            "anthropic_compaction_omits_forced_choice",
+        );
+        assert_eq!(summary["compaction"], json!({"type": "summarize"}));
+        assert!(summary.get("tool_choice").is_none());
+        assert!(summary.get("stop_sequences").is_none());
+        assert!(summary.get("context_management").is_none());
+        for key in ["system", "tools", "thinking", "max_tokens", "output_config"] {
+            assert_eq!(summary[key], ordinary[key], "{key}");
+        }
+    }
     for (idx, (choice, parallel)) in [
         (&choice_auto, None),
         (&choice_auto, Some(true)),
@@ -620,7 +606,14 @@ fn anthropic_body_fields_and_combinations() {
         "anthropic_typed_mid_system_after_server_tool",
     );
 
-    assert_all_keys_covered(ANTHROPIC_ALL_TOP_LEVEL_KEYS, &seen, "AnthropicPayload");
+    let mut expected = request_keys(
+        SCHEMA_ANTHROPIC_BETA,
+        &["MessageCreateParamsNonStreaming", "MessageCreateParamsStreaming"],
+    );
+    for header in ["betas", "user_profile_id", "workspace_id"] {
+        assert!(expected.remove(header));
+    }
+    assert_eq!(seen, expected, "Messages 正文");
 }
 
 #[test]
@@ -636,7 +629,7 @@ fn openai_chat_all_37_fields_and_combinations() {
         .with_strict(true)];
     let items = [make_user_text("Give weather for Tokyo.")];
 
-    let full_opts_a: ChatCompletionRequestOptions = serde_json::from_value(json!({
+    let chat_fields = json!({
         "audio": { "format": "wav", "voice": "alloy" },
         "frequency_penalty": 0.25,
         "logit_bias": { "42": -5 },
@@ -679,8 +672,9 @@ fn openai_chat_all_37_fields_and_combinations() {
                 "approximate": { "country": "JP", "city": "Tokyo" }
             }
         }
-    }))
-    .unwrap();
+    });
+    let full_opts_a: ChatCompletionRequestOptions =
+        serde_json::from_value(chat_fields.clone()).unwrap();
     let cfg_a = InferenceConfig::new(&model, max_tok(256))
         .with_stream(false)
         .with_system(&sys)
@@ -693,6 +687,17 @@ fn openai_chat_all_37_fields_and_combinations() {
         &mut seen,
         "chat_full_a",
     );
+    assert_wire_fields(&val_a, &chat_fields, "chat_full_a");
+    assert_eq!(val_a["model"], model.as_str());
+    assert_eq!(val_a["stream"], false);
+    assert_eq!(val_a["messages"], json!([
+        {"role":"developer","content":[{"type":"text","text":sys.segments[0].content.as_ref()}]},
+        {"role":"user","content":[{"type":"text","text":"Give weather for Tokyo."}]}
+    ]));
+    assert_eq!(val_a["tools"], json!([{"type":"function","function":{
+        "name":weather_name.as_str(), "description":"Fetch weather",
+        "parameters":weather_schema, "strict":true
+    }}]));
     assert_eq!(val_a["max_completion_tokens"], 256);
     assert_eq!(val_a.get("max_tokens"), None);
     assert_eq!(val_a["messages"][0]["role"], "developer");
@@ -700,7 +705,7 @@ fn openai_chat_all_37_fields_and_combinations() {
     // Mutually exclusive / streaming branch: `max_tokens` (suppresses `max_completion_tokens`),
     // `functions` + `function_call`, `stream: true` + `stream_options`, streaming audio `pcm16`,
     // and Pass-2 fix: `ReasoningConfig::Budget` + `opts.reasoning_effort = "none"` => `role: "system"`.
-    let full_opts_b: ChatCompletionRequestOptions = serde_json::from_value(json!({
+    let legacy_fields = json!({
         "audio": { "format": "pcm16", "voice": "alloy" },
         "modalities": ["text", "audio"],
         "max_tokens": 64,
@@ -713,8 +718,9 @@ fn openai_chat_all_37_fields_and_combinations() {
         "reasoning_effort": "none",
         "stop": "HALT",
         "stream_options": { "include_usage": true, "include_obfuscation": false }
-    }))
-    .unwrap();
+    });
+    let full_opts_b: ChatCompletionRequestOptions =
+        serde_json::from_value(legacy_fields.clone()).unwrap();
     let cfg_b = InferenceConfig::new(&model, max_tok(2048))
         .with_stream(true)
         .with_system(&sys)
@@ -730,6 +736,9 @@ fn openai_chat_all_37_fields_and_combinations() {
         &mut seen,
         "chat_full_b_stream_legacy_and_budget_override_none",
     );
+    assert_wire_fields(&val_b, &legacy_fields, "chat_full_b_stream_legacy_and_budget_override_none");
+    assert_eq!(val_b["stream"], true);
+    assert!(val_b.get("tools").is_none());
     assert_eq!(val_b["max_tokens"], 64);
     assert_eq!(val_b.get("max_completion_tokens"), None);
     assert_eq!(val_b["messages"][0]["role"], "system");
@@ -743,7 +752,7 @@ fn openai_chat_all_37_fields_and_combinations() {
         strict: false,
     });
     // Typed `opts.tools` without `ToolsConfig::custom` must keep `tool_choice` and `parallel_tool_calls`.
-    let typed_tools_opts: ChatCompletionRequestOptions = serde_json::from_value(json!({
+    let tool_fields = json!({
         "tools": [{
             "type": "function",
             "function": {
@@ -754,8 +763,9 @@ fn openai_chat_all_37_fields_and_combinations() {
         }],
         "tool_choice": "required",
         "parallel_tool_calls": false
-    }))
-    .unwrap();
+    });
+    let typed_tools_opts: ChatCompletionRequestOptions =
+        serde_json::from_value(tool_fields.clone()).unwrap();
     let cfg_c = InferenceConfig::new(&model, max_tok(128))
         .with_stream(false)
         .with_output_format(&fmt_arr)
@@ -767,6 +777,7 @@ fn openai_chat_all_37_fields_and_combinations() {
         &mut seen,
         "chat_typed_tools_and_nonstrict_array_schema",
     );
+    assert_wire_fields(&val_c, &tool_fields, "chat_typed_tools_and_nonstrict_array_schema");
     assert_eq!(val_c["tool_choice"], "required");
     assert_eq!(val_c["parallel_tool_calls"], false);
 
@@ -785,7 +796,41 @@ fn openai_chat_all_37_fields_and_combinations() {
         "chat_typed_parity",
     );
 
-    assert_all_keys_covered(CHAT_ALL_TOP_LEVEL_KEYS, &seen, "ChatCompletionPayload");
+    // 把带图回执放在前面，在两条并行回执间插入调研中的独立思考块。
+    let mut parallel = make_roundtrip_items(model.as_str(), true);
+    parallel.swap(2, 3);
+    let survey =
+        include_str!("../../../Doc/References/Anthropic/Anthropic_Messages_API调研_2026-12-11.md");
+    let response = survey
+        .split_once("```json")
+        .unwrap()
+        .1
+        .split_once("```")
+        .unwrap()
+        .0;
+    let response: Value = serde_json::from_str(response).unwrap();
+    let block = serde_json::from_value(response["content"][0].clone()).unwrap();
+    parallel.insert(
+        3,
+        ConversationItem::Reasoning(ReasoningItem::from_anthropic(block)),
+    );
+    let config = InferenceConfig::new(&model, max_tok(256));
+    let output = serialize_checked(
+        ApiProtocol::OpenAiChatCompletions,
+        &SerializationRequest::from_items(&parallel, &config),
+        Some(&v_chat),
+        &mut seen,
+        "并行工具回执保持相邻",
+    );
+    assert_eq!(output["messages"][2]["role"], "tool");
+    assert_eq!(output["messages"][3]["role"], "tool");
+    assert_eq!(output["messages"][4]["content"][0]["type"], "image_url");
+
+    let expected = request_keys(
+        SCHEMA_OPENAI_CHAT,
+        &["ChatCompletionCreateParamsNonStreaming", "ChatCompletionCreateParamsStreaming"],
+    );
+    assert_eq!(seen, expected, "Chat 正文");
 }
 
 #[test]
@@ -794,7 +839,9 @@ fn openai_responses_all_38_fields_compact_and_ws_combinations() {
     let v_compact = compile_schema(SCHEMA_OPENAI_RESPONSES_COMPACT);
     let v_ws = compile_schema(SCHEMA_OPENAI_RESPONSES_WS);
     let mut seen = BTreeSet::new();
+    let mut seen_ws = BTreeSet::new();
     let mut seen_compact = BTreeSet::new();
+    let compact_keys = request_keys(SCHEMA_OPENAI_RESPONSES_COMPACT, &["ResponseCompactParams"]);
 
     let model = model_id("gpt-5.4");
     let sys = make_system("Be concise and exact.", false);
@@ -866,7 +913,7 @@ fn openai_responses_all_38_fields_compact_and_ws_combinations() {
         make_user_text("Continue with allowed detail."),
     ];
 
-    let full_opts_a: ResponsesRequestOptions = serde_json::from_value(json!({
+    let mut response_fields = json!({
         "access_programs": { "cyber": "standard" },
         "background": true,
         "background_options": { "completion_window": "soonest", "continuation_id": "cont_1" },
@@ -886,8 +933,9 @@ fn openai_responses_all_38_fields_compact_and_ws_combinations() {
         "stream_options": { "include_obfuscation": false },
         "top_logprobs": 2,
         "truncation": "auto"
-    }))
-    .unwrap();
+    });
+    let full_opts_a: ResponsesRequestOptions =
+        serde_json::from_value(response_fields.clone()).unwrap();
     let cfg_a = InferenceConfig::new(&model, max_tok(512))
         .with_stream(true)
         .with_system(&sys)
@@ -912,10 +960,44 @@ fn openai_responses_all_38_fields_compact_and_ws_combinations() {
         &mut seen,
         "responses_full_http",
     );
+    // 协议选项只指定了 context 和 mode，通用配置补齐另两个子字段。
+    response_fields["reasoning"]["effort"] = json!("high");
+    response_fields["reasoning"]["summary"] = json!("detailed");
+    assert_wire_fields(&val_a, &response_fields, "responses_full_http");
+    assert_wire_fields(&val_a, &json!({
+        "instructions":sys.segments[0].content.as_ref(), "max_output_tokens":512,
+        "model":model.as_str(), "parallel_tool_calls":true, "prompt_cache_key":"resp-cache-key",
+        "service_tier":"priority", "store":false, "stream":true, "temperature":0.3,
+        "text":{"verbosity":"medium","format":{
+            "type":"json_schema","name":"answer_box","description":"Answer object",
+            "strict":true,"schema":out_schema
+        }},
+        "tool_choice":"auto", "top_p":0.95, "user":"user-resp-1",
+        "tools":[
+            {"type":"function","name":weather_name.as_str(),"description":"Fetch weather",
+            "parameters":weather_schema_strict(),"output_schema":out_schema,"strict":true,
+            "defer_loading":false,"async":false,"allowed_callers":["direct"]},
+            {"type":"web_search"},{"type":"code_interpreter","container":{"type":"auto"}}
+        ]
+    }), "Responses 共用字段");
     assert_eq!(val_a["tools"][1]["type"], "web_search");
     assert_eq!(val_a["input"][1]["summary"][0]["type"], "summary_text");
     assert_eq!(val_a["input"][1]["content"][0]["type"], "reasoning_text");
-    assert_eq!(val_a["input"][2]["results"].as_array().unwrap().len(), 1);
+    // SDK 快照缺少这两处扩展，直接对比传入值和未裁剪的请求。
+    assert_eq!(
+        val_a["storage_routing"],
+        serde_json::to_value(&full_opts_a.storage_routing).unwrap()
+    );
+    let ConversationItem::ResponsesOutput(history) = &items[2] else {
+        panic!("缺少搜索历史");
+    };
+    let OutputItem::WebSearchCall(search) = &history.output[0] else {
+        panic!("缺少搜索调用");
+    };
+    assert_eq!(
+        val_a["input"][2]["results"],
+        serde_json::to_value(&search.results).unwrap()
+    );
     let refusal_parts = val_a["input"][3]["content"].as_array().unwrap();
     assert_eq!(refusal_parts.len(), 2);
     // `reasoning.encrypted_content` must not be duplicated.
@@ -944,7 +1026,7 @@ fn openai_responses_all_38_fields_compact_and_ws_combinations() {
         .with_stream(false)
         .with_output_format(&loose_str_fmt)
         .with_openai_responses(&conv_opts);
-    serialize_checked(
+    let http_conv = serialize_checked(
         ApiProtocol::OpenAiResponses,
         &SerializationRequest::from_items(&simple_items, &cfg_conv),
         Some(&v_resp),
@@ -977,7 +1059,7 @@ fn openai_responses_all_38_fields_compact_and_ws_combinations() {
         &SerializationRequest::from_items(&simple_items, &cfg_ws)
             .with_mode(RequestMode::WebSocket(ws_frame)),
         Some(&v_ws),
-        &mut seen,
+        &mut seen_ws,
         "responses_websocket_create",
     );
     assert_eq!(val_ws["type"], "response.create");
@@ -986,6 +1068,42 @@ fn openai_responses_all_38_fields_compact_and_ws_combinations() {
     assert_eq!(val_ws.get("stream"), None);
     assert_eq!(val_ws.get("background"), None);
     assert_eq!(val_ws.get("background_options"), None);
+
+    // 同一个完整请求切换传输方式，只能移除 HTTP 专属选项并追加创建帧字段。
+    let full_frame = WebSocketFrame {
+        delta_items: &items,
+        previous_response_id: None,
+        metadata: None,
+        ..ws_frame
+    };
+    let frame = serialize_checked(
+        ApiProtocol::OpenAiResponses,
+        &SerializationRequest::from_items(&items, &cfg_a).with_mode(RequestMode::WebSocket(full_frame)),
+        Some(&v_ws),
+        &mut seen_ws,
+        "responses_full_websocket",
+    );
+    let mut expected_frame = val_a.clone();
+    for field in ["background", "background_options", "stream", "stream_options"] {
+        assert!(expected_frame.as_object_mut().unwrap().remove(field).is_some());
+    }
+    expected_frame["type"] = json!("response.create");
+    expected_frame["generate"] = json!(true);
+    expected_frame["stream_id"] = json!("stream_01");
+    assert_eq!(frame, expected_frame);
+
+    let conversation_frame = WebSocketFrame { delta_items: &simple_items, ..full_frame };
+    let ws_conv = serialize_checked(
+        ApiProtocol::OpenAiResponses,
+        &SerializationRequest::from_items(&simple_items, &cfg_conv)
+            .with_mode(RequestMode::WebSocket(conversation_frame)),
+        Some(&v_ws),
+        &mut seen_ws,
+        "responses_websocket_conversation",
+    );
+    assert_eq!(http_conv["conversation"], "conv_abc");
+    assert_eq!(ws_conv["conversation"], http_conv["conversation"]);
+    assert_eq!(ws_conv["input"], http_conv["input"]);
 
     // `RequestMode::CompactTrigger`: appends trailing `compaction_trigger`.
     let val_trigger = serialize_checked(
@@ -1002,7 +1120,7 @@ fn openai_responses_all_38_fields_compact_and_ws_combinations() {
     assert_eq!(val_trigger["input"].as_array().unwrap().last().unwrap()["type"], "compaction_trigger");
 
     // `RequestMode::Compact`: verifies all 10 compact fields including `prompt_cache_key` and `service_tier`.
-    let compact_opts: ResponsesRequestOptions = serde_json::from_value(json!({
+    let mut compact_fields = json!({
         "image": { "context_compression": "enabled" },
         "previous_response_id": "resp_prev_c",
         "prompt_cache_options": {
@@ -1013,8 +1131,9 @@ fn openai_responses_all_38_fields_compact_and_ws_combinations() {
         },
         "prompt_cache_retention": "24h",
         "safety_identifier": "safe-compact-1"
-    }))
-    .unwrap();
+    });
+    let compact_opts: ResponsesRequestOptions =
+        serde_json::from_value(compact_fields.clone()).unwrap();
     let cfg_compact = InferenceConfig::new(&model, max_tok(64))
         .with_system(&sys)
         .with_prompt_cache_key("compact-cache-key")
@@ -1027,7 +1146,14 @@ fn openai_responses_all_38_fields_compact_and_ws_combinations() {
         &mut seen_compact,
         "responses_compact_all_10_fields",
     );
-    assert_eq!(val_compact["prompt_cache_options"], json!({"mode": "implicit", "ttl": "30m"}));
+    compact_fields["prompt_cache_options"] = json!({"mode": "implicit", "ttl": "30m"});
+    assert_wire_fields(&val_compact, &compact_fields, "responses_compact_all_10_fields");
+    assert_eq!(val_compact["model"], model.as_str());
+    assert_eq!(val_compact["instructions"], sys.segments[0].content.as_ref());
+    assert_eq!(val_compact["input"], val_ws["input"]);
+    assert_eq!(val_compact["prompt_cache_key"], "compact-cache-key");
+    assert_eq!(val_compact["service_tier"], "priority");
+    assert_eq!(val_compact.as_object().unwrap().len(), compact_keys.len());
 
     // Standard-only `12h` TTL is omitted when projecting into `/v1/responses/compact`.
     let compact_12h_opts: ResponsesRequestOptions = serde_json::from_value(json!({
@@ -1045,20 +1171,22 @@ fn openai_responses_all_38_fields_compact_and_ws_combinations() {
         &mut seen_compact,
         "responses_compact_omits_12h_ttl",
     );
-    assert_eq!(val_compact_12h["prompt_cache_options"], json!({"mode": "implicit"}));
+    assert_eq!(
+        val_compact_12h["prompt_cache_options"],
+        json!({"mode": "implicit"})
+    );
 
-    // Compact rejects `Scale` and `Ultrafast`.
-    for unsupported_tier in [ServiceTier::Scale, ServiceTier::Ultrafast] {
-        let cfg_bad = InferenceConfig::new(&model, max_tok(64)).with_service_tier(unsupported_tier);
-        assert!(
-            serialize_request(
-                ApiProtocol::OpenAiResponses,
-                &SerializationRequest::from_items(&simple_items, &cfg_bad)
-                    .with_mode(RequestMode::Compact),
-            )
-            .is_err(),
-            "compact must reject {unsupported_tier:?}"
+    // Compact 省略仅普通 Responses 支持的服务档位。
+    for tier in [ServiceTier::Scale, ServiceTier::Ultrafast] {
+        let cfg = InferenceConfig::new(&model, max_tok(64)).with_service_tier(tier);
+        let body = serialize_checked(
+            ApiProtocol::OpenAiResponses,
+            &SerializationRequest::from_items(&simple_items, &cfg).with_mode(RequestMode::Compact),
+            Some(&v_compact),
+            &mut seen_compact,
+            "compact_service_tier",
         );
+        assert!(body.get("service_tier").is_none());
     }
 
     // Typed `CreateResponseRequest` parity.
@@ -1076,8 +1204,21 @@ fn openai_responses_all_38_fields_compact_and_ws_combinations() {
         "responses_typed_parity",
     );
 
-    assert_all_keys_covered(RESPONSES_ALL_TOP_LEVEL_KEYS, &seen, "ResponsesRequestPayload");
-    assert_all_keys_covered(RESPONSES_COMPACT_ALL_KEYS, &seen_compact, "ResponsesCompactPayload");
+    // HTTP、创建帧与独立压缩分别核对，不能由另一种传输补齐漏发字段。
+    let mut http_keys = request_keys(
+        SCHEMA_OPENAI_RESPONSES,
+        &["ResponseCreateParamsNonStreaming", "ResponseCreateParamsStreaming"],
+    );
+    let mut ws_keys = request_keys(SCHEMA_OPENAI_RESPONSES_WS, &["ResponseCreate"]);
+    for field in ["background", "background_options", "stream", "stream_options"] {
+        ws_keys.remove(field);
+    }
+    // crate_responses.md 已收录 storage_routing，当前 SDK 快照尚未包含。
+    http_keys.insert("storage_routing".to_owned());
+    ws_keys.insert("storage_routing".to_owned());
+    assert_eq!(seen, http_keys, "Responses HTTP 正文");
+    assert_eq!(seen_ws, ws_keys, "Responses WebSocket 创建帧");
+    assert_eq!(seen_compact, compact_keys, "Responses 独立压缩正文");
 }
 
 #[test]
@@ -1290,24 +1431,23 @@ fn pass2_negative_regressions_rejected() {
         .is_err()
     );
 
-    // 10. Anthropic `thread: continue` rejects presence of `system` or `tools`.
+    // 续传使用服务端保存的系统提示，统一配置不重复下发。
     let cont: AnthropicRequestOptions = serde_json::from_value(json!({
         "thread": { "type": "continue", "previous_message_id": "msg_1" }
     }))
     .unwrap();
     let sys = make_system("Forbidden on continue", false);
-    assert!(
-        serialize_request(
-            ApiProtocol::AnthropicMessages,
-            &SerializationRequest::from_items(
-                &items,
-                &InferenceConfig::new(&anth_model, max_tok(64))
-                    .with_system(&sys)
-                    .with_anthropic(&cont),
-            ),
-        )
-        .is_err()
-    );
+    let cfg = InferenceConfig::new(&anth_model, max_tok(64))
+        .with_system(&sys)
+        .with_anthropic(&cont);
+    let bytes = serialize_request(
+        ApiProtocol::AnthropicMessages,
+        &SerializationRequest::from_items(&items, &cfg),
+    )
+    .unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(body.get("system").is_none());
+    assert!(body.get("messages").is_some());
 }
 
 #[test]

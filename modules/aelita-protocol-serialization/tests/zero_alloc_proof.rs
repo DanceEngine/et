@@ -180,6 +180,9 @@ fn zero_heap_allocations_across_all_three_protocols_and_variants() {
             ToolExecOutput::text("ok line 2", None),
             ToolExecOutput::base64_image("QUFB", ImageMediaType::Png, None),
             ToolExecOutput::File(
+                File::new().with_file_data("data:text/plain;base64,QSBicmllZiBub3Rl", "note.txt"),
+            ),
+            ToolExecOutput::File(
                 File::new().with_file_data("data:application/pdf;base64,JVBERi0=", "doc.pdf"),
             ),
         ],

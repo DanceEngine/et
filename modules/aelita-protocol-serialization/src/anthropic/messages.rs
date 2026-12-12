@@ -35,10 +35,10 @@ pub(super) enum AnthropicRole {
 }
 
 #[derive(Clone, Copy)]
-struct RunMeta {
-    has_tool_results: bool,
+pub(super) struct RunMeta {
+    pub(super) has_tool_results: bool,
     has_user_or_summary: bool,
-    has_error_media: bool,
+    pub(super) has_error_media: bool,
 }
 
 fn tool_output_is_hoistable_media(output: &ToolExecOutput) -> bool {
@@ -112,7 +112,7 @@ impl Serialize for AnthropicMessagesView<'_> {
     }
 }
 
-fn next_role_run<'a>(
+pub(super) fn next_role_run<'a>(
     iter: &mut FlatItemIter<'a>,
     endpoint_url: Option<&'a EndpointUrl>,
     reasoning_covered: &mut Option<bool>,

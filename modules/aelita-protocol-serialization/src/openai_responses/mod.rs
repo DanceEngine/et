@@ -10,9 +10,9 @@ use aelita_protocol::openai::responses::request::{
     BackgroundOptions, ContextManagementEntry, ConversationParam, CreateResponseRequest,
     MAX_METADATA_ENTRIES, MAX_METADATA_VALUE_LEN, MAX_SAFETY_IDENTIFIER_LEN, RequestAccessPrograms,
     RequestImageConfig, RequestModerationConfig, RequestPromptCacheOptions, ResponseIncludable,
-    ResponseInput, ResponsesReasoningOptions, StorageRouting, StreamOptions,
+    ResponsesReasoningOptions, StorageRouting, StreamOptions,
 };
-use aelita_protocol::openai::responses::tools::{Tool as OpenAiResponsesTool, ToolCallerKind};
+use aelita_protocol::openai::responses::tools::{NamespaceTool, Tool as OpenAiResponsesTool};
 use aelita_protocol::openai::responses::types::{
     PromptCacheMode, PromptCacheRetention, PromptCacheTtl, ReasoningContext, ReasoningMode,
     ReasoningSummaryMode, ResponsePrompt, SpecificToolChoice,
@@ -20,29 +20,31 @@ use aelita_protocol::openai::responses::types::{
 };
 use aelita_types::basic_types::ToolChoice;
 use aelita_types::context::ConversationItem;
-use aelita_types::id::MaxOutputTokens;
+use aelita_types::id::{ContainerId, MaxOutputTokens};
 use aelita_types::prompt::{SystemPrompt, SystemPromptSegment};
-use aelita_types::protocol::ReasoningSummary;
+use aelita_types::protocol::{ApiProtocol, ReasoningSummary};
 use serde::{
     Serialize, Serializer,
     ser::{Error as SerializeError, SerializeMap, SerializeSeq},
 };
 
-use crate::common::{JoinedText, join_text, non_blank};
+use crate::common::{join_text, non_blank};
 use crate::config::{
-    BudgetReasoning, CheckedSchemaRef, EffortReasoning, HostedTool, JsonSchemaFormat, OutputFormat,
-    ReasoningConfig, RequestMode, SerializationRequest, ServiceTier, Temperature, TextVerbosity,
-    ToolDefinition, ToolSchemaRef, ToolsConfig, TopP, WebSocketFrame, WebSocketMetadata,
+    AllowedCallersView, BudgetReasoning, CheckedSchemaRef, EffortReasoning, HostedTool,
+    JsonSchemaFormat, OutputFormat, ReasoningConfig, RequestMode, SerializationRequest,
+    ServiceTier, Temperature, TextVerbosity, ToolDefinition, ToolSchemaRef, ToolsConfig, TopP,
+    WebSocketFrame, WebSocketMetadata, has_function_named,
 };
 use crate::json_schema::{SchemaDialect, validate_raw_json_object};
 use crate::openai_common::{
-    OpenAiJsonSchemaPayload, openai_service_tier_wire, validate_openai_output_format,
+    OpenAiJsonSchemaPayload, OpenAiTextPart, openai_service_tier_wire,
+    validate_openai_output_format, validate_prompt_cache_key,
 };
 
 use input::{ResponsesInputView, scan_responses_items};
 use validate::{
-    validate_allowed_callers, validate_create_request, validate_input, validate_max_output_tokens,
-    validate_non_empty_opt, validate_responses_options, validate_tool,
+    validate_create_request, validate_max_output_tokens, validate_non_empty_opt,
+    validate_responses_options, validate_tool,
 };
 
 pub(crate) struct OpenAIResponsesView<'a> {
@@ -64,16 +66,49 @@ impl<'a> CreateResponseRequestView<'a> {
 impl Serialize for CreateResponseRequestView<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         validate_create_request::<S::Error>(self.request)?;
-        self.request.serialize(serializer)
+        crate::openai_common::serialize_http_request!(
+            serializer,
+            self.request,
+            CreateResponseRequest,
+            [],
+            [
+                access_programs,
+                background,
+                background_options,
+                context_management,
+                conversation,
+                image,
+                include,
+                input,
+                instructions,
+                max_output_tokens,
+                max_tool_calls,
+                metadata,
+                model,
+                moderation,
+                parallel_tool_calls,
+                previous_response_id,
+                prompt,
+                prompt_cache_key,
+                prompt_cache_options,
+                prompt_cache_retention,
+                reasoning,
+                safety_identifier,
+                service_tier,
+                storage_routing,
+                store,
+                stream,
+                temperature,
+                text,
+                tool_choice,
+                tools,
+                top_logprobs,
+                top_p,
+                truncation,
+                user,
+            ]
+        )
     }
-}
-
-#[derive(Serialize)]
-#[serde(untagged)]
-enum ResponsesInputBody<'a> {
-    Projected(ResponsesInputView<'a>),
-    Override(&'a ResponseInput),
-    Trigger(input::TriggeredInput<'a>),
 }
 
 // WebSocket 标识与请求元数据共用同一个对象，合并校验在写出任何字节前完成，重复同值键只写一次。
@@ -203,9 +238,9 @@ fn project_compact_prompt_cache_options(
 #[derive(Serialize)]
 struct ResponsesCompactPayload<'a> {
     model: &'a str,
-    input: ResponsesInputBody<'a>,
+    input: ResponsesInputView<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    instructions: Option<JoinedText<'a, InstructionsIter<'a>>>,
+    instructions: Option<InstructionsIter<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     image: Option<&'a RequestImageConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -274,9 +309,9 @@ struct ResponsesRequestPayload<'a> {
     store: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     include: Option<ResponsesIncludeView<'a>>,
-    input: ResponsesInputBody<'a>,
+    input: ResponsesInputView<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    instructions: Option<JoinedText<'a, InstructionsIter<'a>>>,
+    instructions: Option<InstructionsIter<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<ResponsesToolSeqView<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -303,6 +338,7 @@ impl Serialize for OpenAIResponsesView<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let req = self.req;
         // 统一配置可以同时保存各协议选项，当前请求仅投影 Responses 字段。
+        validate_prompt_cache_key(req.config.prompt_cache_key)?;
         match req.mode {
             RequestMode::Compact => self.serialize_compact(serializer),
             RequestMode::Standard => self.serialize_request(serializer, req.items, None, false),
@@ -316,21 +352,14 @@ impl Serialize for OpenAIResponsesView<'_> {
     }
 }
 
-fn compact_service_tier_wire<E: SerializeError>(
-    tier: Option<ServiceTier>,
-) -> Result<Option<&'static str>, E> {
+fn compact_service_tier_wire(tier: ServiceTier) -> Option<&'static str> {
     match tier {
-        None => Ok(None),
-        Some(
-            ServiceTier::Auto
-            | ServiceTier::Standard
-            | ServiceTier::Flex
-            | ServiceTier::Priority
-            | ServiceTier::Fast,
-        ) => Ok(tier.map(openai_service_tier_wire)),
-        Some(ServiceTier::Scale | ServiceTier::Ultrafast) => Err(E::custom(
-            "OpenAI Responses compact endpoint does not support scale or ultrafast service_tier",
-        )),
+        ServiceTier::Auto
+        | ServiceTier::Standard
+        | ServiceTier::Flex
+        | ServiceTier::Priority
+        | ServiceTier::Fast => Some(openai_service_tier_wire(tier)),
+        ServiceTier::Scale | ServiceTier::Ultrafast => None,
     }
 }
 
@@ -371,7 +400,7 @@ impl OpenAIResponsesView<'_> {
     fn serialize_compact<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let (req, items) = (self.req, self.req.items);
         let opts = req.config.openai_responses;
-        let service_tier = compact_service_tier_wire::<S::Error>(req.config.service_tier)?;
+        let service_tier = req.config.service_tier.and_then(compact_service_tier_wire);
         let override_input = opts.and_then(|o| o.input.as_ref());
         match opts {
             Some(o) => {
@@ -379,14 +408,6 @@ impl OpenAIResponsesView<'_> {
                     o.previous_response_id.as_deref(),
                     "previous_response_id",
                 )?;
-                match o.input.as_ref() {
-                    Some(input) => {
-                        validate_input::<S::Error>(input)?;
-                    }
-                    None => {
-                        // 使用统一上下文投影作为 compact 输入。
-                    }
-                }
                 match o.safety_identifier.as_deref() {
                     Some(sid) if sid.chars().count() > MAX_SAFETY_IDENTIFIER_LEN => {
                         return Err(S::Error::custom(
@@ -406,25 +427,22 @@ impl OpenAIResponsesView<'_> {
             items,
             req.config.endpoint_url,
             false,
-            override_input.is_some(),
+            override_input,
         )?;
-        let instructions = join_text(
-            InstructionsIter::new(req.config.system, system_slice(items, scan.system_range)),
-            "\n\n",
-        );
-        let input = match override_input {
-            Some(override_val) => ResponsesInputBody::Override(override_val),
-            None => ResponsesInputBody::Projected(ResponsesInputView {
-                items,
-                reasoning_replay: req.config.reasoning != Some(ReasoningConfig::Disabled),
-                compact_trigger: false,
-                endpoint_url: req.config.endpoint_url,
-            }),
+        let system_items = system_slice(items, scan.system_range);
+        let (instructions, developer) =
+            InstructionsIter::project(req.config.system, system_items, system_items);
+        let input = ResponsesInputView {
+            items,
+            developer,
+            override_input,
+            compact_trigger: false,
+            endpoint_url: req.config.endpoint_url,
         };
         ResponsesCompactPayload {
             model: req.config.model.as_str(),
             input,
-            instructions: (!instructions.is_empty()).then_some(instructions),
+            instructions,
             image: opts.and_then(|o| o.image.as_ref()),
             previous_response_id: opts.and_then(|o| o.previous_response_id.as_deref()),
             prompt_cache_key: req.config.prompt_cache_key,
@@ -489,40 +507,56 @@ impl OpenAIResponsesView<'_> {
         let opt_meta = opts.and_then(|o| o.metadata.as_ref());
         let metadata = prepare_responses_metadata::<S::Error>(ws_meta, opt_meta)?;
         let override_input = opts.and_then(|o| o.input.as_ref());
-        let scan = scan_responses_items::<S::Error>(
-            items,
-            req.config.endpoint_url,
-            req.config.reasoning.is_none(),
-            override_input.is_some(),
-        )?;
+        let scan =
+            scan_responses_items::<S::Error>(items, req.config.endpoint_url, true, override_input)?;
         match req.config.output_format {
             Some(format) => validate_openai_output_format::<S::Error>(format)?,
             None => {
                 // 未设置结构化输出格式。
             }
         }
-        let (include_encrypted, reasoning_replay, base_reasoning) =
-            resolve_responses_reasoning(req.config.reasoning, scan.has_reasoning);
-        let reasoning =
-            merge_reasoning_options(base_reasoning, opts.and_then(|o| o.reasoning.as_ref()));
-        let instr_items = if is_http {
-            system_slice(items, scan.system_range)
+        let extra_reasoning = opts
+            .and_then(|o| o.reasoning.as_ref())
+            .filter(|o| o.context.is_some() || o.generate_summary.is_some() || o.mode.is_some());
+        // 无状态首轮和原生 input 覆写都可能没有可扫描的历史推理项。
+        let need_encrypted =
+            req.config.store == Some(false) || scan.has_reasoning || extra_reasoning.is_some();
+        let (include_encrypted, reasoning) =
+            resolve_responses_reasoning(req.config.reasoning, extra_reasoning, need_encrypted);
+        let input_system = system_slice(items, scan.system_range);
+        let instr_items = if is_http || req.items.is_empty() {
+            input_system
         } else {
             find_system_slice(req.items)
         };
-        let instructions = join_text(
-            InstructionsIter::new(req.config.system, instr_items),
-            "\n\n",
-        );
-        let extra_tools = opts.and_then(|o| o.tools.as_deref());
-        let base_tools = req.config.tools.filter(|tools| tools.total_len() > 0);
-        // 无可用工具时忽略统一配置中的占位策略，显式的协议列表仍按原值写出。
-        let available_tools = req
+        // WebSocket 续轮重传当轮指令，已进入历史的 developer 只从增量里取新增内容。
+        let developer_items = if websocket.is_some() && previous_response_id.is_some() {
+            input_system
+        } else {
+            instr_items
+        };
+        let (instructions, developer) =
+            InstructionsIter::project(req.config.system, instr_items, developer_items);
+        let extra_tools = opts
+            .and_then(|o| o.tools.as_deref())
+            .filter(|tools| !tools.is_empty());
+        let base_tools = req
             .config
             .tools
-            .filter(|_| base_tools.is_some() || extra_tools.is_some_and(|tools| !tools.is_empty()));
+            .filter(|tools| tools.has_tools_for(ApiProtocol::OpenAiResponses));
+        // 服务端续传、模板与中段追加工具均可在没有顶层 tools 时提供可调用定义。
+        let external_tools = scan.has_input_tools
+            || previous_response_id.is_some()
+            || conversation.is_some()
+            || opts.is_some_and(|o| o.prompt.is_some());
+        let has_tools = base_tools.is_some() || extra_tools.is_some() || external_tools;
+        let available_tools = ToolsConfig::resolve_selection(req.config.tools, has_tools)
+            .map_err(S::Error::custom)?;
         let base_choice = available_tools.and_then(|tools| tools.choice());
         let opt_choice = opts.and_then(|o| o.tool_choice.as_ref());
+        if !external_tools {
+            validate_function_choice::<S::Error>(base_choice, opt_choice, base_tools, extra_tools)?;
+        }
         let tool_choice = match (base_choice, opt_choice) {
             (Some(choice), Some(typed)) if same_tool_choice(choice, typed) => {
                 Some(ResponsesToolChoiceBody::Typed(typed))
@@ -550,22 +584,26 @@ impl OpenAIResponsesView<'_> {
             }),
             None => None,
         };
-        let input = match override_input {
-            Some(value) if compact_trigger => {
-                ResponsesInputBody::Trigger(input::TriggeredInput(value))
-            }
-            Some(override_val) => ResponsesInputBody::Override(override_val),
-            None => ResponsesInputBody::Projected(ResponsesInputView {
-                items,
-                reasoning_replay,
-                compact_trigger,
-                endpoint_url: req.config.endpoint_url,
-            }),
+        let input = ResponsesInputView {
+            items,
+            developer,
+            override_input,
+            compact_trigger,
+            endpoint_url: req.config.endpoint_url,
         };
 
+        // 预热优先于显式生成开关。HTTP 不携带 WebSocket 的 generate 字段。
+        let cache_options = opts.and_then(|o| o.prompt_cache_options.as_ref());
+        let generate = websocket.and_then(|frame| {
+            if cache_options.is_some_and(|cache| cache.prewarm == Some(true)) {
+                Some(false)
+            } else {
+                frame.generate
+            }
+        });
         ResponsesRequestPayload {
             event_type: websocket.map(|_| "response.create"),
-            generate: websocket.and_then(|f| f.generate),
+            generate,
             stream_id: websocket.and_then(|f| f.stream_id),
             access_programs: opts.and_then(|o| o.access_programs.as_ref()),
             // WebSocket `response.create` 帧不包含 HTTP 传输专属字段 `stream`、`background` 与 `background_options`。
@@ -581,7 +619,7 @@ impl OpenAIResponsesView<'_> {
             metadata,
             moderation: opts.and_then(|o| o.moderation.as_ref()),
             prompt_cache_key: req.config.prompt_cache_key,
-            prompt_cache_options: opts.and_then(|o| o.prompt_cache_options.as_ref()),
+            prompt_cache_options: cache_options,
             prompt_cache_retention: opts.and_then(|o| o.prompt_cache_retention.as_ref()),
             safety_identifier: opts.and_then(|o| o.safety_identifier.as_deref()),
             service_tier,
@@ -597,13 +635,13 @@ impl OpenAIResponsesView<'_> {
             store: req.config.store,
             include,
             input,
-            instructions: (!instructions.is_empty()).then_some(instructions),
+            instructions,
             tools: match (base_tools, extra_tools) {
                 (None, None) => None,
-                (base, Some(extra)) => Some(ResponsesToolSeqView { base, extra }),
-                (Some(base), None) => Some(ResponsesToolSeqView {
-                    base: Some(base),
-                    extra: &[],
+                (base, extra) => Some(ResponsesToolSeqView {
+                    base,
+                    extra,
+                    container_id: req.config.container_id,
                 }),
             },
             tool_choice,
@@ -633,69 +671,37 @@ fn wire_summary(summary: Option<ReasoningSummary>) -> Option<&'static str> {
         .map(ReasoningSummary::as_str)
 }
 
+// effort 只控制本轮生成。上一轮与工具调用一同返回的推理项仍属于 input。
 fn resolve_responses_reasoning(
     reasoning: Option<ReasoningConfig>,
-    items_have_reasoning: bool,
-) -> (bool, bool, Option<ReasoningConfigView<'static>>) {
-    match reasoning {
-        None => (items_have_reasoning, true, None),
-        Some(ReasoningConfig::Disabled) => (
-            false,
-            false,
-            Some(ReasoningConfigView {
-                context: None,
-                effort: Some("none"),
-                generate_summary: None,
-                mode: None,
-                summary: None,
-            }),
-        ),
-        Some(ReasoningConfig::Effort(EffortReasoning { effort, summary })) => (
-            true,
-            true,
-            Some(ReasoningConfigView {
-                context: None,
-                effort: Some(effort.as_str()),
-                generate_summary: None,
-                mode: None,
-                summary: wire_summary(summary),
-            }),
-        ),
-        Some(ReasoningConfig::Budget(BudgetReasoning { summary, .. })) => (
-            true,
-            true,
-            wire_summary(summary).map(|s| ReasoningConfigView {
-                context: None,
-                effort: None,
-                generate_summary: None,
-                mode: None,
-                summary: Some(s),
-            }),
-        ),
+    extra: Option<&ResponsesReasoningOptions>,
+    need_encrypted: bool,
+) -> (bool, Option<ReasoningConfigView<'_>>) {
+    let (include, effort, summary) = match reasoning {
+        None => (need_encrypted, None, None),
+        Some(ReasoningConfig::Disabled) => (need_encrypted, Some("none"), None),
+        Some(ReasoningConfig::Effort(EffortReasoning { effort, summary })) => {
+            (true, Some(effort.as_str()), wire_summary(summary))
+        }
+        // 手动预算不属于 Responses。仅有预算时不额外请求加密推理内容。
+        Some(ReasoningConfig::Budget(BudgetReasoning { summary, .. })) => {
+            let summary = wire_summary(summary);
+            (need_encrypted || summary.is_some(), None, summary)
+        }
+    };
+    if effort.is_none() && summary.is_none() && extra.is_none() {
+        return (include, None);
     }
-}
-
-fn merge_reasoning_options<'a>(
-    base: Option<ReasoningConfigView<'a>>,
-    extra: Option<&'a ResponsesReasoningOptions>,
-) -> Option<ReasoningConfigView<'a>> {
-    let Some(extra) = extra else {
-        return base;
-    };
-    let mut merged = match base {
-        Some(view) => view,
-        None => ReasoningConfigView {
-            context: None,
-            effort: None,
-            generate_summary: None,
-            mode: None,
-            summary: None,
-        },
-    };
-    merged.context = extra.context.as_ref();
-    merged.generate_summary = extra.generate_summary.as_ref();
-    merged.mode = extra.mode.as_ref();
-    Some(merged)
+    (
+        include,
+        Some(ReasoningConfigView {
+            context: extra.and_then(|opts| opts.context.as_ref()),
+            effort,
+            generate_summary: extra.and_then(|opts| opts.generate_summary.as_ref()),
+            mode: extra.and_then(|opts| opts.mode.as_ref()),
+            summary,
+        }),
+    )
 }
 
 #[derive(Clone)]
@@ -704,31 +710,56 @@ struct InstructionsIter<'a> {
     seg_idx: usize,
     items: &'a [ConversationItem],
     item_idx: usize,
+    marked: bool,
 }
 
 impl<'a> InstructionsIter<'a> {
-    fn new(system: Option<&'a SystemPrompt>, items: &'a [ConversationItem]) -> Self {
+    // 请求指令仅本轮生效。只有显式标记的系统段进入可随 previous_response_id 继承的 developer 历史。
+    fn project(
+        system: Option<&'a SystemPrompt>,
+        instructions: &'a [ConversationItem],
+        developer: &'a [ConversationItem],
+    ) -> (Option<Self>, Option<input::TextParts<Self>>) {
         let segments = match system {
             Some(s) => s.segments.as_ref(),
             None => &[],
         };
-        Self {
+        let current = Self {
             segments,
             seg_idx: 0,
-            items,
+            items: instructions,
             item_idx: 0,
-        }
+            marked: false,
+        };
+        let reusable = Self {
+            items: developer,
+            marked: true,
+            ..current
+        };
+        (
+            current.clone().next().map(|_| current),
+            reusable.clone().next().map(|_| input::TextParts(reusable)),
+        )
+    }
+}
+
+impl Serialize for InstructionsIter<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        join_text(self.clone().map(|part| part.text), "\n\n").serialize(serializer)
     }
 }
 
 impl<'a> Iterator for InstructionsIter<'a> {
-    type Item = &'a str;
+    type Item = OpenAiTextPart<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
         while let Some(seg) = self.segments.get(self.seg_idx) {
             self.seg_idx += 1;
+            if seg.cache_control.is_some() != self.marked {
+                continue;
+            }
             match non_blank(&seg.content) {
-                Some(t) => return Some(t),
+                Some(t) => return Some(OpenAiTextPart::input(t, self.marked)),
                 None => {
                     // 忽略空白系统提示段。
                 }
@@ -737,13 +768,16 @@ impl<'a> Iterator for InstructionsIter<'a> {
         while let Some(item) = self.items.get(self.item_idx) {
             self.item_idx += 1;
             match item {
-                ConversationItem::System(s) => match non_blank(s.as_str()) {
-                    Some(t) => return Some(t),
-                    None => {
-                        // 忽略空白系统消息条目。
+                ConversationItem::System(s) if s.cache_control.is_some() == self.marked => {
+                    match non_blank(s.as_str()) {
+                        Some(t) => return Some(OpenAiTextPart::input(t, self.marked)),
+                        None => {
+                            // 忽略空白系统消息条目。
+                        }
                     }
-                },
-                ConversationItem::User(_)
+                }
+                ConversationItem::System(_)
+                | ConversationItem::User(_)
                 | ConversationItem::Assistant(_)
                 | ConversationItem::ToolResult(_)
                 | ConversationItem::Reasoning(_)
@@ -809,15 +843,80 @@ struct ReasoningConfigView<'a> {
     summary: Option<&'static str>,
 }
 
+// 当工具表完全由本轮提供时，指定函数必须能从投影后的定义中找到。
+fn validate_function_choice<E: SerializeError>(
+    common: Option<&ToolChoice>,
+    native: Option<&OpenAiResponsesToolChoice>,
+    base: Option<ToolsConfig<'_>>,
+    extra: Option<&[OpenAiResponsesTool]>,
+) -> Result<(), E> {
+    let name = match common {
+        Some(ToolChoice::Function { name }) => name.as_str(),
+        Some(ToolChoice::None | ToolChoice::Auto | ToolChoice::Required) | None => {
+            let Some(OpenAiResponsesToolChoice::Specific(SpecificToolChoice::Function { name })) =
+                native
+            else {
+                return Ok(());
+            };
+            name.as_str()
+        }
+    };
+    if has_function_named(base.and_then(|tools| tools.custom()), name) {
+        return Ok(());
+    }
+    let hosted = base
+        .into_iter()
+        .flat_map(|tools| tools.hosted())
+        .filter_map(|tool| {
+            let HostedTool::OpenAiResponses(definition) = tool else {
+                return None;
+            };
+            Some(*definition)
+        });
+    for tool in hosted.chain(extra.into_iter().flatten()) {
+        match tool {
+            OpenAiResponsesTool::Function(function) if function.name == name => return Ok(()),
+            OpenAiResponsesTool::Namespace(namespace) => {
+                if namespace.tools.iter().any(|tool| match tool {
+                    NamespaceTool::Function(function) => function.name == name,
+                    NamespaceTool::Custom(_) | NamespaceTool::Unknown => false,
+                }) {
+                    return Ok(());
+                }
+            }
+            OpenAiResponsesTool::Function(_)
+            | OpenAiResponsesTool::Custom(_)
+            | OpenAiResponsesTool::FileSearch(_)
+            | OpenAiResponsesTool::Computer
+            | OpenAiResponsesTool::ComputerUsePreview(_)
+            | OpenAiResponsesTool::WebSearch(_)
+            | OpenAiResponsesTool::WebSearch20250826(_)
+            | OpenAiResponsesTool::Mcp(_)
+            | OpenAiResponsesTool::CodeInterpreter(_)
+            | OpenAiResponsesTool::ProgrammaticToolCalling
+            | OpenAiResponsesTool::ImageGeneration(_)
+            | OpenAiResponsesTool::Shell(_)
+            | OpenAiResponsesTool::ToolSearch(_)
+            | OpenAiResponsesTool::WebSearchPreview(_)
+            | OpenAiResponsesTool::WebSearchPreview20250311(_)
+            | OpenAiResponsesTool::ApplyPatch(_)
+            | OpenAiResponsesTool::Unknown => continue,
+        }
+    }
+    Err(E::custom(
+        "Responses tool_choice names an unavailable function",
+    ))
+}
+
 struct ResponsesToolSeqView<'a> {
     base: Option<ToolsConfig<'a>>,
-    extra: &'a [OpenAiResponsesTool],
+    extra: Option<&'a [OpenAiResponsesTool]>,
+    container_id: Option<&'a ContainerId>,
 }
 
 impl Serialize for ResponsesToolSeqView<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let total = self.base.map_or(0, |b| b.total_len()) + self.extra.len();
-        let mut seq = serializer.serialize_seq(Some(total))?;
+        let mut seq = serializer.serialize_seq(None)?;
         match self.base {
             Some(base) => {
                 match base.custom() {
@@ -831,18 +930,44 @@ impl Serialize for ResponsesToolSeqView<'_> {
                     }
                 }
                 for tool in base.hosted() {
-                    seq.serialize_element(&ResponsesHostedToolView(*tool))?;
+                    match tool {
+                        HostedTool::WebSearch => {
+                            seq.serialize_element(&ResponsesHostedBuiltin::WebSearch)?
+                        }
+                        HostedTool::CodeExecution => {
+                            // 仅通用代码执行工具借用会话容器，原生工具保留自己的容器配置。
+                            let container = match self.container_id {
+                                Some(id) => InterpreterContainer::Id(id),
+                                None => InterpreterContainer::Auto(AutoContainer { kind: "auto" }),
+                            };
+                            seq.serialize_element(&ResponsesHostedBuiltin::CodeInterpreter(
+                                CodeInterpreterBuiltin { container },
+                            ))?;
+                        }
+                        HostedTool::OpenAiResponses(tool) => {
+                            validate_tool::<S::Error>(tool)?;
+                            seq.serialize_element(tool)?;
+                        }
+                        HostedTool::Anthropic(_) => continue,
+                    }
                 }
             }
             None => {
                 // 未配置统一工具列表。
             }
         }
-        for tool in self.extra {
+        for tool in self.extra.into_iter().flatten() {
             seq.serialize_element(tool)?;
         }
         seq.end()
     }
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum InterpreterContainer<'a> {
+    Id(&'a ContainerId),
+    Auto(AutoContainer),
 }
 
 #[derive(Serialize)]
@@ -852,38 +977,15 @@ struct AutoContainer {
 }
 
 #[derive(Serialize)]
-struct CodeInterpreterBuiltin {
-    container: AutoContainer,
+struct CodeInterpreterBuiltin<'a> {
+    container: InterpreterContainer<'a>,
 }
 
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum ResponsesHostedBuiltin {
+enum ResponsesHostedBuiltin<'a> {
     WebSearch,
-    CodeInterpreter(CodeInterpreterBuiltin),
-}
-
-struct ResponsesHostedToolView<'a>(HostedTool<'a>);
-
-impl Serialize for ResponsesHostedToolView<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self.0 {
-            HostedTool::WebSearch => ResponsesHostedBuiltin::WebSearch.serialize(serializer),
-            HostedTool::CodeExecution => {
-                ResponsesHostedBuiltin::CodeInterpreter(CodeInterpreterBuiltin {
-                    container: AutoContainer { kind: "auto" },
-                })
-                .serialize(serializer)
-            }
-            HostedTool::OpenAiResponses(tool) => {
-                validate_tool::<S::Error>(tool)?;
-                tool.serialize(serializer)
-            }
-            HostedTool::Anthropic(_) => Err(S::Error::custom(
-                "OpenAI Responses does not support Anthropic typed hosted tools",
-            )),
-        }
-    }
+    CodeInterpreter(CodeInterpreterBuiltin<'a>),
 }
 
 fn validate_schema_ref_is_object<E: SerializeError>(
@@ -911,7 +1013,7 @@ struct ResponsesToolDefPayload<'a> {
     parameters: CheckedSchemaRef<'a>,
     strict: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    allowed_callers: Option<&'a [ToolCallerKind]>,
+    allowed_callers: Option<AllowedCallersView<'a>>,
     #[serde(rename = "async", skip_serializing_if = "Option::is_none")]
     is_async: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -930,12 +1032,6 @@ impl Serialize for ResponsesToolDefView<'_> {
         } else {
             validate_schema_ref_is_object::<S::Error>(self.0.parameters, "parameters")?;
         }
-        match self.0.allowed_callers {
-            Some(callers) => validate_allowed_callers::<S::Error>(callers)?,
-            None => {
-                // 未限定调用方类别。
-            }
-        }
         match self.0.output_schema {
             Some(schema) => validate_schema_ref_is_object::<S::Error>(schema, "output_schema")?,
             None => {
@@ -948,7 +1044,10 @@ impl Serialize for ResponsesToolDefView<'_> {
             description: self.0.description,
             parameters: CheckedSchemaRef(self.0.parameters, true),
             strict,
-            allowed_callers: self.0.allowed_callers,
+            allowed_callers: AllowedCallersView::project(
+                self.0.allowed_callers,
+                &["direct", "programmatic"],
+            )?,
             is_async: self.0.is_async,
             defer_loading: self.0.defer_loading,
             output_schema: self

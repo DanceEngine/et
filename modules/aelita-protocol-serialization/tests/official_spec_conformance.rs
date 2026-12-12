@@ -21,6 +21,9 @@
 //! zero-copy serialized JSON bytes directly against the extracted official JSON Schema AND
 //! enforces semantic API invariants that static schemas alone cannot capture.
 
+#[path = "official_spec_conformance/live.rs"]
+mod live;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::{env, fs};
@@ -29,7 +32,7 @@ use aelita_protocol_serialization::anthropic_types::types::input::{
     MessageContent, MessageParam, SystemMessageContent,
 };
 use aelita_protocol_serialization::anthropic_types::types::request::{
-    JsonOutputFormat, JsonOutputFormatType, Metadata, OutputConfig, RequestSpeed,
+    JsonOutputFormat, JsonOutputFormatType, Metadata, OutputConfig, RequestSpeed, ThreadParam,
 };
 use aelita_protocol_serialization::anthropic_types::types::tools::{
     BuiltInTool as AnthropicBuiltInTool, Tool as AnthropicTool,
@@ -92,9 +95,9 @@ use aelita_protocol_serialization::{
     JsonSchemaFormat, MaxOutputTokens, OpenAiChatCompletionsRequestView, OutputFormat,
     ReasoningConfig, ReasoningEffort, ReasoningSummary, RequestMode, SchemaName,
     SerializationRequest, ServiceTier, StopSequences, Temperature, TextVerbosity, ThinkingBudget,
-    ToolChoice, ToolDefinition, ToolSpec, ToolsConfig, TopP, WebSocketFrame, WebSocketMetadata,
-    serialize_anthropic_messages_request, serialize_openai_chat_completions_request,
-    serialize_request, serialize_request_to_writer,
+    ToolCallerKind, ToolChoice, ToolDefinition, ToolSchemaRef, ToolSpec, ToolsConfig, TopP,
+    WebSocketFrame, WebSocketMetadata, serialize_anthropic_messages_request,
+    serialize_openai_chat_completions_request, serialize_request, serialize_request_to_writer,
 };
 use aelita_types::basic_types::{
     Audio, Base64Image, ContentBlock, File, Image, ImageDetail, ImageMediaType, ImageSource, Text,
@@ -106,7 +109,7 @@ use aelita_types::context::{
     ToolResultItem, UserItem,
 };
 use aelita_types::id::{
-    CompactionSummaryText, EndpointUrl, FileId, MediaUrl, ModelId, PromptId, PromptSegmentSource,
+    CompactionSummaryText, ContainerId, EndpointUrl, FileId, MediaUrl, ModelId, PromptId, PromptSegmentSource,
     ProviderMessageId, ResponseId, Timestamp, ToolCallId, ToolName,
 };
 use aelita_types::prompt::{
@@ -276,7 +279,7 @@ fn full_three_protocol_matrix_validates_against_official_schemas() {
             PromptSegmentSource::try_new(Arc::<str>::from("rules")).unwrap(),
             "Return exact facts.",
         )
-        .with_cache_control(CacheControl::ephemeral_with_ttl(CacheTtl::OneHour)),
+        .with_cache_control(CacheControl::ephemeral_with_ttl(CacheTtl::FiveMinutes)),
     ]);
 
     let call_1 = ToolCallId::try_new(Arc::<str>::from("call_1")).unwrap();
@@ -294,7 +297,7 @@ fn full_three_protocol_matrix_validates_against_official_schemas() {
         None,
     )));
     ctx.push(make_user(vec![
-        PromptContent::Text(Text::new("Line 1", Some(CacheControl::ephemeral()))),
+        PromptContent::Text(Text::new("Line 1", None)),
         PromptContent::text("Line 2"),
         PromptContent::Image(
             Image::base64_png("iVBORw0KGgo=", Some(CacheControl::ephemeral()))
@@ -440,7 +443,7 @@ fn full_three_protocol_matrix_validates_against_official_schemas() {
     let m = model_id("m");
     let gpt5 = model_id("gpt-5.4");
 
-    // 1. All ToolChoice x parallel_tool_calls x stream across all 3 protocols
+    // 工具选择、并行开关和流式开关分别取值，核对三个协议不同的嵌套与极性。
     for (idx, tc) in [
         ToolChoice::Auto,
         ToolChoice::Required,
@@ -452,48 +455,81 @@ fn full_three_protocol_matrix_validates_against_official_schemas() {
     .iter()
     .enumerate()
     {
-        let tools_cfg =
-            ToolsConfig::try_new(Some(&tools), &hosted, Some(tc), Some(idx % 2 == 0)).unwrap();
-        let cfg = InferenceConfig::new(&test_model, max_tok(8192))
-            .with_stream(idx % 2 == 0)
-            .with_system(&sp)
-            .with_tools(tools_cfg)
-            .with_stop_sequences(stops)
-            .with_output_format(&fmt_schema)
-            .with_text_verbosity(TextVerbosity::Medium)
-            .with_prompt_cache_key("ck_1")
-            .with_store(false)
-            .with_user_id("u_1");
-        let req = SerializationRequest::new(&ctx, &cfg);
+        for (parallel, stream) in [(false, false), (true, false), (false, true), (true, true)] {
+            let tools_cfg =
+                ToolsConfig::try_new(Some(&tools), &hosted, Some(tc), Some(parallel)).unwrap();
+            let cfg = InferenceConfig::new(&test_model, max_tok(8192))
+                .with_stream(stream)
+                .with_system(&sp)
+                .with_tools(tools_cfg)
+                .with_stop_sequences(stops)
+                .with_output_format(&fmt_schema)
+                .with_text_verbosity(TextVerbosity::Medium)
+                .with_prompt_cache_key("ck_1")
+                .with_store(false)
+                .with_user_id("u_1");
+            let req = SerializationRequest::new(&ctx, &cfg);
 
-        let anth = validate_bytes(
-            &v_anth_ga,
-            &serialize_request(ApiProtocol::AnthropicMessages, &req).unwrap(),
-            &format!("anth_tc_{idx}"),
-        );
-        assert_anthropic_semantic_invariants(&anth, &format!("anth_tc_{idx}"));
-        assert_eq!(anth["tools"][0]["strict"], true);
-        assert_eq!(anth["tools"][1]["strict"], false);
-        assert!(anth.get("store").is_none());
+            let anth = validate_bytes(
+                &v_anth_ga,
+                &serialize_request(ApiProtocol::AnthropicMessages, &req).unwrap(),
+                &format!("anth_tc_{idx}"),
+            );
+            assert_anthropic_semantic_invariants(&anth, &format!("anth_tc_{idx}"));
+            assert_eq!(anth["tools"][0]["strict"], true);
+            assert_eq!(anth["tools"][1]["strict"], false);
+            assert!(anth.get("store").is_none());
 
-        let chat = validate_bytes(
-            &v_chat,
-            &serialize_request(ApiProtocol::OpenAiChatCompletions, &req).unwrap(),
-            &format!("chat_tc_{idx}"),
-        );
-        assert_eq!(chat["prompt_cache_key"], "ck_1");
-        assert_eq!(chat["store"], false);
-        assert!(chat["max_completion_tokens"].is_number());
+            let chat = validate_bytes(
+                &v_chat,
+                &serialize_request(ApiProtocol::OpenAiChatCompletions, &req).unwrap(),
+                &format!("chat_tc_{idx}"),
+            );
+            assert_eq!(chat["prompt_cache_key"], "ck_1");
+            assert_eq!(chat["store"], false);
+            assert!(chat["max_completion_tokens"].is_number());
 
-        let resp = validate_bytes(
-            &v_resp,
-            &serialize_request(ApiProtocol::OpenAiResponses, &req).unwrap(),
-            &format!("resp_tc_{idx}"),
-        );
-        assert_eq!(resp["store"], false);
+            let resp = validate_bytes(
+                &v_resp,
+                &serialize_request(ApiProtocol::OpenAiResponses, &req).unwrap(),
+                &format!("resp_tc_{idx}"),
+            );
+            assert_eq!(resp["store"], false);
+            for body in [&chat, &resp, &anth] {
+                assert_eq!(body["stream"], stream);
+            }
+            assert_eq!(chat["parallel_tool_calls"], parallel);
+            assert_eq!(resp["parallel_tool_calls"], parallel);
+            assert!(anth.get("parallel_tool_calls").is_none());
+            let (chat_choice, response_choice, messages_choice) = match tc {
+                ToolChoice::Auto => (
+                    json!("auto"),
+                    json!("auto"),
+                    json!({"type":"auto", "disable_parallel_tool_use":!parallel}),
+                ),
+                ToolChoice::Required => (
+                    json!("required"),
+                    json!("required"),
+                    json!({"type":"any", "disable_parallel_tool_use":!parallel}),
+                ),
+                ToolChoice::None => (json!("none"), json!("none"), json!({"type":"none"})),
+                ToolChoice::Function { name } => (
+                    json!({"type":"function","function":{"name":name.as_str()}}),
+                    json!({"type":"function","name":name.as_str()}),
+                    json!({"type":"tool","name":name.as_str(),"disable_parallel_tool_use":!parallel}),
+                ),
+            };
+            assert_eq!(chat["tool_choice"], chat_choice);
+            assert_eq!(resp["tool_choice"], response_choice);
+            assert_eq!(anth["tool_choice"], messages_choice);
+            assert_eq!(chat["verbosity"], "medium");
+            assert_eq!(resp["text"]["verbosity"], "medium");
+            assert_eq!(chat["stop"], anth["stop_sequences"]);
+            assert!(resp.get("stop").is_none() && resp.get("stop_sequences").is_none());
+        }
     }
 
-    // 2. All ReasoningEffort x ReasoningSummary pairs across all 3 protocols (zero protocol-specific config)
+    // 七档推理强度分别检查 Chat 平铺、Responses 嵌套和 Messages 的可用档位。
     for (idx, (effort, summary)) in [
         (ReasoningEffort::None, ReasoningSummary::None),
         (ReasoningEffort::Minimal, ReasoningSummary::Auto),
@@ -528,15 +564,36 @@ fn full_three_protocol_matrix_validates_against_official_schemas() {
             };
             assert_eq!(anth["thinking"]["display"], expected_display);
         }
-        validate_bytes(
+        let chat = validate_bytes(
             &v_chat,
             &serialize_request(ApiProtocol::OpenAiChatCompletions, &req).unwrap(),
             &format!("chat_reason_{idx}"),
         );
-        validate_bytes(
+        let resp = validate_bytes(
             &v_resp,
             &serialize_request(ApiProtocol::OpenAiResponses, &req).unwrap(),
             &format!("resp_reason_{idx}"),
+        );
+        let wire_effort = ["none", "minimal", "low", "medium", "high", "xhigh", "max"][idx];
+        assert_eq!(chat["reasoning_effort"], wire_effort);
+        assert_eq!(
+            chat["messages"][0]["role"],
+            if idx == 0 { "system" } else { "developer" }
+        );
+        assert!(chat.get("reasoning").is_none() && chat.get("include").is_none());
+        assert_eq!(resp["reasoning"]["effort"], wire_effort);
+        assert_eq!(
+            resp["reasoning"]["summary"].as_str(),
+            match summary {
+                ReasoningSummary::None => None,
+                ReasoningSummary::Auto => Some("auto"),
+                ReasoningSummary::Concise => Some("concise"),
+                ReasoningSummary::Detailed => Some("detailed"),
+            }
+        );
+        assert_eq!(
+            anth["output_config"]["effort"].as_str(),
+            (idx >= 2).then_some(wire_effort)
         );
     }
 
@@ -561,13 +618,15 @@ fn full_three_protocol_matrix_validates_against_official_schemas() {
         assert_eq!(anth["thinking"]["display"], expected_display);
     }
 
-    // 4. All unified ServiceTier variants across all 3 protocols
-    for tier in [
-        ServiceTier::Auto,
-        ServiceTier::Standard,
-        ServiceTier::Flex,
-        ServiceTier::Priority,
-        ServiceTier::Fast,
+    // 七档服务级别在三个接口上的字段不同，未支持的级别应完全省略。
+    for (tier, value) in [
+        (ServiceTier::Auto, "auto"),
+        (ServiceTier::Standard, "default"),
+        (ServiceTier::Flex, "flex"),
+        (ServiceTier::Scale, "scale"),
+        (ServiceTier::Priority, "priority"),
+        (ServiceTier::Fast, "fast"),
+        (ServiceTier::Ultrafast, "ultrafast"),
     ] {
         let cfg = InferenceConfig::new(&m, max_tok(2048)).with_service_tier(tier);
         let req = SerializationRequest::new(&ctx, &cfg);
@@ -586,20 +645,26 @@ fn full_three_protocol_matrix_validates_against_official_schemas() {
             &serialize_request(ApiProtocol::OpenAiResponses, &req).unwrap(),
             &format!("resp_tier_{tier:?}"),
         );
-        match tier {
-            ServiceTier::Fast => {
-                assert_eq!(anth["speed"], "fast");
-                assert!(anth.get("service_tier").is_none());
-                assert_eq!(chat["service_tier"], "fast");
-                assert_eq!(resp["service_tier"], "fast");
-            }
-            ServiceTier::Standard => {
-                assert_eq!(anth["service_tier"], "standard_only");
-                assert_eq!(chat["service_tier"], "default");
-                assert_eq!(resp["service_tier"], "default");
-            }
-            _ => {}
+        assert_eq!(resp["service_tier"], value);
+        if tier == ServiceTier::Ultrafast {
+            assert!(chat.get("service_tier").is_none());
+        } else {
+            assert_eq!(chat["service_tier"], value);
         }
+        let (messages_tier, speed) = match tier {
+            ServiceTier::Auto => (Some("auto"), None),
+            ServiceTier::Standard => (Some("standard_only"), None),
+            ServiceTier::Fast => (None, Some("fast")),
+            ServiceTier::Flex
+            | ServiceTier::Priority
+            | ServiceTier::Scale
+            | ServiceTier::Ultrafast => (None, None),
+        };
+        assert_eq!(
+            anth.get("service_tier"),
+            messages_tier.map(Value::from).as_ref()
+        );
+        assert_eq!(anth.get("speed"), speed.map(Value::from).as_ref());
     }
 
     // 5. All OutputFormat & TextVerbosity variants
@@ -616,63 +681,86 @@ fn full_three_protocol_matrix_validates_against_official_schemas() {
         schema: &schema,
         strict: false,
     });
-    for verb in [
-        TextVerbosity::Low,
-        TextVerbosity::Medium,
-        TextVerbosity::High,
+    for (verb, literal) in [
+        (TextVerbosity::Low, "low"),
+        (TextVerbosity::Medium, "medium"),
+        (TextVerbosity::High, "high"),
     ] {
         let cfg = InferenceConfig::new(&m, max_tok(2048))
             .with_tools(ToolsConfig::from_custom(&tools_spec))
             .with_output_format(&fmt_text)
             .with_text_verbosity(verb);
         let req = SerializationRequest::new(&ctx, &cfg);
-        validate_bytes(
+        let anth = validate_bytes(
             &v_anth_ga,
             &serialize_request(ApiProtocol::AnthropicMessages, &req).unwrap(),
             &format!("anth_text_{verb:?}"),
         );
-        validate_bytes(
+        let chat = validate_bytes(
             &v_chat,
             &serialize_request(ApiProtocol::OpenAiChatCompletions, &req).unwrap(),
             &format!("chat_text_{verb:?}"),
         );
-        validate_bytes(
+        let responses = validate_bytes(
             &v_resp,
             &serialize_request(ApiProtocol::OpenAiResponses, &req).unwrap(),
             &format!("resp_text_{verb:?}"),
         );
+        assert!(anth.get("output_config").is_none() && anth.get("verbosity").is_none());
+        assert_eq!(chat["verbosity"], literal);
+        assert_eq!(chat["response_format"], json!({"type":"text"}));
+        assert_eq!(
+            responses["text"],
+            json!({"format":{"type":"text"},"verbosity":literal})
+        );
     }
     let cfg_obj = InferenceConfig::new(&m, max_tok(2048)).with_output_format(&fmt_obj);
     let req_obj = SerializationRequest::new(&ctx, &cfg_obj);
-    assert!(serialize_request(ApiProtocol::AnthropicMessages, &req_obj).is_err());
-    validate_bytes(
+    let anth_obj = validate_bytes(
+        &v_anth_ga,
+        &serialize_request(ApiProtocol::AnthropicMessages, &req_obj).unwrap(),
+        "anthropic_omits_json_object",
+    );
+    assert!(anth_obj.get("output_config").is_none());
+    assert!(anth_obj.get("output_format").is_none());
+    let chat_obj = validate_bytes(
         &v_chat,
         &serialize_request(ApiProtocol::OpenAiChatCompletions, &req_obj).unwrap(),
         "chat_json_object",
     );
-    validate_bytes(
+    let resp_obj = validate_bytes(
         &v_resp,
         &serialize_request(ApiProtocol::OpenAiResponses, &req_obj).unwrap(),
         "resp_json_object",
     );
+    assert_eq!(chat_obj["response_format"], json!({"type":"json_object"}));
+    assert_eq!(resp_obj["text"]["format"], chat_obj["response_format"]);
 
     let cfg_loose = InferenceConfig::new(&m, max_tok(2048)).with_output_format(&fmt_loose);
     let req_loose = SerializationRequest::new(&ctx, &cfg_loose);
-    validate_bytes(
+    let chat_schema = validate_bytes(
         &v_chat,
         &serialize_request(ApiProtocol::OpenAiChatCompletions, &req_loose).unwrap(),
         "chat_loose_schema",
     );
-    validate_bytes(
+    let response_schema = validate_bytes(
         &v_resp,
         &serialize_request(ApiProtocol::OpenAiResponses, &req_loose).unwrap(),
         "resp_loose_schema",
     );
+    for schema_obj in [
+        &chat_schema["response_format"]["json_schema"],
+        &response_schema["text"]["format"],
+    ] {
+        assert_eq!(schema_obj["strict"], false);
+        assert_eq!(schema_obj["name"], "loose");
+        assert_eq!(schema_obj["schema"], schema);
+    }
 
     // 6. Derived modes: Anthropic Beta Compact, Responses Compact, CompactTrigger, WebSocket, Codex, Chat audio ref
     let cfg_base = InferenceConfig::new(&gpt5, max_tok(4096)).with_system(&sp);
     let req_base = SerializationRequest::new(&ctx, &cfg_base);
-    validate_bytes(
+    let anth_compact = validate_bytes(
         &v_anth_beta,
         &serialize_request(
             ApiProtocol::AnthropicMessages,
@@ -681,7 +769,7 @@ fn full_three_protocol_matrix_validates_against_official_schemas() {
         .unwrap(),
         "anth_beta_compact",
     );
-    validate_bytes(
+    let compact = validate_bytes(
         &v_resp_compact,
         &serialize_request(
             ApiProtocol::OpenAiResponses,
@@ -690,7 +778,7 @@ fn full_three_protocol_matrix_validates_against_official_schemas() {
         .unwrap(),
         "resp_compact",
     );
-    validate_bytes(
+    let trigger = validate_bytes(
         &v_resp,
         &serialize_request(
             ApiProtocol::OpenAiResponses,
@@ -698,6 +786,12 @@ fn full_three_protocol_matrix_validates_against_official_schemas() {
         )
         .unwrap(),
         "resp_compact_trigger",
+    );
+    assert_eq!(anth_compact["compaction"]["type"], "summarize");
+    assert!(compact.get("stream").is_none() && compact.get("max_output_tokens").is_none());
+    assert_eq!(
+        trigger["input"].as_array().unwrap().last().unwrap()["type"],
+        "compaction_trigger"
     );
     let ws = WebSocketFrame {
         delta_items: &ctx.conversations()[2..3],
@@ -710,7 +804,7 @@ fn full_three_protocol_matrix_validates_against_official_schemas() {
         generate: Some(true),
         stream_id: Some("stream_main"),
     };
-    validate_bytes(
+    let ws_event = validate_bytes(
         &v_resp_ws,
         &serialize_request(
             ApiProtocol::OpenAiResponses,
@@ -718,6 +812,15 @@ fn full_three_protocol_matrix_validates_against_official_schemas() {
         )
         .unwrap(),
         "resp_ws_create",
+    );
+    assert_eq!(
+        ws_event["previous_response_id"],
+        ws.previous_response_id.unwrap()
+    );
+    assert_eq!(ws_event["stream_id"], ws.stream_id.unwrap());
+    assert_eq!(
+        ws_event["metadata"]["x-codex-turn-state"],
+        ws.metadata.unwrap().turn_state.unwrap()
     );
 
     let mut ctx_audio_ref = Context::new();
@@ -727,7 +830,7 @@ fn full_three_protocol_matrix_validates_against_official_schemas() {
             id: "audio_id_1".to_owned(),
         }),
     ));
-    validate_bytes(
+    let audio = validate_bytes(
         &v_chat,
         &serialize_request(
             ApiProtocol::OpenAiChatCompletions,
@@ -735,6 +838,10 @@ fn full_three_protocol_matrix_validates_against_official_schemas() {
         )
         .unwrap(),
         "chat_audio_ref",
+    );
+    assert_eq!(
+        audio["messages"].as_array().unwrap().last().unwrap()["audio"],
+        json!({"id":"audio_id_1"})
     );
 }
 
@@ -1269,6 +1376,13 @@ fn all_19_anthropic_messages_content_blocks_validate_against_official_beta_schem
     let v_anth_beta = compile_schema(SCHEMA_ANTHROPIC_BETA);
 
     let all_blocks = vec![
+        // 按需压缩块替换了已摘要的消息，在历史中必须排第一。
+        MessagesContentBlock::Compaction(AnthropicCompactionBlock {
+            content: Some("summary".to_owned()),
+            encrypted_content: Some("enc".to_owned()),
+            signature: Some("sig".to_owned()),
+            tool_changes: None,
+        }),
         MessagesContentBlock::Text(TextBlock {
             text: "hello".to_owned(),
             citations: None,
@@ -1411,12 +1525,6 @@ fn all_19_anthropic_messages_content_blocks_validate_against_official_beta_schem
                 description: None,
             }],
         }),
-        MessagesContentBlock::Compaction(AnthropicCompactionBlock {
-            content: Some("summary".to_owned()),
-            encrypted_content: Some("enc".to_owned()),
-            signature: Some("sig".to_owned()),
-            tool_changes: None,
-        }),
         MessagesContentBlock::Fallback(FallbackBlock {
             from: FallbackInfo {
                 model: "claude-opus-4-6".to_owned(),
@@ -1433,10 +1541,10 @@ fn all_19_anthropic_messages_content_blocks_validate_against_official_beta_schem
     ];
 
     let mut ctx = Context::new();
-    ctx.push(make_user(vec![PromptContent::text("continue")]));
     ctx.push(ConversationItem::Assistant(
         make_assistant(Vec::new()).with_messages_content(all_blocks),
     ));
+    ctx.push(make_user(vec![PromptContent::text("continue")]));
     let sonnet = model_id("claude-sonnet-4-6");
     let ep_anth = endpoint_url("https://api.anthropic.com");
     let cfg = InferenceConfig::new(&sonnet, max_tok(4096)).with_endpoint_url(&ep_anth);
@@ -1451,7 +1559,8 @@ fn all_19_anthropic_messages_content_blocks_validate_against_official_beta_schem
     );
     assert_anthropic_semantic_invariants(&val, "anthropic_all_19_beta_blocks");
     // 18 valid blocks (Image + Unknown filtered out)
-    assert_eq!(val["messages"][1]["content"].as_array().unwrap().len(), 18);
+    assert_eq!(val["messages"][0]["content"].as_array().unwrap().len(), 18);
+    assert_eq!(val["messages"][0]["content"][0]["type"], "compaction");
 
     // Also test embedded native Anthropic Compaction block inside AssistantItem
     let mut ctx_cmp = Context::new();
@@ -1473,7 +1582,7 @@ fn all_19_anthropic_messages_content_blocks_validate_against_official_beta_schem
         None,
     )));
     ctx_cmp.push(make_user(vec![PromptContent::text("next")]));
-    validate_bytes(
+    let compaction = validate_bytes(
         &v_anth_beta,
         &serialize_request(
             ApiProtocol::AnthropicMessages,
@@ -1482,6 +1591,277 @@ fn all_19_anthropic_messages_content_blocks_validate_against_official_beta_schem
         .unwrap(),
         "anthropic_beta_compaction_item",
     );
+
+    // 带签名的按需压缩历史不能随线程发送，也不能通过丢掉历史来继续生成。
+    let opts = AnthropicRequestOptions {
+        thread: Some(ThreadParam::Create),
+        ..Default::default()
+    };
+    let mut native: CreateMessageRequest = serde_json::from_value(compaction).unwrap();
+    assert!(serialize_anthropic_messages_request(&native).is_ok());
+    let mut misplaced = native.clone();
+    misplaced.messages.reverse();
+    assert!(serialize_anthropic_messages_request(&misplaced).is_err());
+    let mut duplicate = native.clone();
+    duplicate.messages.push(native.messages[0].clone());
+    assert!(serialize_anthropic_messages_request(&duplicate).is_err());
+
+    // 续轮只去掉不兼容的阈值压缩和任务剩余量，继续发送普通回复的配置。
+    let replay: AnthropicRequestOptions = serde_json::from_value(json!({
+        "context_management":{"edits":[
+            {"type":"compact_20260112","pause_after_compaction":true},
+            {"type":"clear_thinking_20251015","keep":"all"}
+        ]},
+        "output_config":{"task_budget":{"type":"tokens","total":4096,"remaining":2048}}
+    })).unwrap();
+    let cfg_replay = cfg.with_anthropic(&replay);
+    let continued = serialize_request(
+        ApiProtocol::AnthropicMessages,
+        &SerializationRequest::new(&ctx_cmp, &cfg_replay),
+    ).unwrap();
+    let continued = validate_bytes(&v_anth_beta, &continued, "带签名压缩历史的续轮");
+    assert_eq!(continued["context_management"]["edits"], json!([
+        {"type":"clear_thinking_20251015","keep":"all"}
+    ]));
+    assert_eq!(continued["output_config"]["task_budget"], json!({"type":"tokens","total":4096}));
+    let mut replay_native = native.clone();
+    replay_native.context_management = replay.context_management;
+    replay_native.output_config = replay.output_config;
+    let bytes = serialize_anthropic_messages_request(&replay_native).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), continued);
+    native.thread.clone_from(&opts.thread);
+    let err = serialize_anthropic_messages_request(&native).unwrap_err();
+    assert!(err.to_string().contains("signature"), "{err}");
+
+    // 官方阈值压缩示例可用无签名的摘要块重新建立线程。
+    let mut threshold = serde_json::to_value(&native).unwrap();
+    let summary = &mut threshold["messages"][0]["content"][0];
+    summary.as_object_mut().unwrap().remove("signature");
+    summary.as_object_mut().unwrap().remove("encrypted_content");
+    let threshold: CreateMessageRequest = serde_json::from_value(threshold).unwrap();
+    let bytes = serialize_anthropic_messages_request(&threshold).unwrap();
+    let sent = validate_bytes(&v_anth_beta, &bytes, "阈值压缩后新建线程");
+    assert_eq!(sent["messages"][0]["content"][0]["type"], "compaction");
+    assert_eq!(sent["thread"]["type"], "create");
+
+    let threaded = cfg.with_anthropic(&opts);
+    for history in [&ctx, &ctx_cmp] {
+        let request = SerializationRequest::new(history, &threaded);
+        let mut buf = Vec::new();
+        let err = serialize_request_to_writer(ApiProtocol::AnthropicMessages, &request, &mut buf)
+            .unwrap_err();
+        assert!(err.to_string().contains("signature"), "{err}");
+        assert!(buf.is_empty());
+    }
+}
+
+#[test]
+fn responses_pdf_preserves_supported_detail_and_ignores_image_only_detail() {
+    // 同一份实测 PDF 经共用入口发送，文件不支持的图片精度不能使正文和附件一起丢失。
+    let pdf = include_str!("official_spec_conformance/hello_pdf.data");
+    let samples: Vec<Value> = serde_json::from_str(OSS_RECORDED_CHAT_CASSETTES).unwrap();
+    let request = &recorded_chat(&samples, "allowed_tools_turn0")["request"];
+    let model = model_id(request["model"].as_str().unwrap());
+    let cfg = InferenceConfig::new(&model, max_tok(2048));
+    let schema = compile_schema(SCHEMA_OPENAI_RESPONSES);
+    let encode = |file| {
+        let items = [make_user(vec![
+            PromptContent::text("what is in this file?"),
+            PromptContent::File(file),
+        ])];
+        serialize_request(
+            ApiProtocol::OpenAiResponses,
+            &SerializationRequest::from_items(&items, &cfg),
+        ).unwrap()
+    };
+    let file = File::new().with_file_data(pdf, "hello.pdf");
+    let plain = encode(file.clone());
+    for detail in ["auto", "low", "high"] {
+        let bytes = encode(file.clone().with_detail(detail));
+        let body = validate_bytes(&schema, &bytes, "Responses PDF 精度");
+        let parts = &body["input"][0]["content"];
+        assert_eq!(parts[0]["text"], "what is in this file?");
+        assert_eq!(parts[1]["detail"], detail);
+        assert_eq!(parts[1]["filename"], "hello.pdf");
+        assert!(parts[1]["file_data"] == pdf);
+    }
+    assert!(encode(file.with_detail("original")) == plain);
+}
+
+#[test]
+fn shared_settings_only_affect_protocols_that_support_them() {
+    let recordings: Vec<Value> = serde_json::from_str(OSS_RECORDED_CHAT_CASSETTES).unwrap();
+    let request = &recorded_chat(&recordings, "allowed_tools_turn0")["request"];
+    let model = model_id(request["model"].as_str().unwrap());
+    let items = [make_user(vec![PromptContent::text(
+        request["messages"][0]["content"].as_str().unwrap(),
+    )])];
+    let function = &request["tools"][0]["function"];
+    let name = ToolName::try_new(Arc::<str>::from(function["name"].as_str().unwrap())).unwrap();
+    let result = &request["tools"][2]["function"]["parameters"];
+    let basic = ToolDefinition::new(
+        &name,
+        function["description"].as_str(),
+        &function["parameters"],
+    )
+    .with_strict(function["strict"].as_bool().unwrap());
+    let callers = [
+        ToolCallerKind::Programmatic,
+        ToolCallerKind::Direct,
+        ToolCallerKind::Unknown("code_execution_20260120".to_owned()),
+    ];
+    let extended = basic
+        .with_allowed_callers(&callers)
+        .with_defer_loading(true)
+        .with_async(true)
+        .with_output_schema(ToolSchemaRef::Value(result));
+    let base = InferenceConfig::new(&model, max_tok(4096));
+    let encode = |protocol, tool: ToolDefinition<'_>, config: InferenceConfig<'_>| {
+        let tools = [tool];
+        let cfg = config.with_tools(ToolsConfig::from_custom(&tools));
+        serialize_request(protocol, &SerializationRequest::from_items(&items, &cfg)).unwrap()
+    };
+    let chat = ApiProtocol::OpenAiChatCompletions;
+    let anth = ApiProtocol::AnthropicMessages;
+    let responses = ApiProtocol::OpenAiResponses;
+    let ultra = base.with_service_tier(ServiceTier::Ultrafast);
+    // Chat 只发送基础函数定义，忽略的属性不能改变请求的其他部分。
+    let plain_chat = encode(chat, basic, base);
+    assert_eq!(encode(chat, extended, ultra), plain_chat);
+    assert_eq!(
+        encode(chat, basic.with_allowed_callers(&callers[..1]), base),
+        plain_chat
+    );
+
+    // 同一份调用方列表分别保留各接口支持的值，不把不支持的值映射为其他权限。
+    let anth_body = validate_bytes(
+        &compile_schema(SCHEMA_ANTHROPIC_GA),
+        &encode(anth, extended, ultra),
+        "anthropic_shared_tool",
+    );
+    let tool = &anth_body["tools"][0];
+    assert_eq!(
+        tool["allowed_callers"],
+        json!(["direct", "code_execution_20260120"])
+    );
+    assert_eq!(tool["defer_loading"], true);
+    assert!(tool.get("async").is_none());
+    assert!(tool.get("output_schema").is_none());
+    assert!(anth_body.get("service_tier").is_none());
+    assert!(anth_body.get("speed").is_none());
+    let resp_body = validate_bytes(
+        &compile_schema(SCHEMA_OPENAI_RESPONSES),
+        &encode(responses, extended, ultra),
+        "responses_shared_tool",
+    );
+    let tool = &resp_body["tools"][0];
+    assert_eq!(tool["allowed_callers"], json!(["programmatic", "direct"]));
+    assert_eq!(tool["defer_loading"], true);
+    assert_eq!(tool["async"], true);
+    assert_eq!(&tool["output_schema"], result);
+    assert_eq!(resp_body["service_tier"], "ultrafast");
+
+    // 过滤后没有适用值时，整个字段省略，避免空列表或额外开启推理。
+    let plain_anth = encode(anth, basic, base);
+    let plain_resp = encode(responses, basic, base);
+    assert_eq!(
+        encode(anth, basic.with_allowed_callers(&callers[..1]), base),
+        plain_anth
+    );
+    assert_eq!(
+        encode(responses, basic.with_allowed_callers(&callers[2..]), base),
+        plain_resp
+    );
+    let minimal = ReasoningConfig::from_effort(ReasoningEffort::Minimal, None);
+    assert_eq!(
+        encode(anth, basic, base.with_reasoning(minimal)),
+        plain_anth
+    );
+    let manual = ReasoningConfig::budget(budget(1024), None);
+    assert_eq!(
+        encode(responses, basic, base.with_reasoning(manual)),
+        plain_resp
+    );
+
+    // 相同预算下，仍应按独立的摘要或无状态配置请求加密内容。
+    let stateless = base.with_store(false);
+    assert_eq!(
+        encode(responses, basic, stateless.with_reasoning(manual)),
+        encode(responses, basic, stateless),
+    );
+    let summarized = ReasoningConfig::budget(budget(1024), Some(ReasoningSummary::Auto));
+    let body: Value =
+        serde_json::from_slice(&encode(responses, basic, base.with_reasoning(summarized))).unwrap();
+    assert_eq!(body["reasoning"], json!({"summary": "auto"}));
+    assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+}
+
+#[test]
+fn messages_merges_thinking_fields_and_checks_interleaved_budget() {
+    use aelita_protocol::anthropic::types::request::{ThinkingConfig, ThinkingDisplay};
+
+    // 使用已录制的天气工具和问题，分别经过共用入口与原生入口。
+    let entries: Vec<Value> = serde_json::from_str(OSS_RECORDED_CHAT_CASSETTES).unwrap();
+    let sample = &recorded_chat(&entries, "allowed_tools_turn0")["request"];
+    let items = [make_user(vec![PromptContent::text(
+        sample["messages"][0]["content"].as_str().unwrap(),
+    )])];
+    let function = &sample["tools"][0]["function"];
+    let name = ToolName::try_new(Arc::<str>::from(function["name"].as_str().unwrap())).unwrap();
+    let defs = [ToolDefinition::new(
+        &name,
+        function["description"].as_str(),
+        &function["parameters"],
+    )];
+    let model = model_id("claude-sonnet-4-6");
+    let base = InferenceConfig::new(&model, max_tok(2048));
+    let encode = |opts: &AnthropicRequestOptions, reasoning, with_tools| {
+        let config = base.with_anthropic(opts).with_reasoning(reasoning);
+        let config = if with_tools {
+            config.with_tools(ToolsConfig::from_custom(&defs))
+        } else {
+            config
+        };
+        serialize_request(
+            ApiProtocol::AnthropicMessages,
+            &SerializationRequest::from_items(&items, &config),
+        )
+    };
+    let mut opts = AnthropicRequestOptions {
+        thinking: Some(ThinkingConfig::Adaptive {
+            display: Some(ThinkingDisplay::Summarized),
+            block_binding: None,
+        }),
+        ..Default::default()
+    };
+    let effort = ReasoningConfig::from_effort(ReasoningEffort::Max, None);
+    let bytes = encode(&opts, effort, true).unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["thinking"], json!({"type":"adaptive","display":"summarized"}));
+    assert_eq!(body["output_config"]["effort"], "max");
+    let omitted = ReasoningConfig::from_effort(ReasoningEffort::Max, Some(ReasoningSummary::None));
+    assert!(encode(&opts, omitted, true).is_err());
+    let manual = ReasoningConfig::budget(budget(4096), None);
+    assert!(encode(&opts, manual, true).is_err());
+    opts.thinking = Some(ThinkingConfig::Enabled {
+        budget_tokens: 4096,
+        display: Some(ThinkingDisplay::Summarized),
+        block_binding: None,
+    });
+    assert!(encode(&opts, manual, true).is_err());
+    opts.betas = Some(vec!["interleaved-thinking-2025-05-14".to_owned()]);
+    assert!(encode(&opts, manual, false).is_err());
+    let bytes = encode(&opts, manual, true).unwrap();
+    let body = validate_bytes(&compile_schema(SCHEMA_ANTHROPIC_GA), &bytes, "手动交错思考");
+    assert_eq!(body["thinking"], json!({"type":"enabled","budget_tokens":4096,"display":"summarized"}));
+    assert_eq!(body["max_tokens"], 2048);
+    assert!(body.get("betas").is_none());
+    assert!(encode(&opts, ReasoningConfig::budget(budget(1024), None), true).is_err());
+    let mut native: CreateMessageRequest = serde_json::from_slice(&bytes).unwrap();
+    assert!(serialize_anthropic_messages_request(&native).is_err());
+    native.betas = opts.betas;
+    let direct = serialize_anthropic_messages_request(&native).unwrap();
+    assert_exact_json(&body, &serde_json::from_slice(&direct).unwrap(), "手动交错思考");
 }
 
 #[test]
@@ -1510,7 +1890,7 @@ fn semantic_rejections_and_cross_protocol_invariants() {
         );
     }
 
-    // 2. Chat rejects > 4 stop sequences and unsupported audio formats
+    // 2. Chat 拒绝超量停止序列。仅有不支持的音频时，过滤后没有可发送消息。
     let mut ctx_user = Context::new();
     ctx_user.push(make_user(vec![PromptContent::text("hi")]));
     let five_stops = StopSequences::try_from_strs(&["1", "2", "3", "4", "5"]).unwrap();
@@ -1524,9 +1904,8 @@ fn semantic_rejections_and_cross_protocol_invariants() {
     );
 
     let mut ctx_bad_audio = Context::new();
-    ctx_bad_audio.push(make_user(vec![PromptContent::Audio(Audio::new(
-        "AAAA", "ogg",
-    ))]));
+    let ogg = PromptContent::Audio(Audio::new("AAAA", "ogg"));
+    ctx_bad_audio.push(make_user(vec![ogg.clone()]));
     assert!(
         serialize_request(
             ApiProtocol::OpenAiChatCompletions,
@@ -1535,12 +1914,36 @@ fn semantic_rejections_and_cross_protocol_invariants() {
         .is_err()
     );
 
-    // 3. Domain invariants rejected at type construction boundary (no invalid states representable)
-    let tc_req = ToolChoice::Required;
+    // 前一轮仅含不支持的附件，本轮同时包含正文和附件。过滤结果必须与单独发送正文一致。
+    ctx_bad_audio.push(make_user(vec![ogg, PromptContent::text("hi")]));
     assert_eq!(
-        ToolsConfig::try_new(None, &[], Some(&tc_req), None).unwrap_err(),
-        ConfigError::ForcedToolChoiceWithoutTools
+        serialize_request(
+            ApiProtocol::OpenAiChatCompletions,
+            &SerializationRequest::new(&ctx_bad_audio, &cfg),
+        )
+        .unwrap(),
+        serialize_request(
+            ApiProtocol::OpenAiChatCompletions,
+            &SerializationRequest::new(&ctx_user, &cfg),
+        )
+        .unwrap(),
     );
+
+    // 共用工具列表无法单独确定工具来源。合并当前协议的定义后仍无工具，才拒绝强制选择。
+    let tc_req = ToolChoice::Required;
+    let selection = ToolsConfig::try_new(None, &[], Some(&tc_req), None).unwrap();
+    let forced = cfg.with_tools(selection);
+    for protocol in [
+        ApiProtocol::OpenAiChatCompletions,
+        ApiProtocol::OpenAiResponses,
+        ApiProtocol::AnthropicMessages,
+    ] {
+        let request = SerializationRequest::new(&ctx_user, &forced);
+        let mut sink = Vec::new();
+        let error = serialize_request_to_writer(protocol, &request, &mut sink).unwrap_err();
+        assert!(error.to_string().contains("tool_choice"), "{error}");
+        assert!(sink.is_empty());
+    }
     assert_eq!(
         StopSequences::try_from_strs(&[]).unwrap_err(),
         ConfigError::EmptyStopSequences
@@ -1588,25 +1991,29 @@ fn semantic_rejections_and_cross_protocol_invariants() {
     assert_eq!(resp_val["temperature"], 0.3);
     assert_eq!(resp_val["top_p"], 0.9);
 
-    // 5. parallel_tool_calls: false without explicit tool_choice still enforces disable_parallel_tool_use on Anthropic
+    // 5. 未指定工具选择策略时，显式的两种并行开关都要通过 auto 发出。
     let tools = [ToolSpec {
         name: ToolName::try_new(Arc::<str>::from("ping")).unwrap(),
         description: None,
         parameters: json!({"type": "object"}),
     }];
-    let tools_no_par = ToolsConfig::try_new(Some(&tools), &[], None, Some(false)).unwrap();
-    let cfg_no_par = InferenceConfig::new(&sonnet, max_tok(2048)).with_tools(tools_no_par);
-    let no_par_val = validate_bytes(
-        &v_anth_ga,
-        &serialize_request(
-            ApiProtocol::AnthropicMessages,
-            &SerializationRequest::new(&ctx_user, &cfg_no_par),
-        )
-        .unwrap(),
-        "anthropic_disable_parallel_default_auto",
-    );
-    assert_eq!(no_par_val["tool_choice"]["type"], "auto");
-    assert_eq!(no_par_val["tool_choice"]["disable_parallel_tool_use"], true);
+    for parallel in [false, true] {
+        let options = ToolsConfig::try_new(Some(&tools), &[], None, Some(parallel)).unwrap();
+        let config = InferenceConfig::new(&sonnet, max_tok(2048)).with_tools(options);
+        let body = validate_bytes(
+            &v_anth_ga,
+            &serialize_request(
+                ApiProtocol::AnthropicMessages,
+                &SerializationRequest::new(&ctx_user, &config),
+            )
+            .unwrap(),
+            "anthropic_parallel_default_auto",
+        );
+        assert_eq!(
+            body["tool_choice"],
+            json!({"type":"auto", "disable_parallel_tool_use":!parallel}),
+        );
+    }
 
     // 6. Assistant with ONLY illegal blocks (e.g., Image) produces no empty assistant message on Anthropic
     let mut ctx_only_img = Context::new();
@@ -1697,7 +2104,6 @@ fn assert_exact_json(expected: &Value, actual: &Value, path: &str) {
 
 #[test]
 fn anthropic_thread_continuation_reuses_tools_and_allows_empty_pause_turn_delta() {
-    use aelita_protocol::anthropic::types::request::ThreadParam;
     use aelita_protocol::anthropic::types::tools::ToolChoice as MessagesChoice;
 
     // 调研 §1.4 的请求与 §1.5 的消息 ID 用于校验续传正文。工具和系统提示由首轮保存。
@@ -1714,6 +2120,31 @@ fn anthropic_thread_continuation_reuses_tools_and_allows_empty_pause_turn_delta(
     let validator = compile_schema(SCHEMA_ANTHROPIC_BETA);
     let original = serialize_anthropic_messages_request(&req).unwrap();
     assert_exact_json(&expected, &validate_bytes(&validator, &original, "首轮"), "首轮");
+
+    // 官方 Message threads 与 Compaction at a token threshold 的编辑组合。
+    let mut threaded = req.clone();
+    threaded.thread = Some(ThreadParam::Create);
+    threaded.compaction = Some(serde_json::from_value(json!({"type":"summarize"})).unwrap());
+    let keep_all = json!({"type":"clear_thinking_20251015", "keep":"all"});
+    let paused = json!({"type":"compact_20260112", "pause_after_compaction":true});
+    let unsupported = [
+        json!({"type":"clear_thinking_20251015"}),
+        json!({"type":"clear_tool_uses_20250919"}),
+        json!({"type":"compact_20260112"}),
+        json!({"type":"compact_20260112", "pause_after_compaction":true, "instructions":expected["system"][0]["text"]}),
+    ];
+    let mixed = json!({"edits":[keep_all, unsupported[1], paused]});
+    for (management, sent) in [
+        (mixed, Some(json!({"edits":[keep_all, paused]}))),
+        (json!({"edits":unsupported}), None),
+    ] {
+        threaded.context_management = Some(serde_json::from_value(management).unwrap());
+        let bytes = serialize_anthropic_messages_request(&threaded).unwrap();
+        let wire = validate_bytes(&validator, &bytes, "线程上下文编辑");
+        assert_eq!(wire["thread"], json!({"type":"create"}));
+        assert!(wire.get("compaction").is_none());
+        assert_eq!(wire.get("context_management"), sent.as_ref());
+    }
 
     // 空摘要仍要回传签名；未收到签名的流式分片不得转成普通助手文本。
     let model = model_id(&req.model);
@@ -1743,6 +2174,28 @@ fn anthropic_thread_continuation_reuses_tools_and_allows_empty_pause_turn_delta(
         name: tool_name.to_owned(),
         disable_parallel_tool_use: None,
     });
+    // 首轮必须指向已声明的工具。续传则可以使用服务端保存的同一个定义。
+    assert!(serialize_anthropic_messages_request(&req).is_ok());
+    let mut missing = req.clone();
+    missing.tools.as_mut().unwrap()[0] = serde_json::from_value(json!({
+        "type":"web_search_20250305", "name":"web_search"
+    }))
+    .unwrap();
+    assert!(serialize_anthropic_messages_request(&missing).is_err());
+    let choice = ToolChoice::Function {
+        name: ToolName::try_new(Arc::<str>::from(tool_name)).unwrap(),
+    };
+    let hosted = [HostedTool::WebSearch];
+    let forced = ToolsConfig::try_new(None, &hosted, Some(&choice), None).unwrap();
+    let bad_config = config.with_tools(forced);
+    assert!(
+        serialize_request(
+            ApiProtocol::AnthropicMessages,
+            &SerializationRequest::new(&history, &bad_config)
+        )
+        .is_err()
+    );
+
     req.thread = Some(ThreadParam::Continue {
         previous_message_id: response["id"].as_str().unwrap().to_owned(),
     });
@@ -1774,16 +2227,125 @@ fn anthropic_thread_continuation_reuses_tools_and_allows_empty_pause_turn_delta(
             ..AnthropicRequestOptions::default()
         };
         let config = InferenceConfig::new(&model, max_tok(req.max_tokens))
-            .with_stream(req.stream.unwrap())
-            .with_anthropic(&opts);
+            .with_stream(req.stream.unwrap());
         let unified = serialize_request(
             ApiProtocol::AnthropicMessages,
-            &SerializationRequest::new(&context, &config),
+            &SerializationRequest::new(&context, &config.with_anthropic(&opts)),
         )
         .unwrap();
         let actual = validate_bytes(&validator, &unified, "统一入口续传");
         assert_exact_json(&continued, &actual, "统一入口续传");
+        // 续轮只从共用配置指定函数名，定义由线程提供，无需再传任意占位工具。
+        let selection = ToolsConfig::try_new(None, &[], Some(&choice), None).unwrap();
+        let mut stored = opts.clone();
+        stored.tool_choice = None;
+        let cfg = config.with_anthropic(&stored).with_tools(selection);
+        let request = SerializationRequest::new(&context, &cfg);
+        assert_eq!(serialize_request(ApiProtocol::AnthropicMessages, &request).unwrap(), unified);
+        let with_edits = AnthropicRequestOptions {
+            compaction: threaded.compaction.clone(),
+            context_management: threaded.context_management.clone(),
+            ..opts
+        };
+        let filtered = config.with_anthropic(&with_edits);
+        let standard = SerializationRequest::new(&context, &filtered);
+        assert_eq!(serialize_request(ApiProtocol::AnthropicMessages, &standard).unwrap(), unified);
+        // 显式指定压缩操作时，不能把调用方请求的操作悄悄换成普通推理。
+        let compact = standard.with_mode(RequestMode::Compact);
+        assert!(serialize_request(ApiProtocol::AnthropicMessages, &compact).is_err());
     }
+}
+
+#[test]
+fn anthropic_native_tool_results_precede_the_user_text() {
+    // 为调研的 read_file 示例补入官方工具调用 ID、空结果和跟随文本。
+    // https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls
+    let survey =
+        include_str!("../../../Doc/References/Anthropic/Anthropic_Messages_API调研_2026-12-11.md");
+    let http = survey
+        .split_once("```http")
+        .unwrap()
+        .1
+        .split_once("```")
+        .unwrap()
+        .0;
+    let mut request: Value = serde_json::from_str(&http[http.find("\n{").unwrap()..]).unwrap();
+    let call = json!({"type":"tool_use", "id":"toolu_01A09q90qw90lq917835lq9",
+        "name":request["tools"][0]["name"], "input":{"path":"src/main.rs"}});
+    let result = json!({"type":"tool_result", "tool_use_id":call["id"]});
+    let text = request["messages"][0]["content"][0].clone();
+    request["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"assistant","content":[call]}));
+    request["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"user","content":[result, text]}));
+    request["stop_sequences"] = json!([]);
+    let valid: CreateMessageRequest = serde_json::from_value(request.clone()).unwrap();
+    let bytes = serialize_anthropic_messages_request(&valid).unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["messages"], request["messages"]);
+    assert!(body.get("stop_sequences").is_none());
+
+    // 把回执文本也标上断点。内层断点与工具、系统、回执、末尾正文共用四个名额。
+    let mut nested = request.clone();
+    nested["cache_control"] = Value::Null;
+    nested["tools"][0]["cache_control"] = request["system"][0]["cache_control"].clone();
+    let blocks = &mut nested["messages"][2]["content"];
+    blocks[0]["content"] = json!([text]);
+    blocks[0]["content"][0]["cache_control"] = request["cache_control"].clone();
+    blocks[0]["cache_control"] = request["cache_control"].clone();
+    let four: CreateMessageRequest = serde_json::from_value(nested.clone()).unwrap();
+    let encoded = serialize_anthropic_messages_request(&four).unwrap();
+    let body: Value = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(body["messages"], nested["messages"]);
+    nested["messages"][2]["content"][1]["cache_control"] = request["cache_control"].clone();
+    let five: CreateMessageRequest = serde_json::from_value(nested).unwrap();
+    assert!(serialize_anthropic_messages_request(&five).is_err());
+
+    for content in [json!([text, result]), json!([call])] {
+        request["messages"][2]["content"] = content;
+        let invalid: CreateMessageRequest = serde_json::from_value(request.clone()).unwrap();
+        assert!(serialize_anthropic_messages_request(&invalid).is_err());
+    }
+}
+
+#[test]
+fn responses_preserves_anthropic_text_on_both_sides_of_tool_use() {
+    // Claude 官方 Handle tool calls 的天气示例，追加同页结果里的文本验证调用边界。
+    // https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls
+    let source = json!([
+        {"type": "text", "text": "I'll check the current weather in San Francisco for you."},
+        {"type": "tool_use", "id": "toolu_01A09q90qw90lq917835lq9", "name": "get_weather",
+         "input": {"location": "San Francisco, CA", "unit": "celsius"}},
+        {"type": "text", "text": "15 degrees"}
+    ]);
+    let blocks: Vec<MessagesContentBlock> = serde_json::from_value(source.clone()).unwrap();
+    let mut assistant = make_assistant(Vec::new()).with_messages_content(blocks);
+    assistant.phase = Some(AssistantPhase::Commentary);
+    let model = assistant.model_id.clone();
+    let items = [ConversationItem::Assistant(assistant)];
+    let config = InferenceConfig::new(&model, max_tok(512));
+    let request = SerializationRequest::from_items(&items, &config);
+    let bytes = serialize_request(ApiProtocol::OpenAiResponses, &request).unwrap();
+    let mut writer = Vec::new();
+    serialize_request_to_writer(ApiProtocol::OpenAiResponses, &request, &mut writer).unwrap();
+    assert_eq!(writer, bytes);
+    let validator = compile_schema(SCHEMA_OPENAI_RESPONSES);
+    let body = validate_bytes(&validator, &bytes, "工具前后文本顺序");
+    let input = body["input"].as_array().unwrap();
+    assert_eq!(input.len(), 3);
+    for index in [0, 2] {
+        assert_eq!(input[index]["content"], source[index]["text"]);
+        assert_eq!(input[index]["phase"], "commentary");
+    }
+    assert_eq!(input[1]["type"], "function_call");
+    assert_eq!(input[1]["call_id"], source[1]["id"]);
+    assert_eq!(input[1]["name"], source[1]["name"]);
+    let arguments: Value = serde_json::from_str(input[1]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(arguments, source[1]["input"]);
 }
 
 #[test]
@@ -1969,7 +2531,7 @@ fn official_anthropic_messages_md_requests_serialize_and_match_schema_and_live()
     assert!(serialize_anthropic_messages_request(&prefill_with_schema).is_err());
 
     // ToolDefinition regressions: preserve defer_loading: Some(false), reject non-object input_schema,
-    // reject unsupported CacheControl scope, reject OpenAI-only tool knobs, accept typed HostedTool::Anthropic.
+    // Messages 保留工具定义和原生托管工具，省略 OpenAI 专有选项。
     let mut ctx_user = Context::new();
     ctx_user.push(make_user(vec![PromptContent::text("Hello, Claude")]));
     let tool_name = ToolName::try_new(Arc::<str>::from("get_weather")).unwrap();
@@ -2014,15 +2576,16 @@ fn official_anthropic_messages_md_requests_serialize_and_match_schema_and_live()
     );
 
     let async_tool = [ToolDefinition::new(&tool_name, None, &ok_params).with_async(true)];
-    let cfg_async =
-        InferenceConfig::new(&model, max_tok(1024)).with_tools(ToolsConfig::from_custom(&async_tool));
-    assert!(
-        serialize_request(
-            ApiProtocol::AnthropicMessages,
-            &SerializationRequest::new(&ctx_user, &cfg_async),
-        )
-        .is_err()
-    );
+    let cfg_async = InferenceConfig::new(&model, max_tok(1024))
+        .with_tools(ToolsConfig::from_custom(&async_tool));
+    let bytes = serialize_request(
+        ApiProtocol::AnthropicMessages,
+        &SerializationRequest::new(&ctx_user, &cfg_async),
+    )
+    .unwrap();
+    let body = validate_bytes(&v_anth_ga, &bytes, "anthropic_async");
+    assert_eq!(body["tools"][0]["input_schema"], ok_params);
+    assert!(body["tools"][0].get("async").is_none());
 
     // Unsupported raw un-prefixed file extension must not be emitted as application/pdf.
     let mut ctx_zip = Context::new();
@@ -2179,13 +2742,19 @@ fn official_openai_completion_md_requests_serialize_and_match_schema_and_live() 
     let base: CreateChatCompletionRequest =
         serde_json::from_value(doc_requests[0].clone()).unwrap();
 
-    let mut bad_stream_opts = base.clone();
-    bad_stream_opts.stream = Some(false);
-    bad_stream_opts.stream_options = Some(ChatCompletionStreamOptions {
+    // 复用流式参数切换到普通 HTTP 时，只去掉 stream_options。
+    let mut non_stream = base.clone();
+    non_stream.stream = Some(false);
+    non_stream.stream_options = Some(ChatCompletionStreamOptions {
         include_obfuscation: None,
         include_usage: Some(true),
     });
-    assert!(serialize_openai_chat_completions_request(&bad_stream_opts).is_err());
+    let bytes = serialize_openai_chat_completions_request(&non_stream).unwrap();
+    non_stream.stream_options = None;
+    assert_eq!(
+        bytes,
+        serialize_openai_chat_completions_request(&non_stream).unwrap()
+    );
 
     let mut bad_top_logprobs = base.clone();
     bad_top_logprobs.top_logprobs = Some(2);
@@ -2302,18 +2871,21 @@ fn official_openai_completion_md_requests_serialize_and_match_schema_and_live() 
     .unwrap();
     let direct = validate_bytes(&v_chat, &direct, "chat_direct_tool");
     assert_eq!(direct["tools"][0]["function"]["name"], tool_name.as_str());
-    assert!(direct["tools"][0]["function"].get("defer_loading").is_none());
-    assert!(direct["tools"][0]["function"].get("async").is_none());
-    let deferred = [defer_tools[0].with_defer_loading(true)];
-    let cfg = InferenceConfig::new(&model, max_tok(512))
-        .with_tools(ToolsConfig::from_custom(&deferred));
     assert!(
-        serialize_request(
-            ApiProtocol::OpenAiChatCompletions,
-            &SerializationRequest::new(&ctx_user, &cfg),
-        )
-        .is_err()
+        direct["tools"][0]["function"]
+            .get("defer_loading")
+            .is_none()
     );
+    assert!(direct["tools"][0]["function"].get("async").is_none());
+    let deferred = [defer_tools[0].with_defer_loading(true).with_async(true)];
+    let cfg =
+        InferenceConfig::new(&model, max_tok(512)).with_tools(ToolsConfig::from_custom(&deferred));
+    let bytes = serialize_request(
+        ApiProtocol::OpenAiChatCompletions,
+        &SerializationRequest::new(&ctx_user, &cfg),
+    )
+    .unwrap();
+    assert_eq!(validate_bytes(&v_chat, &bytes, "chat_deferred"), direct);
 
     // 切换协议不需要调用方清除闲置选项。目标协议内互相矛盾的采样值仍在写出前拒绝。
     let empty_opts = ChatCompletionRequestOptions::default();
@@ -2358,15 +2930,349 @@ fn official_openai_completion_md_requests_serialize_and_match_schema_and_live() 
 const OSS_RECORDED_CHAT_CASSETTES: &str =
     include_str!("../../aelita-protocol/tests/fixtures/openai_chat_recorded_cassettes.json");
 
+// 统一使用录制的请求和对应响应，避免请求参数与预期结果取自不同轮次。
+fn recorded_chat<'a>(entries: &'a [Value], name: &str) -> &'a Value {
+    entries
+        .iter()
+        .find(|entry| entry["name"] == name && entry["status"] == 200)
+        .unwrap_or_else(|| panic!("缺少 Chat 录制样本 {name}"))
+}
+
+// 容器 ID 来自 OpenAI Containers 的 Create container 响应示例，仅用于检查出站字段。
+const EXAMPLE_CONTAINER: &str = "cntr_682e30645a488191b6363a0cbefc0f0a025ec61b66250591";
+
+#[test]
+fn messages_reuses_container_with_native_skills() {
+    use aelita_protocol::anthropic::types::request::ContainerParam;
+
+    // 官方 Skills 指南的两轮示例与公开的代码执行容器 ID。只核对出站内容，不访问示例容器。
+    let model = model_id("claude-opus-5-5");
+    let items = [make_user(vec![PromptContent::text("What was the total revenue?")])];
+    let id = ContainerId::try_new("container_011CpZohnwH4vuy7gazohgSP").unwrap();
+    let skills = json!([{"type":"anthropic","skill_id":"xlsx","version":"latest"}]);
+    let opts = AnthropicRequestOptions {
+        container: Some(serde_json::from_value(json!({"skills":skills})).unwrap()),
+        ..Default::default()
+    };
+    let tools = [HostedTool::CodeExecution];
+    let base = InferenceConfig::new(&model, max_tok(4096))
+        .with_container_id(&id)
+        .with_tools(ToolsConfig::from_hosted(&tools));
+    let encode = |options: &AnthropicRequestOptions| {
+        let cfg = base.with_anthropic(options);
+        serialize_request(
+            ApiProtocol::AnthropicMessages,
+            &SerializationRequest::from_items(&items, &cfg),
+        )
+    };
+    let bytes = encode(&opts).unwrap();
+    let body = validate_bytes(&compile_schema(SCHEMA_ANTHROPIC_BETA), &bytes, "复用容器并保留技能");
+    assert_eq!(body["container"], json!({"id":id.as_str(),"skills":skills}));
+    let explicit = AnthropicRequestOptions {
+        container: Some(serde_json::from_value(body["container"].clone()).unwrap()),
+        ..Default::default()
+    };
+    assert_eq!(encode(&explicit).unwrap(), bytes);
+    let other = AnthropicRequestOptions {
+        container: Some(ContainerParam::Id(EXAMPLE_CONTAINER.to_owned())),
+        ..Default::default()
+    };
+    assert!(encode(&other).is_err());
+}
+
+#[test]
+fn responses_projection_selects_explicit_or_automatic_container() {
+    let recordings: Vec<Value> = serde_json::from_str(OSS_RECORDED_CHAT_CASSETTES).unwrap();
+    let sample = &recorded_chat(&recordings, "moderation_unary_clean")["request"];
+    let model = model_id(sample["model"].as_str().unwrap());
+    let items = [make_user(vec![PromptContent::text(
+        sample["messages"][0]["content"].as_str().unwrap(),
+    )])];
+    let id = ContainerId::try_new(EXAMPLE_CONTAINER).unwrap();
+    let base = InferenceConfig::new(&model, max_tok(512))
+        .with_tools(ToolsConfig::from_hosted(&[HostedTool::CodeExecution]));
+    let schema = compile_schema(SCHEMA_OPENAI_RESPONSES);
+    for (cfg, expected) in [
+        (base, json!({"type":"auto"})),
+        (base.with_container_id(&id), json!(EXAMPLE_CONTAINER)),
+    ] {
+        let request = SerializationRequest::from_items(&items, &cfg);
+        let body = validate_bytes(
+            &schema,
+            &serialize_request(ApiProtocol::OpenAiResponses, &request).unwrap(),
+            "responses_container",
+        );
+        assert_eq!(body["tools"], json!([{"type":"code_interpreter","container":expected}]));
+        assert!(body.get("container").is_none());
+        let chat = serialize_request(ApiProtocol::OpenAiChatCompletions, &request).unwrap();
+        let native: Value = serde_json::from_slice(&chat).unwrap();
+        assert!(native.get("tools").is_none() && native.get("container").is_none());
+    }
+}
+
+#[test]
+fn chat_recorded_tool_calls_require_adjacent_matching_results() {
+    let entries: Vec<Value> = serde_json::from_str(OSS_RECORDED_CHAT_CASSETTES).unwrap();
+    let sample = recorded_chat(&entries, "allowed_tools_turn1_assistant_null_content");
+    let source: CreateChatCompletionRequest =
+        serde_json::from_value(sample["request"].clone()).unwrap();
+    let model = model_id(&source.model);
+    let verify = |request: &CreateChatCompletionRequest, valid: bool| {
+        let opts = ChatCompletionRequestOptions {
+            messages: Some(request.messages.clone()),
+            ..Default::default()
+        };
+        let cfg = InferenceConfig::new(&model, max_tok(512)).with_openai_chat_completions(&opts);
+        let mut sink = Vec::new();
+        let result = serialize_request_to_writer(
+            ApiProtocol::OpenAiChatCompletions,
+            &SerializationRequest::from_items(&[], &cfg),
+            &mut sink,
+        );
+        assert_eq!(result.is_ok(), valid);
+        assert_eq!(
+            serialize_openai_chat_completions_request(request).is_ok(),
+            valid
+        );
+        if valid {
+            let body: Value = serde_json::from_slice(&sink).unwrap();
+            assert_eq!(
+                body["messages"][1]["tool_calls"],
+                sample["request"]["messages"][1]["tool_calls"]
+            );
+            assert_eq!(body["messages"][2], sample["request"]["messages"][2]);
+        } else {
+            assert!(sink.is_empty());
+        }
+    };
+    verify(&source, true);
+    // 分别重放被截断、漏掉调用、重复回执、正文插队及错用下一轮 ID 的历史。
+    let mut missing = source.clone();
+    missing.messages.pop();
+    verify(&missing, false);
+    let mut orphan = source.clone();
+    orphan.messages.remove(1);
+    verify(&orphan, false);
+    let mut duplicate = source.clone();
+    duplicate.messages.push(source.messages[2].clone());
+    verify(&duplicate, false);
+    let mut interrupted = source.clone();
+    interrupted.messages.insert(2, source.messages[0].clone());
+    verify(&interrupted, false);
+    let mut mismatch = source;
+    let ChatCompletionMessageParam::Tool(result) = &mut mismatch.messages[2] else {
+        panic!("录制第三条消息应为工具回执");
+    };
+    result.tool_call_id = sample["response"]["choices"][0]["message"]["tool_calls"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    verify(&mismatch, false);
+}
+
+#[test]
+fn messages_documented_cache_order_limit_and_automatic_breakpoint() {
+    use aelita_protocol::anthropic::types::input::{InputContentBlock, SystemPromptParam};
+    let doc =
+        include_str!("../../../Doc/References/Anthropic/Anthropic_Messages_API调研_2026-12-11.md");
+    let sample = doc
+        .split_once("```http")
+        .unwrap()
+        .1
+        .split_once("content-type: application/json")
+        .unwrap()
+        .1
+        .split_once("```")
+        .unwrap()
+        .0;
+    let source: CreateMessageRequest = serde_json::from_str(sample).unwrap();
+    let expected: Value = serde_json::from_str(sample).unwrap();
+    let original = serialize_anthropic_messages_request(&source).unwrap();
+    assert_eq!(
+        validate_bytes(&compile_schema(SCHEMA_ANTHROPIC_GA), &original, "缓存示例"),
+        expected
+    );
+    let model = model_id(&source.model);
+    // 预热没有生成阶段。复用文档原始请求和录制的输出约束，分别触发四种生成冲突。
+    use aelita_protocol::anthropic::types::tools::ToolChoice as MessagesChoice;
+    let mut warm = source.clone();
+    warm.max_tokens = 0;
+    assert!(serialize_anthropic_messages_request(&warm).is_ok());
+    warm.stream = Some(true);
+    assert!(serialize_anthropic_messages_request(&warm).is_err());
+    warm.stream = Some(false);
+    for choice in [
+        MessagesChoice::Any {
+            disable_parallel_tool_use: None,
+        },
+        MessagesChoice::Tool {
+            name: expected["tools"][0]["name"].as_str().unwrap().to_owned(),
+            disable_parallel_tool_use: None,
+        },
+    ] {
+        warm.tool_choice = Some(choice);
+        assert!(serialize_anthropic_messages_request(&warm).is_err());
+    }
+    warm.tool_choice = source.tool_choice.clone();
+    let entries: Vec<Value> = serde_json::from_str(OSS_RECORDED_CHAT_CASSETTES).unwrap();
+    let function =
+        &recorded_chat(&entries, "allowed_tools_turn0")["request"]["tools"][2]["function"];
+    warm.output_config.as_mut().unwrap().format = Some(JsonOutputFormat {
+        ty: JsonOutputFormatType::JsonSchema,
+        schema: serde_json::from_value(function["parameters"].clone()).unwrap(),
+    });
+    assert!(serialize_anthropic_messages_request(&warm).is_err());
+    warm.max_tokens = source.max_tokens;
+    assert!(serialize_anthropic_messages_request(&warm).is_ok());
+
+    let mut options = AnthropicRequestOptions {
+        system: source.system.clone(),
+        messages: Some(source.messages.clone()),
+        cache_control: source.cache_control,
+        ..Default::default()
+    };
+    let verify = |opts: &AnthropicRequestOptions, valid: bool| {
+        let mut native = source.clone();
+        native.system.clone_from(&opts.system);
+        native.messages.clone_from(opts.messages.as_ref().unwrap());
+        native.cache_control = opts.cache_control;
+        assert_eq!(serialize_anthropic_messages_request(&native).is_ok(), valid);
+        let config = InferenceConfig::new(&model, max_tok(source.max_tokens)).with_anthropic(opts);
+        let mut sink = Vec::new();
+        let result = serialize_request_to_writer(
+            ApiProtocol::AnthropicMessages,
+            &SerializationRequest::from_items(&[], &config),
+            &mut sink,
+        );
+        assert_eq!(result.is_ok(), valid);
+        if valid {
+            let body: Value = serde_json::from_slice(&sink).unwrap();
+            assert_eq!(
+                body["system"],
+                serde_json::to_value(&native.system).unwrap()
+            );
+            assert_eq!(
+                body["messages"],
+                serde_json::to_value(&native.messages).unwrap()
+            );
+        } else {
+            assert!(sink.is_empty());
+        }
+    };
+    // 沿用文档给出的两档 TTL，短断点之后不能再追加长断点。
+    let Some(SystemPromptParam::Blocks(system)) = &source.system else {
+        panic!("示例系统指令应有显式断点");
+    };
+    let long = system[0].cache_control;
+    let short = source.cache_control;
+    // 统一入口应先读工具，再读系统指令，最后才是用户文本。
+    let tool = &expected["tools"][0];
+    let name = ToolName::try_new(Arc::<str>::from(tool["name"].as_str().unwrap())).unwrap();
+    let prompt = expected["messages"][0]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    let items = [make_user(vec![PromptContent::Text(Text::new(
+        prompt, short,
+    ))])];
+    for (tool_ttl, system_ttl, valid) in [
+        (long.unwrap(), short.unwrap(), true),
+        (short.unwrap(), long.unwrap(), false),
+    ] {
+        let defs =
+            [
+                ToolDefinition::new(&name, tool["description"].as_str(), &tool["input_schema"])
+                    .with_cache_control(&tool_ttl),
+            ];
+        let sp = SystemPrompt::new(vec![
+            SystemPromptSegment::new(
+                PromptSegmentSource::try_new(Arc::<str>::from(name.as_str())).unwrap(),
+                &*system[0].text,
+            )
+            .with_cache_control(system_ttl),
+        ]);
+        let cfg = InferenceConfig::new(&model, max_tok(source.max_tokens))
+            .with_system(&sp)
+            .with_tools(ToolsConfig::from_custom(&defs));
+        let req = SerializationRequest::from_items(&items, &cfg);
+        let mut writer = Vec::new();
+        let result = serialize_request_to_writer(ApiProtocol::AnthropicMessages, &req, &mut writer);
+        assert_eq!(result.is_ok(), valid);
+        if valid {
+            let wire: Value = serde_json::from_slice(&writer).unwrap();
+            assert_eq!(wire["tools"][0]["cache_control"]["ttl"], "1h");
+            assert_eq!(
+                wire["system"][0]["cache_control"],
+                expected["cache_control"]
+            );
+            assert_eq!(
+                wire["messages"][0]["content"][0]["cache_control"],
+                expected["cache_control"]
+            );
+        } else {
+            assert!(writer.is_empty());
+        }
+    }
+    let set_last = |opts: &mut AnthropicRequestOptions, control| {
+        let MessageParam::User {
+            content: MessageContent::Blocks(blocks),
+        } = &mut opts.messages.as_mut().unwrap()[0]
+        else {
+            panic!("缺少用户内容")
+        };
+        let InputContentBlock::Text(text) = &mut blocks[0] else {
+            panic!("缺少用户文本")
+        };
+        text.cache_control = control;
+    };
+    verify(&options, true);
+    set_last(&mut options, Some(CacheControl::ephemeral()));
+    verify(&options, true);
+    options.cache_control = long;
+    verify(&options, false);
+    options.cache_control = None;
+    let mut short_block = system[0].clone();
+    short_block.cache_control = short;
+    options.system = Some(SystemPromptParam::Blocks(vec![short_block]));
+    set_last(&mut options, long);
+    verify(&options, false);
+
+    // 三个显式断点与一个自动断点合法，第五个断点必须拒绝。
+    set_last(&mut options, None);
+    options.cache_control = short;
+    for count in [3, 4, 5] {
+        options.system = Some(SystemPromptParam::Blocks(vec![system[0].clone(); count]));
+        verify(&options, count == 3);
+        options.cache_control = None;
+        verify(&options, count <= 4);
+        options.cache_control = short;
+    }
+    options.system = Some(SystemPromptParam::Blocks(vec![system[0].clone(); 3]));
+    set_last(&mut options, short);
+    verify(&options, false);
+    options.cache_control = None;
+    verify(&options, true);
+}
+
 #[test]
 fn chat_recorded_web_search_and_stream_options() {
     let entries: Vec<Value> = serde_json::from_str(OSS_RECORDED_CHAT_CASSETTES).unwrap();
     // 从流式录制切到非流式时不发送 stream_options，搜索选项仍走顶层字段。
-    let entry = entries.iter()
-        .find(|entry| entry["name"] == "web_search_options_low" && entry["status"] == 200)
-        .unwrap();
-    let search: CreateChatCompletionRequest = serde_json::from_value(entry["request"].clone()).unwrap();
+    let entry = recorded_chat(&entries, "web_search_options_low");
+    let search: CreateChatCompletionRequest =
+        serde_json::from_value(entry["request"].clone()).unwrap();
     let model = model_id(&search.model);
+    // 沿用录制的提示缓存键，在文档规定的 64 字符边界两侧检查原生和统一入口。
+    let cache = recorded_chat(&entries, "prompt_cache_explicit_write");
+    let mut cached: CreateChatCompletionRequest =
+        serde_json::from_value(cache["request"].clone()).unwrap();
+    let key = cached.prompt_cache_key.take().unwrap();
+    for len in [64, 65] {
+        cached.prompt_cache_key = Some(key.chars().cycle().take(len).collect());
+        assert_eq!(
+            serialize_openai_chat_completions_request(&cached).is_ok(),
+            len == 64
+        );
+    }
     let hosted = [HostedTool::WebSearch];
     let mut options = ChatCompletionRequestOptions {
         messages: Some(search.messages),
@@ -2390,7 +3296,93 @@ fn chat_recorded_web_search_and_stream_options() {
         assert_eq!(out["web_search_options"], expected);
         assert!(out.get("stream_options").is_none());
         assert!(out.get("tools").is_none());
+        let config = config.with_prompt_cache_key(cached.prompt_cache_key.as_deref().unwrap());
+        assert!(
+            serialize_request(
+                ApiProtocol::OpenAiChatCompletions,
+                &SerializationRequest::from_items(&[], &config),
+            )
+            .is_err()
+        );
         options.web_search_options = search.web_search_options.clone();
+    }
+}
+
+#[test]
+fn chat_merges_equivalent_options_and_checks_selected_tool_names() {
+    // 三份 HTTP 200 录制请求分别提供工具列表、单值停止序列和文本格式。
+    let entries: Vec<Value> = serde_json::from_str(OSS_RECORDED_CHAT_CASSETTES).unwrap();
+    let recorded = |name: &str| {
+        let entry = entries
+            .iter()
+            .find(|e| e["name"] == name && e["status"] == 200)
+            .unwrap();
+        serde_json::from_value::<CreateChatCompletionRequest>(entry["request"].clone()).unwrap()
+    };
+    let mut request = recorded("allowed_tools_turn0");
+    let tools = request.tools.take().unwrap();
+    request.tools = Some(tools[1..].to_vec());
+    assert!(serialize_openai_chat_completions_request(&request).is_err());
+    let ChatCompletionTool::Function(first) = &tools[0] else {
+        panic!("录制请求的首个工具应为函数");
+    };
+    let name = ToolName::try_new(Arc::<str>::from(first.function.name.as_str())).unwrap();
+    let named = json!({"type":"function", "function":{"name":name.as_str()}});
+    let choice = ToolChoice::Function { name };
+    let options = ChatCompletionRequestOptions {
+        messages: Some(request.messages),
+        tools: Some(tools),
+        tool_choice: Some(serde_json::from_value(named.clone()).unwrap()),
+        stop: recorded("stop_string_param").stop,
+        response_format: recorded("extra_params_seed_max_tokens_text_format").response_format,
+        ..ChatCompletionRequestOptions::default()
+    };
+    let model = model_id(&request.model);
+    let config = InferenceConfig::new(&model, max_tok(512))
+        .with_tools(ToolsConfig::try_new(None, &[], Some(&choice), None).unwrap())
+        .with_stop_sequences(StopSequences::try_from_strs(&["stop"]).unwrap())
+        .with_output_format(&OutputFormat::Text)
+        .with_openai_chat_completions(&options);
+    let encode = |cfg: &InferenceConfig<'_>| {
+        serialize_request(
+            ApiProtocol::OpenAiChatCompletions,
+            &SerializationRequest::from_items(&[], cfg),
+        )
+    };
+    let body: Value = serde_json::from_slice(&encode(&config).unwrap()).unwrap();
+    assert_eq!(body["tool_choice"], named);
+    assert!(body.get("web_search_options").is_none());
+    assert_eq!(body["tools"], serde_json::to_value(&options.tools).unwrap());
+    assert_eq!(body["stop"], "stop");
+    assert_eq!(body["response_format"], json!({"type":"text"}));
+    assert!(encode(&config.with_output_format(&OutputFormat::JsonObject)).is_err());
+    assert!(encode(&config.with_stop_sequences(StopSequences::Strs(&["</END>"]))).is_err());
+    let required = ToolChoice::Required;
+    let conflicting = ToolsConfig::try_new(None, &[], Some(&required), None).unwrap();
+    assert!(encode(&config.with_tools(conflicting)).is_err());
+    let mut missing = options.clone();
+    missing.tools.as_mut().unwrap().remove(0);
+    assert!(encode(&config.with_openai_chat_completions(&missing)).is_err());
+    missing.tool_choice = None;
+    assert!(encode(&config.with_openai_chat_completions(&missing)).is_err());
+
+    // 原生 Chat 选项可以显式关闭工具。没有函数定义时仍须与直接请求保持一致。
+    for (choice, parallel) in [("none", false), ("auto", true)] {
+        let mut direct = recorded("moderation_unary_clean");
+        direct.tool_choice = Some(serde_json::from_value(json!(choice)).unwrap());
+        direct.parallel_tool_calls = Some(parallel);
+        let expected: Value = serde_json::from_slice(&serialize_openai_chat_completions_request(&direct).unwrap()).unwrap();
+        let options = ChatCompletionRequestOptions {
+            messages: Some(direct.messages),
+            tool_choice: direct.tool_choice,
+            parallel_tool_calls: direct.parallel_tool_calls,
+            ..Default::default()
+        };
+        let cfg = InferenceConfig::new(&model, max_tok(512)).with_openai_chat_completions(&options);
+        let sent: Value = serde_json::from_slice(&encode(&cfg).unwrap()).unwrap();
+        assert_eq!(sent.get("tool_choice"), expected.get("tool_choice"));
+        assert_eq!(sent.get("parallel_tool_calls"), expected.get("parallel_tool_calls"));
+        assert!(sent.get("tools").is_none());
     }
 }
 
@@ -2425,6 +3417,28 @@ fn oss_recorded_openai_chat_cassettes_serialize_and_match_schema() {
             assert_eq!(assistant.remove("content"), Some(Value::Null));
         }
         assert_exact_json(&expected, &actual, &format!("oss_chat_{name}"));
+        // 同一份录制逐字段走公共入口。只剥离由公共配置单独提供的模型、流模式和输出上限。
+        let mut options = req.clone();
+        let fields = options.as_object_mut().unwrap();
+        fields.remove("model");
+        fields.remove("stream");
+        fields.remove("max_completion_tokens");
+        let options: ChatCompletionRequestOptions = serde_json::from_value(options).unwrap();
+        let model = model_id(&typed.model);
+        let stream = typed.stream.unwrap_or(false);
+        let config = InferenceConfig::new(&model, max_tok(512))
+            .with_stream(stream)
+            .with_openai_chat_completions(&options);
+        let projected = serialize_request(
+            ApiProtocol::OpenAiChatCompletions,
+            &SerializationRequest::from_items(&[], &config),
+        ).unwrap();
+        let projected = validate_bytes(&v_chat, &projected, name);
+        expected["stream"] = json!(stream);
+        if typed.max_tokens.is_none() {
+            expected["max_completion_tokens"] = json!(512);
+        }
+        assert_exact_json(&expected, &projected, name);
         verified += 1;
     }
     assert_eq!(verified, 19);
@@ -2435,7 +3449,7 @@ fn official_doc_audit_regressions() {
     use aelita_types::context::CompactionPayload;
     use aelita_protocol::anthropic::types::input::{InputContentBlock, SystemPromptParam};
     use aelita_protocol::anthropic::types::request::{
-        JsonOutputFormat, JsonOutputFormatType, OutputConfig, ThreadParam,
+        JsonOutputFormat, JsonOutputFormatType, OutputConfig,
     };
     use aelita_protocol::openai::completions::input::StandaloneTextContentPart;
     use aelita_protocol::openai::completions::request::ChatReasoningEffort;
@@ -2574,7 +3588,7 @@ fn official_doc_audit_regressions() {
         call_err,
         vec![
             ToolExecOutput::Text(Text::new("failed", None)),
-            ToolExecOutput::File(File::new().with_file_data("plain err doc", "err.txt")),
+            ToolExecOutput::File(File::new().with_file_data("data:text/plain,plain%20err%20doc", "err.txt")),
         ],
         true,
     )));
@@ -2617,6 +3631,7 @@ fn official_doc_audit_regressions() {
         "ephemeral"
     );
     assert_eq!(anth_out["messages"][0]["content"][2]["type"], "document");
+    assert_eq!(anth_out["messages"][0]["content"][2]["source"]["data"], "plain err doc");
     assert_eq!(anth_out["messages"][1]["content"][0]["text"], "first\n");
     assert_eq!(anth_out["messages"][1]["content"][1]["text"], "declined");
     assert_eq!(anth_out["messages"][3]["content"][0]["text"], "native answer");
@@ -2661,10 +3676,8 @@ fn official_doc_audit_regressions() {
         reasoning_effort: Some(ChatReasoningEffort::High),
         ..ChatCompletionRequestOptions::default()
     };
-    let hosted_placeholder = [HostedTool::WebSearch];
     let tc_req = ToolChoice::Required;
-    let tools_cfg =
-        ToolsConfig::try_new(None, &hosted_placeholder, Some(&tc_req), Some(false)).unwrap();
+    let tools_cfg = ToolsConfig::try_new(None, &[], Some(&tc_req), Some(false)).unwrap();
     let mut ctx_chat = Context::new();
     ctx_chat.push(ConversationItem::System(SystemItem::primary("Be precise.")));
     let mut file_with_empty_data = File::new();

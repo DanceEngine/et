@@ -2,12 +2,18 @@
 
 use aelita_protocol::anthropic::types::content::ContentBlock as MessagesContentBlock;
 use aelita_protocol::openai::responses::input::InputItem;
-use aelita_protocol::openai::responses::items::{AssistantPhase, OutputItem};
+use aelita_protocol::openai::responses::items::{
+    AdditionalToolsOutputRole, AssistantPhase, OutputItem,
+};
 use aelita_protocol::openai::responses::request::ResponseInput;
+use aelita_protocol::openai::responses::tools::ResponsesToolCall;
 use aelita_types::basic_types::{
     ContentBlock, File, Image, ImageDetail, ImageSource, ToolExecOutput,
 };
-use aelita_types::context::{AssistantItem, CompactionPayload, ConversationItem, ReasoningItem};
+use aelita_types::context::{
+    AssistantItem, BackendToolKind, CompactionPayload, ConversationItem, ReasoningItem,
+    ToolResultItem,
+};
 use aelita_types::id::{EndpointUrl, FileId, MediaUrl, ResponseId};
 use aelita_types::prompt::PromptContent;
 use aelita_types::protocol::ApiProtocol;
@@ -20,6 +26,7 @@ use crate::common::{
     Base64DataUrlView, CompactionResolution, JsonMapArgumentsView, ToolArgumentsView, join_text,
     native_compaction_matches_endpoint, non_blank, resolve_compaction,
 };
+use crate::openai_common::{OpenAiTextPart, PromptCacheBreakpoint};
 
 use super::replay::{
     ReasoningReplay, responses_wire_phase, serialize_backend_tool_call,
@@ -28,12 +35,19 @@ use super::replay::{
 
 pub(super) struct ResponsesContextScan {
     pub(super) has_reasoning: bool,
+    pub(super) has_input_tools: bool,
     pub(super) system_range: Option<(usize, usize)>,
 }
 
-const fn is_reasoning_output_item(item: &OutputItem) -> bool {
+// 只统计能回放到 input 的条目。服务端观测到的非 developer 工具列表不会发送。
+fn scan_output_item(item: &OutputItem, scan: &mut ResponsesContextScan) {
     match item {
-        OutputItem::Reasoning(_) => true,
+        OutputItem::Reasoning(_) => scan.has_reasoning = true,
+        OutputItem::ToolSearchOutput(output) => scan.has_input_tools |= !output.tools.is_empty(),
+        OutputItem::AdditionalTools(extra) => {
+            scan.has_input_tools |=
+                extra.role == AdditionalToolsOutputRole::Developer && !extra.tools.is_empty();
+        }
         OutputItem::Compaction(_)
         | OutputItem::Message(_)
         | OutputItem::FunctionCall(_)
@@ -59,24 +73,12 @@ const fn is_reasoning_output_item(item: &OutputItem) -> bool {
         | OutputItem::Program(_)
         | OutputItem::ProgramOutput(_)
         | OutputItem::ToolSearchCall(_)
-        | OutputItem::ToolSearchOutput(_)
-        | OutputItem::AdditionalTools(_)
         | OutputItem::AgentMessage(_)
         | OutputItem::MultiAgentCall(_)
         | OutputItem::MultiAgentCallOutput(_)
-        | OutputItem::Unknown => false,
-    }
-}
-
-fn validate_file_detail<E: SerializeError>(file: &File) -> Result<(), E> {
-    if !responses_file_is_sendable(file) {
-        return Ok(());
-    }
-    match file.detail.as_deref() {
-        None | Some("auto" | "low" | "high") => Ok(()),
-        Some(other) => Err(E::custom(format!(
-            "OpenAI Responses input_file.detail must be \"auto\", \"low\", or \"high\", got \"{other}\""
-        ))),
+        | OutputItem::Unknown => {
+            // 其他输出不改变推理和可用工具的判断。
+        }
     }
 }
 
@@ -102,24 +104,21 @@ fn responses_user_part_is_sendable(part: &PromptContent) -> bool {
     }
 }
 
-fn tool_output_is_responses_media(part: &ToolExecOutput) -> bool {
+fn tool_output_is_sendable(part: &ToolExecOutput) -> bool {
     match part {
-        ToolExecOutput::Image(_) => true,
+        ToolExecOutput::Text(_) | ToolExecOutput::Image(_) => true,
         ToolExecOutput::File(f) => responses_file_is_sendable(f),
-        ToolExecOutput::Text(_) => false,
     }
 }
 
 pub(super) fn scan_responses_items<E: SerializeError>(
     items: &[ConversationItem],
     endpoint_url: Option<&EndpointUrl>,
-    detect_reasoning: bool,
-    input_overridden: bool,
+    inspect_history: bool,
+    override_input: Option<&ResponseInput>,
 ) -> Result<ResponsesContextScan, E> {
-    let mut scan = ResponsesContextScan {
-        has_reasoning: false,
-        system_range: None,
-    };
+    let input_overridden = override_input.is_some();
+    let mut scan = super::validate::validate_input::<E>(override_input)?;
     for (idx, item) in items.iter().enumerate() {
         match item {
             ConversationItem::System(sys) if non_blank(sys.as_str()).is_some() => {
@@ -128,40 +127,24 @@ pub(super) fn scan_responses_items<E: SerializeError>(
                     None => (idx, idx),
                 });
             }
-            ConversationItem::User(u) if !input_overridden => {
-                for part in &u.prompt.content {
-                    match part {
-                        PromptContent::File(f) => validate_file_detail(f)?,
-                        PromptContent::Text(_)
-                        | PromptContent::Image(_)
-                        | PromptContent::Audio(_)
-                        | PromptContent::Video(_) => {
-                            // 仅校验可发送文件的 `detail` 枚举值。
-                        }
-                    }
-                }
-            }
-            ConversationItem::ToolResult(tr) if !input_overridden => {
-                for part in &tr.content {
-                    match part {
-                        ToolExecOutput::File(f) => validate_file_detail(f)?,
-                        ToolExecOutput::Text(_) | ToolExecOutput::Image(_) => {
-                            // 仅校验可发送文件的 `detail` 枚举值。
-                        }
-                    }
-                }
-            }
             ConversationItem::Reasoning(ReasoningItem::Responses(_))
-                if !input_overridden && detect_reasoning =>
+                if !input_overridden && inspect_history =>
             {
                 scan.has_reasoning = true;
             }
-            ConversationItem::ResponsesOutput(h)
-                if !input_overridden && detect_reasoning && !scan.has_reasoning =>
-            {
-                if h.output.iter().any(is_reasoning_output_item) {
-                    scan.has_reasoning = true;
+            ConversationItem::ResponsesOutput(history) if !input_overridden && inspect_history => {
+                for output in history.output.iter() {
+                    scan_output_item(output, &mut scan);
                 }
+            }
+            ConversationItem::BackendToolCall(item) if !input_overridden && inspect_history => {
+                let BackendToolKind::Responses { call } = &item.kind else {
+                    continue;
+                };
+                let ResponsesToolCall::ToolSearchOutput(output) = call.as_ref() else {
+                    continue;
+                };
+                scan.has_input_tools |= !output.tools.is_empty();
             }
             ConversationItem::Compaction(c) if !input_overridden => {
                 match resolve_compaction(c, ApiProtocol::OpenAiResponses, endpoint_url) {
@@ -193,7 +176,7 @@ pub(super) fn scan_responses_items<E: SerializeError>(
                             ));
                         }
                         ContentBlock::Thinking(t)
-                            if detect_reasoning && !scan.has_reasoning && t.responses.is_some() =>
+                            if inspect_history && !scan.has_reasoning && t.responses.is_some() =>
                         {
                             scan.has_reasoning = true;
                         }
@@ -231,7 +214,8 @@ pub(super) fn scan_responses_items<E: SerializeError>(
 
 pub(super) struct ResponsesInputView<'a> {
     pub(super) items: &'a [ConversationItem],
-    pub(super) reasoning_replay: bool,
+    pub(super) developer: Option<TextParts<super::InstructionsIter<'a>>>,
+    pub(super) override_input: Option<&'a ResponseInput>,
     pub(super) compact_trigger: bool,
     pub(super) endpoint_url: Option<&'a EndpointUrl>,
 }
@@ -242,14 +226,38 @@ enum CompactionTriggerItem {
     CompactionTrigger,
 }
 
-// 显式 input 覆写上下文，但不能覆盖调用方选择的压缩模式。
-pub(super) struct TriggeredInput<'a>(pub(super) &'a ResponseInput);
+// 消息内容按原始顺序写入，各块的断点分别保留。
+pub(super) struct TextParts<I>(pub(super) I);
 
-impl Serialize for TriggeredInput<'_> {
+impl<'a, I: Iterator<Item = OpenAiTextPart<'a>> + Clone> Serialize for TextParts<I> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.clone())
+    }
+}
+
+impl Serialize for ResponsesInputView<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // 没有附加内容时保留原始 input 的字符串或数组形态。
+        match self.override_input {
+            Some(input) if !self.compact_trigger && self.developer.is_none() => {
+                return input.serialize(serializer);
+            }
+            Some(_) | None => {
+                // 投影普通历史，或在原生输入的前后追加指定条目。
+            }
+        }
         let mut seq = serializer.serialize_seq(None)?;
-        match self.0 {
-            ResponseInput::Text(text) => {
+        for parts in self.developer.iter() {
+            seq.serialize_element(&RoleMessageItemView {
+                kind: "message",
+                role: "developer",
+                content: parts,
+                phase: None,
+            })?;
+        }
+        // 显式 input 只覆写普通历史，系统段和末尾压缩触发项仍按请求写出。
+        match self.override_input {
+            Some(ResponseInput::Text(text)) => {
                 // 字符串输入等价于一条 user 消息。
                 seq.serialize_element(&RoleMessageItemView {
                     kind: "message",
@@ -258,26 +266,29 @@ impl Serialize for TriggeredInput<'_> {
                     phase: None,
                 })?;
             }
-            ResponseInput::Items(items) => {
+            Some(ResponseInput::Items(items)) => {
                 for item in items {
                     seq.serialize_element(item)?;
                 }
                 // 输入校验已保证已有触发项仅出现于末尾，保留其原有 id。
-                let Some(InputItem::CompactionTrigger(_)) = items.last() else {
-                    seq.serialize_element(&CompactionTriggerItem::CompactionTrigger)?;
-                    return seq.end();
-                };
-                return seq.end();
+                match items.last() {
+                    Some(InputItem::CompactionTrigger(_)) => return seq.end(),
+                    _ => {
+                        // 尚未附加触发项，沿用下方统一写入路径。
+                    }
+                }
             }
+            None => self.serialize_history(&mut seq)?,
         }
-        seq.serialize_element(&CompactionTriggerItem::CompactionTrigger)?;
+        if self.compact_trigger {
+            seq.serialize_element(&CompactionTriggerItem::CompactionTrigger)?;
+        }
         seq.end()
     }
 }
 
-impl Serialize for ResponsesInputView<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut seq = serializer.serialize_seq(None)?;
+impl ResponsesInputView<'_> {
+    fn serialize_history<S: SerializeSeq>(&self, seq: &mut S) -> Result<(), S::Error> {
         for item in self.items {
             match item {
                 ConversationItem::User(u) => {
@@ -294,35 +305,28 @@ impl Serialize for ResponsesInputView<'_> {
                     seq.serialize_element(&FunctionCallOutputItemView {
                         kind: "function_call_output",
                         call_id: tr.tool_call_id.as_str(),
-                        output: FunctionCallOutputBody(&tr.content),
+                        output: FunctionCallOutputBody(tr),
                     })?;
                 }
-                ConversationItem::Reasoning(ReasoningItem::Responses(n))
-                    if self.reasoning_replay =>
-                {
+                ConversationItem::Reasoning(ReasoningItem::Responses(n)) => {
                     seq.serialize_element(&ReasoningReplay::new(n))?;
                 }
                 ConversationItem::System(_) | ConversationItem::Reasoning(_) => {
-                    // `System` 写入顶层 `instructions`；禁用回放或非 Responses `Reasoning` 跳过。
+                    // 系统段已统一写入 instructions 或 developer，跳过其他协议的推理项。
                 }
                 ConversationItem::Assistant(a) => {
-                    serialize_assistant_item(
-                        &mut seq,
-                        a,
-                        self.reasoning_replay,
-                        self.endpoint_url,
-                    )?;
+                    serialize_assistant_item(seq, a, self.endpoint_url)?;
                 }
                 ConversationItem::BackendToolCall(btc) => {
-                    serialize_backend_tool_call(&mut seq, btc)?;
+                    serialize_backend_tool_call(seq, btc)?;
                 }
                 ConversationItem::ResponsesOutput(h) => {
                     for output in h.output.iter() {
-                        serialize_responses_output_item(&mut seq, output, self.reasoning_replay)?;
+                        serialize_responses_output_item(seq, output)?;
                     }
                 }
                 ConversationItem::MessagesPause(p) => {
-                    serialize_anthropic_blocks_as_responses(&mut seq, &p.content, None)?;
+                    serialize_anthropic_blocks_as_responses(seq, &p.content, None)?;
                 }
                 ConversationItem::Compaction(c) => {
                     match resolve_compaction(c, ApiProtocol::OpenAiResponses, self.endpoint_url) {
@@ -335,9 +339,7 @@ impl Serialize for ResponsesInputView<'_> {
                             seq.serialize_element(&RoleMessageItemView {
                                 kind: "message",
                                 role: "developer",
-                                content: [InputPartView::InputText(InputTextPart {
-                                    text: s.as_str(),
-                                })],
+                                content: [OpenAiTextPart::input(s.as_str(), false)],
                                 phase: None,
                             })?;
                         }
@@ -350,17 +352,13 @@ impl Serialize for ResponsesInputView<'_> {
                 }
             }
         }
-        if self.compact_trigger {
-            seq.serialize_element(&CompactionTriggerItem::CompactionTrigger)?;
-        }
-        seq.end()
+        Ok(())
     }
 }
 
 fn serialize_assistant_item<S: SerializeSeq>(
     seq: &mut S,
     a: &AssistantItem,
-    reasoning_replay: bool,
     endpoint_url: Option<&EndpointUrl>,
 ) -> Result<(), S::Error> {
     // 在每个独立条目之前结算相邻文本和拒绝块，保持推理、调用和消息的原始顺序。
@@ -386,7 +384,7 @@ fn serialize_assistant_item<S: SerializeSeq>(
                     seq.serialize_element(item)?;
                 }
             }
-            ContentBlock::Thinking(thinking) if reasoning_replay => {
+            ContentBlock::Thinking(thinking) => {
                 let Some(reasoning) = &thinking.responses else {
                     continue;
                 };
@@ -404,7 +402,6 @@ fn serialize_assistant_item<S: SerializeSeq>(
             }
             ContentBlock::Text(_)
             | ContentBlock::Refusal(_)
-            | ContentBlock::Thinking(_)
             | ContentBlock::Image(_)
             | ContentBlock::Audio(_)
             | ContentBlock::Video(_)
@@ -454,23 +451,47 @@ fn serialize_visible_message<S: SerializeSeq>(
         })?;
         return Ok(true);
     }
-    let text = join_text(
-        blocks
-            .iter()
-            .filter_map(ContentBlock::as_text)
-            .filter_map(non_blank),
-        "\n",
-    );
-    if !text.is_empty() {
+    let parts = blocks.iter().filter_map(|block| {
+        let ContentBlock::Text(t) = block else {
+            return None;
+        };
+        Some(OpenAiTextPart::input(
+            non_blank(&t.text)?,
+            t.cache_control.is_some(),
+        ))
+    });
+    serialize_assistant_text(seq, parts, phase)
+}
+
+// 普通助手正文沿用字符串。只有 input_text 能携带显式断点，不能写进 output_text 或 refusal。
+fn serialize_assistant_text<'a, S: SerializeSeq>(
+    seq: &mut S,
+    parts: impl Iterator<Item = OpenAiTextPart<'a>> + Clone,
+    phase: Option<&'static str>,
+) -> Result<bool, S::Error> {
+    if parts
+        .clone()
+        .any(|part| part.prompt_cache_breakpoint.is_some())
+    {
         seq.serialize_element(&RoleMessageItemView {
             kind: "message",
             role: "assistant",
-            content: text,
+            content: TextParts(parts),
             phase,
         })?;
         return Ok(true);
     }
-    Ok(false)
+    let text = join_text(parts.map(|part| part.text), "\n");
+    if text.is_empty() {
+        return Ok(false);
+    }
+    seq.serialize_element(&RoleMessageItemView {
+        kind: "message",
+        role: "assistant",
+        content: text,
+        phase,
+    })?;
+    Ok(true)
 }
 
 fn serialize_anthropic_blocks_as_responses<S: SerializeSeq>(
@@ -478,72 +499,44 @@ fn serialize_anthropic_blocks_as_responses<S: SerializeSeq>(
     blocks: &[MessagesContentBlock],
     phase: Option<&AssistantPhase>,
 ) -> Result<(), S::Error> {
-    let text = join_text(
-        blocks.iter().filter_map(|b| match b {
-            MessagesContentBlock::Text(tb) => non_blank(tb.text.as_str()),
-            MessagesContentBlock::Image(_)
-            | MessagesContentBlock::Thinking(_)
-            | MessagesContentBlock::RedactedThinking(_)
-            | MessagesContentBlock::ToolUse(_)
-            | MessagesContentBlock::ServerToolUse(_)
-            | MessagesContentBlock::WebSearchToolResult(_)
-            | MessagesContentBlock::WebFetchToolResult(_)
-            | MessagesContentBlock::CodeExecutionToolResult(_)
-            | MessagesContentBlock::BashCodeExecutionToolResult(_)
-            | MessagesContentBlock::TextEditorCodeExecutionToolResult(_)
-            | MessagesContentBlock::ToolSearchToolResult(_)
-            | MessagesContentBlock::ContainerUpload(_)
-            | MessagesContentBlock::AdvisorToolResult(_)
-            | MessagesContentBlock::McpToolUse(_)
-            | MessagesContentBlock::McpToolResult(_)
-            | MessagesContentBlock::McpToolListing(_)
-            | MessagesContentBlock::Compaction(_)
-            | MessagesContentBlock::Fallback(_)
-            | MessagesContentBlock::Unknown => None,
-        }),
-        "\n",
-    );
-    if !text.is_empty() {
-        seq.serialize_element(&RoleMessageItemView {
-            kind: "message",
-            role: "assistant",
-            content: text,
-            phase: responses_wire_phase(phase),
-        })?;
-    }
-    for block in blocks {
-        match block {
-            MessagesContentBlock::ToolUse(tu) => {
-                seq.serialize_element(&FunctionCallItemView {
-                    kind: "function_call",
-                    call_id: &tu.id,
-                    name: &tu.name,
-                    arguments: JsonMapArgumentsView(&tu.input),
-                })?;
-            }
-            MessagesContentBlock::Text(_)
-            | MessagesContentBlock::Image(_)
-            | MessagesContentBlock::Thinking(_)
-            | MessagesContentBlock::RedactedThinking(_)
-            | MessagesContentBlock::ServerToolUse(_)
-            | MessagesContentBlock::WebSearchToolResult(_)
-            | MessagesContentBlock::WebFetchToolResult(_)
-            | MessagesContentBlock::CodeExecutionToolResult(_)
-            | MessagesContentBlock::BashCodeExecutionToolResult(_)
-            | MessagesContentBlock::TextEditorCodeExecutionToolResult(_)
-            | MessagesContentBlock::ToolSearchToolResult(_)
-            | MessagesContentBlock::ContainerUpload(_)
-            | MessagesContentBlock::AdvisorToolResult(_)
-            | MessagesContentBlock::McpToolUse(_)
-            | MessagesContentBlock::McpToolResult(_)
-            | MessagesContentBlock::McpToolListing(_)
-            | MessagesContentBlock::Compaction(_)
-            | MessagesContentBlock::Fallback(_)
-            | MessagesContentBlock::Unknown => {
-                // 跨协议仅投影文本与客户端工具调用块。
-            }
+    // 工具调用是消息边界，只合并同一侧的文本，保留原始交错顺序。
+    let mut start = 0;
+    for (index, block) in blocks.iter().enumerate() {
+        let MessagesContentBlock::ToolUse(tool) = block else {
+            continue;
+        };
+        serialize_anthropic_text(seq, &blocks[start..index], phase)?;
+        if tool.id.is_empty() || tool.name.is_empty() {
+            return Err(S::Error::custom(
+                "Responses function_call requires call_id and name",
+            ));
         }
+        seq.serialize_element(&FunctionCallItemView {
+            kind: "function_call",
+            call_id: &tool.id,
+            name: &tool.name,
+            arguments: JsonMapArgumentsView(&tool.input),
+        })?;
+        start = index + 1;
     }
+    serialize_anthropic_text(seq, &blocks[start..], phase)
+}
+
+fn serialize_anthropic_text<S: SerializeSeq>(
+    seq: &mut S,
+    blocks: &[MessagesContentBlock],
+    phase: Option<&AssistantPhase>,
+) -> Result<(), S::Error> {
+    let parts = blocks.iter().filter_map(|block| {
+        let MessagesContentBlock::Text(text) = block else {
+            return None;
+        };
+        Some(OpenAiTextPart::input(
+            non_blank(&text.text)?,
+            text.cache_control.is_some(),
+        ))
+    });
+    serialize_assistant_text(seq, parts, responses_wire_phase(phase))?;
     Ok(())
 }
 
@@ -661,41 +654,46 @@ struct FunctionCallOutputItemView<'a> {
     output: FunctionCallOutputBody<'a>,
 }
 
-struct FunctionCallOutputBody<'a>(&'a [ToolExecOutput]);
+struct FunctionCallOutputBody<'a>(&'a ToolResultItem);
 
 impl Serialize for FunctionCallOutputBody<'_> {
     #[inline]
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self.0 {
-            [ToolExecOutput::Text(t)] => return serializer.serialize_str(t.as_str()),
-            _ => {
-                // 多块或媒体输出按是否含可发送附件分流。
-            }
-        }
-        if self.0.iter().any(tool_output_is_responses_media) {
+        let mark_end = self.0.cache_control.is_some();
+        let parts = self
+            .0
+            .content
+            .iter()
+            .filter(|part| tool_output_is_sendable(part));
+        // 字符串回执无法保存断点，带标记时保留各个原始内容块。
+        let as_parts = parts.clone().any(|part| match part {
+            ToolExecOutput::Text(t) => mark_end || t.cache_control.is_some(),
+            ToolExecOutput::Image(_) | ToolExecOutput::File(_) => true,
+        });
+        if as_parts {
             let mut seq = serializer.serialize_seq(None)?;
-            for part in self.0 {
+            let mut parts = parts.peekable();
+            while let Some(part) = parts.next() {
+                let marked = mark_end && parts.peek().is_none();
                 match part {
                     ToolExecOutput::Text(t) => {
-                        seq.serialize_element(&InputPartView::InputText(InputTextPart {
-                            text: &t.text,
-                        }))?;
+                        seq.serialize_element(&OpenAiTextPart::input(
+                            &t.text,
+                            marked || t.cache_control.is_some(),
+                        ))?;
                     }
                     ToolExecOutput::Image(img) => {
-                        seq.serialize_element(&InputPartView::from_image(img))?;
+                        seq.serialize_element(&InputPartView::from_image(img, marked))?;
                     }
-                    ToolExecOutput::File(f) if responses_file_is_sendable(f) => {
-                        seq.serialize_element(&InputPartView::from_file(f))?;
-                    }
-                    ToolExecOutput::File(_) => {
-                        // 缺少 `file_id`/`file_data`/`file_url` 的空文件附件跳过。
+                    ToolExecOutput::File(f) => {
+                        seq.serialize_element(&InputPartView::from_file(f, marked))?;
                     }
                 }
             }
             seq.end()
         } else {
             join_text(
-                self.0.iter().filter_map(|p| match p {
+                parts.filter_map(|p| match p {
                     ToolExecOutput::Text(t) => Some(t.as_str()),
                     ToolExecOutput::Image(_) | ToolExecOutput::File(_) => None,
                 }),
@@ -714,15 +712,16 @@ impl Serialize for InputContentSeqView<'_> {
         for part in self.0 {
             match part {
                 PromptContent::Text(t) => {
-                    seq.serialize_element(&InputPartView::InputText(InputTextPart {
-                        text: &t.text,
-                    }))?;
+                    seq.serialize_element(&OpenAiTextPart::input(
+                        &t.text,
+                        t.cache_control.is_some(),
+                    ))?;
                 }
                 PromptContent::Image(img) => {
-                    seq.serialize_element(&InputPartView::from_image(img))?;
+                    seq.serialize_element(&InputPartView::from_image(img, false))?;
                 }
                 PromptContent::File(f) if responses_file_is_sendable(f) => {
-                    seq.serialize_element(&InputPartView::from_file(f))?;
+                    seq.serialize_element(&InputPartView::from_file(f, false))?;
                 }
                 PromptContent::File(_) | PromptContent::Audio(_) | PromptContent::Video(_) => {
                     // 空来源文件以及 Responses `input_message` 不支持的音视频输入跳过。
@@ -741,12 +740,9 @@ enum ImageUrlValue<'a> {
 }
 
 #[derive(Serialize)]
-struct InputTextPart<'a> {
-    text: &'a str,
-}
-
-#[derive(Serialize)]
 struct InputImagePart<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_breakpoint: Option<PromptCacheBreakpoint>,
     #[serde(skip_serializing_if = "Option::is_none")]
     image_url: Option<ImageUrlValue<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -756,6 +752,8 @@ struct InputImagePart<'a> {
 
 #[derive(Serialize)]
 struct InputFilePart<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_breakpoint: Option<PromptCacheBreakpoint>,
     #[serde(skip_serializing_if = "Option::is_none")]
     file_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -770,43 +768,40 @@ struct InputFilePart<'a> {
 
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-#[allow(clippy::enum_variant_names)]
 enum InputPartView<'a> {
-    InputText(InputTextPart<'a>),
     InputImage(InputImagePart<'a>),
     InputFile(InputFilePart<'a>),
 }
 
 impl<'a> InputPartView<'a> {
-    fn from_image(img: &'a Image) -> Self {
+    fn from_image(img: &'a Image, mark_end: bool) -> Self {
         let detail = match img.detail {
             Some(d) => d,
             None => ImageDetail::Auto,
         };
-        match &img.source {
-            ImageSource::Base64(b) => Self::InputImage(InputImagePart {
-                image_url: Some(ImageUrlValue::Base64(Base64DataUrlView {
+        let (image_url, file_id) = match &img.source {
+            ImageSource::Base64(b) => (
+                Some(ImageUrlValue::Base64(Base64DataUrlView {
                     mime: b.media_type.as_mime(),
                     data: &b.data,
                 })),
-                file_id: None,
-                detail,
-            }),
-            ImageSource::Url(u) => Self::InputImage(InputImagePart {
-                image_url: Some(ImageUrlValue::Url(u.as_str())),
-                file_id: None,
-                detail,
-            }),
-            ImageSource::FileId(f) => Self::InputImage(InputImagePart {
-                image_url: None,
-                file_id: Some(f.as_str()),
-                detail,
-            }),
-        }
+                None,
+            ),
+            ImageSource::Url(u) => (Some(ImageUrlValue::Url(u.as_str())), None),
+            ImageSource::FileId(f) => (None, Some(f.as_str())),
+        };
+        Self::InputImage(InputImagePart {
+            image_url,
+            file_id,
+            detail,
+            prompt_cache_breakpoint: (img.cache_control.is_some() || mark_end)
+                .then_some(PromptCacheBreakpoint::Explicit),
+        })
     }
 
-    fn from_file(f: &'a File) -> Self {
+    fn from_file(f: &'a File, mark_end: bool) -> Self {
         Self::InputFile(InputFilePart {
+            prompt_cache_breakpoint: mark_end.then_some(PromptCacheBreakpoint::Explicit),
             file_id: f
                 .file_id
                 .as_ref()
@@ -819,7 +814,11 @@ impl<'a> InputPartView<'a> {
                 .as_ref()
                 .map(MediaUrl::as_str)
                 .filter(|s| !s.is_empty()),
-            detail: f.detail.as_deref(),
+            // 用户附件和工具回执共用此投影。文件不支持图片专用的 original，仍须发送文件本身。
+            detail: f
+                .detail
+                .as_deref()
+                .filter(|d| ["auto", "low", "high"].contains(d)),
         })
     }
 }

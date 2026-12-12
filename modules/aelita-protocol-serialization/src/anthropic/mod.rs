@@ -1,15 +1,21 @@
 //! Anthropic Messages API (`/v1/messages`) 零拷贝直写视图。
 
 mod blocks;
+mod cache;
+mod document;
 mod messages;
 mod validate;
 
-use aelita_protocol::anthropic::types::input::{MessageParam, SystemPromptParam};
+use aelita_protocol::anthropic::types::content::ContentBlock as MessagesContentBlock;
+use aelita_protocol::anthropic::types::input::{
+    InputContentBlock, MessageContent, MessageParam, SystemPromptParam,
+};
 use aelita_protocol::anthropic::types::request::{
     BillingPolicy, CompactionConfig, CompactionConfigType, ContainerParam, ContextManagementConfig,
-    CreateMessageRequest, DiagnosticsParam, EffortLevel, FallbackCreditTokenParam, FallbacksParam,
-    JsonOutputFormat, JsonOutputFormatType, McpServerUrlDefinition, Metadata, RequestServiceTier,
-    RequestSpeed, ThinkingConfig, ThinkingDisplay, ThreadParam, TokenTaskBudget,
+    ContextManagementEdit, CreateMessageRequest, DiagnosticsParam, EffortLevel,
+    FallbackCreditTokenParam, FallbacksParam, JsonOutputFormat, JsonOutputFormatType,
+    KeepThinkingTurns, McpServerUrlDefinition, Metadata, OutputConfig, RequestServiceTier,
+    RequestSpeed, SkillParam, ThinkingConfig, ThinkingDisplay, ThreadParam, TokenTaskBudget,
 };
 use aelita_protocol::anthropic::types::tools::{
     CacheControlEphemeral, ToolChoice as AnthropicToolChoice,
@@ -30,9 +36,10 @@ use crate::common::{
     resolve_compaction,
 };
 use crate::config::{
-    BudgetReasoning, CheckedSchemaRef, EffortReasoning, HostedTool, JsonSchemaFormat, OutputFormat,
-    ReasoningConfig, ReasoningLevel, RequestMode, SerializationRequest, ServiceTier, StopSequences,
-    ToolDefinition, ToolSchemaRef, ToolsConfig,
+    AllowedCallersView, BudgetReasoning, CheckedSchemaRef, EffortReasoning, HostedTool,
+    JsonSchemaFormat, OutputFormat, ReasoningConfig, ReasoningLevel, RequestMode,
+    SerializationRequest, ServiceTier, StopSequences, ToolDefinition, ToolSchemaRef, ToolsConfig,
+    has_function_named,
 };
 use crate::json_schema::{
     SchemaDialect, validate_raw_root_object_schema, validate_root_object_schema,
@@ -41,9 +48,10 @@ use crate::json_schema::{
 
 use messages::{AnthropicMessagesView, item_anthropic_role, messages_block_is_sendable};
 use validate::{
-    is_continuation, validate_create_request, validate_json_object,
-    validate_native_compaction_block, validate_native_messages_block, validate_request_options,
-    validate_thinking, validate_thread, validate_tool, validate_tool_choice,
+    has_inline_tools, is_continuation, tool_provides_name, validate_create_request,
+    validate_json_object, validate_native_compaction_block, validate_native_messages_block,
+    validate_request_options, validate_thinking_options, validate_thread, validate_tool,
+    validate_tool_choice,
 };
 
 pub(crate) struct AnthropicView<'a> {
@@ -66,16 +74,34 @@ impl<'a> CreateMessageRequestView<'a> {
 impl Serialize for CreateMessageRequestView<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let req = self.request;
-        validate_create_request::<S::Error>(req)?;
+        let compaction = req.compaction.as_ref().filter(|_| req.thread.is_none());
+        let mode = CompactionMode::new(
+            compaction.is_some(),
+            starts_with_signed_summary(&req.messages),
+        );
+        let choice = mode.tool_choice(req.tool_choice.as_ref());
+        validate_create_request::<S::Error>(req, mode, choice)?;
+        let messages = AnthropicMessagesBody::Override(&req.messages);
+        let system = req.system.as_ref().map(AnthropicSystemBody::Override);
+        cache::validate::<S::Error>(
+            req.tools.as_deref().map(cache::CacheTools::Native),
+            system.as_ref(),
+            &messages,
+            req.cache_control,
+        )?;
         AnthropicPayload {
             model: &req.model,
             max_tokens: req.max_tokens,
             stream: req.stream,
             billing_policy: req.billing_policy,
             cache_control: req.cache_control,
-            compaction: req.compaction.as_ref().map(AnthropicCompactionBody::Typed),
+            compaction: compaction.map(AnthropicCompactionBody::Typed),
             container: req.container.as_ref().map(AnthropicContainerBody::Typed),
-            context_management: req.context_management.as_ref(),
+            context_management: context_management(
+                req.context_management.as_ref(),
+                req.thread.as_ref(),
+                mode,
+            ),
             diagnostics: req.diagnostics.as_ref(),
             fallback_credit_token: req.fallback_credit_token.as_ref(),
             fallbacks: req.fallbacks.as_ref(),
@@ -83,22 +109,33 @@ impl Serialize for CreateMessageRequestView<'_> {
             mcp_servers: req.mcp_servers.as_deref(),
             service_tier: req.service_tier,
             speed: req.speed,
-            messages: AnthropicMessagesBody::Override(&req.messages),
-            system: req.system.as_ref().map(AnthropicSystemBody::Override),
+            messages,
+            system,
             tools: req.tools.as_deref(),
-            tool_choice: req.tool_choice.as_ref(),
-            stop_sequences: req.stop_sequences.as_deref().map(StopSequences::Strings),
+            tool_choice: choice,
+            stop_sequences: req
+                .stop_sequences
+                .as_deref()
+                .filter(|stops| !mode.summarize && !stops.is_empty())
+                .map(StopSequences::Strings),
             thinking: req.thinking,
             thread: req.thread.as_ref(),
-            output_config: req.output_config.as_ref().map(|output| OutputConfigView {
-                effort: output.effort,
-                format: output
+            output_config: req.output_config.as_ref().and_then(|output| {
+                let format = output
                     .format
                     .as_ref()
-                    .map(AnthropicJsonSchemaFormatBody::Typed),
-                task_budget: output.task_budget,
+                    .filter(|_| !mode.summarize)
+                    .map(AnthropicJsonSchemaFormatBody::Typed);
+                let task_budget = mode.task_budget(output);
+                (!mode.summarize || output.effort.is_some() || task_budget.is_some()).then_some(
+                    OutputConfigView {
+                        effort: output.effort,
+                        format,
+                        task_budget,
+                    },
+                )
             }),
-            output_format: req.output_format.as_ref(),
+            output_format: req.output_format.as_ref().filter(|_| !mode.summarize),
             metadata: req.metadata.as_ref().map(AnthropicMetadataBody::Typed),
         }
         .serialize(serializer)
@@ -124,6 +161,15 @@ enum AnthropicSystemBody<'a> {
 enum AnthropicContainerBody<'a> {
     Id(&'a str),
     Typed(&'a ContainerParam),
+    Reused(ReusedContainer<'a>),
+}
+
+// Skills 可与已有容器一起使用，直接借用原生技能列表和共用容器 ID。
+#[derive(Serialize)]
+struct ReusedContainer<'a> {
+    id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skills: Option<&'a [SkillParam]>,
 }
 
 #[derive(Serialize)]
@@ -137,6 +183,134 @@ struct SummarizeCompactionBody {
 enum AnthropicCompactionBody<'a> {
     Summarize(SummarizeCompactionBody),
     Typed(&'a CompactionConfig),
+}
+
+// 生成摘要和携带签名摘要续轮是两种不同操作。只有前者排除普通回复的格式及强制工具选择。
+#[derive(Clone, Copy)]
+struct CompactionMode {
+    summarize: bool,
+    signed_history: bool,
+}
+
+impl CompactionMode {
+    const fn new(summarize: bool, signed_history: bool) -> Self {
+        Self {
+            summarize,
+            signed_history,
+        }
+    }
+
+    fn task_budget(self, output: &OutputConfig) -> Option<TokenTaskBudget> {
+        let mut budget = output.task_budget?;
+        if self.summarize || self.signed_history {
+            budget.remaining = None;
+        }
+        Some(budget)
+    }
+
+    fn tool_choice(self, choice: Option<&AnthropicToolChoice>) -> Option<&AnthropicToolChoice> {
+        match choice? {
+            AnthropicToolChoice::Any { .. } | AnthropicToolChoice::Tool { .. } => {
+                choice.filter(|_| !self.summarize)
+            }
+            AnthropicToolChoice::Auto { .. } | AnthropicToolChoice::None => choice,
+        }
+    }
+}
+
+fn message_blocks(message: &MessageParam) -> &[InputContentBlock] {
+    match message {
+        MessageParam::User { content } | MessageParam::Assistant { content } => match content {
+            MessageContent::Blocks(blocks) => blocks,
+            MessageContent::Text(_) => &[],
+        },
+        MessageParam::System { .. } => &[],
+    }
+}
+
+// 按需压缩块替换已总结的历史，续轮从该块开始。无签名的阈值摘要不改变任务预算。
+fn starts_with_signed_summary(messages: &[MessageParam]) -> bool {
+    let Some(InputContentBlock::Compaction(block)) =
+        messages.first().and_then(|m| message_blocks(m).first())
+    else {
+        return false;
+    };
+    block.signature.is_some()
+}
+
+// 线程只支持保留全部思考和在阈值压缩后暂停。其他编辑仅在普通请求中生效。
+fn thread_edit_supported(edit: &ContextManagementEdit) -> bool {
+    match edit {
+        ContextManagementEdit::ClearThinking20251015 { keep } => match keep {
+            Some(KeepThinkingTurns::AllKeyword(_) | KeepThinkingTurns::AllObject(_)) => true,
+            Some(KeepThinkingTurns::Turns(_)) | None => false,
+        },
+        ContextManagementEdit::Compact20260112 {
+            instructions,
+            pause_after_compaction,
+            ..
+        } => *pause_after_compaction == Some(true) && instructions.is_none(),
+        ContextManagementEdit::ClearToolUses20250919 { .. } => false,
+    }
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ContextManagementBody<'a> {
+    Full(&'a ContextManagementConfig),
+    Filtered(FilteredContext<'a>),
+}
+
+#[derive(Serialize)]
+struct FilteredContext<'a> {
+    edits: ContextEdits<'a>,
+}
+
+struct ContextEdits<'a> {
+    edits: &'a [ContextManagementEdit],
+    thread: bool,
+}
+
+impl ContextEdits<'_> {
+    fn supported(&self) -> impl Iterator<Item = &ContextManagementEdit> {
+        self.edits.iter().filter(|edit| {
+            if self.thread {
+                return thread_edit_supported(edit);
+            }
+            // 签名摘要后仍允许清理工具和思考，只排除再次触发的阈值压缩。
+            match edit {
+                ContextManagementEdit::Compact20260112 { .. } => false,
+                ContextManagementEdit::ClearThinking20251015 { .. }
+                | ContextManagementEdit::ClearToolUses20250919 { .. } => true,
+            }
+        })
+    }
+}
+
+impl Serialize for ContextEdits<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.supported())
+    }
+}
+
+fn context_management<'a>(
+    config: Option<&'a ContextManagementConfig>,
+    thread: Option<&ThreadParam>,
+    mode: CompactionMode,
+) -> Option<ContextManagementBody<'a>> {
+    let config = config?;
+    if mode.summarize {
+        return None;
+    }
+    if thread.is_none() && !mode.signed_history {
+        return Some(ContextManagementBody::Full(config));
+    }
+    let edits = ContextEdits {
+        edits: config.edits.as_deref()?,
+        thread: thread.is_some(),
+    };
+    edits.supported().next()?;
+    Some(ContextManagementBody::Filtered(FilteredContext { edits }))
 }
 
 #[derive(Serialize)]
@@ -168,7 +342,7 @@ struct AnthropicPayload<'a, Tools, Choice> {
     #[serde(skip_serializing_if = "Option::is_none")]
     container: Option<AnthropicContainerBody<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    context_management: Option<&'a ContextManagementConfig>,
+    context_management: Option<ContextManagementBody<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     diagnostics: Option<&'a DiagnosticsParam>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -238,6 +412,42 @@ fn merge_setting<T: PartialEq, E: SerializeError>(
     }
 }
 
+// 共用配置只决定模式、手动预算和可选的显示方式。原生选项可独立补充显示方式和块绑定。
+fn merge_thinking<E: SerializeError>(
+    common: Option<ThinkingConfig>,
+    typed: Option<ThinkingConfig>,
+) -> Result<Option<ThinkingConfig>, E> {
+    match (common, typed) {
+        (
+            Some(ThinkingConfig::Adaptive { display, .. }),
+            Some(ThinkingConfig::Adaptive {
+                block_binding,
+                display: native,
+            }),
+        ) => Ok(Some(ThinkingConfig::Adaptive {
+            block_binding,
+            display: merge_setting(display, native, "thinking.display")?,
+        })),
+        (
+            Some(ThinkingConfig::Enabled {
+                budget_tokens,
+                display,
+                ..
+            }),
+            Some(ThinkingConfig::Enabled {
+                budget_tokens: requested,
+                block_binding,
+                display: native,
+            }),
+        ) if budget_tokens == requested => Ok(Some(ThinkingConfig::Enabled {
+            budget_tokens,
+            block_binding,
+            display: merge_setting(display, native, "thinking.display")?,
+        })),
+        _ => merge_setting(common, typed, "thinking"),
+    }
+}
+
 impl Serialize for AnthropicView<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let req = self.req;
@@ -258,33 +468,62 @@ impl Serialize for AnthropicView<'_> {
         };
         // 统一配置可同时携带不同供应商的选项，只读取本协议的部分。
         let items = req.items;
-        let output_schema = match req.config.output_format {
-            None | Some(OutputFormat::Text) => None,
-            Some(OutputFormat::JsonObject) => {
-                return Err(S::Error::custom(
-                    "Anthropic Messages does not support schemaless json_object; provide OutputFormat::JsonSchema with an explicit object schema",
-                ));
-            }
+        let thread = opts.and_then(|o| o.thread.as_ref());
+        if compact && thread.is_some() {
+            return Err(S::Error::custom(
+                "Anthropic thread cannot perform on-demand compaction",
+            ));
+        }
+        let optional_compaction = opts
+            .and_then(|o| o.compaction.as_ref())
+            .filter(|_| thread.is_none());
+        let summarize = compact || optional_compaction.is_some();
+        let override_messages = opts.and_then(|o| o.messages.as_deref());
+        let scan = scan_anthropic_context::<S::Error>(
+            items,
+            req.config.endpoint_url,
+            override_messages.is_some(),
+            thread,
+            summarize,
+        )?;
+        let signed_history = match override_messages {
+            Some(messages) => starts_with_signed_summary(messages),
+            None => scan.signed_history,
+        };
+        let mode = CompactionMode::new(summarize, signed_history);
+        let output_schema = match req.config.output_format.filter(|_| !summarize) {
+            // Messages 只支持带显式 Schema 的结构化输出。
+            None | Some(OutputFormat::Text | OutputFormat::JsonObject) => None,
             Some(OutputFormat::JsonSchema(JsonSchemaFormat { schema, .. })) => {
                 validate_value_strict_schema::<S::Error>(schema, SchemaDialect::AnthropicStrict)?;
                 Some(*schema)
             }
         };
-        let legacy_output_format = opts.and_then(|o| o.output_format.as_ref());
-        let has_output_format = output_schema.is_some()
-            || opts.is_some_and(|o| o.output_config.as_ref().is_some_and(|c| c.format.is_some()))
-            || legacy_output_format.is_some();
-        let active_tools = req.config.tools.filter(|t| t.total_len() > 0);
-        let thread = opts.and_then(|o| o.thread.as_ref());
+        let legacy_output_format = opts
+            .and_then(|o| o.output_format.as_ref())
+            .filter(|_| !summarize);
+        let opt_output = opts.and_then(|o| o.output_config.as_ref());
+        let native_format = opt_output
+            .and_then(|o| o.format.as_ref())
+            .filter(|_| !summarize);
+        let has_output_format =
+            output_schema.is_some() || native_format.is_some() || legacy_output_format.is_some();
         let continuing = is_continuation(thread);
         // 续传沿用服务端保存的工具，不能重复发送顶层 tools。
-        let has_tools = continuing || active_tools.is_some();
+        let active_tools = req
+            .config
+            .tools
+            .filter(|tools| !continuing && tools.has_tools_for(ApiProtocol::AnthropicMessages));
+        let dynamic_tools = continuing || override_messages.is_some_and(has_inline_tools);
+        let has_tools = dynamic_tools || active_tools.is_some();
+        let choice_tools = req
+            .config
+            .tools
+            .filter(|tools| !summarize || !tools.has_forced_choice());
+        let choice_tools =
+            ToolsConfig::resolve_selection(choice_tools, has_tools).map_err(S::Error::custom)?;
         match opts {
-            Some(o) => validate_request_options::<S::Error>(
-                o,
-                req.config.max_tokens.into_inner(),
-                has_output_format,
-            )?,
+            Some(o) => validate_request_options::<S::Error>(o, has_output_format, mode)?,
             None => {
                 // 未传入 Anthropic 专属扩展选项。
             }
@@ -294,16 +533,11 @@ impl Serialize for AnthropicView<'_> {
                 .iter()
                 .any(|seg| non_blank(&seg.content).is_some())
         });
-        let override_messages = opts.and_then(|o| o.messages.as_deref());
-        let scan = scan_anthropic_context::<S::Error>(
-            items,
-            req.config.endpoint_url,
-            override_messages.is_some(),
-        )?;
         let messages = match override_messages {
             Some(override_msgs) => AnthropicMessagesBody::Override(override_msgs),
             None => {
-                if !scan.has_messages && !(continuing && items.is_empty()) {
+                // pause_turn 续传按投影后的增量判空，观测条目不会变成消息。
+                if !scan.has_messages && !continuing {
                     return Err(S::Error::custom(
                         "Anthropic Messages requires at least one message",
                     ));
@@ -315,7 +549,7 @@ impl Serialize for AnthropicView<'_> {
             }
         };
         let system = match (
-            has_config_system || scan.has_system_items,
+            !continuing && (has_config_system || scan.has_system_items),
             opts.and_then(|o| o.system.as_ref()),
         ) {
             (true, Some(_)) => {
@@ -331,14 +565,13 @@ impl Serialize for AnthropicView<'_> {
             (false, None) => None,
         };
         let (base_thinking, base_effort) = plan_thinking(req.config.reasoning);
-        let thinking = merge_setting(base_thinking, opts.and_then(|o| o.thinking), "thinking")?;
-        let opt_output = opts.and_then(|o| o.output_config.as_ref());
+        let thinking = merge_thinking::<S::Error>(base_thinking, opts.and_then(|o| o.thinking))?;
         let effort = merge_setting(
             base_effort,
             opt_output.and_then(|c| c.effort),
             "output_config.effort",
         )?;
-        let format = match (output_schema, opt_output.and_then(|c| c.format.as_ref())) {
+        let format = match (output_schema, native_format) {
             (Some(schema), Some(typed)) => {
                 let equal = schema.as_object().is_some_and(|map| {
                     map.len() == typed.schema.len()
@@ -368,13 +601,14 @@ impl Serialize for AnthropicView<'_> {
                 "Anthropic output_config.format cannot be combined with deprecated output_format",
             ));
         }
-        let task_budget = opt_output.and_then(|c| c.task_budget);
-        match thinking {
-            Some(config) => validate_thinking(config, req.config.max_tokens.into_inner())?,
-            None => {
-                // 未设置思考预算。
-            }
-        }
+        let task_budget = opt_output.and_then(|c| mode.task_budget(c));
+        validate_thinking_options::<S::Error>(
+            thinking,
+            req.config.max_tokens.into_inner(),
+            opts.and_then(|o| o.fallbacks.as_ref()),
+            opts.and_then(|o| o.betas.as_deref()),
+            has_tools,
+        )?;
         match thread {
             Some(t) => validate_thread::<S::Error>(t, system.is_some(), active_tools.is_some())?,
             None => {
@@ -382,27 +616,33 @@ impl Serialize for AnthropicView<'_> {
             }
         }
         let tool_choice = resolve_tool_choice(
-            req.config.tools.filter(|_| has_tools),
-            opts.and_then(|o| o.tool_choice.as_ref()),
+            choice_tools,
+            mode.tool_choice(opts.and_then(|o| o.tool_choice.as_ref())),
             has_tools,
             thinking,
         )?;
+        if !dynamic_tools && !anthropic_choice_is_available(tool_choice.as_ref(), active_tools) {
+            return Err(S::Error::custom(
+                "Anthropic tool_choice names an unavailable tool",
+            ));
+        }
         let (base_tier, base_speed) = match req.config.service_tier {
             Some(ServiceTier::Auto) => (Some(RequestServiceTier::Auto), None),
             Some(ServiceTier::Standard) => (Some(RequestServiceTier::StandardOnly), None),
             Some(ServiceTier::Fast) => (None, Some(RequestSpeed::Fast)),
             // OpenAI 专属服务档位没有对应的 Messages 字段。
-            Some(ServiceTier::Flex | ServiceTier::Priority) | None => (None, None),
-            Some(ServiceTier::Scale | ServiceTier::Ultrafast) => {
-                return Err(S::Error::custom(
-                    "Anthropic Messages does not support scale or ultrafast service_tier",
-                ));
-            }
+            Some(
+                ServiceTier::Flex
+                | ServiceTier::Priority
+                | ServiceTier::Scale
+                | ServiceTier::Ultrafast,
+            )
+            | None => (None, None),
         };
         let service_tier =
             merge_setting(base_tier, opts.and_then(|o| o.service_tier), "service_tier")?;
         let speed = merge_setting(base_speed, opts.and_then(|o| o.speed), "speed")?;
-        let compaction = match (compact, opts.and_then(|o| o.compaction.as_ref())) {
+        let compaction = match (compact, optional_compaction) {
             (_, Some(cfg)) => Some(AnthropicCompactionBody::Typed(cfg)),
             (true, None) => Some(AnthropicCompactionBody::Summarize(
                 SummarizeCompactionBody {
@@ -415,6 +655,15 @@ impl Serialize for AnthropicView<'_> {
             req.config.container_id,
             opts.and_then(|o| o.container.as_ref()),
         ) {
+            (common, Some(typed @ ContainerParam::Config(cfg))) if cfg.id.is_none() => {
+                match common.or(scan.latest_pause_container) {
+                    Some(id) => Some(AnthropicContainerBody::Reused(ReusedContainer {
+                        id: id.as_str(),
+                        skills: cfg.skills.as_deref(),
+                    })),
+                    None => Some(AnthropicContainerBody::Typed(typed)),
+                }
+            }
             (Some(id), Some(typed)) => {
                 let typed_id = match typed {
                     ContainerParam::Id(value) => Some(value.as_str()),
@@ -444,15 +693,26 @@ impl Serialize for AnthropicView<'_> {
             None => typed_metadata.map(AnthropicMetadataBody::Typed),
         };
 
+        let cache_control = opts.and_then(|o| o.cache_control);
+        cache::validate::<S::Error>(
+            active_tools.map(cache::CacheTools::Projected),
+            system.as_ref(),
+            &messages,
+            cache_control,
+        )?;
         AnthropicPayload {
             model: req.config.model.as_str(),
             max_tokens: req.config.max_tokens.into_inner(),
             stream: Some(req.config.stream),
             billing_policy: opts.and_then(|o| o.billing_policy),
-            cache_control: opts.and_then(|o| o.cache_control),
+            cache_control,
             compaction,
             container,
-            context_management: opts.and_then(|o| o.context_management.as_ref()),
+            context_management: context_management(
+                opts.and_then(|o| o.context_management.as_ref()),
+                thread,
+                mode,
+            ),
             diagnostics: opts.and_then(|o| o.diagnostics.as_ref()),
             fallback_credit_token: opts.and_then(|o| o.fallback_credit_token.as_ref()),
             fallbacks: opts.and_then(|o| o.fallbacks.as_ref()),
@@ -464,7 +724,10 @@ impl Serialize for AnthropicView<'_> {
             system,
             tools: active_tools.map(AnthropicToolSeqView),
             tool_choice,
-            stop_sequences: req.config.stop_sequences.filter(|s| !s.is_empty()),
+            stop_sequences: req
+                .config
+                .stop_sequences
+                .filter(|s| !summarize && !s.is_empty()),
             thinking,
             thread,
             output_config: (effort.is_some() || format.is_some() || task_budget.is_some())
@@ -507,13 +770,17 @@ fn plan_thinking(
     match reasoning {
         None => (None, None),
         Some(ReasoningConfig::Disabled) => (Some(ThinkingConfig::Disabled), None),
-        Some(ReasoningConfig::Effort(EffortReasoning { effort, summary })) => (
-            Some(ThinkingConfig::Adaptive {
-                block_binding: None,
-                display: summary_to_display(summary),
-            }),
-            level_to_effort(effort),
-        ),
+        Some(ReasoningConfig::Effort(EffortReasoning { effort, summary })) => {
+            let effort = level_to_effort(effort);
+            let display = summary_to_display(summary);
+            // 单独传入不支持的档位时，不能因此开启自适应推理。
+            let thinking =
+                (effort.is_some() || display.is_some()).then_some(ThinkingConfig::Adaptive {
+                    block_binding: None,
+                    display,
+                });
+            (thinking, effort)
+        }
         Some(ReasoningConfig::Budget(BudgetReasoning {
             budget_tokens,
             summary,
@@ -531,21 +798,78 @@ fn plan_thinking(
 struct AnthropicContextScan<'a> {
     has_messages: bool,
     has_system_items: bool,
+    signed_history: bool,
     latest_pause_container: Option<&'a ContainerId>,
+}
+
+// 按实际发送的块检查位置。已被过滤的附件或空文本不占用历史前缀。
+fn check_summary_position<E: SerializeError>(
+    signed: bool,
+    first: bool,
+    signed_history: bool,
+) -> Result<(), E> {
+    if !first && (signed || signed_history) {
+        return Err(E::custom(
+            "Messages signed compaction must be the first and only compaction block",
+        ));
+    }
+    Ok(())
+}
+
+// 助手原生内容和暂停续传使用相同的筛选顺序。返回最后一个可发送块是否在等待客户端回执。
+fn scan_native_history<E: SerializeError>(
+    blocks: &[MessagesContentBlock],
+    thread: Option<&ThreadParam>,
+    scan: &mut AnthropicContextScan<'_>,
+    mut pending_tool: bool,
+) -> Result<bool, E> {
+    for (position, block) in blocks
+        .iter()
+        .filter(|b| messages_block_is_sendable(b))
+        .enumerate()
+    {
+        validate_native_messages_block(block, thread)?;
+        pending_tool = match block {
+            MessagesContentBlock::Compaction(summary) => {
+                let signed = summary.signature.is_some();
+                check_summary_position(
+                    signed,
+                    !scan.has_messages && position == 0,
+                    scan.signed_history,
+                )?;
+                scan.signed_history |= signed;
+                false
+            }
+            MessagesContentBlock::ToolUse(_) => true,
+            // 其余块不要求客户端接续工具结果。
+            _ => false,
+        };
+    }
+    Ok(pending_tool)
 }
 
 fn scan_anthropic_context<'a, E: SerializeError>(
     items: &'a [ConversationItem],
     endpoint_url: Option<&EndpointUrl>,
     messages_overridden: bool,
+    thread: Option<&ThreadParam>,
+    summarize: bool,
 ) -> Result<AnthropicContextScan<'a>, E> {
     let mut scan = AnthropicContextScan {
         has_messages: false,
         has_system_items: false,
+        signed_history: false,
         latest_pause_container: None,
     };
     let (mut iter, mut reasoning_covered) = (FlatItemIter::new(items), None);
+    let mut pending_tool = false;
     while let Some(item) = iter.next() {
+        let sendable = !messages_overridden
+            && (summarize || !scan.has_messages)
+            && item_anthropic_role(item, &iter, endpoint_url, &mut reasoning_covered).is_some();
+        if sendable {
+            pending_tool = false;
+        }
         match item {
             ConversationItem::System(sys) => {
                 if non_blank(&sys.content).is_some() {
@@ -560,7 +884,10 @@ fn scan_anthropic_context<'a, E: SerializeError>(
                         ));
                     }
                     CompactionResolution::NativeAnthropic(block) => {
-                        validate_native_compaction_block(block)?;
+                        validate_native_compaction_block(block, thread)?;
+                        let signed = block.signature.is_some();
+                        check_summary_position(signed, !scan.has_messages, scan.signed_history)?;
+                        scan.signed_history |= signed;
                     }
                     CompactionResolution::NativeResponses(_)
                     | CompactionResolution::Summary(_)
@@ -577,17 +904,17 @@ fn scan_anthropic_context<'a, E: SerializeError>(
                 match sendable_native {
                     Some(native_blocks) => {
                         // 实际发送原生 `messages_content`，不因未使用的回退 `a.content` 中止。
-                        for block in native_blocks {
-                            if messages_block_is_sendable(block) {
-                                validate_native_messages_block(block)?;
-                            }
-                        }
+                        pending_tool =
+                            scan_native_history(native_blocks, thread, &mut scan, pending_tool)?;
                     }
                     None => {
+                        // 只按实际写出的内容计算摘要位置和末尾工具调用。
+                        let mut first = !scan.has_messages;
                         for block in &a.content {
                             match block {
                                 ContentBlock::ToolUse(tu) => {
                                     validate_json_object(tu.input.as_value(), "tool_use.input")?;
+                                    pending_tool = true;
                                 }
                                 ContentBlock::Compaction(n) => {
                                     if !native_compaction_matches_endpoint(
@@ -601,7 +928,15 @@ fn scan_anthropic_context<'a, E: SerializeError>(
                                     }
                                     match &n.payload {
                                         CompactionPayload::Anthropic(b) => {
-                                            validate_native_compaction_block(b)?;
+                                            validate_native_compaction_block(b, thread)?;
+                                            let signed = b.signature.is_some();
+                                            check_summary_position(
+                                                signed,
+                                                first,
+                                                scan.signed_history,
+                                            )?;
+                                            scan.signed_history |= signed;
+                                            pending_tool = false;
                                         }
                                         CompactionPayload::Responses { .. } => {
                                             // 上方端点与协议匹配已排除 Responses 载荷。
@@ -617,9 +952,20 @@ fn scan_anthropic_context<'a, E: SerializeError>(
                                 | ContentBlock::RedactedThinking(_)
                                 | ContentBlock::ToolResult(_)
                                 | ContentBlock::Refusal(_) => {
-                                    // 其余内容块在投影阶段已按类型安全映射或忽略。
+                                    if (first || pending_tool)
+                                        && blocks::assistant_text_block(block).is_none()
+                                        && blocks::ContentBlockView::from_non_text(
+                                            block,
+                                            endpoint_url,
+                                        )
+                                        .is_none()
+                                    {
+                                        continue;
+                                    }
+                                    pending_tool = false;
                                 }
                             }
+                            first = false;
                         }
                     }
                 }
@@ -631,11 +977,7 @@ fn scan_anthropic_context<'a, E: SerializeError>(
                         // 无容器 ID 时沿用先前记录。
                     }
                 }
-                for block in p.content.iter() {
-                    if messages_block_is_sendable(block) {
-                        validate_native_messages_block(block)?;
-                    }
-                }
+                pending_tool = scan_native_history(&p.content, thread, &mut scan, pending_tool)?;
             }
             ConversationItem::User(_)
             | ConversationItem::ToolResult(_)
@@ -648,12 +990,12 @@ fn scan_anthropic_context<'a, E: SerializeError>(
                 // 消息被 `opts.messages` 覆写或条目无需额外前扫校验。
             }
         }
-        if !messages_overridden
-            && !scan.has_messages
-            && item_anthropic_role(item, &iter, endpoint_url, &mut reasoning_covered).is_some()
-        {
-            scan.has_messages = true;
-        }
+        scan.has_messages |= sendable;
+    }
+    if summarize && pending_tool {
+        return Err(E::custom(
+            "Messages compaction requires the pending tool result",
+        ));
     }
     Ok(scan)
 }
@@ -742,6 +1084,26 @@ struct MetadataView<'a> {
 }
 
 // 显式工具选择与并行开关独立合并。续传时工具定义由服务端保存，选择仍随请求发送。
+// 合并选择策略后按实际发出的定义核对，不能用已过滤的跨协议工具满足指定名称。
+fn anthropic_choice_is_available(
+    choice: Option<&AnthropicToolChoiceView<'_>>,
+    tools: Option<ToolsConfig<'_>>,
+) -> bool {
+    let Some(AnthropicToolChoiceView::Tool(target)) = choice else {
+        return true;
+    };
+    let Some(tools) = tools else {
+        return false;
+    };
+    has_function_named(tools.custom(), target.name)
+        || tools.hosted().iter().any(|tool| match tool {
+            HostedTool::WebSearch => target.name == "web_search",
+            HostedTool::CodeExecution => target.name == "code_execution",
+            HostedTool::Anthropic(tool) => tool_provides_name(tool, target.name),
+            HostedTool::OpenAiResponses(_) => false,
+        })
+}
+
 fn resolve_tool_choice<'a, E: SerializeError>(
     tools: Option<ToolsConfig<'a>>,
     typed: Option<&'a AnthropicToolChoice>,
@@ -780,7 +1142,7 @@ fn resolve_tool_choice<'a, E: SerializeError>(
     let native = typed.map(|choice| AnthropicToolChoiceView::from_typed(choice, disable));
     let common = match tools.and_then(|t| t.choice()) {
         Some(choice) => Some(AnthropicToolChoiceView::from_choice(choice, disable)),
-        None if native.is_none() && disable == Some(true) => {
+        None if native.is_none() && disable.is_some() => {
             Some(AnthropicToolChoiceView::Auto(ToolChoiceDisableParallel {
                 disable_parallel_tool_use: disable,
             }))
@@ -853,7 +1215,7 @@ struct AnthropicToolSeqView<'a>(ToolsConfig<'a>);
 
 impl Serialize for AnthropicToolSeqView<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut seq = serializer.serialize_seq(Some(self.0.total_len()))?;
+        let mut seq = serializer.serialize_seq(None)?;
         match self.0.custom() {
             Some(custom) => {
                 for i in 0..custom.tool_len() {
@@ -865,7 +1227,21 @@ impl Serialize for AnthropicToolSeqView<'_> {
             }
         }
         for tool in self.0.hosted() {
-            seq.serialize_element(&AnthropicHostedToolView(*tool))?;
+            match tool {
+                HostedTool::WebSearch => seq.serialize_element(&BuiltinHostedTool {
+                    kind: "web_search_20250305",
+                    name: "web_search",
+                })?,
+                HostedTool::CodeExecution => seq.serialize_element(&BuiltinHostedTool {
+                    kind: "code_execution_20250825",
+                    name: "code_execution",
+                })?,
+                HostedTool::Anthropic(tool) => {
+                    validate_tool::<S::Error>(tool)?;
+                    seq.serialize_element(tool)?;
+                }
+                HostedTool::OpenAiResponses(_) => continue,
+            }
         }
         seq.end()
     }
@@ -877,7 +1253,7 @@ struct AnthropicToolDefView<'a>(ToolDefinition<'a>);
 struct AnthropicToolDefPayload<'a> {
     name: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    allowed_callers: Option<&'a [crate::ToolCallerKind]>,
+    allowed_callers: Option<AllowedCallersView<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<&'a str>,
     input_schema: CheckedSchemaRef<'a>,
@@ -891,36 +1267,7 @@ struct AnthropicToolDefPayload<'a> {
 
 impl Serialize for AnthropicToolDefView<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self.0.allowed_callers {
-            Some([]) => {
-                return Err(S::Error::custom(
-                    "Anthropic tool allowed_callers must contain at least 1 caller",
-                ));
-            }
-            Some(callers)
-                if callers.iter().any(|caller| {
-                    ![
-                        "direct",
-                        "code_execution_20250825",
-                        "code_execution_20260120",
-                        "code_execution_20260521",
-                    ]
-                    .contains(&caller.as_str())
-                }) =>
-            {
-                return Err(S::Error::custom(
-                    "Anthropic programmatic tool callers require a versioned code_execution caller",
-                ));
-            }
-            Some(_) | None => {
-                // 合法的调用方列表或未限定调用方。
-            }
-        }
-        if self.0.is_async == Some(true) || self.0.output_schema.is_some() {
-            return Err(S::Error::custom(
-                "Anthropic tool definitions do not support is_async or output_schema",
-            ));
-        }
+        // async 和 output_schema 只参与 Responses 工具定义。
         if self.0.strict == Some(true) {
             self.0
                 .parameters
@@ -938,7 +1285,15 @@ impl Serialize for AnthropicToolDefView<'_> {
             strict: self.0.strict,
             defer_loading: self.0.defer_loading,
             cache_control: self.0.cache_control,
-            allowed_callers: self.0.allowed_callers,
+            allowed_callers: AllowedCallersView::project(
+                self.0.allowed_callers,
+                &[
+                    "direct",
+                    "code_execution_20250825",
+                    "code_execution_20260120",
+                    "code_execution_20260521",
+                ],
+            )?,
         }
         .serialize(serializer)
     }
@@ -949,30 +1304,4 @@ struct BuiltinHostedTool {
     #[serde(rename = "type")]
     kind: &'static str,
     name: &'static str,
-}
-
-struct AnthropicHostedToolView<'a>(HostedTool<'a>);
-
-impl Serialize for AnthropicHostedToolView<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self.0 {
-            HostedTool::WebSearch => BuiltinHostedTool {
-                kind: "web_search_20250305",
-                name: "web_search",
-            }
-            .serialize(serializer),
-            HostedTool::CodeExecution => BuiltinHostedTool {
-                kind: "code_execution_20250825",
-                name: "code_execution",
-            }
-            .serialize(serializer),
-            HostedTool::Anthropic(tool) => {
-                validate_tool::<S::Error>(tool)?;
-                tool.serialize(serializer)
-            }
-            HostedTool::OpenAiResponses(_) => Err(S::Error::custom(
-                "Anthropic Messages does not support OpenAI Responses typed hosted tools",
-            )),
-        }
-    }
 }

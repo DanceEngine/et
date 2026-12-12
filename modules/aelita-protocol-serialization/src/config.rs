@@ -12,7 +12,7 @@ use aelita_types::basic_types::{ToolChoice, ToolSpec};
 use aelita_types::context::{Context, ConversationItem};
 use aelita_types::id::{ContainerId, EndpointUrl, MaxOutputTokens, ModelId, ToolName};
 use aelita_types::prompt::SystemPrompt;
-use aelita_types::protocol::{ReasoningEffort, ReasoningSummary};
+use aelita_types::protocol::{ApiProtocol, ReasoningEffort, ReasoningSummary};
 use nutype::nutype;
 use serde::{
     Deserialize, Serialize, Serializer,
@@ -333,6 +333,42 @@ impl<'a> ToolDefinition<'a> {
     );
 }
 
+// 两个协议都支持 allowed_callers，但只有 direct 通用。按目标协议的取值范围借用原列表。
+pub(crate) struct AllowedCallersView<'a> {
+    callers: &'a [ToolCallerKind],
+    supported: &'static [&'static str],
+}
+
+impl<'a> AllowedCallersView<'a> {
+    pub(crate) fn project<E: SerializeError>(
+        callers: Option<&'a [ToolCallerKind]>,
+        supported: &'static [&'static str],
+    ) -> Result<Option<Self>, E> {
+        let Some(callers) = callers else {
+            return Ok(None);
+        };
+        if callers.is_empty() {
+            return Err(E::custom("allowed_callers must contain at least 1 caller"));
+        }
+        // 原列表非空但全部属于其他协议时，省略字段，避免写出空数组。
+        let view = Self { callers, supported };
+        let has_supported = view.iter().next().is_some();
+        Ok(has_supported.then_some(view))
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &ToolCallerKind> {
+        self.callers
+            .iter()
+            .filter(|caller| self.supported.contains(&caller.as_str()))
+    }
+}
+
+impl Serialize for AllowedCallersView<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.iter())
+    }
+}
+
 pub trait ToolDefSource: Send + Sync + Debug {
     fn tool_len(&self) -> usize;
     fn tool_at(&self, index: usize) -> ToolDefinition<'_>;
@@ -373,6 +409,11 @@ macro_rules! impl_tool_source_deref {
 impl_tool_source_deref!(deref Vec<ToolDefinition<'a>> => ['a], deref Vec<ToolSpec> => [], deref &T => [T: ToolDefSource + ?Sized], deref Box<T> => [T: ToolDefSource + ?Sized], deref Arc<T> => [T: ToolDefSource + ?Sized]);
 impl_tool_source_deref!(slice [ToolDefinition<'_>; N] => [const N: usize], slice [ToolSpec; N] => [const N: usize]);
 
+pub(crate) fn has_function_named(source: Option<&dyn ToolDefSource>, name: &str) -> bool {
+    source
+        .is_some_and(|tools| (0..tools.tool_len()).any(|i| tools.tool_at(i).name.as_str() == name))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum HostedTool<'a> {
     WebSearch,
@@ -397,16 +438,13 @@ pub struct ToolsConfig<'a> {
 }
 
 impl<'a> ToolsConfig<'a> {
+    /// 选择策略可独立于共用工具定义。各协议合并原生工具和历史后再检查可用性。
     pub fn try_new(
         custom: Option<&'a dyn ToolDefSource>,
         hosted: &'a [HostedTool<'a>],
         choice: Option<&'a ToolChoice>,
         parallel: Option<bool>,
     ) -> Result<Self, ConfigError> {
-        let total = custom.map_or(0, ToolDefSource::tool_len) + hosted.len();
-        if is_forced_tool_choice(choice) && total == 0 {
-            return Err(ConfigError::ForcedToolChoiceWithoutTools);
-        }
         Ok(Self {
             custom,
             hosted,
@@ -468,6 +506,32 @@ impl<'a> ToolsConfig<'a> {
     #[must_use]
     pub const fn parallel(&self) -> Option<bool> {
         self.parallel
+    }
+
+    // 判断本协议实际会发出的工具，避免只含其他协议配置时发送空列表。
+    pub(crate) fn has_tools_for(self, protocol: ApiProtocol) -> bool {
+        self.custom_len() > 0
+            || self.hosted.iter().any(|tool| match tool {
+                HostedTool::Anthropic(_) => protocol == ApiProtocol::AnthropicMessages,
+                HostedTool::OpenAiResponses(_) => protocol == ApiProtocol::OpenAiResponses,
+                HostedTool::WebSearch | HostedTool::CodeExecution => {
+                    protocol != ApiProtocol::OpenAiChatCompletions
+                }
+            })
+    }
+
+    // 以目标协议合并后的可用工具为准。无工具时忽略附属选项，强制选择仍须可执行。
+    pub(crate) fn resolve_selection(
+        config: Option<Self>,
+        has_tools: bool,
+    ) -> Result<Option<Self>, ConfigError> {
+        if has_tools {
+            return Ok(config);
+        }
+        if config.is_some_and(|tools| tools.has_forced_choice()) {
+            return Err(ConfigError::ForcedToolChoiceWithoutTools);
+        }
+        Ok(None)
     }
 
     #[must_use]
@@ -548,6 +612,8 @@ fn check_stops<T: AsRef<str>>(slice: &[T]) -> Result<(), ConfigError> {
 }
 
 fn ser_stops<S: Serializer, T: AsRef<str>>(serializer: S, slice: &[T]) -> Result<S::Ok, S::Error> {
+    // 公开枚举也可以直接构造，不能把空停止符交给服务端。
+    check_stops(slice).map_err(S::Error::custom)?;
     let mut seq = serializer.serialize_seq(Some(slice.len()))?;
     for item in slice {
         seq.serialize_element(item.as_ref())?;
@@ -583,6 +649,14 @@ impl<'a> StopSequences<'a> {
     #[must_use]
     pub fn is_empty(self) -> bool {
         self.len() == 0
+    }
+
+    pub(crate) fn iter(self) -> impl Iterator<Item = &'a str> {
+        (0..self.len()).map(move |index| match self {
+            Self::Strs(items) => items[index],
+            Self::Strings(items) => items[index].as_str(),
+            Self::Arcs(items) => items[index].as_ref(),
+        })
     }
 }
 

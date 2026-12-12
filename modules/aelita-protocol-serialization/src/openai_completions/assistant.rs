@@ -14,12 +14,14 @@ use crate::common::{
     BackendToolSummaryView, FlatItemIter, JsonMapArgumentsView, ToolArgumentsView, join_text,
     non_blank,
 };
+use crate::openai_common::OpenAiTextPart;
 
 #[derive(Clone, Copy)]
 pub(super) struct TurnSummary<'a> {
     has_text: bool,
+    has_text_breakpoint: bool,
     has_refusal: bool,
-    has_tool_calls: bool,
+    pub(super) has_tool_calls: bool,
     audio: Option<&'a AssistantAudioRef>,
 }
 
@@ -27,13 +29,18 @@ impl<'a> TurnSummary<'a> {
     pub(super) fn scan(start: &FlatItemIter<'a>, len: usize) -> Self {
         let mut s = Self {
             has_text: false,
+            has_text_breakpoint: false,
             has_refusal: false,
             has_tool_calls: false,
             audio: None,
         };
         for block in AssistantBlockIter::new(start.clone(), len) {
             match block {
-                AssistantBlock::Text(_) | AssistantBlock::Backend(_) => s.has_text = true,
+                AssistantBlock::Text(part) => {
+                    s.has_text = true;
+                    s.has_text_breakpoint |= part.prompt_cache_breakpoint.is_some();
+                }
+                AssistantBlock::Backend(_) => s.has_text = true,
                 AssistantBlock::Refusal(_) => s.has_refusal = true,
                 AssistantBlock::ToolCall(_) => s.has_tool_calls = true,
                 AssistantBlock::Audio(a) if !a.id.is_empty() => {
@@ -45,6 +52,18 @@ impl<'a> TurnSummary<'a> {
             }
         }
         s
+    }
+
+    // 与助手消息共用块迭代器，避免把未选中的跨协议后备内容算成实际调用。
+    pub(super) fn tool_ids(start: FlatItemIter<'a>) -> impl Iterator<Item = &'a str> + Clone {
+        AssistantBlockIter::new(start, 1).filter_map(|block| match block {
+            AssistantBlock::ToolCall(TurnToolCall::Generic(tool)) => Some(tool.id.as_str()),
+            AssistantBlock::ToolCall(TurnToolCall::AnthropicNative(tool)) => Some(tool.id),
+            AssistantBlock::Text(_)
+            | AssistantBlock::Refusal(_)
+            | AssistantBlock::Audio(_)
+            | AssistantBlock::Backend(_) => None,
+        })
     }
 
     pub(super) const fn is_sendable(&self) -> bool {
@@ -82,7 +101,11 @@ impl Serialize for AssistantTurnView<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let s = self.summary;
         let content = if s.has_text {
-            AssistantContentField::Text(TurnTextView(self.start.clone(), self.len))
+            AssistantContentField::Text(TurnTextView {
+                start: self.start.clone(),
+                len: self.len,
+                as_parts: s.has_text_breakpoint,
+            })
         } else if s.has_tool_calls || s.audio.is_some() {
             AssistantContentField::Empty("")
         } else {
@@ -133,7 +156,7 @@ enum TurnToolCall<'a> {
 
 #[derive(Clone, Copy)]
 enum AssistantBlock<'a> {
-    Text(&'a str),
+    Text(OpenAiTextPart<'a>),
     Backend(&'a BackendToolCallItem),
     Refusal(&'a str),
     ToolCall(TurnToolCall<'a>),
@@ -191,7 +214,12 @@ impl<'a> Iterator for AssistantBlockIter<'a> {
                         *idx += 1;
                         match block {
                             ContentBlock::Text(t) => match non_blank(&t.text) {
-                                Some(text) => return Some(AssistantBlock::Text(text)),
+                                Some(text) => {
+                                    return Some(AssistantBlock::Text(OpenAiTextPart::chat(
+                                        text,
+                                        t.cache_control.is_some(),
+                                    )));
+                                }
                                 None => {
                                     // 忽略空白文本块。
                                 }
@@ -222,7 +250,12 @@ impl<'a> Iterator for AssistantBlockIter<'a> {
                         *idx += 1;
                         match block {
                             MessagesContentBlock::Text(tb) => match non_blank(&tb.text) {
-                                Some(text) => return Some(AssistantBlock::Text(text)),
+                                Some(text) => {
+                                    return Some(AssistantBlock::Text(OpenAiTextPart::chat(
+                                        text,
+                                        tb.cache_control.is_some(),
+                                    )));
+                                }
                                 None => {
                                     // 忽略空白文本块。
                                 }
@@ -319,12 +352,16 @@ impl Display for TextPiece<'_> {
     }
 }
 
-struct TurnTextView<'a>(FlatItemIter<'a>, usize);
+struct TurnTextView<'a> {
+    start: FlatItemIter<'a>,
+    len: usize,
+    as_parts: bool,
+}
 
 impl<'a> TurnTextView<'a> {
     fn pieces(&self) -> impl Iterator<Item = TextPiece<'a>> {
-        AssistantBlockIter::new(self.0.clone(), self.1).filter_map(|b| match b {
-            AssistantBlock::Text(t) => Some(TextPiece::Str(t)),
+        AssistantBlockIter::new(self.start.clone(), self.len).filter_map(|b| match b {
+            AssistantBlock::Text(t) => Some(TextPiece::Str(t.text)),
             AssistantBlock::Backend(btc) => Some(TextPiece::Backend(btc)),
             AssistantBlock::Refusal(_) | AssistantBlock::ToolCall(_) | AssistantBlock::Audio(_) => {
                 None
@@ -347,6 +384,17 @@ impl Display for TurnTextView<'_> {
 
 impl Serialize for TurnTextView<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // 有断点的助手消息保留原文分块，拒绝与工具调用仍由各自的字段发出。
+        if self.as_parts {
+            return serializer.collect_seq(
+                AssistantBlockIter::new(self.start.clone(), self.len).filter_map(|block| {
+                    let AssistantBlock::Text(text) = block else {
+                        return None;
+                    };
+                    Some(text)
+                }),
+            );
+        }
         let mut pieces = self.pieces();
         match (pieces.next(), pieces.next()) {
             (Some(TextPiece::Str(first)), None) => serializer.serialize_str(first),

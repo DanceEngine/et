@@ -52,7 +52,7 @@ use aelita_protocol_serialization::{
 };
 use aelita_types::basic_types::ContentBlock;
 use aelita_types::context::{
-    AssistantItem, ConversationItem, ResponsesOutputHistory, UserItem,
+    AssistantItem, ConversationItem, ResponsesOutputHistory, SystemItem, UserItem,
 };
 use aelita_types::id::{
     ModelId as TypesModelId, PromptId, PromptSegmentSource, ResponseId, Timestamp,
@@ -182,13 +182,23 @@ fn official_doc_curl_requests_serialize_matching_exact_json_values_and_types() {
     assert_eq!(count, 9);
 }
 
+// 调研 §1.5 的完整请求包含工具、流式选项和两条带缓存配置的输入。
+fn documented_responses_http_body() -> &'static str {
+    include_str!("../../../Doc/References/openai/OpenAI_Responses_API调研_2026-12-11.md")
+        .split_once("### 1.5 完整 HTTP 请求示例")
+        .unwrap()
+        .1
+        .split_once("Accept: text/event-stream")
+        .unwrap()
+        .1
+        .split_once("```")
+        .unwrap()
+        .0
+}
+
 #[test]
 fn documented_http_input_survives_transport_and_compaction_changes() {
-    // 调研 §1.5 的完整 HTTP 请求同时包含显式工具、流式选项和两条带缓存配置的输入。
-    let example = include_str!("../../../Doc/References/openai/OpenAI_Responses_API调研_2026-12-11.md")
-        .split_once("### 1.5 完整 HTTP 请求示例").unwrap().1
-        .split_once("Accept: text/event-stream").unwrap().1
-        .split_once("```").unwrap().0;
+    let example = documented_responses_http_body();
     let source: CreateResponseRequest = serde_json::from_str(example).unwrap();
     let options: ResponsesRequestOptions = serde_json::from_str(example).unwrap();
     let model = model_id(source.model.as_deref().unwrap());
@@ -208,6 +218,18 @@ fn documented_http_input_survives_transport_and_compaction_changes() {
     assert_eq!(normal["tools"], streaming["tools"]);
     assert_eq!(normal["tool_choice"], streaming["tool_choice"]);
 
+    // 复用调研中的流式请求，原生和统一入口都只移除闲置的流式选项。
+    for stream in [Some(false), None] {
+        let mut non_stream = source.clone();
+        non_stream.stream = stream;
+        let bytes = serialize_openai_responses_request(&non_stream).unwrap();
+        non_stream.stream_options = None;
+        assert_eq!(
+            bytes,
+            serialize_openai_responses_request(&non_stream).unwrap()
+        );
+    }
+
     let mut triggered = encode(&cfg, RequestMode::CompactTrigger);
     let mut already_triggered = options.clone();
     already_triggered.input = Some(serde_json::from_value(triggered["input"].clone()).unwrap());
@@ -222,6 +244,24 @@ fn documented_http_input_survives_transport_and_compaction_changes() {
     let response: Value = serde_json::from_str(response_example).unwrap();
     let session_id = response["id"].as_str().unwrap();
     let thread_id = source.prompt_cache_key.as_deref().unwrap();
+    // 缓存键上限对原生请求、统一入口及 compact 均生效。
+    let key_text = normal["input"][1]["content"][0]["text"].as_str().unwrap();
+    for len in [64, 65] {
+        let mut native = source.clone();
+        native.prompt_cache_key = Some(key_text.chars().cycle().take(len).collect());
+        assert_eq!(
+            serialize_openai_responses_request(&native).is_ok(),
+            len == 64
+        );
+        let keyed = cfg.with_prompt_cache_key(native.prompt_cache_key.as_deref().unwrap());
+        for mode in [RequestMode::Standard, RequestMode::Compact] {
+            let req = SerializationRequest::new(&ctx, &keyed).with_mode(mode);
+            assert_eq!(
+                serialize_request(ApiProtocol::OpenAiResponses, &req).is_ok(),
+                len == 64
+            );
+        }
+    }
     let frame = WebSocketFrame {
         delta_items: &[],
         previous_response_id: None,
@@ -242,14 +282,382 @@ fn documented_http_input_survives_transport_and_compaction_changes() {
     assert!(ws.get("stream").is_none());
     assert!(ws.get("stream_options").is_none());
 
+    // 把示例的 read_file 从顶层移至 developer 的 additional_tools，选择策略应保持有效。
+    let mut dynamic = options.clone();
+    let tools = dynamic.tools.take().unwrap();
+    let mut input = normal["input"].clone();
+    input.as_array_mut().unwrap().insert(
+        1,
+        json!({
+            "type": "additional_tools", "role": "developer", "tools": tools
+        }),
+    );
+    dynamic.input = Some(serde_json::from_value(input.clone()).unwrap());
+    dynamic.tool_choice = None;
+    let Tool::Function(function) = &tools[0] else {
+        panic!("文档首个工具应是函数");
+    };
+    let choice = ToolChoice::Function {
+        name: ToolName::try_new(Arc::<str>::from(function.name.as_str())).unwrap(),
+    };
+    let forced =
+        base.with_tools(ToolsConfig::try_new(None, &[], Some(&choice), Some(false)).unwrap());
+    let added = encode(
+        &forced.with_openai_responses(&dynamic),
+        RequestMode::Standard,
+    );
+    assert_eq!(added["input"], input);
+    assert!(added.get("tools").is_none());
+    assert_eq!(added["tool_choice"]["name"], function.name);
+    assert_eq!(added["parallel_tool_calls"], false);
+    dynamic.input = options.input.clone();
+    let local = forced.with_openai_responses(&dynamic);
+    assert!(
+        serialize_request(
+            ApiProtocol::OpenAiResponses,
+            &SerializationRequest::new(&ctx, &local)
+        )
+        .is_err()
+    );
+    let mixed = [HostedTool::WebSearch];
+    let mismatched =
+        local.with_tools(ToolsConfig::try_new(None, &mixed, Some(&choice), None).unwrap());
+    assert!(
+        serialize_request(
+            ApiProtocol::OpenAiResponses,
+            &SerializationRequest::new(&ctx, &mismatched)
+        )
+        .is_err()
+    );
+    let continued = encode(
+        &local,
+        RequestMode::WebSocket(WebSocketFrame {
+            previous_response_id: Some(session_id),
+            ..frame
+        }),
+    );
+    assert_eq!(continued["tool_choice"], added["tool_choice"]);
+
+    // 无状态首轮没有历史推理项。HTTP 与 WS 均应请求调研示例里的加密推理内容。
+    let mut first_turn = options.clone();
+    first_turn.include = None;
+    first_turn.reasoning = None;
+    let first = base.with_openai_responses(&first_turn);
+    for mode in [RequestMode::Standard, RequestMode::WebSocket(frame)] {
+        let request = encode(&first, mode);
+        assert_eq!(
+            request["include"],
+            serde_json::to_value(&source.include).unwrap()
+        );
+        assert_eq!(request["input"], normal["input"]);
+    }
+    assert!(
+        encode(&first, RequestMode::Compact)
+            .get("include")
+            .is_none()
+    );
+
     // 官方 curl 的字符串输入在追加压缩项时转换为等价的用户消息。
-    let body = OFFICIAL_DOC.split_once("### Example").unwrap().1
-        .split_once("-d '").unwrap().1.split_once('\'').unwrap().0;
+    let body = OFFICIAL_DOC
+        .split_once("### Example")
+        .unwrap()
+        .1
+        .split_once("-d '")
+        .unwrap()
+        .1
+        .split_once('\'')
+        .unwrap()
+        .0;
     let text: ResponsesRequestOptions = serde_json::from_str(body).unwrap();
     let result = encode(&base.with_openai_responses(&text), RequestMode::CompactTrigger);
     assert_eq!(result["input"][0]["role"], "user");
-    assert_eq!(result["input"][0]["content"], serde_json::to_value(&text.input).unwrap());
+    assert_eq!(
+        result["input"][0]["content"],
+        serde_json::to_value(&text.input).unwrap()
+    );
     assert_eq!(result["input"][1]["type"], "compaction_trigger");
+}
+
+#[test]
+fn documented_responses_prewarm_and_background_windows_are_transport_specific() {
+    let example = documented_responses_http_body();
+    let source: CreateResponseRequest = serde_json::from_str(example).unwrap();
+    let model = model_id(source.model.as_deref().unwrap());
+    let max_tokens = MaxOutputTokens::try_new(source.max_output_tokens.unwrap()).unwrap();
+    let base = InferenceConfig::new(&model, max_tokens).with_store(false);
+    let mut options: ResponsesRequestOptions = serde_json::from_str(example).unwrap();
+    let frame = WebSocketFrame {
+        delta_items: &[],
+        previous_response_id: None,
+        metadata: None,
+        generate: Some(true),
+        stream_id: None,
+    };
+    let encode = |opts: &ResponsesRequestOptions, stream, tier, mode| {
+        let cfg = base
+            .with_stream(stream)
+            .with_service_tier(tier)
+            .with_openai_responses(opts);
+        serialize_request(
+            ApiProtocol::OpenAiResponses,
+            &SerializationRequest::from_items(&[], &cfg).with_mode(mode),
+        )
+        .map(|bytes| serde_json::from_slice::<Value>(&bytes).unwrap())
+    };
+    let standard = ServiceTier::Standard;
+    for (window, literal) in [
+        (BackgroundCompletionWindow::Hours2, "2h"),
+        (BackgroundCompletionWindow::Hours8, "8h"),
+    ] {
+        options.background_options = Some(BackgroundOptions {
+            completion_window: Some(window),
+            continuation_id: None,
+        });
+        options.background = Some(true);
+        let http = encode(&options, false, standard, RequestMode::Standard).unwrap();
+        assert_eq!(http["background_options"]["completion_window"], literal);
+        assert_eq!(http["background"], true);
+        assert!(encode(&options, true, standard, RequestMode::Standard).is_err());
+        assert!(
+            encode(
+                &options,
+                false,
+                ServiceTier::Priority,
+                RequestMode::Standard
+            )
+            .is_err()
+        );
+        options.background = Some(false);
+        assert!(encode(&options, false, standard, RequestMode::Standard).is_err());
+        // 仅 HTTP 后台请求检查窗口。不能因 WS 不发送的选项中止。
+        let ws = encode(
+            &options,
+            true,
+            ServiceTier::Priority,
+            RequestMode::WebSocket(frame),
+        )
+        .unwrap();
+        for key in [
+            "stream",
+            "stream_options",
+            "background",
+            "background_options",
+        ] {
+            assert!(ws.get(key).is_none());
+        }
+        assert_eq!(ws["generate"], true);
+    }
+
+    options.background = None;
+    options.background_options = None;
+    let cache = options.prompt_cache_options.as_mut().unwrap();
+    let response = OFFICIAL_DOC
+        .split_once("### Example")
+        .unwrap()
+        .1
+        .split_once("```json")
+        .unwrap()
+        .1
+        .split_once("```")
+        .unwrap()
+        .0;
+    let response: Value = serde_json::from_str(response).unwrap();
+    let id = response["id"].as_str().unwrap();
+    cache.prewarm = Some(true);
+    cache.comparison_response_id = Some(id.to_owned());
+    cache.ttl = Some(PromptCacheTtl::Ttl12h);
+    let http = encode(&options, false, standard, RequestMode::Standard).unwrap();
+    assert_eq!(http["prompt_cache_options"]["prewarm"], true);
+    assert_eq!(http["prompt_cache_options"]["comparison_response_id"], id);
+    assert_eq!(http["prompt_cache_options"]["ttl"], "12h");
+    assert!(http.get("generate").is_none());
+    let compact = encode(&options, false, standard, RequestMode::Compact).unwrap();
+    assert_eq!(compact["prompt_cache_options"], json!({"mode":"implicit"}));
+    for key in [
+        "stream",
+        "stream_options",
+        "background",
+        "include",
+        "tools",
+        "tool_choice",
+        "store",
+    ] {
+        assert!(compact.get(key).is_none(), "compact 携带了 {key}");
+    }
+    let ws = encode(&options, true, standard, RequestMode::WebSocket(frame)).unwrap();
+    assert_eq!(ws["prompt_cache_options"], http["prompt_cache_options"]);
+    assert_eq!(ws["generate"], false);
+
+    // 提供两段不同的真实输入，续传时只重发指令和新增消息。
+    let history = &http["input"];
+    let directive = history[0]["content"][0]["text"].as_str().unwrap();
+    let previous = history[1]["content"][0]["text"].as_str().unwrap();
+    let prompt = OFFICIAL_DOC
+        .split_once("### Example")
+        .unwrap()
+        .1
+        .split_once("-d '")
+        .unwrap()
+        .1
+        .split_once('\'')
+        .unwrap()
+        .0;
+    let curl: Value = serde_json::from_str(prompt).unwrap();
+    let next = curl["input"].as_str().unwrap();
+    assert_ne!(previous, next);
+    let full = [
+        ConversationItem::System(SystemItem::primary(directive)),
+        user_item(previous),
+        user_item(next),
+    ];
+    let delta = WebSocketFrame {
+        previous_response_id: Some(id),
+        delta_items: &full[2..],
+        generate: Some(false),
+        ..frame
+    };
+    let incremental =
+        SerializationRequest::from_items(&full, &base).with_mode(RequestMode::WebSocket(delta));
+    let bytes = serialize_request(ApiProtocol::OpenAiResponses, &incremental).unwrap();
+    let sent: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(sent["type"], "response.create");
+    assert_eq!(sent["generate"], false);
+    assert_eq!(sent["previous_response_id"], id);
+    assert_eq!(sent["instructions"], directive);
+    assert_eq!(sent["input"].as_array().unwrap().len(), 1);
+    assert_eq!(sent["input"][0]["role"], "user");
+    assert_eq!(sent["input"][0]["content"][0]["text"], next);
+
+    // 用同一份可发送的 HTTP 输入验证会话关联冲突，排除 input 缺失造成的误判。
+    options.conversation = Some(ConversationParam::Id("conv_1".to_owned()));
+    assert!(encode(&options, false, standard, RequestMode::Standard).is_ok());
+    options.previous_response_id = Some(id.to_owned());
+    let error = encode(&options, false, standard, RequestMode::Standard).unwrap_err();
+    assert!(error.to_string().contains("previous_response_id"));
+    assert!(error.to_string().contains("conversation"));
+}
+
+#[test]
+fn documented_tool_output_preserves_empty_values_and_rejects_missing_payloads() {
+    use aelita_protocol_serialization::{serialize_request_into, serialize_request_to_writer};
+
+    // 调研中的 WebSocket 续传帧提供真实的工具结果字段与关联 ID。
+    let survey =
+        include_str!("../../../Doc/References/openai/OpenAI_Responses_API调研_2026-12-11.md");
+    let frame = survey
+        .split_once("// 2. 工具执行完毕后的增量续传帧")
+        .unwrap()
+        .1;
+    let frame = frame
+        .split_once('\n')
+        .unwrap()
+        .1
+        .split_once("// 3.")
+        .unwrap()
+        .0;
+    let frame: Value = serde_json::from_str(frame).unwrap();
+    let model = model_id(frame["model"].as_str().unwrap());
+    let config = InferenceConfig::new(&model, MaxOutputTokens::try_new(2048).unwrap());
+    let original = &frame["input"][0];
+    let OutputItem::FunctionCallOutput(mut result) =
+        serde_json::from_value(original.clone()).unwrap()
+    else {
+        panic!("调研中的续传帧缺少函数结果");
+    };
+    let protocol = ApiProtocol::OpenAiResponses;
+    let encode = |result: &FunctionCallOutputItem| {
+        let history = ResponsesOutputHistory::new(
+            vec![OutputItem::FunctionCallOutput(result.clone())],
+            Vec::new(),
+        );
+        let items = [ConversationItem::ResponsesOutput(history)];
+        let request = SerializationRequest::from_items(&items, &config);
+        let mut buf = frame["previous_response_id"]
+            .as_str()
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+        let prefix = buf.clone();
+        let status = serialize_request_into(protocol, &request, &mut buf);
+        assert_eq!(&buf[..prefix.len()], prefix.as_slice());
+        if status.is_err() {
+            assert_eq!(buf, prefix);
+        }
+        status.map(|()| {
+            let mut writer = Vec::new();
+            serialize_request_to_writer(protocol, &request, &mut writer).unwrap();
+            assert_eq!(writer, &buf[prefix.len()..]);
+            let body: Value = serde_json::from_slice(&writer).unwrap();
+            body["input"][0].clone()
+        })
+    };
+    assert_eq!(encode(&result).unwrap(), *original);
+    let text = original["output"].as_str().unwrap();
+    let known = ToolOutputContentPart::InputText {
+        text: text.to_owned(),
+        prompt_cache_breakpoint: None,
+    };
+    result.output = Some(ToolCallOutputContent::Items(vec![
+        ToolOutputContentPart::Unknown,
+        known.clone(),
+    ]));
+    let mixed = encode(&result).unwrap();
+    assert_eq!(mixed["output"], serde_json::to_value([known]).unwrap());
+    result.output = Some(ToolCallOutputContent::Text(String::new()));
+    assert_eq!(encode(&result).unwrap()["output"], "");
+    result.output = None;
+    assert!(encode(&result).is_err());
+}
+
+#[test]
+fn documented_strict_tool_has_matching_raw_and_value_validation() {
+    // 从调研 HTTP 请求提取有效参数，逐项改变约束验证两种输入的处理一致。
+    let source: Value = serde_json::from_str(documented_responses_http_body()).unwrap();
+    let model = model_id(source["model"].as_str().unwrap());
+    let tool = &source["tools"][0];
+    let name = ToolName::try_new(Arc::<str>::from(tool["name"].as_str().unwrap())).unwrap();
+    let items = [user_item(
+        source["input"][1]["content"][0]["text"].as_str().unwrap(),
+    )];
+    let config = InferenceConfig::new(&model, MaxOutputTokens::try_new(2048).unwrap());
+    let check = |schema: &Value, valid: bool| {
+        let raw = serde_json::to_string(schema).unwrap();
+        for definition in [
+            ToolDefinition::new(&name, None, schema),
+            ToolDefinition::from_raw_schema(&name, None, &raw),
+        ] {
+            let tools = [definition.with_strict(true)];
+            let cfg = config.with_tools(ToolsConfig::from_custom(&tools));
+            for protocol in [
+                ApiProtocol::OpenAiResponses,
+                ApiProtocol::OpenAiChatCompletions,
+            ] {
+                let result =
+                    serialize_request(protocol, &SerializationRequest::from_items(&items, &cfg));
+                assert_eq!(result.is_ok(), valid, "{protocol:?} {schema}");
+            }
+        }
+    };
+    let schema = &tool["parameters"];
+    check(schema, true);
+    let mut extra = schema.clone();
+    extra["required"]
+        .as_array_mut()
+        .unwrap()
+        .push(tool["name"].clone());
+    check(&extra, false);
+    let mut invalid = schema.clone();
+    invalid["required"][0] = tool["strict"].clone();
+    check(&invalid, false);
+    for key in ["anyOf", "allOf"] {
+        let mut root = schema.clone();
+        root[key] = Value::Array(vec![schema.clone()]);
+        check(&root, false);
+    }
+    let mut nested = schema.clone();
+    let path = nested["properties"]["path"].take();
+    nested["properties"]["path"] = json!({"anyOf": [path]});
+    check(&nested, true);
 }
 
 #[test]
@@ -679,38 +1087,45 @@ fn bugfix_regressions_and_validation_rejections() {
     let cfg_small = InferenceConfig::new(&model, too_small).with_stream(false);
     let mut ctx_hi = Context::new();
     ctx_hi.push(user_item("hi"));
-    assert!(serialize_request(
-        ApiProtocol::OpenAiResponses,
-        &SerializationRequest::new(&ctx_hi, &cfg_small),
-    )
-    .is_err());
-    assert!(serialize_request(
-        ApiProtocol::OpenAiResponses,
-        &SerializationRequest::new(&ctx_hi, &cfg_small).with_mode(RequestMode::Compact),
-    )
-    .is_ok());
+    assert!(
+        serialize_request(
+            ApiProtocol::OpenAiResponses,
+            &SerializationRequest::new(&ctx_hi, &cfg_small),
+        )
+        .is_err()
+    );
+    assert!(
+        serialize_request(
+            ApiProtocol::OpenAiResponses,
+            &SerializationRequest::new(&ctx_hi, &cfg_small).with_mode(RequestMode::Compact),
+        )
+        .is_ok()
+    );
 
-    // 4. 不支持的托管工具仍须报错，其他协议的扩展配置不参与当前投影。
-    let anth_tool =
-        AnthropicTool::BuiltIn(AnthropicBuiltInTool::WebSearch20250305(Box::default()));
+    // 4. 外部协议的托管工具不参与当前投影，强制选择仍需要可用工具。
+    let anth_tool = AnthropicTool::BuiltIn(AnthropicBuiltInTool::WebSearch20250305(Box::default()));
     let anth_hosted = [HostedTool::Anthropic(&anth_tool)];
     let cfg_anth_tool = InferenceConfig::new(&model, ok_max)
         .with_stream(false)
         .with_tools(ToolsConfig::from_hosted(&anth_hosted));
-    assert!(
-        serialize_request(
-            ApiProtocol::OpenAiResponses,
+    let required = ToolChoice::Required;
+    let forced = cfg_anth_tool
+        .with_tools(ToolsConfig::try_new(None, &anth_hosted, Some(&required), Some(true)).unwrap());
+    for protocol in [
+        ApiProtocol::OpenAiResponses,
+        ApiProtocol::OpenAiChatCompletions,
+    ] {
+        let bytes = serialize_request(
+            protocol,
             &SerializationRequest::new(&ctx_hi, &cfg_anth_tool),
         )
-        .is_err()
-    );
-    assert!(
-        serialize_request(
-            ApiProtocol::OpenAiChatCompletions,
-            &SerializationRequest::new(&ctx_hi, &cfg_anth_tool),
-        )
-        .is_err()
-    );
+        .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        for field in ["tools", "tool_choice", "parallel_tool_calls"] {
+            assert!(body.get(field).is_none());
+        }
+        assert!(serialize_request(protocol, &SerializationRequest::new(&ctx_hi, &forced)).is_err());
+    }
     let anth_opts = AnthropicRequestOptions::default();
     let empty_opts = ResponsesRequestOptions::default();
     let base = InferenceConfig::new(&model, ok_max);
@@ -725,13 +1140,27 @@ fn bugfix_regressions_and_validation_rejections() {
         assert_eq!(actual, expected);
     }
 
-    // 5. 服务档位是显式请求，不能静默转换到不支持的协议。
-    let cfg_ultra = InferenceConfig::new(&model, ok_max).with_service_tier(ServiceTier::Ultrafast);
-    assert!(serialize_request(ApiProtocol::AnthropicMessages, &SerializationRequest::new(&ctx_hi, &cfg_ultra)).is_err());
-    assert!(serialize_request(ApiProtocol::OpenAiChatCompletions, &SerializationRequest::new(&ctx_hi, &cfg_ultra)).is_err());
-    assert!(serialize_request(ApiProtocol::OpenAiResponses, &SerializationRequest::new(&ctx_hi, &cfg_ultra)).is_ok());
-    let cfg_scale = InferenceConfig::new(&model, ok_max).with_service_tier(ServiceTier::Scale);
-    assert!(serialize_request(ApiProtocol::AnthropicMessages, &SerializationRequest::new(&ctx_hi, &cfg_scale)).is_err());
+    // 5. 目标协议支持的档位原样发送，不支持时省略且不改写为其他档位。
+    let cfg_ultra = base.with_service_tier(ServiceTier::Ultrafast);
+    let cfg_scale = base.with_service_tier(ServiceTier::Scale);
+    for (protocol, config) in [
+        (ApiProtocol::AnthropicMessages, cfg_ultra),
+        (ApiProtocol::OpenAiChatCompletions, cfg_ultra),
+        (ApiProtocol::AnthropicMessages, cfg_scale),
+    ] {
+        let expected =
+            serialize_request(protocol, &SerializationRequest::new(&ctx_hi, &base)).unwrap();
+        let actual =
+            serialize_request(protocol, &SerializationRequest::new(&ctx_hi, &config)).unwrap();
+        assert_eq!(actual, expected);
+    }
+    let bytes = serialize_request(
+        ApiProtocol::OpenAiResponses,
+        &SerializationRequest::new(&ctx_hi, &cfg_ultra),
+    )
+    .unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["service_tier"], "ultrafast");
 
     // 6. 下行专有角色不能冒充 developer，旧版可选错误字段不影响失败状态回放。
     let history = vec![
@@ -856,13 +1285,6 @@ fn bugfix_regressions_and_validation_rejections() {
                 ty: ContextManagementType::Compaction,
                 compact_threshold: Some(999),
             }]),
-            ..Default::default()
-        },
-        CreateResponseRequest {
-            stream: Some(false),
-            stream_options: Some(StreamOptions {
-                include_obfuscation: Some(true),
-            }),
             ..Default::default()
         },
         CreateResponseRequest {

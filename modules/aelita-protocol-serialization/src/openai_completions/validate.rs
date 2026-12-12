@@ -8,22 +8,24 @@ use aelita_protocol::openai::completions::input::{
 };
 use aelita_protocol::openai::completions::request::{
     AudioOutputFormat, AudioVoice, ChatCompletionAudioParam, ChatCompletionRequestOptions,
-    ChatCompletionStreamOptions, ChatModality, CreateChatCompletionRequest, MAX_CHOICES_N,
-    MAX_FUNCTIONS, MAX_LOGIT_BIAS, MAX_METADATA_ENTRIES, MAX_METADATA_KEY_LEN,
-    MAX_METADATA_VALUE_LEN, MAX_PENALTY, MAX_SAFETY_IDENTIFIER_LEN, MAX_STOP_SEQUENCES,
-    MAX_TEMPERATURE, MAX_TOOL_NAME_LEN, MAX_TOP_LOGPROBS, MAX_TOP_P, MIN_CHOICES_N, MIN_LOGIT_BIAS,
-    MIN_MESSAGES, MIN_PENALTY, MIN_TEMPERATURE, MIN_TOP_P, StopParam,
+    ChatModality, CreateChatCompletionRequest, MAX_CHOICES_N, MAX_FUNCTIONS, MAX_LOGIT_BIAS,
+    MAX_METADATA_ENTRIES, MAX_METADATA_KEY_LEN, MAX_METADATA_VALUE_LEN, MAX_PENALTY,
+    MAX_SAFETY_IDENTIFIER_LEN, MAX_STOP_SEQUENCES, MAX_TEMPERATURE, MAX_TOOL_NAME_LEN,
+    MAX_TOP_LOGPROBS, MAX_TOP_P, MIN_CHOICES_N, MIN_LOGIT_BIAS, MIN_MESSAGES, MIN_PENALTY,
+    MIN_TEMPERATURE, MIN_TOP_P, StopParam,
 };
 use aelita_protocol::openai::completions::tools::{
-    AllowedToolRef, AllowedToolsMode, ChatCompletionTool, ChatCompletionToolChoice,
-    ChatCompletionToolChoiceObject, ChatResponseFormat, CustomToolFormat, LegacyFunctionCallOption,
-    LegacyFunctionDefinition, ToolChoiceMode,
+    AllowedToolRef, ChatCompletionTool, ChatCompletionToolChoice, ChatCompletionToolChoiceObject,
+    ChatResponseFormat, CustomToolFormat, LegacyFunctionCallOption, LegacyFunctionDefinition,
+    ToolChoiceMode,
 };
 use aelita_protocol::openai::utils::WireNumber;
 use serde::ser::Error as SerializeError;
 
+use super::OpenAIToolSeqView;
 use crate::config::SchemaName;
 use crate::json_schema::{SchemaDialect, validate_map_strict_schema};
+use crate::openai_common::validate_prompt_cache_key;
 
 pub(super) fn is_valid_openai_tool_name(name: &str) -> bool {
     !name.is_empty()
@@ -175,6 +177,32 @@ fn validate_assistant_content<E: SerializeError>(
     Ok(())
 }
 
+// Chat 每轮只允许紧随调用的工具回执。并行回执可以换序，不能缺失、重复或冒用其他轮次的 ID。
+// 按轮借用原有序列核对，常见的单调用路径不分配集合。
+pub(super) fn validate_tool_exchange<'a, E: SerializeError>(
+    calls: impl Iterator<Item = &'a str> + Clone,
+    results: impl Iterator<Item = &'a str> + Clone,
+) -> Result<usize, E> {
+    let mut count = 0;
+    for id in calls.clone() {
+        if id.is_empty() || calls.clone().take(count).any(|prior| prior == id) {
+            return Err(E::custom(
+                "Chat assistant tool call IDs must be non-empty and unique",
+            ));
+        }
+        if results.clone().filter(|result| *result == id).count() != 1 {
+            return Err(E::custom(
+                "Chat requires exactly one adjacent tool reply per tool_call_id",
+            ));
+        }
+        count += 1;
+    }
+    if results.count() != count {
+        return Err(E::custom("Chat tool reply has no matching assistant call"));
+    }
+    Ok(count)
+}
+
 fn validate_messages<E: SerializeError>(messages: &[ChatCompletionMessageParam]) -> Result<(), E> {
     if messages.len() < MIN_MESSAGES {
         return Err(E::custom(
@@ -182,7 +210,8 @@ fn validate_messages<E: SerializeError>(messages: &[ChatCompletionMessageParam])
         ));
     }
     // 依据 `completion.md`，服务端自动仅考察最近 80 个 `prompt_cache_breakpoint` 并忽略更早断点，不因超过 80 个而报错。
-    for message in messages {
+    let mut replies_left = 0;
+    for (index, message) in messages.iter().enumerate() {
         match message {
             ChatCompletionMessageParam::Developer(msg) => {
                 validate_text_or_parts(&msg.content, "developer message content")?;
@@ -196,7 +225,7 @@ fn validate_messages<E: SerializeError>(messages: &[ChatCompletionMessageParam])
                     && msg.content.is_none()
                     && msg.function_call.is_none()
                     && msg.refusal.is_none()
-                    && msg.tool_calls.is_none()
+                    && msg.tool_calls.as_ref().is_none_or(Vec::is_empty)
                 {
                     return Err(E::custom(
                         "OpenAI Chat Completions assistant message requires content, tool_calls, function_call, refusal, or audio",
@@ -222,17 +251,30 @@ fn validate_messages<E: SerializeError>(messages: &[ChatCompletionMessageParam])
                 }
                 match msg.tool_calls.as_ref() {
                     Some(calls) => {
+                        let ids = calls.iter().map(|call| match call {
+                            RequestToolCall::Function(call) => call.id.as_str(),
+                            RequestToolCall::Custom(call) => call.id.as_str(),
+                        });
+                        let replies = messages[index + 1..].iter().map_while(|next| match next {
+                            ChatCompletionMessageParam::Tool(tool) => {
+                                Some(tool.tool_call_id.as_str())
+                            }
+                            ChatCompletionMessageParam::Developer(_)
+                            | ChatCompletionMessageParam::System(_)
+                            | ChatCompletionMessageParam::User(_)
+                            | ChatCompletionMessageParam::Assistant(_)
+                            | ChatCompletionMessageParam::Function(_) => None,
+                        });
+                        replies_left = validate_tool_exchange::<E>(ids, replies)?;
                         for call in calls {
                             match call {
                                 RequestToolCall::Function(fc) => {
-                                    require_non_empty(&fc.id, "assistant.tool_calls[].id")?;
                                     require_non_empty(
                                         &fc.function.name,
                                         "assistant.tool_calls[].function.name",
                                     )?;
                                 }
                                 RequestToolCall::Custom(cc) => {
-                                    require_non_empty(&cc.id, "assistant.tool_calls[].id")?;
                                     require_non_empty(
                                         &cc.custom.name,
                                         "assistant.tool_calls[].custom.name",
@@ -247,7 +289,9 @@ fn validate_messages<E: SerializeError>(messages: &[ChatCompletionMessageParam])
                 }
             }
             ChatCompletionMessageParam::Tool(msg) => {
-                require_non_empty(&msg.tool_call_id, "tool.tool_call_id")?;
+                replies_left = replies_left
+                    .checked_sub(1)
+                    .ok_or_else(|| E::custom("Chat tool reply has no preceding assistant call"))?;
                 validate_text_or_parts(&msg.content, "tool message content")?;
             }
             ChatCompletionMessageParam::Function(msg) => {
@@ -322,48 +366,34 @@ fn validate_tools<E: SerializeError>(tools: &[ChatCompletionTool]) -> Result<(),
 
 fn validate_tool_choice<E: SerializeError>(
     choice: &ChatCompletionToolChoice,
-    has_tools: bool,
+    tools: &OpenAIToolSeqView<'_>,
 ) -> Result<(), E> {
-    let forced = match choice {
-        ChatCompletionToolChoice::Mode(ToolChoiceMode::None | ToolChoiceMode::Auto) => false,
-        ChatCompletionToolChoice::Mode(ToolChoiceMode::Required) => true,
+    // 按工具类型核对名称，避免把同名的自定义工具当作函数使用。
+    let available = match choice {
+        ChatCompletionToolChoice::Mode(ToolChoiceMode::None | ToolChoiceMode::Auto) => true,
+        ChatCompletionToolChoice::Mode(ToolChoiceMode::Required) => !tools.is_empty(),
         ChatCompletionToolChoice::Named(ChatCompletionToolChoiceObject::Function(entry)) => {
-            require_non_empty(&entry.function.name, "tool_choice.function.name")?;
-            true
+            tools.has_function(&entry.function.name)
         }
         ChatCompletionToolChoice::Named(ChatCompletionToolChoiceObject::Custom(entry)) => {
-            require_non_empty(&entry.custom.name, "tool_choice.custom.name")?;
-            true
+            tools.has_custom(&entry.custom.name)
         }
         ChatCompletionToolChoice::Named(ChatCompletionToolChoiceObject::AllowedTools(entry)) => {
-            let allowed_tools = &entry.allowed_tools;
-            if allowed_tools.tools.is_empty() {
+            let allowed = &entry.allowed_tools.tools;
+            if allowed.is_empty() {
                 return Err(E::custom(
-                    "OpenAI Chat Completions tool_choice.allowed_tools.tools must not be empty",
+                    "Chat tool_choice.allowed_tools.tools must not be empty",
                 ));
             }
-            for item in &allowed_tools.tools {
-                match item {
-                    AllowedToolRef::Function(func_ref) => {
-                        require_non_empty(
-                            &func_ref.function.name,
-                            "allowed_tools.tools[].function.name",
-                        )?;
-                    }
-                    AllowedToolRef::Custom(custom_ref) => {
-                        require_non_empty(
-                            &custom_ref.custom.name,
-                            "allowed_tools.tools[].custom.name",
-                        )?;
-                    }
-                }
-            }
-            allowed_tools.mode == AllowedToolsMode::Required
+            allowed.iter().all(|item| match item {
+                AllowedToolRef::Function(entry) => tools.has_function(&entry.function.name),
+                AllowedToolRef::Custom(entry) => tools.has_custom(&entry.custom.name),
+            })
         }
     };
-    if forced && !has_tools {
+    if !available {
         return Err(E::custom(
-            "OpenAI Chat Completions forced tool_choice requires at least one tool",
+            "Chat tool_choice requires a matching tool definition",
         ));
     }
     Ok(())
@@ -391,9 +421,9 @@ fn validate_legacy_functions<E: SerializeError>(
     match function_call {
         Some(LegacyFunctionCallOption::Function(target)) => {
             require_non_empty(&target.name, "function_call.name")?;
-            if functions.is_none_or(<[LegacyFunctionDefinition]>::is_empty) {
+            if functions.is_none_or(|list| !list.iter().any(|func| func.name == target.name)) {
                 return Err(E::custom(
-                    "OpenAI Chat Completions forced function_call requires functions",
+                    "OpenAI Chat Completions forced function_call requires a matching function",
                 ));
             }
             Ok(())
@@ -464,17 +494,10 @@ fn validate_response_format<E: SerializeError>(format: &ChatResponseFormat) -> R
     }
 }
 
-fn validate_stream_and_logprobs<E: SerializeError>(
-    stream_options: Option<ChatCompletionStreamOptions>,
-    effective_stream: bool,
+fn validate_logprobs<E: SerializeError>(
     top_logprobs: Option<u8>,
     effective_logprobs: bool,
 ) -> Result<(), E> {
-    if stream_options.is_some() && !effective_stream {
-        return Err(E::custom(
-            "OpenAI Chat Completions stream_options is only allowed when stream is true",
-        ));
-    }
     match top_logprobs {
         Some(top) => {
             if top > MAX_TOP_LOGPROBS {
@@ -535,12 +558,10 @@ struct CommonParams<'a> {
     response_format: Option<&'a ChatResponseFormat>,
     safety_identifier: Option<&'a str>,
     stop: Option<&'a StopParam>,
-    stream_options: Option<ChatCompletionStreamOptions>,
     effective_stream: bool,
     temperature: Option<WireNumber>,
     tool_choice: Option<&'a ChatCompletionToolChoice>,
-    tools: Option<&'a [ChatCompletionTool]>,
-    effective_has_tools: bool,
+    tools: &'a OpenAIToolSeqView<'a>,
     top_logprobs: Option<u8>,
     effective_logprobs: bool,
     top_p: Option<WireNumber>,
@@ -646,32 +667,22 @@ fn validate_common_params<E: SerializeError>(params: &CommonParams<'_>) -> Resul
         }
     }
     validate_legacy_functions(params.functions, params.function_call)?;
-    match params.tools {
-        Some(tools) => validate_tools(tools)?,
-        None => {
-            // 未声明工具列表。
-        }
-    }
+    validate_tools(params.tools.typed)?;
     match params.tool_choice {
-        Some(choice) => validate_tool_choice(choice, params.effective_has_tools)?,
+        Some(choice) => validate_tool_choice(choice, params.tools)?,
         None => {
             // 未设置 tool_choice。
         }
     }
-    validate_stream_and_logprobs(
-        params.stream_options,
-        params.effective_stream,
-        params.top_logprobs,
-        params.effective_logprobs,
-    )
+    validate_logprobs(params.top_logprobs, params.effective_logprobs)
 }
 
 pub(super) fn validate_create_request<E: SerializeError>(
     req: &CreateChatCompletionRequest,
 ) -> Result<(), E> {
+    validate_prompt_cache_key(req.prompt_cache_key.as_deref())?;
     require_non_empty(&req.model, "model")?;
     validate_messages(&req.messages)?;
-    let has_tools = req.tools.as_ref().is_some_and(|tools| !tools.is_empty());
     validate_common_params(&CommonParams {
         audio: req.audio.as_ref(),
         frequency_penalty: req.frequency_penalty,
@@ -689,12 +700,10 @@ pub(super) fn validate_create_request<E: SerializeError>(
         response_format: req.response_format.as_ref(),
         safety_identifier: req.safety_identifier.as_deref(),
         stop: req.stop.as_ref(),
-        stream_options: req.stream_options,
         effective_stream: req.stream == Some(true),
         temperature: req.temperature,
         tool_choice: req.tool_choice.as_ref(),
-        tools: req.tools.as_deref(),
-        effective_has_tools: has_tools,
+        tools: &OpenAIToolSeqView::new(None, req.tools.as_deref()),
         top_logprobs: req.top_logprobs,
         effective_logprobs: req.logprobs == Some(true),
         top_p: req.top_p,
@@ -704,8 +713,9 @@ pub(super) fn validate_create_request<E: SerializeError>(
 pub(super) fn validate_request_options<E: SerializeError>(
     opts: &ChatCompletionRequestOptions,
     effective_stream: bool,
-    effective_has_tools: bool,
+    tools: &OpenAIToolSeqView<'_>,
 ) -> Result<(), E> {
+    validate_prompt_cache_key(opts.prompt_cache_key.as_deref())?;
     match opts.messages.as_deref() {
         Some(messages) => validate_messages(messages)?,
         None => {
@@ -729,12 +739,10 @@ pub(super) fn validate_request_options<E: SerializeError>(
         response_format: opts.response_format.as_ref(),
         safety_identifier: opts.safety_identifier.as_deref(),
         stop: opts.stop.as_ref(),
-        stream_options: opts.stream_options.filter(|_| effective_stream),
         effective_stream,
         temperature: opts.temperature,
         tool_choice: opts.tool_choice.as_ref(),
-        tools: opts.tools.as_deref(),
-        effective_has_tools,
+        tools,
         top_logprobs: opts.top_logprobs,
         effective_logprobs: opts.logprobs == Some(true),
         top_p: opts.top_p,

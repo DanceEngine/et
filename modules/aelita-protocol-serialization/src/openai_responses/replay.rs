@@ -14,8 +14,8 @@ use aelita_protocol::openai::responses::items::{
     MouseButton, OutputContent, OutputItem, OutputMessageItem, ProgramOutput,
     ReasoningItem as ResponsesReasoningItem, ReasoningTextContent, ShellAction, ShellEnvironment,
     ShellOutcome, ShellOutputChunk, ShellToolCall, ShellToolCallOutput, SummaryTextContent,
-    ToolCallOutputContent, ToolSearchCall, ToolSearchExecution, ToolSearchOutput, WebSearchAction,
-    WebSearchResult, WebSearchToolCall,
+    ToolCallOutputContent, ToolOutputContentPart, ToolSearchCall, ToolSearchExecution,
+    ToolSearchOutput, WebSearchAction, WebSearchResult, WebSearchToolCall,
 };
 use aelita_protocol::openai::responses::tools::{
     ImageGenerationAction, ImageGenerationBackground, ImageOutputFormat, ImageQuality, ImageSize,
@@ -30,7 +30,7 @@ use serde_json::Value;
 
 use super::validate::{
     is_unknown_annotation, validate_file_search_attribute_value, validate_patch_operation,
-    validate_shell_environment, validate_shell_outcome, validate_tool, validate_tool_call_output,
+    validate_shell_environment, validate_shell_outcome, validate_tool, validate_tool_output_part,
 };
 
 macro_rules! status_or_completed {
@@ -78,16 +78,10 @@ macro_rules! replay_shared_tool_arm {
 pub(super) fn serialize_responses_output_item<S: SerializeSeq>(
     seq: &mut S,
     item: &OutputItem,
-    reasoning_replay: bool,
 ) -> Result<(), S::Error> {
     replay_shared_tool_arm!(
         OutputItem, item, seq,
-        OutputItem::Reasoning(n) => {
-            if reasoning_replay {
-                seq.serialize_element(&ReasoningReplay::new(n))?;
-            }
-            Ok(())
-        }
+        OutputItem::Reasoning(n) => seq.serialize_element(&ReasoningReplay::new(n)),
         OutputItem::Message(m) => seq.serialize_element(&OutputMessageReplay::new(m)),
         OutputItem::Compaction(c) => seq.serialize_element(&CompactionReplay::new(c)),
         OutputItem::FunctionCall(fc) => seq.serialize_element(&FunctionCallReplay(fc)),
@@ -400,20 +394,37 @@ impl Serialize for CodeInterpreterReplay<'_> {
     }
 }
 
-struct ValidatedToolCallOutput<'a>(&'a ToolCallOutputContent);
+struct ToolCallOutputReplay<'a>(Option<&'a ToolCallOutputContent>);
 
-impl Serialize for ValidatedToolCallOutput<'_> {
+impl Serialize for ToolCallOutputReplay<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        validate_tool_call_output::<S::Error>(self.0)?;
-        self.0.serialize(serializer)
+        let parts = match self.0 {
+            Some(ToolCallOutputContent::Text(text)) => return serializer.serialize_str(text),
+            Some(ToolCallOutputContent::Items(parts)) => parts,
+            None => {
+                return Err(S::Error::custom(
+                    "Responses function_call_output requires output",
+                ));
+            }
+        };
+        // 回放可忽略新版本的附加块。整个结果不可识别时不能伪造一次空输出。
+        let mut seq = serializer.serialize_seq(None)?;
+        let mut written = false;
+        for part in parts {
+            if *part == ToolOutputContentPart::Unknown {
+                continue;
+            }
+            validate_tool_output_part::<S::Error>(part)?;
+            seq.serialize_element(part)?;
+            written = true;
+        }
+        if !written && !parts.is_empty() {
+            return Err(S::Error::custom(
+                "Responses tool output has no replayable content",
+            ));
+        }
+        seq.end()
     }
-}
-
-#[derive(Serialize)]
-#[serde(untagged)]
-enum ToolCallOutputOrEmpty<'a> {
-    Some(ValidatedToolCallOutput<'a>),
-    Empty(&'static str),
 }
 
 struct ValidatedToolSliceReplay<'a>(&'a [ProtocolTool]);
@@ -657,10 +668,7 @@ replay_view!(CompactionReplay(v: CompactionOutputItem, kind: &'static str = "com
 replay_view!(FunctionCallOutputReplay(v: FunctionCallOutputItem, kind: &'static str = "function_call_output") {
     #[serde(skip_serializing_if = "Option::is_none")] id: Option<&'a str> = v.id.as_deref(),
     #[serde(skip_serializing_if = "Option::is_none")] call_id: Option<&'a str> = v.call_id.as_deref(),
-    output: ToolCallOutputOrEmpty<'a> = match v.output.as_ref() {
-        Some(out) => ToolCallOutputOrEmpty::Some(ValidatedToolCallOutput(out)),
-        None => ToolCallOutputOrEmpty::Empty(""),
-    }
+    output: ToolCallOutputReplay<'a> = ToolCallOutputReplay(v.output.as_ref())
     ; opt status: Option<&'a str> = v.status.as_ref().map(ItemStatus::as_str),
     caller: Option<&'a ItemCaller> = replay_caller(v.caller.as_ref()),
     name: Option<&'a str> = v.name.as_deref(),
@@ -787,7 +795,7 @@ replay_view!(ApplyPatchCallOutputReplay(v: ApplyPatchToolCallOutput, kind: &'sta
 replay_view!(CustomToolCallOutputReplay(v: CustomToolCallOutput, kind: &'static str = "custom_tool_call_output") {
     #[serde(skip_serializing_if = "Option::is_none")] id: Option<&'a str> = v.id.as_deref(),
     call_id: &'a str = &v.call_id,
-    output: ValidatedToolCallOutput<'a> = ValidatedToolCallOutput(&v.output)
+    output: ToolCallOutputReplay<'a> = ToolCallOutputReplay(Some(&v.output))
     ; opt caller: Option<&'a ItemCaller> = replay_caller(v.caller.as_ref())
 });
 replay_view!(ProgramOutputReplay(v: ProgramOutput, kind: &'static str = "program_output") {

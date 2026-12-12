@@ -28,8 +28,10 @@ use aelita_protocol::openai::responses::types::{
 };
 use serde::ser::Error as SerializeError;
 
+use super::input::ResponsesContextScan;
 use crate::config::SchemaName;
 use crate::json_schema::{SchemaDialect, validate_map_strict_schema, validate_value_strict_schema};
+use crate::openai_common::validate_prompt_cache_key;
 
 const MAX_FILE_SEARCH_ATTRIBUTE_STR_LEN: usize = 512;
 const MIN_FILE_SEARCH_RESULTS: u64 = 1;
@@ -52,17 +54,6 @@ pub(super) fn validate_max_output_tokens<E: SerializeError>(value: u32) -> Resul
         return Err(E::custom(format!(
             "OpenAI Responses max_output_tokens ({value}) must be >= {MIN_MAX_OUTPUT_TOKENS}"
         )));
-    }
-    Ok(())
-}
-
-pub(super) fn validate_allowed_callers<E: SerializeError>(
-    callers: &[ToolCallerKind],
-) -> Result<(), E> {
-    if callers.is_empty() {
-        return Err(E::custom(
-            "OpenAI Responses allowed_callers must contain at least 1 item",
-        ));
     }
     Ok(())
 }
@@ -218,28 +209,63 @@ pub(super) const fn is_unknown_annotation(annotation: &Annotation) -> bool {
     }
 }
 
-pub(super) fn validate_tool_call_output<E: SerializeError>(
-    output: &ToolCallOutputContent,
+// 用户输入与工具输出共用相同的媒体来源约束。
+fn validate_image_source<E: SerializeError>(
+    file_id: Option<&str>,
+    image_url: Option<&str>,
 ) -> Result<(), E> {
+    if file_id.is_none() && image_url.is_none() {
+        return Err(E::custom(
+            "OpenAI Responses input_image requires file_id or image_url",
+        ));
+    }
+    validate_non_empty_opt(file_id, "input_image.file_id")?;
+    validate_non_empty_opt(image_url, "input_image.image_url")
+}
+
+fn validate_file_source<E: SerializeError>(
+    file_id: Option<&str>,
+    file_data: Option<&str>,
+    file_url: Option<&str>,
+) -> Result<(), E> {
+    if file_id.is_none() && file_data.is_none() && file_url.is_none() {
+        return Err(E::custom(
+            "OpenAI Responses input_file requires file_id, file_data, or file_url",
+        ));
+    }
+    validate_non_empty_opt(file_id, "input_file.file_id")?;
+    validate_non_empty_opt(file_data, "input_file.file_data")?;
+    validate_non_empty_opt(file_url, "input_file.file_url")
+}
+
+pub(super) fn validate_tool_output_part<E: SerializeError>(
+    part: &ToolOutputContentPart,
+) -> Result<(), E> {
+    match part {
+        ToolOutputContentPart::InputText { .. } => Ok(()),
+        ToolOutputContentPart::InputImage {
+            file_id, image_url, ..
+        } => validate_image_source(file_id.as_deref(), image_url.as_deref()),
+        ToolOutputContentPart::InputFile {
+            file_id,
+            file_data,
+            file_url,
+            ..
+        } => validate_file_source(
+            file_id.as_deref(),
+            file_data.as_deref(),
+            file_url.as_deref(),
+        ),
+        ToolOutputContentPart::Unknown => Err(E::custom(
+            "cannot serialize unknown OpenAI Responses tool call output content part",
+        )),
+    }
+}
+
+fn validate_tool_call_output<E: SerializeError>(output: &ToolCallOutputContent) -> Result<(), E> {
     match output {
         ToolCallOutputContent::Text(_) => Ok(()),
-        ToolCallOutputContent::Items(parts) => {
-            for part in parts {
-                match part {
-                    ToolOutputContentPart::Unknown => {
-                        return Err(E::custom(
-                            "cannot serialize unknown OpenAI Responses tool call output content part",
-                        ));
-                    }
-                    ToolOutputContentPart::InputText { .. }
-                    | ToolOutputContentPart::InputImage { .. }
-                    | ToolOutputContentPart::InputFile { .. } => {
-                        // 已知工具输出内容块均合法。
-                    }
-                }
-            }
-            Ok(())
-        }
+        ToolCallOutputContent::Items(parts) => parts.iter().try_for_each(validate_tool_output_part),
     }
 }
 
@@ -326,48 +352,19 @@ fn validate_response_input_content<E: SerializeError>(
             ResponseInputContent::InputImage {
                 file_id, image_url, ..
             } => {
-                if file_id.as_deref() == Some("") {
-                    return Err(E::custom(
-                        "OpenAI Responses input_image.file_id must be non-empty when specified",
-                    ));
-                }
-                if image_url.as_deref() == Some("") {
-                    return Err(E::custom(
-                        "OpenAI Responses input_image.image_url must be non-empty when specified",
-                    ));
-                }
-                if file_id.is_none() && image_url.is_none() {
-                    return Err(E::custom(
-                        "OpenAI Responses input_image requires file_id or image_url",
-                    ));
-                }
+                validate_image_source(file_id.as_deref(), image_url.as_deref())?;
             }
             ResponseInputContent::InputFile {
-                file_data,
                 file_id,
+                file_data,
                 file_url,
                 ..
             } => {
-                if file_id.as_deref() == Some("") {
-                    return Err(E::custom(
-                        "OpenAI Responses input_file.file_id must be non-empty when specified",
-                    ));
-                }
-                if file_data.as_deref() == Some("") {
-                    return Err(E::custom(
-                        "OpenAI Responses input_file.file_data must be non-empty when specified",
-                    ));
-                }
-                if file_url.as_deref() == Some("") {
-                    return Err(E::custom(
-                        "OpenAI Responses input_file.file_url must be non-empty when specified",
-                    ));
-                }
-                if file_id.is_none() && file_data.is_none() && file_url.is_none() {
-                    return Err(E::custom(
-                        "OpenAI Responses input_file requires file_id, file_data, or file_url",
-                    ));
-                }
+                validate_file_source(
+                    file_id.as_deref(),
+                    file_data.as_deref(),
+                    file_url.as_deref(),
+                )?;
             }
             ResponseInputContent::Unknown => {
                 return Err(E::custom(
@@ -399,10 +396,12 @@ fn validate_conversation_param<E: SerializeError>(conv: &ConversationParam) -> R
 fn validate_optional_callers<E: SerializeError>(
     callers: Option<&[ToolCallerKind]>,
 ) -> Result<(), E> {
-    match callers {
-        Some(list) => validate_allowed_callers(list),
-        None => Ok(()),
+    if callers.is_some_and(|list| list.is_empty()) {
+        return Err(E::custom(
+            "OpenAI Responses allowed_callers must contain at least 1 item",
+        ));
     }
+    Ok(())
 }
 
 pub(super) fn validate_tool<E: SerializeError>(tool: &Tool) -> Result<(), E> {
@@ -697,15 +696,23 @@ pub(super) fn validate_tool_choice<E: SerializeError>(choice: &ToolChoice) -> Re
     }
 }
 
-pub(super) fn validate_input<E: SerializeError>(input: &ResponseInput) -> Result<(), E> {
-    let ResponseInput::Items(items) = input else {
-        return Ok(());
+// 在校验原生 input 的同一趟遍历中记录推理与追加工具，供统一入口选择顶层字段。
+pub(super) fn validate_input<E: SerializeError>(
+    input: Option<&ResponseInput>,
+) -> Result<ResponsesContextScan, E> {
+    let mut scan = ResponsesContextScan {
+        has_reasoning: false,
+        has_input_tools: false,
+        system_range: None,
+    };
+    let Some(ResponseInput::Items(items)) = input else {
+        return Ok(scan);
     };
     let last_idx = items.len().saturating_sub(1);
     for (idx, item) in items.iter().enumerate() {
-        validate_input_item(item, idx == last_idx)?;
+        validate_input_item(item, idx == last_idx, &mut scan)?;
     }
-    Ok(())
+    Ok(scan)
 }
 
 pub(super) fn validate_patch_operation<E: SerializeError>(
@@ -741,7 +748,11 @@ fn validate_computer_action<E: SerializeError>(action: &ComputerAction) -> Resul
     }
 }
 
-fn validate_input_item<E: SerializeError>(item: &InputItem, is_last: bool) -> Result<(), E> {
+fn validate_input_item<E: SerializeError>(
+    item: &InputItem,
+    is_last: bool,
+    scan: &mut ResponsesContextScan,
+) -> Result<(), E> {
     match item {
         InputItem::EasyInputMessage(msg) => match &msg.content {
             EasyInputMessageContent::Text(_) => {
@@ -828,6 +839,7 @@ fn validate_input_item<E: SerializeError>(item: &InputItem, is_last: bool) -> Re
             validate_item_caller(fco.caller.as_ref())?;
         }
         InputItem::ToolSearchOutput(tso) => {
+            scan.has_input_tools |= !tso.tools.is_empty();
             for tool in &tso.tools {
                 validate_tool(tool)?;
             }
@@ -838,6 +850,7 @@ fn validate_input_item<E: SerializeError>(item: &InputItem, is_last: bool) -> Re
                     "OpenAI Responses input additional_tools.role must be \"developer\"",
                 ));
             }
+            scan.has_input_tools |= !at.tools.is_empty();
             for tool in &at.tools {
                 validate_tool(tool)?;
             }
@@ -940,9 +953,9 @@ fn validate_input_item<E: SerializeError>(item: &InputItem, is_last: bool) -> Re
                 "cannot serialize unknown OpenAI Responses input item",
             ));
         }
+        InputItem::Reasoning(_) => scan.has_reasoning = true,
         InputItem::ComputerCallOutput(_)
         | InputItem::ToolSearchCall(_)
-        | InputItem::Reasoning(_)
         | InputItem::Compaction(_)
         | InputItem::ImageGenerationCall(_)
         | InputItem::McpListTools(_)
@@ -1114,12 +1127,6 @@ pub(super) fn validate_responses_options<E: SerializeError>(
     stream: Option<bool>,
     service_tier: Option<&str>,
 ) -> Result<(), E> {
-    match opts.input.as_ref() {
-        Some(input) => validate_input(input)?,
-        None => {
-            // 未覆写 input。
-        }
-    }
     validate_shared_request_fields(&SharedRequestFields {
         background: opts.background,
         background_options: opts.background_options.as_ref(),
@@ -1144,25 +1151,26 @@ pub(super) fn validate_responses_options<E: SerializeError>(
 pub(super) fn validate_create_request<E: SerializeError>(
     req: &CreateResponseRequest,
 ) -> Result<(), E> {
+    validate_prompt_cache_key(req.prompt_cache_key.as_deref())?;
     validate_non_empty_opt(req.model.as_deref(), "model")?;
-    // 直接提交原生请求时，保留调用方显式指定的所有字段并拒绝相互矛盾的设置。
-    if req.stream_options.is_some() && req.stream != Some(true) {
-        return Err(E::custom(
-            "OpenAI Responses stream_options requires stream=true on HTTP requests",
-        ));
-    }
     if req.previous_response_id.is_some() && req.conversation.is_some() {
         return Err(E::custom(
             "OpenAI Responses previous_response_id cannot be used in conjunction with conversation",
         ));
     }
-    match req.input.as_ref() {
-        Some(input) => {
-            validate_input::<E>(input)?;
-        }
-        None => {
-            // 省略 input 在续传或模板提示请求中合法。
-        }
+    let input = validate_input::<E>(req.input.as_ref())?;
+    if req.tools.is_some()
+        && !input.has_input_tools
+        && req.previous_response_id.is_none()
+        && req.conversation.is_none()
+        && req.prompt.is_none()
+    {
+        super::validate_function_choice::<E>(
+            None,
+            req.tool_choice.as_ref(),
+            None,
+            req.tools.as_deref(),
+        )?;
     }
     match req.max_output_tokens {
         Some(max_out) => validate_max_output_tokens(max_out)?,

@@ -253,7 +253,7 @@ fn validate_object_view<E: SerializeError, M: SchemaObjectView>(
         return Err(ap_error(dialect));
     }
     match dialect {
-        SchemaDialect::OpenAiStrict => validate_object_openai_rules(map, is_obj)?,
+        SchemaDialect::OpenAiStrict => validate_object_openai_rules(map, is_obj, depth)?,
         SchemaDialect::AnthropicStrict => validate_object_anthropic_rules(map)?,
     }
     validate_object_children(map, depth + 1, dialect)
@@ -302,45 +302,63 @@ fn validate_object_children<E: SerializeError, M: SchemaObjectView>(
     Ok(())
 }
 
+// 两条输入路径使用同一套严格模式关键字约束。嵌套 anyOf 可用，根节点不可用。
+fn validate_openai_keyword<E: SerializeError>(key: &[u8], depth: usize) -> Result<(), E> {
+    match key {
+        b"anyOf" if depth == 0 => Err(E::custom("OpenAI strict json_schema forbids root anyOf")),
+        b"oneOf" | b"allOf" | b"not" | b"dependentRequired" | b"dependentSchemas" | b"if"
+        | b"then" | b"else" => Err(E::custom(format!(
+            "OpenAI strict json_schema does not support {}",
+            String::from_utf8_lossy(key)
+        ))),
+        _ => Ok(()),
+    }
+}
+
 fn validate_object_openai_rules<E: SerializeError, M: SchemaObjectView>(
     map: &M,
     is_obj: bool,
+    depth: usize,
 ) -> Result<(), E> {
     if map.contains_field("$ref") && map.field_count() > 1 {
         return Err(E::custom(
             "OpenAI strict json_schema forbids sibling keywords alongside \"$ref\"",
         ));
     }
-    if map.contains_field("oneOf") {
-        return Err(E::custom(
-            "OpenAI strict json_schema does not support \"oneOf\"; use \"anyOf\"",
-        ));
-    }
+    map.for_each_entry(|key, _| validate_openai_keyword(key.as_bytes(), depth))?;
     if !is_obj {
         return Ok(());
     }
-    let Some(props) = map.get_field("properties").and_then(Value::as_object) else {
+    let props = match map.get_field("properties") {
+        Some(Value::Object(props)) => Some(props),
+        Some(_) => return Err(E::custom("OpenAI strict properties must be an object")),
+        None => None,
+    };
+    let required = match map.get_field("required") {
+        Some(Value::Array(items)) => Some(items),
+        Some(_) => return Err(missing_req_err()),
+        None => None,
+    };
+    if props.map_or(0, Map::len) != required.map_or(0, Vec::len) {
+        return Err(missing_req_err());
+    }
+    let Some(props) = props else {
         return Ok(());
     };
-    if !props.is_empty() {
-        let required = map.get_field("required").and_then(Value::as_array);
-        let req_set = required
-            .filter(|a| props.len() > 8 && a.len() > 8)
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .collect::<HashSet<&str>>()
-            });
-        for k in props.keys() {
-            let found = match &req_set {
-                Some(set) => set.contains(k.as_str()),
-                None => required.is_some_and(|a| a.iter().any(|v| v.as_str() == Some(k.as_str()))),
-            };
-            if !found {
-                return Err(E::custom(format!(
-                    "OpenAI strict json_schema requires property \"{k}\" to be listed in \"required\""
-                )));
-            }
+    let req_set = required.filter(|a| a.len() > 8).map(|a| {
+        a.iter()
+            .filter_map(Value::as_str)
+            .collect::<HashSet<&str>>()
+    });
+    for k in props.keys() {
+        let found = match &req_set {
+            Some(set) => set.contains(k.as_str()),
+            None => required.is_some_and(|a| a.iter().any(|v| v.as_str() == Some(k.as_str()))),
+        };
+        if !found {
+            return Err(E::custom(format!(
+                "OpenAI strict json_schema requires property \"{k}\" to be listed in \"required\""
+            )));
         }
     }
     Ok(())
@@ -675,8 +693,7 @@ impl<'a> RawSchemaValidator<'a> {
             return Err(bad_raw_json());
         }
         let mut i = skip_ws(self.bytes, open + 1);
-        let (mut fields, mut has_ref, mut has_one_of, mut ap_false, mut has_props) =
-            (0usize, false, false, false, false);
+        let (mut fields, mut has_ref, mut ap_false, mut has_props) = (0usize, false, false, false);
         let (mut tstate, mut props_open, mut req_open) = (RawTypeState::Missing, None, None);
         let (cj, cs) = (jdepth + 1, sdepth + 1);
         if self.bytes.get(i) == Some(&b'}') {
@@ -695,6 +712,9 @@ impl<'a> RawSchemaValidator<'a> {
                 let decoded_key = self.decode(key, &mut key_buf);
                 let ve = match decoded_key {
                     Some(kb) => {
+                        if self.dialect == SchemaDialect::OpenAiStrict {
+                            validate_openai_keyword(kb, sdepth)?;
+                        }
                         if self.dialect == SchemaDialect::AnthropicStrict
                             && is_anthropic_forbidden_keyword(kb)
                         {
@@ -715,6 +735,11 @@ impl<'a> RawSchemaValidator<'a> {
                                     props_open = Some(vs);
                                     self.validate_schema_container(vs, cs, cj, true)?
                                 } else {
+                                    if self.dialect == SchemaDialect::OpenAiStrict {
+                                        return Err(E::custom(
+                                            "OpenAI strict properties must be an object",
+                                        ));
+                                    }
                                     props_open = None;
                                     self.skip(vs, cj)?
                                 }
@@ -725,6 +750,10 @@ impl<'a> RawSchemaValidator<'a> {
                             b"required" => {
                                 let e = self.skip(vs, cj)?;
                                 req_open = (self.bytes.get(vs) == Some(&b'[')).then_some(vs);
+                                if self.dialect == SchemaDialect::OpenAiStrict && req_open.is_none()
+                                {
+                                    return Err(missing_req_err());
+                                }
                                 e
                             }
                             b"items" => match self.bytes.get(vs) {
@@ -737,10 +766,6 @@ impl<'a> RawSchemaValidator<'a> {
                             }
                             b"$ref" => {
                                 has_ref = true;
-                                self.skip(vs, cj)?
-                            }
-                            b"oneOf" => {
-                                has_one_of = true;
                                 self.skip(vs, cj)?
                             }
                             b"minItems" if self.dialect == SchemaDialect::AnthropicStrict => {
@@ -799,16 +824,8 @@ impl<'a> RawSchemaValidator<'a> {
                     "OpenAI strict json_schema forbids sibling keywords alongside \"$ref\"",
                 ));
             }
-            if has_one_of {
-                return Err(E::custom(
-                    "OpenAI strict json_schema does not support \"oneOf\"; use \"anyOf\"",
-                ));
-            }
-            match props_open {
-                Some(ps) if is_obj => check_raw_props_required::<E>(self.bytes, ps, req_open, self.avx2)?,
-                Some(_) | None => {
-                    // 非对象节点或未声明 properties。
-                }
+            if is_obj {
+                check_raw_props_required::<E>(self.bytes, props_open, req_open, self.avx2)?;
             }
         }
         Ok((i, tstate == RawTypeState::ObjectString))
@@ -915,70 +932,69 @@ impl<'a> RawSchemaValidator<'a> {
     }
 }
 
-fn for_each_obj_key<E>(
+fn for_each_obj_key<E: SerializeError>(
     bytes: &[u8],
     open: usize,
     avx2: bool,
     mut f: impl FnMut(JsonStr) -> Result<(), E>,
-) -> Result<(), E> {
+) -> Result<usize, E> {
     let mut i = skip_ws(bytes, open + 1);
+    let mut count = 0;
     if bytes.get(i) == Some(&b'}') {
-        return Ok(());
+        return Ok(count);
     }
     loop {
-        let Some((key, ak)) = JsonStr::parse(bytes, i, avx2) else {
-            return Ok(());
-        };
+        let (key, ak) = JsonStr::parse(bytes, i, avx2).ok_or_else(bad_raw_json)?;
         f(key)?;
-        let Some(ve) = skip_json_value(bytes, skip_ws(bytes, skip_ws(bytes, ak) + 1), 0, avx2)
-        else {
-            return Ok(());
-        };
-        match next_delim(bytes, ve, b'}') {
-            Some(Delim::Next(n)) => i = n,
-            Some(Delim::End(_)) | None => return Ok(()),
+        count += 1;
+        let start = skip_ws(bytes, skip_ws(bytes, ak) + 1);
+        let end = skip_json_value(bytes, start, 0, avx2).ok_or_else(bad_raw_json)?;
+        match next_delim(bytes, end, b'}').ok_or_else(bad_raw_json)? {
+            Delim::Next(n) => i = n,
+            Delim::End(_) => return Ok(count),
         }
     }
 }
 
-fn for_each_arr_str(bytes: &[u8], open: usize, avx2: bool, mut f: impl FnMut(JsonStr)) {
+// required 的成员必须全是字符串，非字符串不能从计数中悄悄消失。
+fn for_each_arr_str<E: SerializeError>(
+    bytes: &[u8],
+    open: usize,
+    avx2: bool,
+    mut f: impl FnMut(JsonStr),
+) -> Result<(), E> {
     let mut i = skip_ws(bytes, open + 1);
     if bytes.get(i) == Some(&b']') {
-        return;
+        return Ok(());
     }
     loop {
-        let end = if bytes.get(i) == Some(&b'"') {
-            let Some((s, next)) = JsonStr::parse(bytes, i, avx2) else {
-                return;
-            };
-            f(s);
-            next
-        } else {
-            let Some(next) = skip_json_value(bytes, i, 0, avx2) else {
-                return;
-            };
-            next
-        };
-        match next_delim(bytes, end, b']') {
-            Some(Delim::Next(n)) => i = n,
-            Some(Delim::End(_)) | None => return,
+        let (key, end) = JsonStr::parse(bytes, i, avx2).ok_or_else(missing_req_err)?;
+        f(key);
+        match next_delim(bytes, end, b']').ok_or_else(bad_raw_json)? {
+            Delim::Next(next) => i = next,
+            Delim::End(_) => return Ok(()),
         }
     }
 }
 
 fn missing_req_err<E: SerializeError>() -> E {
-    E::custom("OpenAI strict json_schema requires every property to be listed in \"required\"")
+    E::custom("OpenAI strict json_schema requires exactly the declared properties in \"required\"")
 }
 
 fn check_raw_props_required<E: SerializeError>(
     bytes: &[u8],
-    props_open: usize,
+    props_open: Option<usize>,
     req_open: Option<usize>,
     avx2: bool,
 ) -> Result<(), E> {
-    if bytes.get(skip_ws(bytes, props_open + 1)) == Some(&b'}') {
-        return Ok(());
-    }
+    let Some(props_open) = props_open.filter(|&p| bytes.get(skip_ws(bytes, p + 1)) != Some(&b'}'))
+    else {
+        return if req_open.is_some_and(|r| bytes.get(skip_ws(bytes, r + 1)) != Some(&b']')) {
+            Err(missing_req_err())
+        } else {
+            Ok(())
+        };
+    };
     let Some(rs) = req_open else {
         return Err(missing_req_err());
     };
@@ -996,8 +1012,8 @@ fn check_raw_props_required<E: SerializeError>(
             small[count] = s;
         }
         count += 1;
-    });
-    if count <= SMALL {
+    })?;
+    let property_count = if count <= SMALL {
         let slice = &small[..count];
         for_each_obj_key(bytes, props_open, avx2, |p| {
             if slice.iter().any(|r| r.eq_json(p, bytes)) {
@@ -1015,14 +1031,18 @@ fn check_raw_props_required<E: SerializeError>(
                 if !found && r.eq_json(p, bytes) {
                     found = true;
                 }
-            });
+            })?;
             if found {
                 Ok(())
             } else {
                 Err(missing_req_err())
             }
         })
+    }?;
+    if property_count != count {
+        return Err(missing_req_err());
     }
+    Ok(())
 }
 
 #[inline(never)]
@@ -1031,7 +1051,7 @@ fn check_props_stack_hash<E: SerializeError>(
     props_open: usize,
     req_open: usize,
     avx2: bool,
-) -> Result<(), E> {
+) -> Result<usize, E> {
     const CAP: usize = 512;
     const MASK: usize = CAP - 1;
     let mut table = [(u32::MAX, 0u32); CAP];
@@ -1049,7 +1069,7 @@ fn check_props_stack_hash<E: SerializeError>(
             idx = (idx + 1) & MASK;
         }
         table[idx] = (s.start as u32, ((s.end as u32) << 1) | u32::from(s.escaped));
-    });
+    })?;
     for_each_obj_key(bytes, props_open, avx2, |prop| {
         let mut idx = (prop.hash(bytes) as usize) & MASK;
         while table[idx].0 != u32::MAX {

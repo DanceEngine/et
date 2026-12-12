@@ -9,6 +9,7 @@ use aelita_types::protocol::ApiProtocol;
 use serde::{Serialize, Serializer, ser::SerializeSeq};
 use serde_json::Value;
 
+use super::document::DocumentData;
 use crate::common::{BackendToolSummaryView, native_compaction_matches_endpoint, non_blank};
 
 #[derive(Serialize)]
@@ -56,7 +57,7 @@ pub(super) struct ToolUseBlockView<'a> {
 pub(super) struct ToolResultBlockView<'a> {
     pub(super) tool_use_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    content: Option<ToolOutputContent<'a>>,
+    content: Option<ToolOutputSeq<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) is_error: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -91,22 +92,17 @@ pub(super) fn classify_thinking<'a>(
 
 impl<'a> ContentBlockView<'a> {
     pub(super) fn tool_result(item: &'a ToolResultItem) -> Self {
-        // 成功且无输出时省略 content。失败结果必须包含文本，媒体由外层用户消息发送。
+        // 失败结果只内嵌文本，媒体由外层用户消息发送。
         let first = item.content.iter().position(|part| match part {
             ToolExecOutput::Text(t) => non_blank(&t.text).is_some(),
             ToolExecOutput::Image(_) => !item.is_error,
             ToolExecOutput::File(f) => !item.is_error && DocumentSourceView::from_file(f).is_some(),
         });
-        let content = match first {
-            Some(start) => Some(ToolOutputContent::Blocks(ToolOutputSeq {
-                parts: &item.content[start..],
-                is_error: item.is_error,
-            })),
-            None if item.is_error => {
-                Some(ToolOutputContent::Failure("Tool failed with no output."))
-            }
-            None => None,
-        };
+        // 没有文本时，is_error 已经表达了失败状态。
+        let content = first.map(|start| ToolOutputSeq {
+            parts: &item.content[start..],
+            is_error: item.is_error,
+        });
         Self::ToolResult(ToolResultBlockView {
             tool_use_id: item.tool_call_id.as_str(),
             content,
@@ -239,7 +235,7 @@ impl<'a> ImageSourceView<'a> {
 #[derive(Serialize)]
 pub(super) struct InlineDocumentSourceView<'a> {
     media_type: &'static str,
-    data: &'a str,
+    data: DocumentData<'a>,
 }
 
 #[derive(Serialize)]
@@ -270,40 +266,30 @@ impl<'a> DocumentSourceView<'a> {
             }
         }
         let raw = file.file_data.as_deref().filter(|s| !s.is_empty())?;
-        match raw.strip_prefix("data:") {
-            Some(rest) => {
-                match rest.split_once(";base64,") {
-                    Some((mime, data)) => {
-                        return (mime.eq_ignore_ascii_case("application/pdf") && !data.is_empty())
-                            .then_some(Self::Base64(InlineDocumentSourceView {
-                                media_type: "application/pdf",
-                                data,
-                            }));
-                    }
-                    None => {
-                        // 非 base64 data URL，尝试按 `text/plain` 解析。
-                    }
-                }
-                match rest.split_once(',') {
-                    Some((meta, data)) => {
-                        let mime = match meta.split(';').next() {
-                            Some(head) => head,
-                            None => meta,
-                        };
-                        return (mime.eq_ignore_ascii_case("text/plain") && !data.is_empty())
-                            .then_some(Self::Text(InlineDocumentSourceView {
-                                media_type: "text/plain",
-                                data,
-                            }));
-                    }
-                    None => {
-                        // 缺少逗号分隔符，回退到文件扩展名判定。
-                    }
-                }
+        // 流式记录也可能以 data: 开头。没有分隔逗号时按普通文件处理。
+        if raw
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+            && let Some((meta, body)) = raw.get(5..)?.split_once(',')
+        {
+            let media_type = meta.split(';').next()?.trim();
+            let base64 = meta
+                .rsplit_once(';')
+                .is_some_and(|(_, flag)| flag.trim().eq_ignore_ascii_case("base64"));
+            // PDF 的 data 字段要 Base64 文本。纯文本来源要解码后的正文，省略媒体类型时也按纯文本处理。
+            if media_type.eq_ignore_ascii_case("application/pdf") && base64 {
+                return Some(Self::Base64(InlineDocumentSourceView {
+                    media_type: "application/pdf",
+                    data: DocumentData::from_url(body, false)?,
+                }));
             }
-            None => {
-                // 非 data URL，按文件扩展名判定。
+            if media_type.is_empty() || media_type.eq_ignore_ascii_case("text/plain") {
+                return Some(Self::Text(InlineDocumentSourceView {
+                    media_type: "text/plain",
+                    data: DocumentData::from_url(body, base64)?,
+                }));
             }
+            return None;
         }
         let ext = file
             .filename
@@ -316,22 +302,15 @@ impl<'a> DocumentSourceView<'a> {
         {
             return Some(Self::Text(InlineDocumentSourceView {
                 media_type: "text/plain",
-                data: raw,
+                data: DocumentData::Raw(raw),
             }));
         }
         ext.eq_ignore_ascii_case("pdf")
             .then_some(Self::Base64(InlineDocumentSourceView {
                 media_type: "application/pdf",
-                data: raw,
+                data: DocumentData::Raw(raw),
             }))
     }
-}
-
-#[derive(Serialize)]
-#[serde(untagged)]
-enum ToolOutputContent<'a> {
-    Failure(&'static str),
-    Blocks(ToolOutputSeq<'a>),
 }
 
 struct ToolOutputSeq<'a> {
