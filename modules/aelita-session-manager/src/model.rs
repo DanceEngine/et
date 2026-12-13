@@ -1,0 +1,114 @@
+//! 由宿主保存的恢复起点、一次性运行资源和管理结果。
+
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::sync::Arc;
+
+use aelita_absolute_path::AbsolutePathBuf;
+use aelita_events::SessionOrigin;
+use aelita_session::{AnswerBoundary, SessionConfig, SessionError, SessionExit, SessionRuntime};
+use aelita_types::id::{ChannelCapacity, SessionId, TurnIndex};
+use aelita_types::protocol::Usage;
+use thiserror::Error;
+
+use crate::SessionRouter;
+
+/// 管理请求、唤醒入口和管理器已接收待投消息的独立上限。
+#[derive(Debug, Clone, Copy)]
+pub struct ManagerLimits {
+    pub commands: ChannelCapacity,
+    pub wake: ChannelCapacity,
+    pub pending_total: ChannelCapacity,
+    pub pending_per_session: ChannelCapacity,
+}
+
+/// 新建时将资源一次性移交给会话。
+pub struct CreateSession<C> {
+    pub id: SessionId,
+    pub config: SessionConfig,
+    pub runtime: SessionRuntime<C>,
+}
+
+/// 每次正常退出后更新的恢复起点。在线期间的实时进度由宿主从事件流获取。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionRecord {
+    pub session_id: SessionId,
+    pub context_path: AbsolutePathBuf,
+    pub origin: SessionOrigin,
+    pub next_turn: TurnIndex,
+    pub total_usage: Usage,
+}
+
+/// 每次恢复独立装配。宿主应在返回前接好事件消费者。
+pub struct PreparedSession<C> {
+    pub config: SessionConfig,
+    pub runtime: SessionRuntime<C>,
+    pub answers: Vec<AnswerBoundary>,
+}
+
+/// 宿主提供配置、工具与观测资源，管理器负责调用 `Session::resume`。
+pub trait SessionFactory: Send + Sync + 'static {
+    type Context: Send + 'static;
+    type Error: Error + Send + Sync + 'static;
+
+    /// 使用登记路径装配新的运行资源。不同 ID 可并发准备，事件接收端由宿主持有。
+    fn prepare(
+        &self,
+        record: &SessionRecord,
+        router: SessionRouter,
+    ) -> impl Future<Output = Result<PreparedSession<Self::Context>, Self::Error>> + Send;
+}
+
+/// 不同发件方可同时等候同一次启动或退出，共享原始错误链。
+#[derive(Debug, Clone, Error)]
+pub enum ManagerError {
+    #[error("未登记会话 {0}")]
+    UnknownSession(SessionId),
+    #[error("会话 {0} 已登记")]
+    AlreadyRegistered(SessionId),
+    #[error("上下文路径 {path} 已绑定至会话 {0}", path = .1.display())]
+    PathInUse(SessionId, AbsolutePathBuf),
+    #[error("恢复路径 {} 与登记路径 {} 不符", .1.display(), .0.display())]
+    PathMismatch(AbsolutePathBuf, AbsolutePathBuf),
+    #[error("会话 {0} 当前不能卸载")]
+    CannotUnload(SessionId),
+    #[error("会话 {0} 正在关闭")]
+    Closing(SessionId),
+    #[error("管理器正在关闭")]
+    ShuttingDown,
+    #[error("管理任务未能返回结果")]
+    ManagerStopped,
+    #[error("唤醒待投队列已满")]
+    WakeQueueFull,
+    #[error("目标输入通道已关闭")]
+    Undelivered,
+    #[error("装配会话资源失败，{0}")]
+    PrepareFailed(#[source] Arc<dyn Error + Send + Sync>),
+    #[error("会话启动失败，{0}")]
+    StartFailed(#[source] Arc<SessionError>),
+    #[error("会话退出失败，{0}")]
+    ExitFailed(#[source] Arc<SessionError>),
+}
+
+#[derive(Debug)]
+pub enum SessionState {
+    Dormant,
+    Starting,
+    Draining,
+    Online,
+    Unloading,
+    Closing,
+    Failed(ManagerError),
+}
+
+/// 当前管理状态。运行时忙闲、权限和历史尾部由会话的 Status 返回。
+#[derive(Debug)]
+pub struct SessionInfo {
+    pub record: SessionRecord,
+    pub state: SessionState,
+    /// 尚未交给目标邮箱的输入数，不含目标已受理的队列操作。
+    pub pending: usize,
+}
+
+/// 按会话 ID 汇总关停时仍在运行、启动或退出中的实例及保存的故障。
+pub type ShutdownReport = BTreeMap<SessionId, Result<Arc<SessionExit>, ManagerError>>;

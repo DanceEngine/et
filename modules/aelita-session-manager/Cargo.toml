@@ -1,0 +1,35 @@
+[package]
+name = "aelita-session-manager"
+version = "0.1.0"
+edition.workspace = true
+description = "顶层会话生命周期管理与按 ID 投递、唤醒"
+
+[dependencies]
+aelita-absolute-path.workspace = true
+aelita-agent-loop.workspace = true
+aelita-events.workspace = true
+aelita-session.workspace = true
+aelita-types.workspace = true
+arc-swap.workspace = true
+futures.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }
+tracing.workspace = true
+
+[dev-dependencies]
+aelita-compaction.workspace = true
+aelita-hooks.workspace = true
+aelita-permission.workspace = true
+aelita-sampler.workspace = true
+aelita-tool-executor.workspace = true
+aelita-tools.workspace = true
+dotenvy = "0.15.7"
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["time"] }
+tokio-util.workspace = true
+
+[lints]
+workspace = true
