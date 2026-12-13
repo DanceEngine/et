@@ -29,7 +29,7 @@ use aelita_session_manager::{
     SessionState,
 };
 use aelita_types::context::{Context, ConversationItem};
-use aelita_types::id::{HookName, SessionId, TurnIndex};
+use aelita_types::id::{HookName, PromptId, SessionId, TurnIndex};
 use aelita_types::protocol::Usage;
 use futures::poll;
 use tokio::sync::{mpsc, oneshot};
@@ -383,6 +383,18 @@ async fn shutdown_rejects_unsubmitted_mail_and_joins_late_activation() {
     host.stop().await;
 }
 
+fn assert_duplicate_rejected(history: &[Event], prompt_id: PromptId) {
+    assert!(history.iter().any(|event| {
+        let Event::PromptRejected(item) = event else {
+            return false;
+        };
+        let PromptRejection::Queue(change) = &item.reason else {
+            return false;
+        };
+        item.prompt_id == prompt_id && change.action == PromptAction::Push
+    }));
+}
+
 #[tokio::test]
 async fn session_rejects_empty_edits_and_reports_duplicate_ids_after_acceptance() {
     let (host, manager) = Host::start(limits());
@@ -418,15 +430,7 @@ async fn session_rejects_empty_edits_and_reports_duplicate_ids_after_acceptance(
         Receipt::Queued
     );
     let (history, _) = finished(&mut events, WAIT).await;
-    assert!(history.iter().any(|event| {
-        let Event::PromptRejected(item) = event else {
-            return false;
-        };
-        let PromptRejection::Queue(change) = &item.reason else {
-            return false;
-        };
-        item.prompt_id == prompt_id && change.action == PromptAction::Push
-    }));
+    assert_duplicate_rejected(&history, prompt_id);
     assert_eq!(host.window(id), saved);
 
     // 宿主放下管理入口后，仍在外部持有的邮箱和路由器都不能延长实例寿命。

@@ -54,7 +54,9 @@ let exit = handle.join().await?;
 
 到期时 Actor 复查待办，同时取得两条邮箱的全部容量再关停。尚未投递的预约也能阻止卸载。空闲回收只发布 `SessionEvicted(IdleTimeout)`，不触发 `on_session_end` 或 `SessionClosed`。实例的 `SessionExit.reason` 沿用 `HostShutdown`，宿主以观测事件区分空闲回收与会话关闭。
 
-宿主持续消费观测事件，并在恢复时交还轮次、用量、回答边界及运行配置。已写入窗口的未答历史可以通过 `Continue` 继续。
+自动卸载时，`SessionExit.idle` 带回原输入队列和已确认的回答边界。管理器会自动交接。独立宿主为同一会话填好轮次、用量和运行配置后，先执行 `let launch = Session::prepare_resume(options, config, runtime).await?`，成功后再调用 `launch.start(exit.idle)`。准备失败时仍可用原状态重试。
+
+这些记录只在进程内保留。唤醒时沿用原队列拒绝已领取的输入 ID，回答边界按当前窗口重新校验。已写入窗口的未答历史可以通过 `Continue` 继续。
 
 ## 创建分支
 

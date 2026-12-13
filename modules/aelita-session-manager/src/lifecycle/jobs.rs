@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use aelita_session::{
-    ActorHandle, MailAddr, ResumeOptions, Session, SessionError, SessionExit, SessionMail,
+    ActorHandle, IdleState, MailAddr, ResumeOptions, Session, SessionError, SessionExit,
+    SessionLaunch, SessionMail,
 };
 use aelita_types::id::SessionId;
 use futures::future::BoxFuture;
@@ -13,8 +14,8 @@ use tokio::sync::mpsc::{OwnedPermit, Sender};
 use crate::manager::Reply;
 use crate::{ManagerError, PreparedSession, SessionFactory, SessionRecord, SessionRouter};
 
-type Started = Result<(MailAddr, ActorHandle), ManagerError>;
-pub(super) type Exited = Result<Arc<SessionExit>, ManagerError>;
+pub(super) type Started = Result<(MailAddr, ActorHandle), (ManagerError, Option<Box<IdleState>>)>;
+pub(super) type Exited = Result<SessionExit, ManagerError>;
 pub(super) type Jobs = FuturesUnordered<BoxFuture<'static, Completion>>;
 
 pub(super) enum Completion {
@@ -30,28 +31,25 @@ pub(super) enum Completion {
 }
 
 /// 隔离宿主装配及启动 Hook 的任务失败，管理器仍能回收同 ID 的全部等待者。
-pub(super) fn start(
-    jobs: &Jobs,
-    id: SessionId,
-    launch: impl Future<Output = Started> + Send + 'static,
-) {
+pub(super) fn start<T: Send + 'static>(
+    launch: impl Future<Output = Result<T, ManagerError>> + Send + 'static,
+) -> impl Future<Output = Result<T, ManagerError>> {
     let task = tokio::spawn(launch);
-    jobs.push(Box::pin(async move {
-        let result = match task.await {
+    async move {
+        match task.await {
             Ok(outcome) => outcome,
             Err(error) => Err(ManagerError::StartFailed(Arc::new(SessionError::Task(
                 error,
             )))),
-        };
-        Completion::Started(id, result)
-    }));
+        }
+    }
 }
 
-pub(super) async fn restore(
-    factory: Arc<impl SessionFactory>,
+pub(super) async fn restore<F: SessionFactory>(
+    factory: Arc<F>,
     record: Arc<SessionRecord>,
     router: SessionRouter,
-) -> Started {
+) -> Result<SessionLaunch<F::Context>, ManagerError> {
     let PreparedSession {
         config,
         runtime,
@@ -73,7 +71,7 @@ pub(super) async fn restore(
         total_usage: record.total_usage,
         answers,
     };
-    Session::resume(options, config, runtime)
+    Session::prepare_resume(options, config, runtime)
         .await
         .map_err(|error| ManagerError::StartFailed(Arc::new(error)))
 }
@@ -108,7 +106,6 @@ pub(super) fn wait_exit(
     jobs.push(Box::pin(async move {
         let outcome = exit
             .await
-            .map(Arc::new)
             .map_err(|error| ManagerError::ExitFailed(Arc::new(error)));
         Completion::Exited(id, outcome)
     }));

@@ -24,5 +24,5 @@ pub use mode::{
     ModeAction, ModeExtension, ModeInput, ModeRequest, ModeRewind, ModeStatus, ModeStop,
     SessionMode,
 };
-pub use session::{ResumeOptions, Session, SessionError, SessionExit};
+pub use session::{IdleState, ResumeOptions, Session, SessionError, SessionExit, SessionLaunch};
 pub use storage::StorageError;

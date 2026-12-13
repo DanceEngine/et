@@ -20,7 +20,6 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinError;
 use tokio_util::sync::CancellationToken;
 
-use crate::history::retain_answers;
 use crate::session_loop::{self, Inbox};
 use crate::storage::{self, WriteMode};
 use crate::{ActorHandle, AnswerBoundary, MailAddr, SessionConfig, SessionRuntime, StorageError};
@@ -54,6 +53,13 @@ pub struct Session {
     pub(crate) encoded_len: usize,
 }
 
+/// 仅在空闲回收时交还给同一会话。队列没有待办，仍保存已领取的输入身份。
+#[derive(Debug)]
+pub struct IdleState {
+    pub(crate) prompts: PromptQueue,
+    pub(crate) answers: Vec<AnswerBoundary>,
+}
+
 #[derive(Debug)]
 pub struct SessionExit {
     pub session_id: SessionId,
@@ -61,6 +67,17 @@ pub struct SessionExit {
     pub reason: SessionCloseReason,
     pub next_turn: TurnIndex,
     pub total_usage: Usage,
+    pub idle: Option<Box<IdleState>>,
+}
+
+/// 窗口、启动 Hook 和写盘均已完成，宿主此时才能移交唯一的空闲状态。
+pub struct SessionLaunch<C> {
+    session: Box<Session>,
+    config: SessionConfig,
+    runtime: SessionRuntime<C>,
+    events: Vec<Event>,
+    addr: MailAddr,
+    inbox: Inbox,
 }
 
 #[derive(Debug, Error)]
@@ -93,7 +110,7 @@ impl Session {
         config: SessionConfig,
         runtime: SessionRuntime<C>,
     ) -> Result<(MailAddr, ActorHandle), SessionError> {
-        start(
+        let launch = prepare(
             ResumeOptions::new(id),
             Context::new(),
             SessionStartSource::Create,
@@ -101,7 +118,8 @@ impl Session {
             config,
             runtime,
         )
-        .await
+        .await?;
+        Ok(launch.start(None))
     }
 
     /// 身份、来源和可选计数由发件方提供。磁盘只保存当前 Context。
@@ -110,13 +128,23 @@ impl Session {
         config: SessionConfig,
         runtime: SessionRuntime<C>,
     ) -> Result<(MailAddr, ActorHandle), SessionError> {
+        let launch = Self::prepare_resume(options, config, runtime).await?;
+        Ok(launch.start(None))
+    }
+
+    /// 同进程唤醒时先准备新实例，失败后宿主仍持有原队列和回答边界。
+    pub async fn prepare_resume<C: Send + 'static>(
+        options: ResumeOptions,
+        config: SessionConfig,
+        runtime: SessionRuntime<C>,
+    ) -> Result<SessionLaunch<C>, SessionError> {
         let mut context = storage::load(config.context_path.clone()).await?;
         let mut items = context.into_conversations();
         let pairs = repair_tool_pairs(&mut items);
         let head = ensure_valid_head(&mut items, (runtime.now)());
         let repaired = head || pairs.total_changes() != 0;
         context = Context::from_conversations(items);
-        start(
+        prepare(
             options,
             context,
             SessionStartSource::Resume,
@@ -128,15 +156,14 @@ impl Session {
     }
 }
 
-async fn start<C: Send + 'static>(
-    mut options: ResumeOptions,
+async fn prepare<C: Send + 'static>(
+    options: ResumeOptions,
     context: Context,
     source: SessionStartSource,
     repaired: bool,
     config: SessionConfig,
     mut runtime: SessionRuntime<C>,
-) -> Result<(MailAddr, ActorHandle), SessionError> {
-    retain_answers(&context, &mut options.answers);
+) -> Result<SessionLaunch<C>, SessionError> {
     // 保持启动和常驻任务中的会话句柄大小固定，避免两个 Future 内联整份 LoopState。
     let mut session = Box::new(Session {
         id: options.session_id,
@@ -235,19 +262,39 @@ async fn start<C: Send + 'static>(
                 .len();
     }
     let (addr, inbox) = Inbox::open(&config, !create);
-    let shutdown = inbox.stop.clone().drop_guard();
-    let (idle_timeout, policy) = watch::channel(None);
-    let task = tokio::spawn(session_loop::run(
-        session, config, runtime, inbox, events, policy,
-    ));
-    Ok((
+    Ok(SessionLaunch {
+        session,
+        config,
+        runtime,
+        events,
         addr,
-        ActorHandle {
-            shutdown,
-            idle_timeout,
-            task,
-        },
-    ))
+        inbox,
+    })
+}
+
+impl<C: Send + 'static> SessionLaunch<C> {
+    /// 仅接回同一会话上次自动卸载的状态，首次加载传 None。
+    pub fn start(self, idle: Option<Box<IdleState>>) -> (MailAddr, ActorHandle) {
+        let shutdown = self.inbox.stop.clone().drop_guard();
+        let (idle_timeout, policy) = watch::channel(None);
+        let task = tokio::spawn(session_loop::run(
+            self.session,
+            self.config,
+            self.runtime,
+            self.inbox,
+            self.events,
+            policy,
+            idle,
+        ));
+        (
+            self.addr,
+            ActorHandle {
+                shutdown,
+                idle_timeout,
+                task,
+            },
+        )
+    }
 }
 
 /// 等待容量时允许关闭打断，仍优先交付已经有空位的事件。

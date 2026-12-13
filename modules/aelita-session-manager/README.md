@@ -60,7 +60,9 @@ manager.set_idle_timeout(id, None).await?;
 let addr = manager.resume(id).await?;
 ```
 
-设置策略本身不会唤醒会话。管理器在交接待投输入并发布地址后启用策略。[Session](../aelita-session/README.md)在空闲边界核对待办、模式和邮箱预约。进入 `Unloading` 后，来信等待旧实例交付 `SessionEvicted(IdleTimeout)` 并返回退出结果。无人等待时回到 `Dormant`，有来信或打开请求时从新起点恢复一次。宿主通过 `SessionFactory` 重建运行资源和回答边界。
+设置策略本身不会唤醒会话。管理器在交接待投输入并发布地址后启用策略。[Session](../aelita-session/README.md)在空闲边界核对待办、模式和邮箱预约。进入 `Unloading` 后，来信等待旧实例交付 `SessionEvicted(IdleTimeout)` 并返回退出结果。无人等待时回到 `Dormant`，有来信或打开请求时从新起点恢复一次。
+
+同一登记自动卸载后，管理器保留原队列的去重记录和已确认的回答边界。`SessionFactory` 只需重建运行资源，无需回放这些边界。唤醒失败后可重试，关闭登记时释放这些记录。
 
 ### 限时关停
 
@@ -124,7 +126,7 @@ Team 层维护成员到 `SessionId` 的映射、可通信范围和任务归属�
 - **按需分配**。创建命令通过 `Box<CreateSession<C>>` 移交配置和运行资源。管理循环只读取身份和路径，启动任务接管整份资源。这样可以限制管理通道每个槽位和等待入队的 Future 大小。目标邮箱有空位时直接投递，取得槽位后才创建受理回执。
 - **同一目标共用一次恢复**。`Dormant` 收到首封信后进入 `Starting`。装配完成后先以 `Draining` 交接已收输入，再发布为 `Online`。卸载期间的来信等旧实例退出后再恢复。`Closing` 拒绝新信。`Failed` 保留退出错误，等待宿主提供已确认的恢复起点。
 - **有界等待**。`ManagerLimits` 中的 `commands` 和 `wake` 分别限制管理、唤醒入口，`pending_total` 和 `pending_per_session` 限制尚未交接的总量与单目标数量。在线路径等待目标邮箱容量，唤醒入口或待投额度已满时返回 `WakeQueueFull`。
-- **由宿主提供恢复资源**。[SessionFactory](src/model.rs) 根据 `SessionRecord` 和路由器构造 `PreparedSession`。使用登记的同一窗口路径，提供运行资源和已确认的回答边界，并在返回前接好事件消费者。进程重启后，宿主从持久记录重新执行 `register`。工作窗口保存上下文，管理器的待投队列只存在于内存中。
+- **由宿主提供恢复资源**。[SessionFactory](src/model.rs) 根据 `SessionRecord` 和路由器构造 `PreparedSession`。使用登记的同一窗口路径，提供运行资源，可补充已确认的回答边界，并在返回前接好事件消费者。进程重启后，宿主从持久记录重新执行 `register`。工作窗口保存上下文，管理器的待投队列只存在于内存中。
 - **显式释放实例**。`busy == false` 只表示查询时没有正在运行的循环。`unload` 可能中止已受理但尚未写入工作窗口的输入，宿主负责协调卸载时机。
 
 ## 验证入口

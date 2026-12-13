@@ -21,7 +21,7 @@ use aelita_sampler::{
     AuthScheme, CredentialSource, Endpoint, EndpointUrl, MaxRequestBytes, ProtocolDecodeContext,
     RequestOptions, SamplerActor, SamplerActorConfig, SamplerMailAddr, SecretToken,
 };
-use aelita_session::{RunConfig, SessionConfig, SessionMode, SessionRuntime};
+use aelita_session::{AnswerBoundary, RunConfig, SessionConfig, SessionMode, SessionRuntime};
 use aelita_session_manager::{
     CreateSession, ManagerLimits, PreparedSession, SessionFactory, SessionManager, SessionRecord,
     SessionRouter,
@@ -342,11 +342,20 @@ impl Host {
     }
 
     pub fn activate(&self, request: Activation, sampling: Sampling) -> ObservationReceiver {
+        self.activate_with_answers(request, sampling, Vec::new())
+    }
+
+    pub fn activate_with_answers(
+        &self,
+        request: Activation,
+        sampling: Sampling,
+        answers: Vec<AnswerBoundary>,
+    ) -> ObservationReceiver {
         let (runtime, events) = self.runtime();
         let prepared = PreparedSession {
             config: config(request.record.context_path, sampling),
             runtime,
-            answers: Vec::new(),
+            answers,
         };
         assert!(request.resources.send(prepared).is_ok());
         events

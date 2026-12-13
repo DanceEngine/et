@@ -1,7 +1,14 @@
 //! 通过宿主入口核对登记、分支落盘、生命周期通知和限时关停。
 
+use std::num::NonZeroUsize;
+
 use aelita_events::SessionEvictReason;
+use aelita_session::AnswerBoundary;
 use aelita_session_manager::{ForkSession, LifecycleEvent, ShutdownOutcome, ShutdownPhase};
+use aelita_types::basic_types::ContentBlock;
+use aelita_types::context::{AssistantItem, UserItem};
+use aelita_types::id::{ModelId, ResponseId};
+use aelita_types::protocol::ReasoningEffort;
 use tokio::sync::broadcast::{Receiver, error::RecvError};
 
 use super::*;
@@ -16,6 +23,136 @@ async fn state(events: &mut Receiver<LifecycleEvent>, expected: SessionId) -> Se
     };
     assert_eq!(id, expected);
     state
+}
+
+/// 等待真实退出和登记交接，再按重新接入流程关闭计时。
+async fn wait_for_idle_unload(manager: &SessionManager<()>, id: SessionId) {
+    let mut changes = manager.subscribe();
+    manager
+        .set_idle_timeout(id, Some(Duration::ZERO))
+        .await
+        .unwrap();
+    let SessionState::Unloading = state(&mut changes, id).await else {
+        panic!("未开始空闲卸载")
+    };
+    let SessionState::Dormant = state(&mut changes, id).await else {
+        panic!("未完成空闲卸载")
+    };
+    manager.set_idle_timeout(id, None).await.unwrap();
+}
+
+#[tokio::test]
+async fn idle_resume_rejects_a_consumed_prompt_even_after_a_failed_wake() {
+    let (mut host, manager) = Host::start(limits());
+    let id = SessionId::now_v7();
+    let router = manager.router();
+    let (create, mut events) = host.create(id, Sampling::Limited);
+    manager.create(create).await.unwrap();
+    let input = question(FIRST);
+    let prompt_id = input.prompt.id;
+    let retry = QueuedPrompt {
+        prompt: input.prompt.clone(),
+        follow_up: input.follow_up,
+    };
+    router.send_prompt(id, input).await.unwrap();
+    finished(&mut events, WAIT).await;
+    let saved = host.window(id);
+    assert_eq!(saved.len(), 1);
+    wait_for_idle_unload(&manager, id).await;
+
+    // 宿主装配失败后，原登记仍可唤醒，重复输入仍应由原队列拒绝。
+    let mut opening = Box::pin(manager.resume(id));
+    assert!(poll!(&mut opening).is_pending());
+    drop(host.activation(id).await);
+    let Err(ManagerError::PrepareFailed(_)) = opening.await else {
+        panic!("装配中止后意外启动")
+    };
+    let mut sending = Box::pin(router.send_prompt(id, retry));
+    assert!(poll!(&mut sending).is_pending());
+    let boot = host.activation(id).await;
+    let mut resumed = host.activate(boot, Sampling::Limited);
+    assert_eq!(sending.await.unwrap(), Receipt::Queued);
+    let (log, _) = finished(&mut resumed, WAIT).await;
+    assert_eq!(host.window(id), saved, "重复投递改变了已提交的工作窗口");
+    assert_duplicate_rejected(&log, prompt_id);
+    manager.shutdown().await.unwrap();
+    host.stop().await;
+}
+
+/// 用同一份协议录制中的请求和回答生成一组宿主已确认的历史。
+fn recorded_turn(name: &str) -> (AnswerBoundary, [ConversationItem; 2]) {
+    let sample = host::recorded(name);
+    let model = sample.pointer("/response/model").unwrap().as_str().unwrap();
+    let text = sample
+        .pointer("/response/choices/0/message/content")
+        .unwrap()
+        .as_str()
+        .unwrap();
+    let prompt = question(name).prompt;
+    let answer = AnswerBoundary {
+        first: prompt.id,
+        last: prompt.id,
+        response_id: ResponseId::now_v7(),
+    };
+    let user = ConversationItem::User(UserItem::from_prompt(prompt));
+    let reply = ConversationItem::Assistant(AssistantItem::new(
+        answer.response_id,
+        host::now(),
+        ModelId::try_new(Arc::from(model)).unwrap(),
+        ReasoningEffort::None,
+        vec![ContentBlock::text(text, None)],
+    ));
+    (answer, [user, reply])
+}
+
+#[tokio::test]
+async fn idle_resume_keeps_confirmed_fork_ranges_without_host_replay() {
+    let (mut host, manager) = Host::start(limits());
+    let id = SessionId::now_v7();
+    let (first, earlier) = recorded_turn(FIRST);
+    let (second, later) = recorded_turn(SECOND);
+    let window = Context::from_conversations(earlier.into_iter().chain(later).collect());
+    fs::write(
+        host.path(id).as_path(),
+        serde_json::to_vec(&window).unwrap(),
+    )
+    .unwrap();
+    manager
+        .register(SessionRecord {
+            session_id: id,
+            context_path: host.path(id),
+            origin: SessionOrigin::Created,
+            next_turn: TurnIndex::new(2),
+            total_usage: Usage::default(),
+        })
+        .await
+        .unwrap();
+    let mut opening = Box::pin(manager.resume(id));
+    assert!(poll!(&mut opening).is_pending());
+    let boot = host.activation(id).await;
+    let _events = host.activate_with_answers(boot, Sampling::Limited, vec![first, second]);
+    opening.await.unwrap();
+
+    // 仅首次加载提供边界。两次由分支唤醒，分别截取第一组和最后一组。
+    wait_for_idle_unload(&manager, id).await;
+    let (earlier, later) = window.conversations().split_at(2);
+    for (range, expected) in [
+        (ForkRange::ThroughPrompt(first.last), earlier),
+        (ForkRange::LastTurns(NonZeroUsize::MIN), later),
+    ] {
+        let target = SessionId::now_v7();
+        let mut fork = branch(&host, id, target);
+        fork.request.range = range;
+        let mut copying = Box::pin(manager.fork(fork));
+        assert!(poll!(&mut copying).is_pending());
+        let boot = host.activation(id).await;
+        let _resumed = host.activate(boot, Sampling::Limited);
+        copying.await.unwrap();
+        assert_eq!(host.window(target).conversations(), expected);
+        wait_for_idle_unload(&manager, id).await;
+    }
+    manager.shutdown().await.unwrap();
+    host.stop().await;
 }
 
 #[tokio::test]

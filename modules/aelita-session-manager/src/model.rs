@@ -56,10 +56,11 @@ pub struct SessionRecord {
 pub struct PreparedSession<C> {
     pub config: SessionConfig,
     pub runtime: SessionRuntime<C>,
+    /// 宿主可补充已确认的回答边界。同一登记自动卸载时已有的边界由管理器交接。
     pub answers: Vec<AnswerBoundary>,
 }
 
-/// 宿主提供配置、工具与观测资源，管理器负责调用 `Session::resume`。
+/// 宿主提供配置、工具与观测资源，管理器负责恢复会话。
 pub trait SessionFactory: Send + Sync + 'static {
     type Context: Send + 'static;
     type Error: Error + Send + Sync + 'static;

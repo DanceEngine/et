@@ -117,6 +117,11 @@ impl<F: SessionFactory> Registry<F> {
         let Some(mut entry) = self.entries.remove(&id) else {
             return;
         };
+        // 退出回执可由多方共享，队列与回答边界只归原登记持有。
+        let result = result.map(|mut exit| {
+            entry.idle = exit.idle.take();
+            Arc::new(exit)
+        });
         match entry.unload.take() {
             Some(tx) => reply(tx, result.clone()),
             None => {

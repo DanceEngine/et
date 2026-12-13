@@ -10,7 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aelita_absolute_path::AbsolutePathBuf;
-use aelita_session::{ActorHandle, MailAddr, ResumeOptions, Session, SessionExit, SessionMail};
+use aelita_session::{
+    ActorHandle, IdleState, MailAddr, ResumeOptions, Session, SessionExit, SessionMail,
+};
 use aelita_types::id::SessionId;
 use futures::StreamExt;
 use smallvec::SmallVec;
@@ -47,6 +49,7 @@ struct Entry {
     record: Arc<SessionRecord>,
     stage: Stage,
     idle_timeout: Option<Duration>,
+    idle: Option<Box<IdleState>>,
     // 首个打开请求随登记保存，只有并发打开同一目标才需要额外空间。
     opens: SmallVec<[Reply<MailAddr>; 1]>,
     pending: VecDeque<WakeRequest>,
@@ -282,6 +285,7 @@ impl<F: SessionFactory> Registry<F> {
             record,
             stage,
             idle_timeout: None,
+            idle: None,
             opens: SmallVec::new(),
             pending: VecDeque::new(),
             unload: None,
@@ -311,7 +315,7 @@ impl<F: SessionFactory> Registry<F> {
             Ok(entry) => entry.opens.push(tx),
             Err(error) => return reply(tx, Err(error)),
         }
-        jobs::start(&self.jobs, id, async move {
+        let launch = jobs::start(async move {
             // 启动任务取得整份资源，管理循环只读取登记所需的身份与窗口路径。
             let CreateSession {
                 id,
@@ -322,6 +326,9 @@ impl<F: SessionFactory> Registry<F> {
                 .await
                 .map_err(|error| ManagerError::StartFailed(Arc::new(error)))
         });
+        self.jobs.push(Box::pin(async move {
+            Completion::Started(id, launch.await.map_err(|error| (error, None)))
+        }));
     }
 
     /// 显式打开与按 ID 投递共享启动占位。先保存首封信，再调度恢复。
@@ -385,12 +392,21 @@ impl<F: SessionFactory> Registry<F> {
     ) {
         entry.stage = Stage::Resuming;
         entry.announce(events);
-        let launch = jobs::restore(
+        let id = entry.record.session_id;
+        let launch = jobs::start(jobs::restore(
             Arc::clone(factory),
             Arc::clone(&entry.record),
             router.clone(),
-        );
-        jobs::start(jobs, entry.record.session_id, launch);
+        ));
+        // 原队列留在启动任务之外，装配或启动 Hook 失败时随错误归还登记。
+        let idle = entry.idle.take();
+        jobs.push(Box::pin(async move {
+            let result = match launch.await {
+                Ok(session) => Ok(session.start(idle)),
+                Err(error) => Err((error, idle)),
+            };
+            Completion::Started(id, result)
+        }));
     }
 
     /// 卸载或复制完成后，只有已经收到打开请求或待投输入才需要启动下一实例。
@@ -431,7 +447,7 @@ impl<F: SessionFactory> Registry<F> {
         }
     }
 
-    fn started(&mut self, id: SessionId, result: Result<(MailAddr, ActorHandle), ManagerError>) {
+    fn started(&mut self, id: SessionId, result: jobs::Started) {
         let Some(entry) = self.entries.get_mut(&id) else {
             return;
         };
@@ -443,7 +459,7 @@ impl<F: SessionFactory> Registry<F> {
                         entry.stage = Stage::Closing(ShutdownPhase::Exiting);
                         jobs::wait_exit(&self.jobs, id, handle.close());
                     }
-                    Err(error) => self.exited(id, Err(error)),
+                    Err((error, _idle)) => self.exited(id, Err(error)),
                 };
             }
             Stage::Creating | Stage::Resuming => {
@@ -456,10 +472,11 @@ impl<F: SessionFactory> Registry<F> {
             | Stage::Unloading => return,
         }
         match result {
-            Err(error) => {
+            Err((error, idle)) => {
                 entry.reject(&error, &mut self.pending);
                 notify(&self.events, LifecycleEvent::OperationFailed(id, error));
                 let Stage::Creating = entry.stage else {
+                    entry.idle = idle;
                     entry.stage = Stage::Dormant;
                     entry.announce(&self.events);
                     return;

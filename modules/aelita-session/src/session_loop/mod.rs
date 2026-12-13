@@ -12,8 +12,9 @@ use tokio::sync::watch;
 
 use self::state::Action;
 pub(crate) use self::state::Inbox;
+use crate::history::retain_answers;
 use crate::session::publish;
-use crate::{Session, SessionConfig, SessionError, SessionExit, SessionRuntime};
+use crate::{IdleState, Session, SessionConfig, SessionError, SessionExit, SessionRuntime};
 
 pub(crate) async fn run<C: Send + 'static>(
     mut session: Box<Session>,
@@ -22,7 +23,20 @@ pub(crate) async fn run<C: Send + 'static>(
     mut inbox: Inbox,
     initial: Vec<Event>,
     mut idle_timeout: watch::Receiver<Option<Duration>>,
+    idle: Option<Box<IdleState>>,
 ) -> Result<SessionExit, SessionError> {
+    // 在处理首封邮件前接回原队列。宿主补充的边界与旧边界一起按当前窗口校验。
+    match idle {
+        Some(mut idle) => {
+            session.state.prompts = idle.prompts;
+            idle.answers.extend(session.answers);
+            session.answers = idle.answers;
+        }
+        None => {
+            // 新建和首次加载只使用宿主提供的起点。
+        }
+    }
+    retain_answers(&session.state.context, &mut session.answers);
     let result: Result<Option<SessionEvictReason>, SessionError> = async {
         for event in initial {
             publish(&runtime.events, &inbox.stop, event).await?;
@@ -89,12 +103,18 @@ pub(crate) async fn run<C: Send + 'static>(
         }
     };
     let delivered = publish(&runtime.events, &inbox.stop, event).await;
-    result?;
+    let eviction = result?;
     delivered?;
     Ok(SessionExit {
         session_id: session.id,
         reason,
         next_turn: session.state.next_turn,
         total_usage,
+        idle: eviction.map(|_| {
+            Box::new(IdleState {
+                prompts: session.state.prompts,
+                answers: session.answers,
+            })
+        }),
     })
 }
