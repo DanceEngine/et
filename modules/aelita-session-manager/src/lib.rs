@@ -17,9 +17,9 @@ mod manager;
 mod model;
 mod router;
 
-pub use manager::SessionManager;
+pub use manager::{PendingShutdown, SessionManager, ShutdownOutcome};
 pub use model::{
-    CreateSession, ManagerError, ManagerLimits, PreparedSession, SessionFactory, SessionInfo,
-    SessionRecord, SessionState, ShutdownReport,
+    CreateSession, ForkSession, LifecycleEvent, ManagerError, ManagerLimits, PreparedSession,
+    SessionFactory, SessionInfo, SessionRecord, SessionState, ShutdownPhase, ShutdownReport,
 };
 pub use router::{SendFailure, SendPromptError, SessionRouter};

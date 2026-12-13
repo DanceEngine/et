@@ -1,5 +1,6 @@
 //! 管理循环独占登记、路径绑定及待投队列。异步任务只返回结果，不能改表。
 
+mod fork;
 mod jobs;
 mod stop;
 
@@ -12,13 +13,14 @@ use aelita_session::{ActorHandle, MailAddr, ResumeOptions, Session, SessionExit,
 use aelita_types::id::SessionId;
 use futures::StreamExt;
 use smallvec::SmallVec;
+use tokio::sync::broadcast;
 use tokio::sync::mpsc::{OwnedPermit, Receiver, error::TrySendError};
 
-use crate::manager::{Command, Reply};
+use crate::manager::{Command, Reply, ShutdownLimit};
 use crate::router::{Routes, WakeRequest};
 use crate::{
-    CreateSession, ManagerError, ManagerLimits, SessionFactory, SessionInfo, SessionRecord,
-    SessionRouter, SessionState, ShutdownReport,
+    CreateSession, LifecycleEvent, ManagerError, ManagerLimits, SessionFactory, SessionInfo,
+    SessionRecord, SessionRouter, SessionState, ShutdownPhase, ShutdownReport,
 };
 use jobs::{Completion, Jobs};
 use stop::Stop;
@@ -31,11 +33,12 @@ struct Instance {
 
 enum Stage {
     Dormant,
+    Forking,
     Creating,
     Resuming,
     Active(Instance),
     Unloading,
-    Closing,
+    Closing(ShutdownPhase),
     Failed(ManagerError),
 }
 
@@ -50,21 +53,41 @@ struct Entry {
 }
 
 impl Entry {
-    fn info(&self) -> SessionInfo {
-        let state = match &self.stage {
+    fn state(&self) -> SessionState {
+        match &self.stage {
             Stage::Dormant => SessionState::Dormant,
+            Stage::Forking => SessionState::Forking,
             Stage::Creating | Stage::Resuming => SessionState::Starting,
             Stage::Active(instance) if instance.published => SessionState::Online,
             Stage::Active(..) => SessionState::Draining,
             Stage::Unloading => SessionState::Unloading,
-            Stage::Closing => SessionState::Closing,
+            Stage::Closing(..) => SessionState::Closing,
             Stage::Failed(error) => SessionState::Failed(error.clone()),
-        };
+        }
+    }
+
+    fn info(&self) -> SessionInfo {
         SessionInfo {
             record: Arc::clone(&self.record),
-            state,
+            state: self.state(),
             pending: self.pending.len(),
         }
+    }
+
+    fn online(&self) -> Option<MailAddr> {
+        let Stage::Active(instance) = &self.stage else {
+            return None;
+        };
+        let addr = &instance.addr;
+        (instance.published && !addr.input.is_closed() && !addr.control.is_closed())
+            .then(|| addr.clone())
+    }
+
+    fn announce(&self, events: &broadcast::Sender<LifecycleEvent>) {
+        notify(
+            events,
+            LifecycleEvent::StateChanged(self.record.session_id, self.state()),
+        );
     }
 
     /// 未交接的输入仍在本条目中，每封信只在交接或退回时释放一次额度。
@@ -82,6 +105,7 @@ impl Entry {
 struct Registry<F> {
     factory: Arc<F>,
     router: SessionRouter,
+    events: broadcast::Sender<LifecycleEvent>,
     entries: HashMap<SessionId, Entry>,
     paths: HashMap<AbsolutePathBuf, SessionId>,
     limits: ManagerLimits,
@@ -111,16 +135,25 @@ fn reply<T>(tx: Reply<T>, result: Result<T, ManagerError>) {
     }
 }
 
+/// 广播仅供观测。接收端积压时由接收端报告缺口，管理循环不等待消费者。
+fn notify(events: &broadcast::Sender<LifecycleEvent>, event: LifecycleEvent) {
+    if events.send(event).is_err() {
+        tracing::trace!("当前没有生命周期订阅者");
+    }
+}
+
 pub(crate) async fn run<F: SessionFactory>(
     limits: ManagerLimits,
     factory: F,
     router: SessionRouter,
     mut commands: Receiver<Command<F::Context>>,
     mut incoming: Receiver<WakeRequest>,
+    events: broadcast::Sender<LifecycleEvent>,
 ) -> ShutdownReport {
     let mut registry = Registry {
         factory: Arc::new(factory),
         router,
+        events,
         entries: HashMap::new(),
         paths: HashMap::new(),
         limits,
@@ -129,25 +162,33 @@ pub(crate) async fn run<F: SessionFactory>(
         shutting_down: false,
         report: ShutdownReport::new(),
     };
-    loop {
+    let limit = loop {
         tokio::select! {
             command = commands.recv() => match command {
-                Some(command) => registry.manage(command),
-                None => break,
+                Some(command) => {
+                    let Some(limit) = registry.manage(command) else { continue };
+                    break Some(limit);
+                }
+                None => break None,
             },
             Some(mail) = incoming.recv() => registry.request(mail.target, Request::Send(mail)),
             Some(done) = registry.jobs.next(), if !registry.jobs.is_empty() => registry.complete(done),
         }
-    }
-    registry.shutdown(incoming).await
+    };
+    registry.shutdown(incoming, limit).await
 }
 
 impl<F: SessionFactory> Registry<F> {
-    fn manage(&mut self, command: Command<F::Context>) {
+    fn manage(&mut self, command: Command<F::Context>) -> Option<ShutdownLimit> {
         match command {
             Command::Create(request, tx) => self.create(request, tx),
+            Command::Fork(request, tx) => self.fork(*request, tx),
             Command::Register(record, tx) => reply(tx, self.register(record)),
             Command::Resume(id, tx) => self.request(id, Request::Open(tx)),
+            Command::Get(id, tx) => reply(tx, Ok(self.entries.get(&id).map(Entry::info))),
+            Command::GetOnline(id, tx) => {
+                reply(tx, Ok(self.entries.get(&id).and_then(Entry::online)))
+            }
             Command::List(tx) => {
                 let mut list: Vec<_> = self.entries.values().map(Entry::info).collect();
                 list.sort_unstable_by_key(|info| info.record.session_id);
@@ -155,7 +196,9 @@ impl<F: SessionFactory> Registry<F> {
             }
             Command::Unload(id, tx) => self.stop(id, Stop::Unload(tx)),
             Command::Close(id, tx) => self.stop(id, Stop::Close(tx)),
+            Command::Shutdown(limit) => return Some(limit),
         }
+        None
     }
 
     fn register(&mut self, record: Arc<SessionRecord>) -> Result<(), ManagerError> {
@@ -174,6 +217,7 @@ impl<F: SessionFactory> Registry<F> {
         }
         entry.record = record;
         entry.stage = Stage::Dormant;
+        entry.announce(&self.events);
         Ok(())
     }
 
@@ -197,14 +241,22 @@ impl<F: SessionFactory> Registry<F> {
             }
             None => self.paths.insert(record.context_path.clone(), id),
         };
-        Ok(slot.insert(Entry {
+        let entry = slot.insert(Entry {
             record,
             stage,
             opens: SmallVec::new(),
             pending: VecDeque::new(),
             unload: None,
             close: None,
-        }))
+        });
+        entry.announce(&self.events);
+        Ok(entry)
+    }
+
+    /// 调用方已经取走条目，释放同一次绑定持有的路径并通知宿主。
+    fn release(&mut self, record: &SessionRecord) {
+        self.paths.remove(&record.context_path);
+        notify(&self.events, LifecycleEvent::Removed(record.session_id));
     }
 
     fn create(&mut self, request: Box<CreateSession<F::Context>>, tx: Reply<MailAddr>) {
@@ -240,7 +292,7 @@ impl<F: SessionFactory> Registry<F> {
             return request.reject(ManagerError::UnknownSession(id));
         };
         let active = match &entry.stage {
-            Stage::Closing => return request.reject(ManagerError::Closing(id)),
+            Stage::Closing(..) => return request.reject(ManagerError::Closing(id)),
             Stage::Failed(error) => return request.reject(error.clone()),
             Stage::Active(instance) if instance.addr.input.is_closed() => {
                 // 退出通知可能仍在任务集合中，先回收旧实例。
@@ -248,7 +300,11 @@ impl<F: SessionFactory> Registry<F> {
                 return self.request(id, request);
             }
             Stage::Active(instance) => Some(instance),
-            Stage::Dormant | Stage::Creating | Stage::Resuming | Stage::Unloading => None,
+            Stage::Dormant
+            | Stage::Forking
+            | Stage::Creating
+            | Stage::Resuming
+            | Stage::Unloading => None,
         };
         match request {
             Request::Open(tx) => match active {
@@ -272,18 +328,31 @@ impl<F: SessionFactory> Registry<F> {
                 entry.pending.push_back(mail);
                 if active.is_some() {
                     if entry.pending.len() == 1 {
-                        Self::advance(&self.jobs, &self.router.online, entry, &mut self.pending);
+                        Self::advance(
+                            &self.jobs,
+                            &self.router.online,
+                            &self.events,
+                            entry,
+                            &mut self.pending,
+                        );
                     }
                     return;
                 }
             }
         }
         let Stage::Dormant = entry.stage else { return };
-        Self::resume(&self.jobs, &self.factory, &self.router, entry);
+        Self::resume(&self.jobs, &self.factory, &self.router, &self.events, entry);
     }
 
-    fn resume(jobs: &Jobs, factory: &Arc<F>, router: &SessionRouter, entry: &mut Entry) {
+    fn resume(
+        jobs: &Jobs,
+        factory: &Arc<F>,
+        router: &SessionRouter,
+        events: &broadcast::Sender<LifecycleEvent>,
+        entry: &mut Entry,
+    ) {
         entry.stage = Stage::Resuming;
+        entry.announce(events);
         let launch = jobs::restore(
             Arc::clone(factory),
             Arc::clone(&entry.record),
@@ -292,9 +361,27 @@ impl<F: SessionFactory> Registry<F> {
         jobs::start(jobs, entry.record.session_id, launch);
     }
 
+    /// 卸载或复制完成后，只有已经收到打开请求或待投输入才需要启动下一实例。
+    fn ready(&mut self, mut entry: Entry) {
+        if entry.pending.is_empty() && entry.opens.is_empty() {
+            entry.stage = Stage::Dormant;
+            entry.announce(&self.events);
+        } else {
+            Self::resume(
+                &self.jobs,
+                &self.factory,
+                &self.router,
+                &self.events,
+                &mut entry,
+            );
+        }
+        self.entries.insert(entry.record.session_id, entry);
+    }
+
     fn complete(&mut self, done: Completion) {
         match done {
             Completion::Started(id, result) => self.started(id, result),
+            Completion::Forked(id, tx, result) => self.forked(id, tx, result),
             Completion::Capacity(id, permit) => self.deliver(id, permit),
             Completion::Closed(id, input) => {
                 let Some(Entry {
@@ -317,27 +404,38 @@ impl<F: SessionFactory> Registry<F> {
             return;
         };
         match entry.stage {
-            Stage::Closing => {
+            Stage::Closing(..) => {
                 // 启动期间收到关闭命令。迟到的实例仍需关闭并等待结束。
                 return match result {
-                    Ok((_addr, handle)) => jobs::wait_exit(&self.jobs, id, handle.close()),
+                    Ok((_addr, handle)) => {
+                        entry.stage = Stage::Closing(ShutdownPhase::Exiting);
+                        jobs::wait_exit(&self.jobs, id, handle.close());
+                    }
                     Err(error) => self.exited(id, Err(error)),
                 };
             }
             Stage::Creating | Stage::Resuming => {
                 // 保留原始启动类型，失败时仅释放新建占位。
             }
-            Stage::Active(..) | Stage::Failed(..) | Stage::Dormant | Stage::Unloading => return,
+            Stage::Active(..)
+            | Stage::Failed(..)
+            | Stage::Forking
+            | Stage::Dormant
+            | Stage::Unloading => return,
         }
         match result {
             Err(error) => {
                 entry.reject(&error, &mut self.pending);
+                notify(&self.events, LifecycleEvent::OperationFailed(id, error));
                 let Stage::Creating = entry.stage else {
                     entry.stage = Stage::Dormant;
+                    entry.announce(&self.events);
                     return;
                 };
-                self.paths.remove(&entry.record.context_path);
-                self.entries.remove(&id);
+                let Some(removed) = self.entries.remove(&id) else {
+                    return;
+                };
+                self.release(&removed.record);
             }
             Ok((addr, handle)) => {
                 jobs::watch(&self.jobs, id, addr.input.clone());
@@ -346,13 +444,28 @@ impl<F: SessionFactory> Registry<F> {
                     handle,
                     published: false,
                 });
-                Self::advance(&self.jobs, &self.router.online, entry, &mut self.pending);
+                if !entry.pending.is_empty() {
+                    entry.announce(&self.events);
+                }
+                Self::advance(
+                    &self.jobs,
+                    &self.router.online,
+                    &self.events,
+                    entry,
+                    &mut self.pending,
+                );
             }
         }
     }
 
     /// 有空位就按顺序直接交接，只有遇到背压才为队首创建异步预约。
-    fn advance(jobs: &Jobs, routes: &Routes, entry: &mut Entry, pending: &mut usize) {
+    fn advance(
+        jobs: &Jobs,
+        routes: &Routes,
+        events: &broadcast::Sender<LifecycleEvent>,
+        entry: &mut Entry,
+        pending: &mut usize,
+    ) {
         let Stage::Active(instance) = &mut entry.stage else {
             return;
         };
@@ -377,6 +490,10 @@ impl<F: SessionFactory> Registry<F> {
         if !instance.published {
             routes.publish(id, &instance.addr.input);
             instance.published = true;
+            notify(
+                events,
+                LifecycleEvent::StateChanged(id, SessionState::Online),
+            );
         }
         for tx in entry.opens.drain(..) {
             reply(tx, Ok(instance.addr.clone()));
@@ -401,6 +518,12 @@ impl<F: SessionFactory> Registry<F> {
         };
         self.pending -= 1;
         mail.deliver(permit);
-        Self::advance(&self.jobs, &self.router.online, entry, &mut self.pending);
+        Self::advance(
+            &self.jobs,
+            &self.router.online,
+            &self.events,
+            entry,
+            &mut self.pending,
+        );
     }
 }

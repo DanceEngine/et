@@ -6,6 +6,7 @@
     reason = "按操作输出公开接口的对象大小和分配统计"
 )]
 mod allocations;
+mod control;
 mod host;
 mod subagent;
 

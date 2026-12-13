@@ -6,12 +6,13 @@ use aelita_session::SessionExit;
 use aelita_types::id::SessionId;
 use futures::StreamExt;
 use tokio::sync::mpsc::Receiver;
+use tokio::time::timeout_at;
 
 use super::jobs::{self, Exited};
-use super::{Registry, Stage, reply};
-use crate::manager::Reply;
+use super::{Registry, Stage, notify, reply};
+use crate::manager::{Reply, ShutdownLimit};
 use crate::router::WakeRequest;
-use crate::{ManagerError, SessionFactory, ShutdownReport};
+use crate::{LifecycleEvent, ManagerError, SessionFactory, ShutdownPhase, ShutdownReport};
 
 pub(super) enum Stop {
     Natural,
@@ -32,7 +33,7 @@ impl<F: SessionFactory> Registry<F> {
             };
         };
 
-        let (next, request_close) = match action {
+        let request_close = match action {
             Stop::Unload(tx) => {
                 let Stage::Active(instance) = &entry.stage else {
                     self.entries.insert(id, entry);
@@ -43,36 +44,40 @@ impl<F: SessionFactory> Registry<F> {
                     return reply(tx, Err(ManagerError::CannotUnload(id)));
                 }
                 entry.unload = Some(tx);
-                (Stage::Unloading, true)
+                true
             }
             Stop::Natural => {
                 entry.reject(&ManagerError::Undelivered, &mut self.pending);
-                (Stage::Unloading, false)
+                false
             }
             Stop::Close(tx) => {
                 match entry.stage {
-                    Stage::Closing => {
+                    Stage::Closing(..) => {
                         self.entries.insert(id, entry);
                         return reply(tx, Err(ManagerError::Closing(id)));
                     }
                     Stage::Dormant | Stage::Failed(..) => {
-                        self.paths.remove(&entry.record.context_path);
+                        self.release(&entry.record);
                         return reply(tx, Ok(None));
                     }
-                    Stage::Creating | Stage::Resuming | Stage::Active(..) | Stage::Unloading => {
+                    Stage::Forking
+                    | Stage::Creating
+                    | Stage::Resuming
+                    | Stage::Active(..)
+                    | Stage::Unloading => {
                         entry.close = Some(tx);
                         entry.reject(&ManagerError::Closing(id), &mut self.pending);
                     }
                 }
-                (Stage::Closing, true)
+                true
             }
             Stop::Shutdown => {
                 entry.reject(&ManagerError::ShuttingDown, &mut self.pending);
-                (Stage::Closing, true)
+                true
             }
         };
 
-        match entry.stage {
+        let phase = match entry.stage {
             Stage::Active(instance) => {
                 if instance.published && !self.shutting_down {
                     self.router.online.remove(id);
@@ -83,17 +88,29 @@ impl<F: SessionFactory> Registry<F> {
                 } else {
                     jobs::wait_exit(&self.jobs, id, instance.handle.join());
                 }
+                ShutdownPhase::Exiting
             }
-            Stage::Creating | Stage::Resuming | Stage::Unloading | Stage::Closing => {
-                // 已有在途任务。更改结束意图，等待原任务归还结果。
+            Stage::Creating | Stage::Resuming => ShutdownPhase::Starting,
+            Stage::Forking => ShutdownPhase::Forking,
+            Stage::Unloading => ShutdownPhase::Exiting,
+            Stage::Closing(..) => {
+                // 关停接管已经在关闭的目标，沿用原有任务、阶段和关闭回执。
+                self.entries.insert(id, entry);
+                return;
             }
-            Stage::Dormant => return,
+            Stage::Dormant => return self.release(&entry.record),
             Stage::Failed(error) => {
+                self.release(&entry.record);
                 self.report.insert(id, Err(error));
                 return;
             }
-        }
-        entry.stage = next;
+        };
+        entry.stage = if self.shutting_down || entry.close.is_some() {
+            Stage::Closing(phase)
+        } else {
+            Stage::Unloading
+        };
+        entry.announce(&self.events);
         self.entries.insert(id, entry);
     }
 
@@ -108,8 +125,17 @@ impl<F: SessionFactory> Registry<F> {
             }
         }
         match entry.stage {
-            Stage::Closing => {
-                self.paths.remove(&entry.record.context_path);
+            Stage::Closing(..) => {
+                match &result {
+                    Err(error) => notify(
+                        &self.events,
+                        LifecycleEvent::OperationFailed(id, error.clone()),
+                    ),
+                    Ok(..) => {
+                        // 关闭成功后直接撤销登记。
+                    }
+                }
+                self.release(&entry.record);
                 match entry.close {
                     Some(tx) => reply(tx, result.clone().map(Some)),
                     None => {
@@ -131,20 +157,18 @@ impl<F: SessionFactory> Registry<F> {
                             record.next_turn = exit.next_turn;
                             record.total_usage = exit.total_usage;
                         }
-                        if entry.pending.is_empty() && entry.opens.is_empty() {
-                            entry.stage = Stage::Dormant;
-                        } else {
-                            Self::resume(&self.jobs, &self.factory, &self.router, &mut entry);
-                        }
+                        self.ready(entry);
                     }
                     Err(error) => {
                         entry.reject(&error, &mut self.pending);
                         entry.stage = Stage::Failed(error);
+                        entry.announce(&self.events);
+                        self.entries.insert(id, entry);
                     }
                 }
-                self.entries.insert(id, entry);
             }
             Stage::Dormant
+            | Stage::Forking
             | Stage::Creating
             | Stage::Resuming
             | Stage::Active(..)
@@ -155,7 +179,11 @@ impl<F: SessionFactory> Registry<F> {
         }
     }
 
-    pub(super) async fn shutdown(mut self, mut incoming: Receiver<WakeRequest>) -> ShutdownReport {
+    pub(super) async fn shutdown(
+        mut self,
+        mut incoming: Receiver<WakeRequest>,
+        limit: Option<ShutdownLimit>,
+    ) -> ShutdownReport {
         self.shutting_down = true;
         incoming.close();
         self.router.online.clear();
@@ -163,19 +191,53 @@ impl<F: SessionFactory> Registry<F> {
             request.reject(ManagerError::ShuttingDown);
         }
         // 休眠登记没有待回收的实例。直接释放，避免再复制这些 ID 并逐个查表。
-        self.entries.retain(|_, entry| {
+        self.entries.retain(|id, entry| {
             let Stage::Dormant = entry.stage else {
                 return true;
             };
+            self.paths.remove(&entry.record.context_path);
+            notify(&self.events, LifecycleEvent::Removed(*id));
             false
         });
         let ids: Vec<_> = self.entries.keys().copied().collect();
         for id in ids {
             self.stop(id, Stop::Shutdown);
         }
+        match limit {
+            None => self.finish().await,
+            Some(limit) => {
+                if timeout_at(limit.deadline, self.finish()).await.is_err() {
+                    self.send_progress(limit);
+                    self.finish().await;
+                }
+            }
+        }
+        self.report
+    }
+
+    /// 期限只中断本次等待。启动、复制和回收任务仍在原集合中，由本循环继续处理。
+    async fn finish(&mut self) {
         while let Some(done) = self.jobs.next().await {
             self.complete(done);
         }
-        self.report
+    }
+
+    fn send_progress(&self, limit: ShutdownLimit) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let pending = self
+            .entries
+            .iter()
+            .filter_map(|(id, entry)| {
+                let Stage::Closing(phase) = entry.stage else {
+                    return None;
+                };
+                Some((*id, phase))
+            })
+            .collect();
+        if limit.progress.send((self.report.clone(), pending)).is_err() {
+            tracing::debug!("宿主已停止等待关停进度");
+        }
     }
 }

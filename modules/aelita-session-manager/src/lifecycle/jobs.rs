@@ -10,6 +10,7 @@ use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use tokio::sync::mpsc::{OwnedPermit, Sender};
 
+use crate::manager::Reply;
 use crate::{ManagerError, PreparedSession, SessionFactory, SessionRecord, SessionRouter};
 
 type Started = Result<(MailAddr, ActorHandle), ManagerError>;
@@ -18,6 +19,11 @@ pub(super) type Jobs = FuturesUnordered<BoxFuture<'static, Completion>>;
 
 pub(super) enum Completion {
     Started(SessionId, Started),
+    Forked(
+        SessionId,
+        Reply<Arc<SessionRecord>>,
+        Result<(), ManagerError>,
+    ),
     Capacity(SessionId, OwnedPermit<SessionMail>),
     Closed(SessionId, Sender<SessionMail>),
     Exited(SessionId, Exited),

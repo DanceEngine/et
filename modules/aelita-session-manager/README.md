@@ -18,16 +18,37 @@
 | `SessionManager::spawn(limits, factory)` | 在当前 Tokio 运行时启动管理循环。由宿主持有唯一的管理入口 |
 | `create(CreateSession { id, config, runtime })` | 独占创建新窗口并返回在线 `MailAddr`。ID 或路径已被占用时拒绝创建 |
 | `register(record)` | 登记已有工作窗口，等待首次投递或显式打开。也可用已确认的记录修复同 ID、同路径的故障登记 |
+| `fork(ForkSession { source, request, next_turn, total_usage })` | 预占目标 ID 和路径，从源会话复制窗口，返回已登记的 `Arc<SessionRecord>` |
 | `resume(id)` | 取得在线地址或等待恢复。适合需要发控制命令的调用方 |
+| `get(id)` | 查询一条 `SessionInfo`，未登记返回 `None`。查询不启动实例 |
+| `get_online(id)` | 仅取已发布且输入与控制通道都开放的 `MailAddr`，否则返回 `None`。查询不等候装配或退出 |
 | `router().send_prompt(id, input)` | 等待目标 Session 的受理回执。普通发信只需这一步 |
 | `list()` | 按 ID 排序的登记、运行状态和待交接数量。在线进度从事件流读取 |
+| `subscribe()` | 接收自订阅起的 `LifecycleEvent`。多位订阅者分别读取同一批变化 |
 | `unload(id)` | 协作关闭当前实例，保留登记，返回包含 `next_turn` 与 `total_usage` 的退出结果 |
 | `close(id)` | 关闭并撤销登记。未运行的目标返回 `None`。窗口文件保留 |
 | `shutdown()` | 停止接收新请求，退回未交接的消息，等待在途任务，按 ID 返回退出结果 |
+| `shutdown_bounded(timeout)` | 在调用方给定的总时长内等待。到期返回各 ID 的已知结果、未完成阶段和继续等待的入口 |
 
 ### 读取登记快照
 
 `SessionInfo.record` 是 `Arc<SessionRecord>`。多次查询共享未变化的记录，读取字段仍用 `info.record.context_path`。卸载提交新进度后，已持有的列表继续显示原来的轮次和用量。宿主需要保存独立可修改的记录时，使用 `Arc::unwrap_or_clone(info.record)` 取得所有权。`register` 同时接受 `SessionRecord` 与 `Arc<SessionRecord>`，可以直接使用确认过的共享记录重新登记。
+
+### 跟踪生命周期
+
+宿主先调用 `subscribe()`，再用 `list().await` 读取当前登记。首次 `StateChanged(id, state)` 表示 ID 已占用，`Removed(id)` 表示占位已释放。恢复失败先通知 `OperationFailed` 再回到 `Dormant`，创建或复制失败则撤销占位。实例异常退出后，`StateChanged(id, Failed(error))` 保留退出原因。
+
+广播与管理命令各用独立通道，容量均取 `ManagerLimits.commands`。慢订阅者收到 `RecvError::Lagged(n)` 时，可用 `resubscribe()` 从当前时刻接收，再用 `list()` 刷新登记。需要确认某条通知是否仍有效时调用 `get(id)`。运行输出、审批和队列操作仍由宿主从会话的事件和交互通道获取。
+
+### 从已有会话创建分支
+
+把 [ForkRequest](../aelita-session/src/history.rs) 与源 ID、分支的轮次和用量起点交给 `fork`。冲突在唤醒源之前返回。目标为 `Forking` 时，打开请求和输入等待复制结果。复制成功后，无人等待的分支进入 `Dormant`，有等待者则共用一次恢复。
+
+调用方放弃等待后，管理器继续处理已受理的复制。复制期间调用 `close` 会等到源回执，再撤销登记并保留已写好的文件。源明确拒绝时，`ForkFailed` 保留原始 `MailError`。若命令已交给源但回执丢失，`ForkOutcomeUnknown` 提示宿主核对目标文件。仍可单独发送 `SessionCommand::Fork`，再自行 `register`。
+
+### 限时关停
+
+`shutdown_bounded` 需要启用 Tokio 计时器。全部完成时得到 `ShutdownOutcome::Complete(report)`。到期时，`ShutdownOutcome::TimedOut(progress)` 的 `completed` 保留已确认的退出结果与错误，`pending` 标明 `Starting`、`Forking` 或 `Exiting`。调用 `progress.wait().await` 可取得同一次关停的完整报告。丢弃进度对象后，管理任务仍在当前运行时内回收迟到的实例。需要确认收尾结果时，宿主应等到任务完成再关闭运行时。
 
 ## 按 ID 投递和回信
 
@@ -95,6 +116,7 @@ Team 层维护成员到 `SessionId` 的映射、可通信范围和任务归属�
 在工作区根目录运行。真实模型用例读取工作区 `.env` 中的 `AELITA_LIVE_BASE_URL`、`AELITA_LIVE_API_KEY` 和 `AELITA_LIVE_MODEL`。
 
 ```powershell
+cargo test -p aelita-session-manager --test manager control:: -- --test-threads=1
 cargo test -p aelita-session-manager -- --test-threads=1
 cargo test -p aelita-session-manager --test manager subagent::live -- --ignored --test-threads=1
 cargo test -p aelita-session-manager --test manager allocations:: -- --nocapture --test-threads=1

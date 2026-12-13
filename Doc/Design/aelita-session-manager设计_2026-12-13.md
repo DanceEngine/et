@@ -1,6 +1,6 @@
 # Aelita Session Manager 设计
 
-2026-12-13 · `aelita-session-manager` · 接口提案
+2026-12-13 · `aelita-session-manager` · [接口实现](../../modules/aelita-session-manager/src/manager.rs) · [功能矩阵](../References/SessionManager功能矩阵_GrokBuild_Codex_ClaudeCode.md)
 
 **发件方只需要目标 `SessionId` 和一条输入。在线时直投目标邮箱，已卸载时先收下输入，恢复同一会话，再把原输入交给它执行。** 发件方无需查询在线状态、准备运行环境或显式调用恢复。两条路径都由目标 Session 确认受理。
 
@@ -55,7 +55,7 @@ flowchart LR
 // 结构示意。两个字段均为私有，业务层只能调用 send_prompt。
 #[derive(Clone)]
 pub struct SessionRouter {
-    online: Arc<ArcSwap<HashMap<SessionId, mpsc::Sender<SessionMail>>>>,
+    online: Arc<Routes>,
     wake: mpsc::Sender<WakeRequest>,
 }
 
@@ -67,7 +67,7 @@ pub async fn send_prompt(
 ) -> Result<Receipt, SendPromptError>
 ```
 
-路由器只构造 `QueueRecord::Push(input)`。没有按 ID 取出完整邮箱或原始发送端的公开入口。调用方因此无法借这条路径替换、删除、调整已有输入，或执行中断、改权限和关闭。路由器持有者能向此表内的目标发信。将来若需要限定团队成员可见范围，授权由分发路由能力的服务负责。
+路由器只构造 `QueueRecord::Push(input)`，只向目标追加输入。只有宿主能通过 `SessionManager::get_online` 取得含控制端的完整邮箱。宿主负责决定把路由器和控制权分别交给谁。
 
 ### 宿主管理入口
 
@@ -80,12 +80,17 @@ pub async fn send_prompt(
 | `create(request)` | 请求显式携带 `id, config, runtime`。先占用 ID 与路径，再调用 `Session::new`。成功后登记并返回 `MailAddr` |
 | `register(record)` | 登记已有文件的身份和恢复起点，初始为已卸载。用于导入原有目录、登记新 Fork 或更新故障退出后的起点。此时不读入 Context，不启动 Actor |
 | `resume(id)` | 无需投递输入即可主动打开会话并取得 `MailAddr`。已在线时复用，正在恢复时等待同一次结果 |
+| `get(id)` | 查询一条 `SessionInfo`，未登记返回 `None`。不装配、不读盘 |
+| `get_online(id)` | 只返回已发布且输入与控制通道均开放的 `MailAddr`，否则返回 `None`。不加入唤醒或打开队列 |
+| `subscribe()` | 订阅管理器的 `LifecycleEvent`。各订阅者分别接收后续变化 |
+| `fork(request)` | 接受 `ForkSession`，预占目标 ID 和路径，复制成功后返回 `Arc<SessionRecord>` |
 | `list()` | 返回管理范围内的 ID 与生命周期状态，失败条目附带退出错误。详细忙闲、模式、权限及历史尾部从 `SessionCommand::Status` 获取 |
 | `unload(id)` | 结束当前运行实例，保留可唤醒记录，返回真实的 `SessionExit` 或错误 |
 | `close(id)` | 结束运行并撤销此 ID 的路由登记。离线时直接撤销登记。保留工作窗口文件，归档、删除和工作区归属由宿主处理 |
 | `shutdown(self)` | 停止接收新工作，等待启动中和退出中的实例，按 ID 返回退出结果及失败原因 |
+| `shutdown_bounded(self, timeout)` | 共用一个总等待期限，返回 `Complete(report)` 或 `TimedOut(progress)`，到期后仍可用 `progress.wait()` 等待完整报告 |
 
-`create` 消费传入的配置和运行资源。管理入口可以使用 `SessionManager<C>`，其中 `C` 与冻结的 [`SessionRuntime<C>`](../../modules/aelita-session/src/data.rs#L147) 对齐。在线表、投递消息、路由器均无需引用 `C`。宿主控制面复用 [`SessionCommand`](../../modules/aelita-session/src/mail.rs#L99)，包括 `Fork`、`Rewind`、`Continue`、`Interrupt`、模式和配置操作。
+`create` 消费传入的配置和运行资源。管理入口为 `SessionManager<C>`，其中 `C` 与冻结的 [`SessionRuntime<C>`](../../modules/aelita-session/src/data.rs#L147) 对齐。在线表、投递消息、路由器均无需引用 `C`。宿主控制面复用 [`SessionCommand`](../../modules/aelita-session/src/mail.rs#L99)，包括 `Fork`、`Rewind`、`Continue`、`Interrupt`、模式和配置操作。
 
 ## 3. 用什么恢复原会话
 
@@ -104,8 +109,16 @@ pub struct SessionRecord {
 - **新建**。沿用 [`Session::new` 的创建起点](../../modules/aelita-session/src/session.rs#L88)。成功后保留 ID、路径和来源。`create` 与 `register` 共用 ID 和路径的冲突检查，同一路径在管理范围内只归一个 ID。创建失败释放本次占位。
 - **卸载再唤醒**。用 [`SessionExit`](../../modules/aelita-session/src/session.rs#L56) 返回的 `next_turn` 和 `total_usage` 更新记录，随后才能启动下一实例。发件方无需重新登记。
 - **进程重启**。宿主从自己的会话目录和事件记录还原 `SessionRecord`，在开放路由前调用 `register`。只需登记允许唤醒的会话，无需逐个加载工作窗口。单独存在的无归属文件不能靠 ID 推断路径。
-- **分支**。沿用 [`ForkRequest::new`](../../modules/aelita-session/src/history.rs#L33) 生成的 `child_id` 和成功回信的路径，来源为 `SessionOrigin::Forked(parent_id)`。宿主给出分支的计数起点并登记。第一次向该 ID 投递即可运行分支。
+- **分支**。宿主用 [`ForkRequest::new`](../../modules/aelita-session/src/history.rs#L33) 生成 `child_id` 并指定目标路径和复制范围。`ForkSession` 还携带源 ID、`next_turn` 与 `total_usage`，新记录来源为 `SessionOrigin::Forked(source)`。
 - **历史与归档**。完整事件由宿主消费。工作区归属和归档沿用 [WorkspaceRegistry 的职责划分](WorkspaceRegistry细化设计_2026-12-02.md#L168)。撤销路由登记时由宿主同步更新自己的可恢复目录，防止下次启动重新登记已关闭目标。
+
+### 分支创建与登记
+
+[管理循环](../../modules/aelita-session-manager/src/lifecycle/fork.rs)先确认源已登记，再用与 `create`、`register` 相同的规则占用目标 ID 和路径。冲突直接返回，休眠的源不会因此启动。取得占位后，源复用 `resume` 的打开流程。管理器异步发送 `SessionCommand::Fork`，源会话负责选择切点、独占创建文件和回信。分步调用 `Fork` 与 `register` 仍可用于导入已有分支。
+
+目标在 `Forking` 期可以等候打开、接收待投输入。成功时无请求就进入 `Dormant`，已有请求就启动一次恢复。失败时退回输入和原始错误，释放目标 ID 与路径。源拒绝复制时 `ForkFailed` 携带 `MailError`。已投递却丢失回执时返回 `ForkOutcomeUnknown`，宿主需核对目标文件。
+
+调用方取消等待不撤销已受理的复制。复制期间关闭目标会先拒绝待投输入，保留占位至复制结束。复制成功的文件保留，关闭返回 `None`。全局关停同样等待在途复制，成功且从未运行的分支没有 `SessionExit`，复制失败则保留错误。
 
 ### 恢复资源由宿主装配
 
@@ -128,17 +141,17 @@ pub struct SessionRecord {
 未命中在线地址时，路由器将原邮件连同目标 ID 交给管理器。此处的临时收件只存在于进程内存中。
 
 ```rust
-// reply 已在 mail 内，由最终目标回复。handed_off 只传递交接成功或失败。
+// 取得目标容量后再创建 SessionMail，交接通知把目标受理回执交给发件人。
 struct WakeRequest {
     target: SessionId,
-    mail: SessionMail,
-    handed_off: oneshot::Sender<Result<(), HandoffError>>,
+    input: QueuedPrompt,
+    handed_off: oneshot::Sender<Result<TargetReceipt, SendFailure>>,
 }
 ```
 
 1. **先收信**。管理循环按 ID 复查最新状态。目标已卸载时把邮件放入该 ID 的有界待投队列，再启动一次恢复。若先前的查询与上线交错，复查时已在线，直接交给现有实例。
 2. **合并恢复**。恢复期间同 ID 的后续邮件追加到队尾。显式 `resume(id)` 也等待同一启动结果。不同 ID 的装配、文件读取和启动 Hook 可并行推进。
-3. **交接输入**。取得 `(MailAddr, ActorHandle)` 后，管理器接管句柄。每个 ID 同时只推进队首的一次 `input.send(mail)`。成功后通知该条的 `handed_off`，接着发送下一条。原发件方等邮件自带的受理回执，管理循环无需等模型输出或逐个代收回执。若交接时目标通道关闭，退回该条及尚未投出的各条，已成功送入通道的邮件仍各自等回执。
+3. **交接输入**。取得 `(MailAddr, ActorHandle)` 后，管理器接管句柄，按顺序为队首输入预约邮箱容量。交接成功就用 `handed_off` 把回执接收端交给发件方，随后可以处理下一条。若目标邮箱关闭，退回尚未投出的各条，已经送入邮箱的邮件各自等回执。
 4. **发布地址**。该 ID 已接收的待投队列为空且最后一次交接成功后，才发布在线地址，并向等候打开的宿主返回 `MailAddr`。管理循环中“检查队列为空”和“发布地址”之间没有异步等待。并发调用的顺序以进入待投队列或目标通道的次序为准。
 5. **继续执行**。新 Prompt 本身会请求运行。恢复后只交接这一份 `Push`。[`Continue`](../../modules/aelita-session/src/session_loop/state.rs#L347) 留给宿主单独继续未完成历史的操作。模式扩展在冷恢复时的暂停规则保持不变。
 
@@ -150,7 +163,8 @@ struct WakeRequest {
 | --- | --- | --- |
 | `UnknownSession` | 没有可路由的登记，或该 ID 已撤销 | 退回未投输入。发送行为不会创建一个同名空会话 |
 | `WakeQueueFull` | 唤醒入口或待投容量已满 | 退回此次输入，保留已接收的邮件 |
-| `StartFailed` | 运行环境装配、文件读取或启动 Hook 失败 | 向本次等候者返回同一个失败原因，各自取回未投输入。恢复失败保留原登记，创建失败释放占位 |
+| `PrepareFailed`、`PathMismatch`、`StartFailed` | 运行环境装配、恢复路径核对、文件读取或启动 Hook 失败 | 向本次等候者返回同一个失败原因，各自取回未投输入。恢复失败保留原登记，创建失败释放占位 |
+| `ForkFailed`、`ForkOutcomeUnknown` | 创建分支被拒绝，或命令交接后未收到复制回执 | 退还等待该分支的输入，撤销目标占位。结果未知时先核对窗口 |
 | `ExitFailed` | 旧实例退出失败，未取得可更新计数的 `SessionExit` | 退回未投输入并保留退出错误，待宿主提供确认后的恢复起点 |
 | `Closing`、`ShuttingDown` | 目标正在撤销登记，或管理器正在关停 | 退回尚未交接的输入，禁止新启动 |
 | `Undelivered` | 目标通道明确退回原邮件 | 返回未投输入。已卸载时的重新寻址规则见下节 |
@@ -158,7 +172,7 @@ struct WakeRequest {
 | `OutcomeUnknown` | 交接结果丢失且无法证明未发出，或已发出但回执端消失 | 报告目标和 Prompt ID，不自动重发 |
 | `Ok(Receipt::Queued)` | 目标已受理队列操作 | 后续归约看 [`PromptQueueChanged` 或 `PromptRejected`](../../modules/aelita-agent-loop/src/prompt_queue.rs#L65)，运行结束看 `AgentLoopFinished` |
 
-失败结果保留 `SessionId` 与 `PromptId`。能够取回原邮件时移动其中的 `QueuedPrompt`，不复制图片或附件。共享的启动失败可用 `Arc` 保存原始错误。交接通知丢失时若已有目标回执，以目标回执为准。
+失败结果保留 `SessionId` 与 `PromptId`。能够取回原邮件时移动其中的 `QueuedPrompt`，不复制图片或附件。共享的启动失败可用 `Arc` 保存原始错误。交接通知或目标回执中断时以 `OutcomeUnknown` 通知发件方。
 
 唤醒请求交给管理器后，即使发件方取消等待，也继续处理已经接收的输入。在线路径以目标通道完成发送为交接点。取消等待不等同撤销投递。发件方超时后无法仅凭超时判断是否应重试。当前设计没有跨进程持久化待投箱，`Queued` 也不代表输入已写入 Context 或模型已经完成回答。
 
@@ -167,6 +181,7 @@ struct WakeRequest {
 | 状态 | 管理器持有什么 | 此时按 ID 投递 |
 | --- | --- | --- |
 | `Dormant` 已卸载 | 轻量记录 | 暂存首条，进入 `Starting` |
+| `Forking` 正在复制 | 目标身份、路径、来源与计数起点 | 等待源回执。成功后按需恢复，失败则退信并移除占位 |
 | `Starting` 正在创建或恢复 | ID、路径占位、启动任务和等候者 | 同 ID 追加待投。创建失败撤销新登记，恢复失败回到 `Dormant` |
 | `Draining` 正在交接 | 新实例的地址、句柄、尚未投出的邮件 | 追加到队尾，交接完毕后进入 `Online` |
 | `Online` 已在线 | 完整地址与独占句柄 | 直接投递至 `input` |
@@ -174,20 +189,38 @@ struct WakeRequest {
 | `Closing` 正在关闭 | 退出任务和保留至退出完成的占位 | 拒绝新请求，退出后解除登记 |
 | `Failed` 实例异常退出 | 绑定与原始退出错误，已无运行实例 | 直接返回退出错误。宿主用同 ID、同路径的 `register` 更新恢复起点后回到 `Dormant` |
 
+### 生命周期通知
+
+管理循环在占位、状态改变和撤销登记时发布事件，宿主用 `subscribe()` 接收。`StateChanged(id, state)` 采用与 `get`、`list` 相同的 `SessionState`。有故障登记时，`Failed(error)` 直接携带错误。操作失败且不保留故障登记时，先发 `OperationFailed(id, error)`，再发 `Dormant` 或 `Removed(id)`。`Removed` 表示释放登记，磁盘文件保持原状。
+
+广播和命令队列分别以 `ManagerLimits.commands` 设定容量，管理循环不等订阅者消费。消费落后时接收端返回 `Lagged(n)`。宿主可先重新订阅再读 `list`，处理后续通知时按需用 `get` 核对当前状态。单会话的运行输出和审批仍由宿主持有的独立通道提供。
+
 ### 退出与重开
 
 - **手动卸载**。由宿主在确认当前工作已结束后发起。管理器撤下地址，再用 `ActorHandle::close(self)` 请求协作退出，等到实际结果后才允许同 ID 或路径再次启动。正在启动或交接时的卸载返回当前状态冲突。卸载失败进入 `Failed`，等候恢复的邮件得到实际失败。
-- **旧地址与新实例**。撤下地址后，新查询无法再取得它。已克隆的发送端可能仍指向旧实例。若 [`send` 明确返回原邮件](https://docs.rs/tokio/latest/tokio/sync/mpsc/struct.Sender.html#method.send)，可以确定目标未收到，路由器将原邮件按 ID 交给管理器复查一次。复查沿用未命中的处理流程，包括等待卸载、加入恢复、投给已经上线的新实例或因撤销登记而退信。管理器交接失败就返回 `Undelivered`，不会循环重投。若邮件已进入旧通道，只按旧实例的回执结算。
+- **旧地址与新实例**。撤下地址后，`get_online` 无法再取得它。已经克隆的发送端仍指向原实例。若预约旧邮箱容量失败，输入尚未交接，[路由器](../../modules/aelita-session-manager/src/router.rs)将原输入交给管理器按 ID 复查一次。已交接的输入只按旧实例的回执结算。
 - **自然退出和故障**。管理器等待 `input.closed()`，用 `same_channel` 核对当前实例，撤下地址后消费句柄执行 `join(self)`。若主动关闭已经取走句柄，迟到的通知不再改变状态。[SessionLoop 先关闭邮箱，再执行结束 Hook、发送终止事件并返回](../../modules/aelita-session/src/session_loop/mod.rs#L58)。通道关闭只触发回收。非主动退出时，`join` 成功就更新记录并回到 `Dormant`，失败则通过 `Failed` 向宿主保留原始错误。
 - **单个关闭**。`close(id)` 撤销登记。若仍在启动，退回待投输入，等启动结束后收回可能产生的句柄。交接中的发送按实际结果结算。已在卸载的实例沿用原退出任务，取消后续唤醒。对已关闭的目标不再调用 `resume`。
-- **全局关闭**。停止接收管理和唤醒请求，一次发布空表。退回未交接的邮件，正在发送的按实际结果结算。对已在线实例并行请求关闭，已在退出的继续等待。迟到的启动成功结果直接关闭，禁止重新发布。每个 [`ActorHandle`](../../modules/aelita-session/src/mail.rs#L131) 仅消费一次。宿主丢弃管理入口时也触发收尾，路由器的克隆不会延长管理入口的寿命。
+- **全局关闭**。停止接收管理和唤醒请求，清空在线路由。退回未交接的邮件，正在发送的按实际结果结算。对已在线实例并行请求关闭，已在退出的继续等待。迟到的启动成功结果直接关闭，禁止重新发布。每个 [`ActorHandle`](../../modules/aelita-session/src/mail.rs#L131) 仅消费一次。宿主丢弃管理入口时也触发收尾，路由器的克隆不会延长管理入口的寿命。
+
+### 限时关停
+
+`shutdown_bounded` 从调用开始计算总期限，使用当前 Tokio 运行时的计时器。[关停流程](../../modules/aelita-session-manager/src/lifecycle/stop.rs)先关闭唤醒入口、撤下路由、退回未交接的输入，并行回收所有实例。原有 `shutdown()` 不设期限。
+
+| 结果 | 宿主可用的信息 |
+| --- | --- |
+| `Complete(report)` | 所有退出任务均已完成，结果按 ID 保存，包含已知故障 |
+| `TimedOut(progress)` | `completed` 是已确认的成功和错误。`pending` 按 ID 区分 `Starting`、`Forking` 和 `Exiting` |
+| `progress.wait().await` | 等待原管理任务返回完整报告，包含此前已完成的结果 |
+
+超时只结束首轮等待。迟到的实例直接进入退出流程。即使宿主丢弃进度对象，收尾也会在当前运行时继续。宿主需要确认最终结果时应保持运行时存活，等到 `wait()` 返回。
 
 冻结的 [`SessionStatus`](../../modules/aelita-session/src/mail.rs#L79) 只给出 `busy` 等运行信息。[内部待办判定](../../modules/aelita-session/src/session_loop/state.rs#L138) 还要看已受理邮件、队列和未完成变更。现有 `close` 没有“仅在无待办时原子卸载”的语义。首版只提供显式卸载，不依据 `busy == false` 定时淘汰。**显式卸载也可能中止已受理但未写入窗口的工作。** 此限制与“卸载后新投递触发恢复”分别处理。
 
 ### 调度与资源开销
 
-- 生命周期状态只由管理循环写入。状态转换取当前条目和请求或完成结果作为参数，异步任务只返回结果。启动、交接、退出可用 `FuturesUnordered` 与管理收件一起驱动。循环不在处理单个请求时阻塞等待磁盘、Hook、目标邮箱容量或退出。
-- 在线表用工作区已有的 [`ArcSwap`](https://docs.rs/arc-swap/latest/arc_swap/struct.ArcSwapAny.html#method.load) 发布不可变 `HashMap`。查询平均 O(1)，单次增删地址需要复制 O(在线会话数) 个条目。普通 Prompt 不改表。该取舍适合消息多于上下线变更的场景，尚无实测性能数据。
+- 生命周期状态只由管理循环写入。状态转换取当前条目和请求或完成结果作为参数，异步任务只返回结果。启动、复制、交接、退出用 `FuturesUnordered` 与管理收件一起驱动。循环不在处理单个请求时阻塞等待磁盘、Hook、目标邮箱容量或退出。
+- [在线表](../../modules/aelita-session-manager/src/router.rs)按 ID 分片发布不可变 `HashMap`，更新只复制目标分片。普通 Prompt 不改表。单条管理查询直接读取登记表，不需要构造或排序全量列表。
 - 显式输入管理通道容量、唤醒通道容量、待投总量上限和每个目标的待投上限。容量沿用 [`ChannelCapacity`](../../modules/aelita-types/src/id.rs#L101)。待投额度覆盖加载、等待旧实例退出和正在交接的输入，直至交给目标或退信。唤醒通道满时立即退信，在线路径沿用 Session 自身的有界背压。
 - 待投队列只用于启动和交接。队列编辑、挂起、优先级、历史修复、去重和合并继续由原有层处理。管理器不保存另一份 `PromptQueue`。
 
@@ -225,9 +258,9 @@ router.send_prompt(a_id, response).await?;
 - 与本需求最接近的是 [`send(SendRequest)`](file:///D:/Code/Github/codex/codex-rs/core/src/agent/control/api.rs#L113)。它先解析目标。对已知目标的用户输入和需要触发执行的消息，按分支调用 [`ensure_v2_agent_loaded`](file:///D:/Code/Github/codex/codex-rs/core/src/agent/control/spawn.rs#L247)，保持目标驻留至提交完成。[`send_input`](file:///D:/Code/Github/codex/codex-rs/core/src/agent/control.rs#L142) 再按 ID 取得线程，走 [`start_or_steer_resolved_turn`](file:///D:/Code/Github/codex/codex-rs/core/src/codex_thread.rs#L893)。
 - Codex 另有[只排队且不立即触发运行的路径](file:///D:/Code/Github/codex/codex-rs/core/src/agent/control.rs#L284)。本设计中向已卸载目标发送 Prompt 就触发恢复，调用方无需再选择唤醒模式。Aelita 沿用现有 `Queued` 回执，不推断 Codex 的 `Started` 或 `Steered` 状态。
 
-## 8. 实现时的验收场景
+## 8. 验收场景
 
-从公开入口启动真实 Session、配套事件消费者和真实上下文文件。涉及生成结果时使用真实模型。以下是验收设计，尚未执行。
+[管理接口用例](../../modules/aelita-session-manager/tests/control/mod.rs)与[投递用例](../../modules/aelita-session-manager/tests/manager.rs)共用真实 Session、独立窗口文件、宿主事件和录制输入。离线测试使用真实采样器的请求大小限制。涉及模型生成和多轮内容的验证由单独的联网用例承接。
 
 | 场景 | 可观察的结果 |
 | --- | --- |
@@ -239,3 +272,7 @@ router.send_prompt(a_id, response).await?;
 | 回执与实际执行 | 空输入由 Session 拒绝。重复 Prompt ID 可能先收到 `Queued` 再看到队列拒绝。回执丢失时不重复提交 |
 | 关闭边界 | 卸载期间收到的输入等待旧实例退出后再启动。撤销登记后发送明确失败。全局关闭与恢复交错时，无迟到的地址重新上线 |
 | 双向投递 | A 向已卸载的 B 投递，B 处理后由已知回信目标的服务向 A 反向投递。双方事件流可区分两条 Prompt 及各自受理、执行结果 |
+| 单条查询与订阅 | 休眠和启动中查询不会触发或等待装配。慢订阅者能发现丢失并刷新，正常订阅者保持顺序 |
+| 故障与恢复 | 新建失败撤销占位，装配失败保留登记，观测端关闭导致的异常退出可从通知和关停报告取到同一错误 |
+| 顶层分支 | 路径冲突不唤醒源。写入后检查文件、来源与计数。复制失败释放两项占位，复制期间关闭或取消等待也能确定最终文件与登记状态 |
+| 限时关停 | 同时观察正常退出、异常退出、仍在装配和等待结束 Hook。到期后能等齐全部结果，丢弃进度对象时仍会回收迟到的实例 |

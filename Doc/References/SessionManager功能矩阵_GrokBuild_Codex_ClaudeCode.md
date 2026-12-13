@@ -1,6 +1,6 @@
-# Session Manager 功能矩阵 · Grok Build、Codex、Claude Code
+# Session Manager 功能矩阵 · Grok Build、Codex、Claude Code 与 Aelita
 
-2026-12-13 · `aelita-session-manager` 前置调研 · 仅比较顶层会话
+2026-12-13 · 顶层会话管理与单会话行为 · [管理器设计](../Design/aelita-session-manager设计_2026-12-13.md)
 
 三家都把**找到历史记录**和**取得可接收输入的运行实例**分开处理。最能看出差异的是第二个客户端打开同一段会话时的行为。Grok 在 Leader 模式下把客户端接到驻留的会话线程，Codex 通过 App Server 把连接订阅到已有的 `CodexThread`，Claude Code 则区分前台恢复与后台作业接入。
 
@@ -16,68 +16,107 @@
 
 ### 创建、寻址与并发恢复
 
-| 场景 | Grok Build | Codex | Claude Code |
-| --- | --- | --- | --- |
-| 01　新建身份 | 校验客户端传入的 `_meta.sessionId`，未指定时生成 UUIDv7 | 默认由 `ThreadId::new` 生成 UUIDv7 | 根会话可从远端环境取得 ID，也可生成新 ID。CLI 校验指定的 UUID，并检查项目内同名记录 |
-| 02　启动并登记 | `session/new` 准备目录、运行参数和持久化资源，启动会话线程，登记句柄 | 等首个 `SessionConfigured` 事件，再向空槽登记。若已有实例，关闭重复启动的实例 | 前台 `registerSession` 按 PID 登记。后台可认领预热进程或新建 worker，再按作业短 ID 登记 |
-| 03　按 ID 找在线实例 | `resident_handle` 只取驻留句柄。加载期间，取消等请求可等待加载结束 | `get_thread` 查在线表并返回共享句柄，找不到时返回错误。冷恢复有独立入口 | 按 `sessionId` 查活进程和通信端点。后台命令另用作业短 ID 定位 worker |
-| 04　从历史冷恢复 | `load` 与 `resume` 共用 `attach_session`。非驻留时先在时限内等旧线程收尾，读取持久化资料后再启动 | `thread/resume` 支持 ID、rollout 路径或传入历史。服务端解析来源、装配运行参数并启动线程 | CLI 可从 ID 或 transcript 文件恢复。沿用原身份时恢复元数据、接管原记录，按条件恢复工作树 |
-| 05　重连在线实例 | 检测到驻留实例后先请求刷写缓冲，再按请求决定是否回放，复用现有线程 | 优先尝试 `resume_running_thread`，复用运行实例并接入监听。重新连接可以继续接收在途轮次的输出 | 后台用 `attachJob` 接回已有 worker。前台 `--resume` 走恢复流程，遇后台占用时先尝试交接 |
-| 06　身份或来源冲突 | 解析本地 ID 时会报告跨工作目录重复。`session/resume` 拒绝额外目录和 Chat 类型 | 同 ID 线程运行时，拒绝路径不匹配或另传历史的恢复请求。本地存储还检查跨进程写入权 | 非分支恢复检查其他非交互进程的占用，核对作业与会话 ID，可提示接入、停止或分支。此检查未覆盖所有前台进程 |
-| 07　同时打开同一会话 | `Attaching` 保存原状态及等待者。后来的加载可以取代先前加载，失败时可还原原状态 | 同一规范 ID 的请求按队列排序。独立且来源明确的会话可并行恢复，别名、路径等来源先独占解析 | daemon 按 `job.short` 识别重复分发。已有作业在停止或回收时有限重试。未确认前台存在按会话 ID 合并恢复的机制 |
-| 08　旧操作晚于新实例完成 | 身份写入结果匹配递增的 `install_id`。关闭前还会核对命令通道是否仍指向原实例 | 延迟卸载通过 `remove_thread_if_matches` 和 `Arc::ptr_eq` 核对实例，保留同 ID 的新实例 | 活进程发现及后台接管校验 PID 与启动时间，识别 PID 复用。保护的对象是进程身份 |
+| 场景 | Grok Build | Codex | Claude Code | Aelita 与待补能力 |
+| --- | --- | --- | --- | --- |
+| 01　新建身份 | 校验客户端传入的 `_meta.sessionId`，未指定时生成 UUIDv7 | 默认由 `ThreadId::new` 生成 UUIDv7 | 根会话可从远端环境取得 ID，也可生成新 ID。CLI 校验指定的 UUID，并检查项目内同名记录 | 宿主分配 `SessionId`，随配置交给管理器。 [model.rs](../../modules/aelita-session-manager/src/model.rs) |
+| 02　启动并登记 | `session/new` 准备目录、运行参数和持久化资源，启动会话线程，登记句柄 | 等首个 `SessionConfigured` 事件，再向空槽登记。若已有实例，关闭重复启动的实例 | 前台 `registerSession` 按 PID 登记。后台可认领预热进程或新建 worker，再按作业短 ID 登记 | `create` 先占 ID 和路径，成功后托管实例，失败释放占位。 [管理循环](../../modules/aelita-session-manager/src/lifecycle/mod.rs) |
+| 03　按 ID 找在线实例 | `resident_handle` 只取驻留句柄。加载期间，取消等请求可等待加载结束 | `get_thread` 查在线表并返回共享句柄，找不到时返回错误。冷恢复有独立入口 | 按 `sessionId` 查活进程和通信端点。后台命令另用作业短 ID 定位 worker | `get` 返回单条登记，`get_online` 只取已发布且仍开放的邮箱。两者都不触发装配。 [manager.rs](../../modules/aelita-session-manager/src/manager.rs) |
+| 04　从历史冷恢复 | `load` 与 `resume` 共用 `attach_session`。非驻留时先在时限内等旧线程收尾，读取持久化资料后再启动 | `thread/resume` 支持 ID、rollout 路径或传入历史。服务端解析来源、装配运行参数并启动线程 | CLI 可从 ID 或 transcript 文件恢复。沿用原身份时恢复元数据、接管原记录，按条件恢复工作树 | 宿主用 `register` 提供恢复起点。管理器按需调用 `SessionFactory`，核对路径后恢复。 [manager.rs](../../modules/aelita-session-manager/src/manager.rs)、[jobs.rs](../../modules/aelita-session-manager/src/lifecycle/jobs.rs) |
+| 05　重连在线实例 | 检测到驻留实例后先请求刷写缓冲，再按请求决定是否回放，复用现有线程 | 优先尝试 `resume_running_thread`，复用运行实例并接入监听。重新连接可以继续接收在途轮次的输出 | 后台用 `attachJob` 接回已有 worker。前台 `--resume` 走恢复流程，遇后台占用时先尝试交接 | `resume` 为已上线的实例返回同一 `MailAddr`。接续输出和审批见 13、37。 [管理循环](../../modules/aelita-session-manager/src/lifecycle/mod.rs) |
+| 06　身份或来源冲突 | 解析本地 ID 时会报告跨工作目录重复。`session/resume` 拒绝额外目录和 Chat 类型 | 同 ID 线程运行时，拒绝路径不匹配或另传历史的恢复请求。本地存储还检查跨进程写入权 | 非分支恢复检查其他非交互进程的占用，核对作业与会话 ID，可提示接入、停止或分支。此检查未覆盖所有前台进程 | 同一管理器内 ID 和路径各自唯一。多个宿主写入同一目录时还需协调写入权。 [管理循环](../../modules/aelita-session-manager/src/lifecycle/mod.rs) |
+| 07　同时打开同一会话 | `Attaching` 保存原状态及等待者。后来的加载可以取代先前加载，失败时可还原原状态 | 同一规范 ID 的请求按队列排序。独立且来源明确的会话可并行恢复，别名、路径等来源先独占解析 | daemon 按 `job.short` 识别重复分发。已有作业在停止或回收时有限重试。未确认前台存在按会话 ID 合并恢复的机制 | 同 ID 的打开和来信共用一次恢复，不同 ID 可并行装配。 [管理循环](../../modules/aelita-session-manager/src/lifecycle/mod.rs)、[管理器测试](../../modules/aelita-session-manager/tests/manager.rs) |
+| 08　旧操作晚于新实例完成 | 身份写入结果匹配递增的 `install_id`。关闭前还会核对命令通道是否仍指向原实例 | 延迟卸载通过 `remove_thread_if_matches` 和 `Arc::ptr_eq` 核对实例，保留同 ID 的新实例 | 活进程发现及后台接管校验 PID 与启动时间，识别 PID 复用。保护的对象是进程身份 | 关闭通知与容量回执均核对通道。`unload` 按 ID 操作，自动回收仍需复核实例。 [管理循环](../../modules/aelita-session-manager/src/lifecycle/mod.rs) |
 
 ### 在线状态、客户端与空闲卸载
 
-| 场景 | Grok Build | Codex | Claude Code |
-| --- | --- | --- | --- |
-| 09　投递输入与控制 | ACP 处理器解析 `SessionHandle`，通过命令通道投递提示或取消请求 | 拿到 `CodexThread` 后用 `submit` 提交操作，用 `next_event` 消费事件 | 前台由当前会话处理交互。后台可用 `replyToJob` 投递消息，或接入 PTY |
-| 10　枚举在线会话 | 内部可枚举驻留 ID。看板名册还合入近期磁盘摘要，以 `resident` 区分在线和休眠 | `thread/loaded/list` 枚举内存中的 ID，`thread/list` 查询已保存的会话 | `listAllLiveSessions` 核验进程登记。`listAliveDaemonJobs` 单独列举活跃后台作业 |
-| 11　判断会话状态 | 注册表区分 `Resident / Attaching / Evicted / Closed / Dead / Dormant`。展示层另算工作中、等待输入等状态 | `NotLoaded / Idle / Active / SystemError`。待审批和待用户输入都是 `Active` 的标志 | 进程登记可更新活动与后台状态。作业另有 `state`、`tempo` 和在途任务信息 |
-| 12　多个客户端同时接入 | 同一会话维护订阅集合和 driver，driver 离线时可移交给其他订阅者 | 每个线程记录订阅连接，服务端协调监听器的安装与复用 | 后台按接入者登记并订阅输出。Windows 路径在新接入时会断开旧接入者 |
-| 13　历史回放与实时输出 | `load` 可回放并按配置恢复代码，`resume` 固定跳过两者。Leader 单播历史给请求方，缓冲接入期间的实时更新，正常增量广播给订阅者 | 恢复可排除历史轮次或请求首屏分页。服务端分别管理连接回放和线程实时监听 | 前台从 transcript 重建对话。后台接入用终端重绘、缓冲输出和实时流，传递的是终端画面与交互 |
-| 14　客户端退出 | 仍有订阅者时保留会话。最后一位离开后发送卸载检查，Leader 是否随全部客户端退出另有开关 | `thread/unsubscribe` 只解除该连接的订阅，结果区分未加载、未订阅、退订成功 | `detach` 移除终端接入者和流订阅，worker 可以继续运行 |
-| 15　哪些活动阻止卸载 | 加载中、正在运行、计划等待批准或忙闲查询超时时保留实例。异步查询后再核对目标 | 无订阅且非 `Active` 才进入卸载倒计时。审批与用户输入等待也会阻止卸载 | 常规回收检查接入者、近期输入、刚接管、固定标记和在途任务。持续低内存时另有回收固定作业的分支 |
-| 16　何时释放运行资源 | 断连检查确认空闲后记录恢复状态、请求正常关闭、移出驻留表并标为 `Dormant` | 从“无人订阅”和“变为非活动”两者中较晚的时间起算 `thread_unload_delay`，到期复查后异步关闭 | daemon 定期扫描并按内存压力触发额外检查，符合条件时回收 worker。前台进程登记表只负责发现 |
+| 场景 | Grok Build | Codex | Claude Code | Aelita 与待补能力 |
+| --- | --- | --- | --- | --- |
+| 09　投递输入与控制 | ACP 处理器解析 `SessionHandle`，通过命令通道投递提示或取消请求 | 拿到 `CodexThread` 后用 `submit` 提交操作，用 `next_event` 消费事件 | 前台由当前会话处理交互。后台可用 `replyToJob` 投递消息，或接入 PTY | `send_prompt` 在线直投，休眠时唤醒。控制命令走宿主持有的邮箱。 [router.rs](../../modules/aelita-session-manager/src/router.rs)、[mail.rs](../../modules/aelita-session/src/mail.rs) |
+| 10　枚举在线会话 | 内部可枚举驻留 ID。看板名册还合入近期磁盘摘要，以 `resident` 区分在线和休眠 | `thread/loaded/list` 枚举内存中的 ID，`thread/list` 查询已保存的会话 | `listAllLiveSessions` 核验进程登记。`listAliveDaemonJobs` 单独列举活跃后台作业 | `list` 按 ID 返回全部登记。`subscribe` 订阅生命周期，丢失通知时可重读快照。 [管理入口](../../modules/aelita-session-manager/src/manager.rs)、[管理循环](../../modules/aelita-session-manager/src/lifecycle/mod.rs)、[model.rs](../../modules/aelita-session-manager/src/model.rs) |
+| 11　判断会话状态 | 注册表区分 `Resident / Attaching / Evicted / Closed / Dead / Dormant`。展示层另算工作中、等待输入等状态 | `NotLoaded / Idle / Active / SystemError`。待审批和待用户输入都是 `Active` 的标志 | 进程登记可更新活动与后台状态。作业另有 `state`、`tempo` 和在途任务信息 | `SessionInfo` 报告生命周期和待交接数，`Status` 另报忙闲、模式和历史尾部。待审批状态由宿主结合交互请求判断。 [model.rs](../../modules/aelita-session-manager/src/model.rs)、[mail.rs](../../modules/aelita-session/src/mail.rs) |
+| 12　多个客户端同时接入 | 同一会话维护订阅集合和 driver，driver 离线时可移交给其他订阅者 | 每个线程记录订阅连接，服务端协调监听器的安装与复用 | 后台按接入者登记并订阅输出。Windows 路径在新接入时会断开旧接入者 | 实例使用有界单消费者事件通道。宿主负责持续读取并向客户端分发。 [lib.rs](../../modules/aelita-events/src/lib.rs)、[data.rs](../../modules/aelita-session/src/data.rs) |
+| 13　历史回放与实时输出 | `load` 可回放并按配置恢复代码，`resume` 固定跳过两者。Leader 单播历史给请求方，缓冲接入期间的实时更新，正常增量广播给订阅者 | 恢复可排除历史轮次或请求首屏分页。服务端分别管理连接回放和线程实时监听 | 前台从 transcript 重建对话。后台接入用终端重绘、缓冲输出和实时流，传递的是终端画面与交互 | 在线恢复只交回邮箱。接续输出需要宿主提供历史位置、在途快照与增量。 [data.rs](../../modules/aelita-session/src/data.rs)、[管理循环](../../modules/aelita-session-manager/src/lifecycle/mod.rs) |
+| 14　客户端退出 | 仍有订阅者时保留会话。最后一位离开后发送卸载检查，Leader 是否随全部客户端退出另有开关 | `thread/unsubscribe` 只解除该连接的订阅，结果区分未加载、未订阅、退订成功 | `detach` 移除终端接入者和流订阅，worker 可以继续运行 | 事件接收端关闭可能导致实例故障。宿主持有接收端，客户端断开只取消自身订阅。 [管理器测试](../../modules/aelita-session-manager/tests/manager.rs) |
+| 15　哪些活动阻止卸载 | 加载中、正在运行、计划等待批准或忙闲查询超时时保留实例。异步查询后再核对目标 | 无订阅且非 `Active` 才进入卸载倒计时。审批与用户输入等待也会阻止卸载 | 常规回收检查接入者、近期输入、刚接管、固定标记和在途任务。持续低内存时另有回收固定作业的分支 | `unload` 检查地址已发布且管理器没有待交接输入。会话内部仍可能有待办。 [stop.rs](../../modules/aelita-session-manager/src/lifecycle/stop.rs) |
+| 16　何时释放运行资源 | 断连检查确认空闲后记录恢复状态、请求正常关闭、移出驻留表并标为 `Dormant` | 从“无人订阅”和“变为非活动”两者中较晚的时间起算 `thread_unload_delay`，到期复查后异步关闭 | daemon 定期扫描并按内存压力触发额外检查，符合条件时回收 worker。前台进程登记表只负责发现 | 一轮结束后仍驻留。显式 `unload` 由宿主选择时机。无损自动回收还需要单会话支持条件卸载。 [manager.rs](../../modules/aelita-session-manager/src/manager.rs)、[README.md](../../modules/aelita-session-manager/README.md) |
 
 ### 历史目录、检索与修改
 
-| 场景 | Grok Build | Codex | Claude Code |
-| --- | --- | --- | --- |
-| 17　保存哪些内容 | `summary.json` 用于识别和展示会话，`chat_history.jsonl` 保存模型历史，`updates.jsonl` 保存回放更新 | 本地 rollout JSONL 保存历史，SQLite 可用时维护可查询元数据。活动会话经 `LiveThread` 追加历史和同步元数据 | 文件路径通常为项目目录下的 `<sessionId>.jsonl`，另存标题和归档等元数据。`--print` 可配合 `--no-session-persistence` |
-| 18　列举已保存会话 | ACP `session/list` 限定指定目录的 Build 会话，合并本地与远端并返回游标。本地每页重读固定窗口，游标无法越过该窗口 | `thread/list` 支持目录、来源、归档态、排序和游标等条件 | 按项目、同仓库的多个工作树或跨项目渐进读取，同 ID 保留修改时间较新的记录 |
-| 19　继续最近会话 | 可选当前目录最近一条或第 N 条，过滤隐藏和未使用的空记录。若最新记录是未打开的分支，会优先考虑其可选的源会话 | TUI `resume --last` 按更新时间取一条，按当前账号、来源和非归档态过滤，可限定目录。先查状态库，必要时再扫描 | `--continue` 跳过纯记账、被替代和已归档记录。非分支路径还检查后台占用 |
-| 20　检索 | `x.ai/session/search` 接收查询词、目录、是否包含内容、偏移及条数 | 列表有 `searchTerm` 过滤，另有实验性 `thread/search`、流式搜索和命中位置查询 | 有自定义标题检索。选择器还可识别粘贴的 ID，并匹配条目的 `searchableText` |
-| 21　只读历史 | `x.ai/session/updates` 过滤回退后废弃的分支，支持分页、尾部和按轮读取。`x.ai/session/state` 读取元数据 | `thread/read` 可读在线或离线视图，`thread/turns/list` 与 `thread/items/list` 分别按轮次和条目分页 | 可直接读 transcript 或最近日志。读取消息、按记录关系恢复对话与切换当前身份是不同步骤 |
-| 22　修改标题 | 更新持久化标题、通知客户端，按存储配置同步远端 | `thread/name/set` 与元数据更新由管理器按在线与否转交 `LiveThread` 或存储层 | `saveCustomTitle` 持久化标题，`updateSessionName` 更新进程登记中的名称 |
-| 23　创建分支 | `fork_session` 将历史复制到新 ID 和目标目录，可指定提示索引和模型。**返回文件结果，尚未启动** | 可在指定轮次之前、之后或最新位置分支，按历史模式引用或复制前缀。**返回已启动的新线程**，并接入监听 | `--fork-session` 用新身份进入恢复流程，继承选定元数据并去除原工作树与重定位目录信息。也有后台分支入口 |
-| 24　回退对话 | `rewind/points` 列可选提示位置，`rewind/execute` 按位置和模式执行，区分对话和文件恢复 | `thread/revert` 面向已加载、持久化、分页的线程。停旧实例，切换历史，再按原 ID 重载并保留订阅 | REPL 的 `rewindConversationTo` 截断对话，`restoreCode` 单独调用文件历史恢复 |
+| 场景 | Grok Build | Codex | Claude Code | Aelita 与待补能力 |
+| --- | --- | --- | --- | --- |
+| 17　保存哪些内容 | `summary.json` 用于识别和展示会话，`chat_history.jsonl` 保存模型历史，`updates.jsonl` 保存回放更新 | 本地 rollout JSONL 保存历史，SQLite 可用时维护可查询元数据。活动会话经 `LiveThread` 追加历史和同步元数据 | 文件路径通常为项目目录下的 `<sessionId>.jsonl`，另存标题和归档等元数据。`--print` 可配合 `--no-session-persistence` | 轮末和压缩后保存当前 `Context`。独立历史和恢复资料由宿主另存。 [persist.rs](../../modules/aelita-session/src/session_loop/persist.rs)、[session.rs](../../modules/aelita-session/src/session.rs) |
+| 18　列举已保存会话 | ACP `session/list` 限定指定目录的 Build 会话，合并本地与远端并返回游标。本地每页重读固定窗口，游标无法越过该窗口 | `thread/list` 支持目录、来源、归档态、排序和游标等条件 | 按项目、同仓库的多个工作树或跨项目渐进读取，同 ID 保留修改时间较新的记录 | 登记不含工作区、标题或最后活动时间，按项目列举依赖宿主目录与归属账本。 [model.rs](../../modules/aelita-session-manager/src/model.rs) |
+| 19　继续最近会话 | 可选当前目录最近一条或第 N 条，过滤隐藏和未使用的空记录。若最新记录是未打开的分支，会优先考虑其可选的源会话 | TUI `resume --last` 按更新时间取一条，按当前账号、来源和非归档态过滤，可限定目录。先查状态库，必要时再扫描 | `--continue` 跳过纯记账、被替代和已归档记录。非分支路径还检查后台占用 | `list` 只列当前登记。按最后活动时间找回最近会话需要宿主目录。`Continue` 只续当前任务。 [manager.rs](../../modules/aelita-session-manager/src/manager.rs)、[state.rs](../../modules/aelita-session/src/session_loop/state.rs) |
+| 20　检索 | `x.ai/session/search` 接收查询词、目录、是否包含内容、偏移及条数 | 列表有 `searchTerm` 过滤，另有实验性 `thread/search`、流式搜索和命中位置查询 | 有自定义标题检索。选择器还可识别粘贴的 ID，并匹配条目的 `searchableText` | 登记快照没有内容索引。按标题、内容和项目检索归历史目录。 [model.rs](../../modules/aelita-session-manager/src/model.rs) |
+| 21　只读历史 | `x.ai/session/updates` 过滤回退后废弃的分支，支持分页、尾部和按轮读取。`x.ai/session/state` 读取元数据 | `thread/read` 可读在线或离线视图，`thread/turns/list` 与 `thread/items/list` 分别按轮次和条目分页 | 可直接读 transcript 或最近日志。读取消息、按记录关系恢复对话与切换当前身份是不同步骤 | `resume` 会启动实例，还可能修复并重写窗口。按轮只读浏览需要独立历史。 [session.rs](../../modules/aelita-session/src/session.rs) |
+| 22　修改标题 | 更新持久化标题、通知客户端，按存储配置同步远端 | `thread/name/set` 与元数据更新由管理器按在线与否转交 `LiveThread` 或存储层 | `saveCustomTitle` 持久化标题，`updateSessionName` 更新进程登记中的名称 | 标题归宿主历史元数据。修改标题无需唤醒实例。 [model.rs](../../modules/aelita-session-manager/src/model.rs) |
+| 23　创建分支 | `fork_session` 将历史复制到新 ID 和目标目录，可指定提示索引和模型。**返回文件结果，尚未启动** | 可在指定轮次之前、之后或最新位置分支，按历史模式引用或复制前缀。**返回已启动的新线程**，并接入监听 | `--fork-session` 用新身份进入恢复流程，继承选定元数据并去除原工作树与重定位目录信息。也有后台分支入口 | `fork` 先占目标 ID 与路径，复用 Session 的四种复制范围。成功后按需唤醒，失败释放占位。仍可分步操作。 [分支协调](../../modules/aelita-session-manager/src/lifecycle/fork.rs)、[历史选择](../../modules/aelita-session/src/history.rs) |
+| 24　回退对话 | `rewind/points` 列可选提示位置，`rewind/execute` 按位置和模式执行，区分对话和文件恢复 | `thread/revert` 面向已加载、持久化、分页的线程。停旧实例，切换历史，再按原 ID 重载并保留订阅 | REPL 的 `rewindConversationTo` 截断对话，`restoreCode` 单独调用文件历史恢复 | `Rewind` 校验历史尾部，保存窗口前缀并回传可重发的输入。旧切点和文件撤销见 44。 [state.rs](../../modules/aelita-session/src/session_loop/state.rs)、[history.rs](../../modules/aelita-session/src/history.rs) |
 
 ### 归档、关闭、故障与重启
 
-| 场景 | Grok Build | Codex | Claude Code |
-| --- | --- | --- | --- |
-| 25　归档 | Dashboard 要求已加载目标可关闭，移除工作区成员关系并关闭本地视图，保留会话历史 | 服务端先处理在线实例。本地存储检查写入者，把所属 rollout 移入归档目录并更新索引 | 选择器写入 `archived`、`at`、`by`，文件后端使用 `archived.json`，默认列表可隐藏归档项 |
-| 26　恢复可见性 | 显式重新加载会登记工作区接纳请求。未确认存在与 Codex 等价的独立反归档 RPC | `thread/unarchive` 将归档文件移回活动存储并更新元数据 | 选择器可显示归档项并取消归档，发送新提示时也有解除归档的路径 |
-| 27　关闭单个运行实例 | `session/close` 等待加载和输入受理，复查目标，取消当前运行并请求退出。结果区分已关闭、不驻留、实例已替换 | Core 提供 `shutdown_and_wait`。App Server 的 `thread/closed` 是通知，客户端退订另走 `thread/unsubscribe` | 前台退出时刷写存储并清理进程登记。后台 `killJob` 停止作业，终端分离可保留作业 |
-| 28　删除持久化数据 | Build 删除入口先停止在线实例，再由 `delete_session_history` 按配置处理远端、本地目录和全文索引 | `thread/delete` 先处理在线实例，存储层检查引用与写入权，删除相应 rollout 和状态记录 | `deleteJob` 在确认停止后清理作业目录，另有过期消息清理。未确认普通会话的按 ID 永久删除入口 |
-| 29　发现异常退出 | 监督器检查线程是否结束。仍驻留却退出的标记为 `DeadFailed`，正常卸载后结束的线程只回收句柄 | 恢复入口识别已停止实例并清理。状态层能呈现 `SystemError`，读取时可把失去运行实例的未完成轮次标为中断 | 活进程枚举核验进程身份，条件允许时清除已消失进程的记录。daemon 另处理 worker 崩溃、重试和最终失败 |
-| 30　宿主重启后恢复 | 从磁盘摘要重建可发现的休眠条目，按需加载。未确认 Leader 自动恢复上次全部驻留线程 | daemon 可交接持久化线程 ID 快照，新进程消费快照后后台冷恢复，保留客户端已经接管的实例 | daemon 读取旧作业名册，核验存活的进程，满足条件时重新接管并恢复通信 |
-| 31　全局退出 | `flush_all_sessions` 在同一宽限期内反复枚举活实例，按通道去重发送正常关闭请求，记录超时者 | `shutdown_all_threads_bounded` 并发等待，区分完成、提交失败和超时，仅移除完成项。App Server 传入 10 秒 | 前台刷写本进程会话。`daemon stop` 可用 `--keep-workers` 保留后台进程，无法确认归属的进程也会保留记录 |
-| 32　等待超时或操作失败 | 显式关闭的多个等待阶段共用总预算。加载失败可恢复被替换的状态，忙闲查询超时则暂缓卸载 | 空闲卸载等待 10 秒后告警并继续等待同一个关闭操作。归档或删除准备阶段超时会继续交给存储层检查 | 后台删除若无法确认作业已停，返回 `kill_unconfirmed`，保留作业目录和工作树 |
+| 场景 | Grok Build | Codex | Claude Code | Aelita 与待补能力 |
+| --- | --- | --- | --- | --- |
+| 25　归档 | Dashboard 要求已加载目标可关闭，移除工作区成员关系并关闭本地视图，保留会话历史 | 服务端先处理在线实例。本地存储检查写入者，把所属 rollout 移入归档目录并更新索引 | 选择器写入 `archived`、`at`、`by`，文件后端使用 `archived.json`，默认列表可隐藏归档项 | `close` 撤销登记并保留文件。归档可见性归工作区账本。 [manager.rs](../../modules/aelita-session-manager/src/manager.rs) |
+| 26　恢复可见性 | 显式重新加载会登记工作区接纳请求。未确认存在与 Codex 等价的独立反归档 RPC | `thread/unarchive` 将归档文件移回活动存储并更新元数据 | 选择器可显示归档项并取消归档，发送新提示时也有解除归档的路径 | `register` 能重新登记已知窗口，工作区可见性由宿主另行更新。 [manager.rs](../../modules/aelita-session-manager/src/manager.rs) |
+| 27　关闭单个运行实例 | `session/close` 等待加载和输入受理，复查目标，取消当前运行并请求退出。结果区分已关闭、不驻留、实例已替换 | Core 提供 `shutdown_and_wait`。App Server 的 `thread/closed` 是通知，客户端退订另走 `thread/unsubscribe` | 前台退出时刷写存储并清理进程登记。后台 `killJob` 停止作业，终端分离可保留作业 | `unload` 保留登记，`close` 撤销登记。两者都保留窗口文件。 [stop.rs](../../modules/aelita-session-manager/src/lifecycle/stop.rs)、[manager.rs](../../modules/aelita-session-manager/src/manager.rs) |
+| 28　删除持久化数据 | Build 删除入口先停止在线实例，再由 `delete_session_history` 按配置处理远端、本地目录和全文索引 | `thread/delete` 先处理在线实例，存储层检查引用与写入权，删除相应 rollout 和状态记录 | `deleteJob` 在确认停止后清理作业目录，另有过期消息清理。未确认普通会话的按 ID 永久删除入口 | 管理器负责确认退出。解除关联和永久删除归工作区和持久化服务。 [README.md](../../modules/aelita-session-manager/README.md) |
+| 29　发现异常退出 | 监督器检查线程是否结束。仍驻留却退出的标记为 `DeadFailed`，正常卸载后结束的线程只回收句柄 | 恢复入口识别已停止实例并清理。状态层能呈现 `SystemError`，读取时可把失去运行实例的未完成轮次标为中断 | 活进程枚举核验进程身份，条件允许时清除已消失进程的记录。daemon 另处理 worker 崩溃、重试和最终失败 | 恢复失败回到休眠，新建失败释放占位。异常退出保留 `Failed`，生命周期通知携带原始错误。 [故障与退出](../../modules/aelita-session-manager/src/lifecycle/stop.rs)、[管理接口用例](../../modules/aelita-session-manager/tests/control/mod.rs) |
+| 30　宿主重启后恢复 | 从磁盘摘要重建可发现的休眠条目，按需加载。未确认 Leader 自动恢复上次全部驻留线程 | daemon 可交接持久化线程 ID 快照，新进程消费快照后后台冷恢复，保留客户端已经接管的实例 | daemon 读取旧作业名册，核验存活的进程，满足条件时重新接管并恢复通信 | 管理循环从空表启动。宿主须从持久目录重建登记，随后按需打开。 [管理循环](../../modules/aelita-session-manager/src/lifecycle/mod.rs)、[manager.rs](../../modules/aelita-session-manager/src/manager.rs) |
+| 31　全局退出 | `flush_all_sessions` 在同一宽限期内反复枚举活实例，按通道去重发送正常关闭请求，记录超时者 | `shutdown_all_threads_bounded` 并发等待，区分完成、提交失败和超时，仅移除完成项。App Server 传入 10 秒 | 前台刷写本进程会话。`daemon stop` 可用 `--keep-workers` 保留后台进程，无法确认归属的进程也会保留记录 | `shutdown` 等待全部结果。`shutdown_bounded` 使用一个总期限，分别列出已完成结果和未完成阶段。 [管理入口](../../modules/aelita-session-manager/src/manager.rs)、[stop.rs](../../modules/aelita-session-manager/src/lifecycle/stop.rs) |
+| 32　等待超时或操作失败 | 显式关闭的多个等待阶段共用总预算。加载失败可恢复被替换的状态，忙闲查询超时则暂缓卸载 | 空闲卸载等待 10 秒后告警并继续等待同一个关闭操作。归档或删除准备阶段超时会继续交给存储层检查 | 后台删除若无法确认作业已停，返回 `kill_unconfirmed`，保留作业目录和工作树 | 到期后继续跟踪装配、分支复制和实例退出。宿主可用 `wait()` 取得完整报告。 [管理入口](../../modules/aelita-session-manager/src/manager.rs)、[jobs.rs](../../modules/aelita-session-manager/src/lifecycle/jobs.rs)、[stop.rs](../../modules/aelita-session-manager/src/lifecycle/stop.rs) |
 
 **Codex 回退的两个前置条件发生在不同阶段。** App Server 首先用 `load_thread` 从在线表取实例，拒绝临时线程和非分页历史。随后它保存设置、停掉旧实例、等待监听器排空，才调用存储层。此时本地存储要求写入者已经退出，创建引用保留前缀的新 rollout 并切换 SQLite 中的路径，旧文件保持不变。服务端随后尝试用原 ID 重载，核对返回 ID 并恢复运行设置。
 
+### 单会话执行与恢复
+
+| 场景 | Grok Build | Codex | Claude Code | Aelita 与待补能力 |
+| --- | --- | --- | --- | --- |
+| 33　队列编辑和快照 | 编辑、排序、清空、暂挂、插话及接入快照 [commands.rs · 825](file:///G:/BACK/code/agent/grok-build/crates/codegen/xai-grok-shell/src/session/commands.rs#L825)、[prompt_queue.rs · 460](file:///G:/BACK/code/agent/grok-build/crates/codegen/xai-grok-shell/src/session/acp_session_impl/prompt_queue.rs#L460) | TUI 分开预览排队、待确认和被拒输入 [input_queue.rs · 17](file:///D:/Code/Github/codex/codex-rs/tui/src/chatwidget/input_queue.rs#L17) | 记录队列操作，保留中断后重新入队的窗口 [shared-runtime.js · 24993](file:///J:/Analysis/CC/JS-project-restored/src/runtime/shared-runtime.js#L24993)、[shared-runtime.js · 26042](file:///J:/Analysis/CC/JS-project-restored/src/runtime/shared-runtime.js#L26042) | `QueueRecord` 支持增删改、暂挂和优先处理。变更事件只带 ID 和动作，重连显示排队文本仍需保存原输入或读取实例快照。 [prompt_queue.rs](../../modules/aelita-agent-loop/src/prompt_queue.rs)、[session.rs](../../modules/aelita-events/src/session.rs) |
+| 34　受理与执行结果 | 区分执行完成、排队移除和持久化通知 [commands.rs · 45](file:///G:/BACK/code/agent/grok-build/crates/codegen/xai-grok-shell/src/session/commands.rs#L45)、[commands.rs · 450](file:///G:/BACK/code/agent/grok-build/crates/codegen/xai-grok-shell/src/session/commands.rs#L450) | 追踪等待启动的输入和被拒的插话 [input_queue.rs · 34](file:///D:/Code/Github/codex/codex-rs/tui/src/chatwidget/input_queue.rs#L34)、[input_restore.rs · 367](file:///D:/Code/Github/codex/codex-rs/tui/src/chatwidget/input_restore.rs#L367) | 队列日志可关联命令和投递 ID [shared-runtime.js · 24998](file:///J:/Analysis/CC/JS-project-restored/src/runtime/shared-runtime.js#L24998) | 区分未送达、拒绝和 `OutcomeUnknown`。宿主仍需按 `PromptId` 保存受理、写入与执行进度，避免在回执未知时重复提交。 [router.rs](../../modules/aelita-session-manager/src/router.rs)、[session.rs](../../modules/aelita-events/src/session.rs)、[event.rs](../../modules/aelita-events/src/event.rs) |
+| 35　中断、插话与继续 | 区分停止意图，按版本将排队输入插入在途轮次 [commands.rs · 242](file:///G:/BACK/code/agent/grok-build/crates/codegen/xai-grok-shell/src/session/commands.rs#L242)、[commands.rs · 863](file:///G:/BACK/code/agent/grok-build/crates/codegen/xai-grok-shell/src/session/commands.rs#L863) | 插话与中断核对目标轮次 [turn_processor.rs · 1214](file:///D:/Code/Github/codex/codex-rs/app-server/src/request_processors/turn_processor.rs#L1214)、[turn_processor.rs · 1624](file:///D:/Code/Github/codex/codex-rs/app-server/src/request_processors/turn_processor.rs#L1624) | 取消时取回可编辑队列内容 [session-runtime.js · 84516](file:///J:/Analysis/CC/JS-project-restored/src/ui/repl/session-runtime.js#L84516) | `Interrupt` 作用于当前运行，`Continue` 可续跑。控制命令不带目标轮次，延迟操作需要额外核对。 [state.rs](../../modules/aelita-session/src/session_loop/state.rs) |
+| 36　上次运行异常中断 | 读事件文件尾部识别未结束的轮次 [interrupted_turn.rs · 1](file:///G:/BACK/code/agent/grok-build/crates/codegen/xai-grok-shell/src/session/interrupted_turn.rs#L1) | 没有活动实例时把遗留的在途轮次标为中断 [thread_lifecycle.rs · 1600](file:///D:/Code/Github/codex/codex-rs/app-server/src/request_processors/thread_lifecycle.rs#L1600) | 恢复时区分被打断的轮次与提示 [shared-runtime.js · 64688](file:///J:/Analysis/CC/JS-project-restored/src/runtime/shared-runtime.js#L64688) | 恢复时修复工具配对和上下文起点，重新建立内存队列。宿主需要记录上次中断位置和已确认的执行结果。 [session.rs](../../modules/aelita-session/src/session.rs) |
+| 37　重连时接回未决审批 | 加载后给接入者补发仍缓存的交互请求 [server.rs · 2022](file:///G:/BACK/code/agent/grok-build/crates/codegen/xai-grok-shell/src/leader/server.rs#L2022) | 重新发给该连接仍待回答的请求 [thread_lifecycle.rs · 1369](file:///D:/Code/Github/codex/codex-rs/app-server/src/request_processors/thread_lifecycle.rs#L1369)、[thread_resume.rs · 6350](file:///D:/Code/Github/codex/codex-rs/app-server/tests/suite/v2/thread_resume.rs#L6350) | 远程控制桥接和 SDK 握手可带回未决审批、用户对话 [headless-runtime.js · 40128](file:///J:/Analysis/CC/JS-project-restored/src/session/headless-runtime.js#L40128)、[headless-runtime.js · 41347](file:///J:/Analysis/CC/JS-project-restored/src/session/headless-runtime.js#L41347) | `PermissionRequest` 携带一次性回复端。宿主可在同一进程内重新展示有效请求。进程退出后原回复端失效。 [lib.rs](../../modules/aelita-permission/src/lib.rs)、[data.rs](../../modules/aelita-session/src/data.rs) |
+| 38　配置、模型与权限 | 在线切换模型，恢复会话已保存的模型 [commands.rs · 470](file:///G:/BACK/code/agent/grok-build/crates/codegen/xai-grok-shell/src/session/commands.rs#L470)、[session_setup.rs · 2140](file:///G:/BACK/code/agent/grok-build/crates/codegen/xai-grok-shell/src/agent/mvp_agent/session_setup.rs#L2140) | 恢复审批策略及已确认的模型设置有专门用例 [thread_resume.rs · 1524](file:///D:/Code/Github/codex/codex-rs/app-server/tests/suite/v2/thread_resume.rs#L1524)、[thread_resume.rs · 1782](file:///D:/Code/Github/codex/codex-rs/app-server/tests/suite/v2/thread_resume.rs#L1782) | 恢复时结合当前启动参数处理权限和模型 [chunk-5dpm0a9v.js · 1013](file:///J:/Analysis/CC/JS-project-restored/src/_unclassified/chunk-5dpm0a9v.js#L1013)、[chunk-5dpm0a9v.js · 1027](file:///J:/Analysis/CC/JS-project-restored/src/_unclassified/chunk-5dpm0a9v.js#L1027) | 支持 `Configure`、`SwitchMode` 和 `SetPermissionMode`。宿主需要保存会话选择，恢复时按当前环境核对资源和权限。 [mail.rs](../../modules/aelita-session/src/mail.rs)、[model.rs](../../modules/aelita-session-manager/src/model.rs) |
+| 39　目标与预算 | 从快照重建目标跟踪器 [spawn.rs · 727](file:///G:/BACK/code/agent/grok-build/crates/codegen/xai-grok-shell/src/session/acp_session_impl/spawn.rs#L727) | 恢复时可发送目标快照，暂停状态有用例覆盖 [thread_goal_processor.rs · 89](file:///D:/Code/Github/codex/codex-rs/app-server/src/request_processors/thread_goal_processor.rs#L89)、[thread_resume.rs · 3565](file:///D:/Code/Github/codex/codex-rs/app-server/tests/suite/v2/thread_resume.rs#L3565) | 界面读取目标与暂停状态，能接收远端目标 [session-runtime.js · 36126](file:///J:/Analysis/CC/JS-project-restored/src/ui/repl/session-runtime.js#L36126)、[session-runtime.js · 12086](file:///J:/Analysis/CC/JS-project-restored/src/ui/repl/session-runtime.js#L12086) | `Goal` 支持预算、暂停和自动续跑，恢复可传回 `GoalProgress`。进度持久化与恢复接入归宿主。 [目标模式](../../modules/aelita-session/src/goal/mod.rs) |
+| 40　计划确认与恢复 | 维护计划待批状态并恢复计划快照 [plan_mode.rs · 115](file:///G:/BACK/code/agent/grok-build/crates/codegen/xai-grok-shell/src/session/plan_mode.rs#L115)、[spawn.rs · 718](file:///G:/BACK/code/agent/grok-build/crates/codegen/xai-grok-shell/src/session/acp_session_impl/spawn.rs#L718) | 接收已批准的计划并准备用于执行 [approved_plan.rs · 25](file:///D:/Code/Github/codex/codex-rs/core/src/session/approved_plan.rs#L25) | 交互恢复时单独处理计划模式 [chunk-5dpm0a9v.js · 464](file:///J:/Analysis/CC/JS-project-restored/src/_unclassified/chunk-5dpm0a9v.js#L464)、[chunk-5dpm0a9v.js · 1058](file:///J:/Analysis/CC/JS-project-restored/src/_unclassified/chunk-5dpm0a9v.js#L1058) | 已有 `ModeExtension` 和压缩后的计划信息重建。完整的计划与审批状态仍需模式扩展和宿主维护。 [mode.rs](../../modules/aelita-session/src/mode.rs)、[目标模式](../../modules/aelita-session/src/goal/mod.rs)、[reconstruct.rs](../../modules/aelita-compaction/src/reconstruct.rs) |
+| 41　压缩和历史保留 | 有压缩命令，回放更新独立存储 [commands.rs · 516](file:///G:/BACK/code/agent/grok-build/crates/codegen/xai-grok-shell/src/session/commands.rs#L516)、[storage/mod.rs · 28](file:///G:/BACK/code/agent/grok-build/crates/codegen/xai-grok-shell/src/session/storage/mod.rs#L28) | 支持主动压缩，历史通过存储层追加 [thread_processor.rs · 2640](file:///D:/Code/Github/codex/codex-rs/app-server/src/request_processors/thread_processor.rs#L2640)、[thread-store/README.md · 9](file:///D:/Code/Github/codex/codex-rs/thread-store/README.md#L9) | 从记录中识别压缩边界 [shared-runtime.js · 21791](file:///J:/Analysis/CC/JS-project-restored/src/runtime/shared-runtime.js#L21791) | `ForceCompact` 完成后提交新窗口。用户回看旧内容仍依赖独立历史。 [state.rs](../../modules/aelita-session/src/session_loop/state.rs)、[persist.rs](../../modules/aelita-session/src/session_loop/persist.rs) |
+| 42　用量和轮次接续 | 用量单独保存 [storage/mod.rs · 34](file:///G:/BACK/code/agent/grok-build/crates/codegen/xai-grok-shell/src/session/storage/mod.rs#L34) | 重连时可向连接补发用量 [thread_lifecycle.rs · 1347](file:///D:/Code/Github/codex/codex-rs/app-server/src/request_processors/thread_lifecycle.rs#L1347) | 日志记录 cost-state [shared-runtime.js · 11432](file:///J:/Analysis/CC/JS-project-restored/src/runtime/shared-runtime.js#L11432)、[shared-runtime.js · 14606](file:///J:/Analysis/CC/JS-project-restored/src/runtime/shared-runtime.js#L14606) | 运行中累计用量，正常卸载回填 `next_turn` 和 `total_usage`。在线进度由宿主从事件流获取。 [model.rs](../../modules/aelita-session-manager/src/model.rs)、[stop.rs](../../modules/aelita-session-manager/src/lifecycle/stop.rs)、[persist.rs](../../modules/aelita-session/src/session_loop/persist.rs) |
+| 43　回答结束位置 | 按提示列出回退点 [rewind.rs · 4](file:///G:/BACK/code/agent/grok-build/crates/codegen/xai-grok-shell/src/extensions/rewind.rs#L4) | 按轮选择需保留的历史前缀 [revert_thread.rs · 15](file:///D:/Code/Github/codex/codex-rs/thread-store/src/local/revert_thread.rs#L15) | 按消息 UUID 指定回退目标 [headless-runtime.js · 37486](file:///J:/Analysis/CC/JS-project-restored/src/session/headless-runtime.js#L37486) | 在线记录 `AnswerBoundary`。冷恢复缺失回答边界时，部分分支范围会返回 `BoundaryUnavailable`。 [run.rs](../../modules/aelita-session/src/session_loop/run.rs)、[history.rs](../../modules/aelita-session/src/history.rs)、[恢复用例](../../modules/aelita-session/tests/cases/mod.rs) |
+| 44　旧历史及文件回退 | 支持会话与文件恢复组合 [rewind.rs · 3](file:///G:/BACK/code/agent/grok-build/crates/codegen/xai-grok-shell/src/extensions/rewind.rs#L3)、[rewind.rs · 6](file:///G:/BACK/code/agent/grok-build/crates/codegen/xai-grok-shell/src/extensions/rewind.rs#L6) | 新记录引用保留前缀，旧记录仍在 [revert_thread.rs · 15](file:///D:/Code/Github/codex/codex-rs/thread-store/src/local/revert_thread.rs#L15) | 可显式允许跨压缩定位，另有文件恢复入口 [headless-runtime.js · 37491](file:///J:/Analysis/CC/JS-project-restored/src/session/headless-runtime.js#L37491)、[engine.js · 4177](file:///J:/Analysis/CC/JS-project-restored/src/session/engine.js#L4177) | `Rewind` 只接受当前窗口中的有效锚点。旧切点依赖独立历史，文件撤销依赖文件快照。 [history.rs](../../modules/aelita-session/src/history.rs)、[state.rs](../../modules/aelita-session/src/session_loop/state.rs) |
+
 ## 对照 Aelita 当前边界
 
-本次检查时，`modules/` 和根工作区尚无 `aelita-session-manager`。以下区分冻结代码已经提供的接口与项目文档描述的管理职责。
+[管理器](../../modules/aelita-session-manager/README.md)负责同一进程内的登记、寻址、装配和退出。下表列出本次已补齐的能力及对应的[公开接口用例](../../modules/aelita-session-manager/tests/control/mod.rs)。
+
+| 对应项 | 能力 | 可观察结果 |
+| --- | --- | --- |
+| 03、10 | 按 ID 查询登记和在线邮箱 | 休眠时查看状态不会唤醒实例，启动期间查在线邮箱也无需等候装配 |
+| 10、11、29 | 生命周期通知 | 可区分上线、退回休眠、故障和撤销占位。慢订阅者能发现丢失并重读登记 |
+| 23 | 顶层分支创建与登记 | 冲突在写入前返回。取消等待后，管理器仍接收复制结果，交接目标的待投输入 |
+| 31、32 | 限时关停 | 装配或结束 Hook 阻塞时，宿主仍能获得其他会话的退出结果和错误，可继续等待同一批任务 |
+
+**为什么保留显式卸载**　[准入前中断用例](../../modules/aelita-session/tests/session_lifecycle_tests.rs#L1283)中，`busy` 已为 `false`，输入仍保留在会话内部，`Continue` 可以继续执行。管理器的 `pending` 只统计尚未交接的输入。无损自动卸载需要单会话在同一次处理里检查内部待办并停机，另由宿主决定回收时机。
+
+### 后续场景与责任归属
+
+| 场景 | 需要保存或接回的信息 | 负责方 |
+| --- | --- | --- |
+| 重启后找回会话并可靠续接 | 保存会话 ID、窗口路径、来源、轮次、用量、回答边界及可恢复的模式进度。启动时从目录重建登记，打开或收到输入时再装配。宿主需能核对工作窗口和恢复资料是否对应同一次提交。 | 宿主与持久化服务 |
+| 浏览旧历史，辨别上次停在哪里 | 保留独立于当前窗口的对话和关键事件，按会话、轮次与 PromptId 检索。让用户看见已受理、已写入上下文、已结束、已中断或结果未知的区别。先支持最近会话与只读历史，再做全文检索、归档和旧切点回退。 | 历史存储与工作区账本 |
+| 重连后继续看输出和处理审批 | 宿主持有唯一的实例事件接收端。新连接先读历史与在途快照，再补接入期间的增量，并展示仍可回答的审批。一个客户端断开只解除自己的订阅。 | 宿主、连接服务与客户端 |
+| 恢复用户选定的模式和任务进度 | 已有 Goal 和模式扩展。宿主重建配置时需要接回目标、预算消耗和暂停状态。若支持先审计划再执行，还要保留具体计划及审批状态。 | 宿主与模式扩展 |
+
+只恢复工作窗口也会影响分支范围。[冷恢复用例](../../modules/aelita-session/tests/cases/mod.rs#L138)中，完整分支仍可用，缺少回答边界时 `ThroughPrompt` 和 `LastTurns` 可能返回 `BoundaryUnavailable`。宿主应把已经确认的回答边界与对应窗口一同恢复。
+
+### 管理器与单会话的交接
 
 | 场景 | 冻结的 `aelita-session` 已提供 | 与管理方或宿主的衔接 |
 | --- | --- | --- |
 | 新建与恢复 | [Session::new 与 Session::resume](../../modules/aelita-session/src/session.rs) 都返回 `(MailAddr, ActorHandle)`。新建时独占创建窗口文件，恢复读取当前 `Context` | 宿主提供会话 ID、[上下文绝对路径和运行配置](../../modules/aelita-session/src/data.rs)。会话来源、轮次起点、累计用量和回答边界可由宿主通过 `ResumeOptions` 传入 |
 | 查址与投递 | [邮箱](../../modules/aelita-session/src/mail.rs) 可克隆，`input` 接收输入，`control` 接收状态查询、中断、继续、配置、压缩与历史操作 | [项目的寻址模型](../Design/Actor通信寻址与跨层交互抽象概念模型_2026-11-29.md)将在线地址簿和离线恢复交给管理层。获得地址后，常规消息直达会话 |
 | 忙闲与所有权 | `SessionStatus` 返回 ID、模式、权限、`busy` 和 `tail`。`ActorHandle::close(self)` 请求关闭并等待，`join(self)` 等待自然退出。丢弃句柄也会请求关闭 | 可分发的邮箱地址和独占的退出句柄需要区分。客户端是否连接、是否已归档和是否有运行实例，不能从 `busy` 推出 |
-| 分支与回退 | [ForkRequest](../../modules/aelita-session/src/history.rs) 预先生成分支 ID。空闲时复制内存窗口，忙时取最近提交版本，回信给出新文件路径。`Rewind` 在会话内执行 | 调用方关联分支 ID 与路径，选择何时恢复新分支。就“分支完成后是否已启动”而言，与 Grok 的文件分支相同 |
+| 分支与回退 | [ForkRequest](../../modules/aelita-session/src/history.rs) 预先生成分支 ID。空闲时复制内存窗口，忙时取最近提交版本，回信给出新文件路径。`Rewind` 在会话内执行 | 管理器在复制前预占 ID 和路径，收到成功回执后完成登记。宿主决定何时恢复新分支 |
 | 历史与归档 | [持久化说明](../../modules/aelita-session/README.md)明确窗口文件只保存当前上下文。`SessionRuntime.events` 交给宿主独立记录 | 完整对话回放依赖事件档案。[工作区设计](../Design/WorkspaceRegistry细化设计_2026-12-02.md)将归属与归档账本列在工作区侧，将在线实例生命周期列在管理侧 |
 | 退出与故障 | [会话循环](../../modules/aelita-session/src/session_loop/mod.rs)区分用户关闭、宿主退出和致命错误，发布关闭事件并返回退出结果或错误 | 管理方可用独占句柄观察退出结果。关闭实例不会替宿主执行工作区归档或历史删除 |
 

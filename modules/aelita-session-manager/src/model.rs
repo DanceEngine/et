@@ -6,7 +6,10 @@ use std::sync::Arc;
 
 use aelita_absolute_path::AbsolutePathBuf;
 use aelita_events::SessionOrigin;
-use aelita_session::{AnswerBoundary, SessionConfig, SessionError, SessionExit, SessionRuntime};
+use aelita_session::{
+    AnswerBoundary, ForkRequest, MailError, SessionConfig, SessionError, SessionExit,
+    SessionRuntime,
+};
 use aelita_types::id::{ChannelCapacity, SessionId, TurnIndex};
 use aelita_types::protocol::Usage;
 use thiserror::Error;
@@ -16,6 +19,7 @@ use crate::SessionRouter;
 /// 管理请求、唤醒入口和管理器已接收待投消息的独立上限。
 #[derive(Debug, Clone, Copy)]
 pub struct ManagerLimits {
+    /// 管理命令队列和生命周期广播各自的容量。
     pub commands: ChannelCapacity,
     pub wake: ChannelCapacity,
     pub pending_total: ChannelCapacity,
@@ -27,6 +31,15 @@ pub struct CreateSession<C> {
     pub id: SessionId,
     pub config: SessionConfig,
     pub runtime: SessionRuntime<C>,
+}
+
+/// 源会话决定复制哪段历史。宿主指定新分支首次恢复时使用的计数。
+#[derive(Debug)]
+pub struct ForkSession {
+    pub source: SessionId,
+    pub request: ForkRequest,
+    pub next_turn: TurnIndex,
+    pub total_usage: Usage,
 }
 
 /// 每次正常退出后更新的恢复起点。在线期间的实时进度由宿主从事件流获取。
@@ -86,19 +99,33 @@ pub enum ManagerError {
     PrepareFailed(#[source] Arc<dyn Error + Send + Sync>),
     #[error("会话启动失败，{0}")]
     StartFailed(#[source] Arc<SessionError>),
+    #[error("分支创建失败，{0}")]
+    ForkFailed(#[source] Arc<MailError>),
+    #[error("分支 {0} 已提交但未收到回执，需核对目标窗口")]
+    ForkOutcomeUnknown(SessionId),
     #[error("会话退出失败，{0}")]
     ExitFailed(#[source] Arc<SessionError>),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum SessionState {
     Dormant,
+    Forking,
     Starting,
     Draining,
     Online,
     Unloading,
     Closing,
     Failed(ManagerError),
+}
+
+/// 首次状态通知表示占用 ID 和路径。撤销占位或关闭完成时发送 Removed。
+/// 启动、分支或关闭失败且不保留故障登记时，先报告原因，再通知最终状态。
+#[derive(Debug, Clone)]
+pub enum LifecycleEvent {
+    StateChanged(SessionId, SessionState),
+    OperationFailed(SessionId, ManagerError),
+    Removed(SessionId),
 }
 
 /// 当前管理状态。运行时忙闲、权限和历史尾部由会话的 Status 返回。
@@ -113,3 +140,11 @@ pub struct SessionInfo {
 
 /// 按会话 ID 汇总关停时仍在运行、启动或退出中的实例及保存的故障。
 pub type ShutdownReport = BTreeMap<SessionId, Result<Arc<SessionExit>, ManagerError>>;
+
+/// 关停期限到达时，该 ID 仍在等待的工作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownPhase {
+    Starting,
+    Forking,
+    Exiting,
+}
