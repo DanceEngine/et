@@ -1,67 +1,86 @@
-//! Actor 独占两个有界收件端。忙时只接收输入和控制意图，不访问运行数据。
+//! Actor 收件时不借用运行中的窗口。需要独占窗口的命令只在空闲边界应用。
 
 use std::collections::VecDeque;
 
 use aelita_absolute_path::AbsolutePathBuf;
-use aelita_agent_loop::{LoopState, QueueRecord};
+use aelita_agent_loop::{LoopState, QueueRecord, QueuedPrompt};
+use aelita_compaction::CompactionState;
 use aelita_events::{
-    AgentLoopFinished, ChangeRejected, ChangeTarget, Event, LoopOutcome, ModeChanged,
-    SessionForkFailed,
+    ChangeRejected, ChangeTarget, Event, LoopOutcome, ModeChanged, SessionForkFailed,
 };
 use aelita_hooks::{ChangeDecision, ModeChangeParams};
 use aelita_permission::PermissionMode;
-use aelita_types::id::{ModeName, SessionId};
+use aelita_types::context::{Context, ConversationItem};
+use aelita_types::id::{PromptId, SessionId};
 use aelita_types::prompt::PromptContent;
 use tokio::sync::mpsc::{self, Receiver};
 use tokio_util::sync::CancellationToken;
 
+use super::run::Completion;
+use crate::history;
 use crate::mail::reply;
 use crate::session::publish;
+use crate::storage::{self, WriteMode};
 use crate::{
-    ConfigUpdate, MailAddr, MailError, MailReply, ModeChange, ModeInput, Receipt, Session,
-    SessionCommand, SessionConfig, SessionError, SessionMail, SessionRuntime, SessionStatus,
-    StorageError,
+    AnswerBoundary, ConfigUpdate, ForkRange, ForkRequest, HistoryTail, MailAddr, MailError,
+    MailReply, ModeAction, ModeChange, ModeInput, ModeRequest, ModeRewind, ModeStatus, ModeStop,
+    Receipt, RewindPoint, RewindReceipt, RewindRequest, Session, SessionCommand, SessionConfig,
+    SessionError, SessionMail, SessionMode, SessionRuntime, SessionStatus,
 };
 
-/// 空闲时可检查工作窗口。忙时运行独占窗口，控制面只能取消本次运行。
 pub(super) enum Occupancy<'a> {
     Idle(&'a LoopState),
     Busy(&'a CancellationToken),
 }
 
-/// 空闲时一次只移交一项工作，分支命令不会触发 AgentLoop。
 pub(super) enum Action {
     Run,
-    Fork(Fork),
+    Fork,
     Stop,
 }
 
 enum Setting {
-    Mode(ModeChange),
-    Permission(PermissionMode),
+    Mode(ModeChange, MailReply),
+    Permission(PermissionMode, MailReply),
+    Extension(ModeRequest, MailReply<ModeStatus>),
+    Rewind(RewindRequest, MailReply<RewindReceipt>),
 }
 
-/// 分支只回信文件路径。创建成功或失败的观测事件都归原会话。
 pub(super) struct Fork {
-    pub id: SessionId,
-    pub target: AbsolutePathBuf,
+    pub request: ForkRequest,
     pub tx: MailReply<AbsolutePathBuf>,
 }
 
 impl Fork {
-    pub(super) fn finish(self, result: Result<(), StorageError>) -> Event {
+    /// 同一条复制路径处理空闲窗口和忙时读出的窗口，绝不修改父会话。
+    pub async fn copy(
+        &self,
+        context: &Context,
+        answers: &[AnswerBoundary],
+    ) -> Result<(), MailError> {
+        let selection = history::select(context, answers, self.request.range)?;
+        let trimmed;
+        let context = if selection.len() == context.len() {
+            context
+        } else {
+            trimmed = selection.to_context();
+            &trimmed
+        };
+        storage::save(&self.request.target, context, WriteMode::Create).await?;
+        Ok(())
+    }
+
+    pub fn finish(self, result: Result<(), MailError>) -> Event {
+        let child_id = self.request.child_id;
         match result {
             Ok(()) => {
-                reply(self.tx, Ok(self.target));
-                Event::SessionForked(self.id)
+                reply(self.tx, Ok(self.request.target));
+                Event::SessionForked(child_id)
             }
             Err(error) => {
                 let message = error.to_string();
-                reply(self.tx, Err(error.into()));
-                Event::SessionForkFailed(SessionForkFailed {
-                    child_id: self.id,
-                    message,
-                })
+                reply(self.tx, Err(error));
+                Event::SessionForkFailed(SessionForkFailed { child_id, message })
             }
         }
     }
@@ -71,29 +90,36 @@ pub(crate) struct Inbox {
     input: Receiver<SessionMail>,
     control: Receiver<SessionCommand>,
     pub(crate) stop: CancellationToken,
-    pub(super) forks: VecDeque<Fork>,
+    pub(super) fork: Option<Fork>,
     pub(super) records: VecDeque<QueueRecord>,
-    settings: VecDeque<(Setting, MailReply)>,
+    settings: VecDeque<Setting>,
     pub(super) updates: VecDeque<Box<ConfigUpdate>>,
     pub(super) compact: VecDeque<Option<String>>,
-    /// 只有新任务或显式继续才能唤醒被中断的工作。
     pub(super) requested: bool,
+    pub(super) tail: HistoryTail,
+    paused: Option<ModeStop>,
+    candidate: Option<QueuedPrompt>,
+    mode_prompt: Option<PromptId>,
 }
 
 impl Inbox {
-    pub(crate) fn open(config: &SessionConfig) -> (MailAddr, Self) {
+    pub(crate) fn open(config: &SessionConfig, resumed: bool) -> (MailAddr, Self) {
         let (input, mail) = mpsc::channel(config.mail_capacity.into_inner());
         let (control, commands) = mpsc::channel(config.control_capacity.into_inner());
         let inbox = Self {
             input: mail,
             control: commands,
             stop: CancellationToken::new(),
-            forks: VecDeque::new(),
+            fork: None,
             records: VecDeque::new(),
             settings: VecDeque::new(),
             updates: VecDeque::new(),
             compact: VecDeque::new(),
             requested: false,
+            tail: HistoryTail::fresh(),
+            paused: (resumed && config.mode.extension.is_some()).then_some(ModeStop::Restored),
+            candidate: None,
+            mode_prompt: None,
         };
         (MailAddr { input, control }, inbox)
     }
@@ -109,22 +135,40 @@ impl Inbox {
         self.settings.is_empty() && self.updates.is_empty()
     }
 
-    /// 每次只处理已到达的一批信。遇到权限或模式切换，先应用再处理后续状态查询。
+    fn pending(&self, state: &LoopState) -> bool {
+        self.requested
+            || !self.records.is_empty()
+            || !self.input.is_empty()
+            || !self.can_forward()
+            || !self.compact.is_empty()
+            || state.prompts.pending().next().is_some()
+    }
+
+    /// 先处理已到达的外部变更，再决定是否交付扩展建议。
     pub(super) async fn wait<C>(
         &mut self,
-        session: &Session,
+        session: &mut Session,
         config: &mut SessionConfig,
         runtime: &mut SessionRuntime<C>,
     ) -> Result<Action, SessionError> {
         let stop = self.stop.clone();
-        while !stop.is_cancelled() {
+        loop {
+            if self.fork.is_some() {
+                return Ok(Action::Fork);
+            }
+            if stop.is_cancelled() {
+                return Ok(Action::Stop);
+            }
             let mut budget = self.control.len();
             loop {
                 self.collect_controls(session, config, &mut budget);
-                if self.settings.is_empty() {
+                if self.settings.is_empty() || stop.is_cancelled() {
                     break;
                 }
                 self.apply_settings(session, config, runtime).await?;
+            }
+            if self.fork.is_some() || stop.is_cancelled() {
+                continue;
             }
             for _ in self.records.len()..self.input.max_capacity() {
                 let Ok(mail) = self.input.try_recv() else {
@@ -132,29 +176,34 @@ impl Inbox {
                 };
                 self.accept(mail);
             }
-            if stop.is_cancelled() {
+            if self.requested {
+                return Ok(Action::Run);
+            }
+            if self.disconnected() {
                 break;
             }
-            match self.forks.pop_front() {
-                Some(request) => return Ok(Action::Fork(request)),
-                None if self.requested => return Ok(Action::Run),
-                None if self.disconnected() => break,
-                None => tokio::select! {
-                    () = stop.cancelled() => break,
-                    () = runtime.events.closed() => return Err(SessionError::ObserverClosed),
-                    () = self.receive(session.id, &config.mode.name, config.permission_mode, Occupancy::Idle(&session.state)) => continue,
-                },
+            if self.candidate.is_some() && !self.control.is_empty() {
+                continue;
+            }
+            match self.candidate.take() {
+                Some(prompt) if !self.pending(&session.state) && self.paused.is_none() => {
+                    self.mode_prompt = Some(prompt.prompt.id);
+                    self.records.push_back(QueueRecord::Push(prompt));
+                    return Ok(Action::Run);
+                }
+                _ => {}
+            }
+            tokio::select! {
+                () = stop.cancelled() => break,
+                () = runtime.events.closed() => return Err(SessionError::ObserverClosed),
+                () = self.receive(session.id, &mut config.mode, config.permission_mode, Occupancy::Idle(&session.state)) => continue,
             }
         }
         Ok(Action::Stop)
     }
 
     fn collect_controls(&mut self, session: &Session, config: &SessionConfig, budget: &mut usize) {
-        // 同批的分支请求不能遮住后续的模式切换，导致旧模式误发下一条输入。
-        while self.settings.is_empty()
-            && self.forks.len() < self.control.max_capacity()
-            && *budget > 0
-        {
+        while self.settings.is_empty() && self.fork.is_none() && *budget > 0 {
             let Ok(command) = self.control.try_recv() else {
                 break;
             };
@@ -162,7 +211,7 @@ impl Inbox {
             self.command(
                 command,
                 session.id,
-                &config.mode.name,
+                &config.mode,
                 config.permission_mode,
                 Occupancy::Idle(&session.state),
             );
@@ -173,7 +222,7 @@ impl Inbox {
     pub(super) async fn receive(
         &mut self,
         id: SessionId,
-        mode: &ModeName,
+        mode: &mut SessionMode,
         permission_mode: PermissionMode,
         occupancy: Occupancy<'_>,
     ) {
@@ -202,15 +251,7 @@ impl Inbox {
 
     fn accept(&mut self, mail: SessionMail) {
         let valid = match &mail.record {
-            QueueRecord::Push(input) | QueueRecord::Replace(input) => {
-                input.prompt.content.iter().any(|item| match item {
-                    PromptContent::Text(text) => !text.as_str().trim().is_empty(),
-                    PromptContent::Audio(_)
-                    | PromptContent::Image(_)
-                    | PromptContent::Video(_)
-                    | PromptContent::File(_) => true,
-                })
-            }
+            QueueRecord::Push(input) | QueueRecord::Replace(input) => valid(input),
             QueueRecord::Remove(_)
             | QueueRecord::Hold(_)
             | QueueRecord::Unhold(_)
@@ -220,6 +261,7 @@ impl Inbox {
             reply(mail.reply, Err(MailError::EmptyContent));
             return;
         }
+        self.candidate = None;
         self.requested = true;
         self.records.push_back(mail.record);
         reply(mail.reply, Ok(Receipt::Queued));
@@ -229,7 +271,7 @@ impl Inbox {
         &mut self,
         command: SessionCommand,
         id: SessionId,
-        mode: &ModeName,
+        mode: &SessionMode,
         permission_mode: PermissionMode,
         occupancy: Occupancy<'_>,
     ) {
@@ -240,20 +282,36 @@ impl Inbox {
                 tx,
                 Ok(SessionStatus {
                     session_id: id,
-                    mode: mode.clone(),
+                    mode: mode.name.clone(),
                     permission_mode,
+                    tail: self.tail,
                     busy: match occupancy {
                         Occupancy::Busy(_) => true,
                         Occupancy::Idle(_) => false,
                     },
                 }),
             ),
-            SessionCommand::Fork(target, tx) => {
-                self.forks.push_back(Fork {
-                    id: SessionId::now_v7(),
+            SessionCommand::Fork(request, tx) => self.fork = Some(Fork { request, tx }),
+            SessionCommand::Rewind(request, tx) => match occupancy {
+                Occupancy::Busy(_) => reply(tx, Err(MailError::Busy)),
+                Occupancy::Idle(state) if self.pending(state) => {
+                    reply(tx, Err(MailError::PendingWork))
+                }
+                Occupancy::Idle(_) => self.settings.push_back(Setting::Rewind(request, tx)),
+            },
+            SessionCommand::Mode(
+                ModeRequest {
                     target,
-                    tx,
-                });
+                    action: ModeAction::Query,
+                },
+                tx,
+            ) => {
+                let status = if target == mode.name {
+                    Ok(mode.status(self.paused.as_ref()))
+                } else {
+                    Err(MailError::ModeChanged)
+                };
+                reply(tx, status);
             }
             SessionCommand::Interrupt(tx) => match occupancy {
                 Occupancy::Idle(_) => reply(tx, Ok(Receipt::Idle)),
@@ -277,35 +335,74 @@ impl Inbox {
                 Occupancy::Idle(_) => reply(tx, Err(MailError::NoPendingHistory)),
                 Occupancy::Busy(_) => reply(tx, Err(MailError::Busy)),
             },
+
             command if full => command.reject(MailError::Full),
             SessionCommand::ForceCompact(instructions, tx) => {
+                self.candidate = None;
                 self.requested = true;
                 self.compact.push_back(instructions);
                 reply(tx, Ok(Receipt::Queued));
             }
             SessionCommand::Configure(update, tx) => {
+                self.candidate = None;
                 self.updates.push_back(update);
                 reply(tx, Ok(Receipt::Queued));
             }
             SessionCommand::SwitchMode(change, tx) => {
-                self.settings.push_back((Setting::Mode(change), tx))
+                self.settings.push_back(Setting::Mode(change, tx))
             }
             SessionCommand::SetPermissionMode(mode, tx) => {
-                self.settings.push_back((Setting::Permission(mode), tx))
+                self.settings.push_back(Setting::Permission(mode, tx))
+            }
+            SessionCommand::Mode(request, tx) => {
+                // 先前存在切换请求时，目标实例由前一封信的门禁结果决定。
+                let switching = self.settings.iter().any(|setting| {
+                    let Setting::Mode(_, _) = setting else {
+                        return false;
+                    };
+                    true
+                });
+                if !switching && request.target != mode.name {
+                    reply(tx, Err(MailError::ModeChanged));
+                } else if !switching && mode.extension.is_none() {
+                    reply(tx, Err(MailError::NoExtension));
+                } else {
+                    self.settings.push_back(Setting::Extension(request, tx));
+                }
             }
         }
     }
 
-    /// 归还独占数据后，按接收顺序执行门禁。回执对应实际生效或拒绝。
     async fn apply_settings<C>(
         &mut self,
-        session: &Session,
+        session: &mut Session,
         config: &mut SessionConfig,
         runtime: &mut SessionRuntime<C>,
     ) -> Result<(), SessionError> {
-        while let Some((setting, tx)) = self.settings.pop_front() {
-            let (outcome, event) = match setting {
-                Setting::Mode(change) => {
+        while !self.stop.is_cancelled() {
+            let Some(setting) = self.settings.pop_front() else {
+                break;
+            };
+            let (outcome, event, tx) = match setting {
+                Setting::Rewind(request, tx) => {
+                    let result = self.rewind(session, config, request).await;
+                    reply(tx, result);
+                    continue;
+                }
+                Setting::Extension(request, tx) => {
+                    let result = config.mode.apply(
+                        request,
+                        &mut self.paused,
+                        session.id,
+                        &session.state.context,
+                    );
+                    if result.is_ok() {
+                        self.candidate = None;
+                    }
+                    reply(tx, result);
+                    continue;
+                }
+                Setting::Mode(change, tx) => {
                     let decision = runtime
                         .hooks
                         .on_mode_change(ModeChangeParams {
@@ -324,7 +421,9 @@ impl Inbox {
                                 reason: change.reason,
                             };
                             config.mode = change.next;
-                            (Ok(Receipt::Applied), Event::ModeChanged(event))
+                            self.paused = None;
+                            self.mode_prompt = None;
+                            (Ok(Receipt::Applied), Event::ModeChanged(event), tx)
                         }
                         ChangeDecision::Reject(reason) => (
                             Err(MailError::ModeRejected(reason.clone())),
@@ -332,13 +431,14 @@ impl Inbox {
                                 change: ChangeTarget::Mode,
                                 reason,
                             }),
+                            tx,
                         ),
                     }
                 }
-                Setting::Permission(mode) => match runtime.permission.set_mode(mode) {
+                Setting::Permission(mode, tx) => match runtime.permission.set_mode(mode) {
                     Ok(()) => {
                         config.permission_mode = mode;
-                        (Ok(Receipt::Applied), Event::PermissionModeChanged(mode))
+                        (Ok(Receipt::Applied), Event::PermissionModeChanged(mode), tx)
                     }
                     Err(error) => {
                         let reason = error.to_string();
@@ -348,69 +448,146 @@ impl Inbox {
                                 change: ChangeTarget::PermissionMode,
                                 reason,
                             }),
+                            tx,
                         )
                     }
                 },
             };
+            self.candidate = None;
             reply(tx, outcome);
             publish(&runtime.events, &self.stop, event).await?;
         }
         Ok(())
     }
 
-    /// 已到达的外部邮件优先，模式只在正常回答后且没有待办时续跑。
+    /// 候选先落盘再安装。原会话的计数、队列和权限不随前缀回退。
+    async fn rewind(
+        &mut self,
+        session: &mut Session,
+        config: &mut SessionConfig,
+        request: RewindRequest,
+    ) -> Result<RewindReceipt, MailError> {
+        if request.expected != self.tail {
+            return Err(MailError::HistoryChanged);
+        }
+        let range = match request.point {
+            RewindPoint::BeforePrompt(id) => ForkRange::BeforePrompt(id),
+            RewindPoint::ThroughPrompt(id) => ForkRange::ThroughPrompt(id),
+        };
+        let choice = history::select(&session.state.context, &session.answers, range)?;
+        let removed = session.state.context.len() - choice.len();
+        let prompts = choice.prompts();
+        if removed != 0 {
+            let context = choice.to_context();
+            storage::save(&config.context_path, &context, WriteMode::Update).await?;
+            session.state.context = context;
+            session.state.compaction = CompactionState::default();
+            history::retain_answers(&session.state.context, &mut session.answers);
+            self.candidate = None;
+            self.tail = HistoryTail::fresh();
+            self.paused = config.mode.extension.as_mut().map(|extension| {
+                extension.on_rewind(ModeRewind {
+                    previous: request.expected,
+                    current: self.tail,
+                    context: &session.state.context,
+                });
+                ModeStop::Rewound
+            });
+        }
+        Ok(RewindReceipt {
+            point: request.point,
+            removed,
+            tail: self.tail,
+            prompts,
+        })
+    }
+
+    /// 结果只交给启动该次运行的模式。延迟到下次收件后才交付候选。
     pub(super) fn schedule(
         &mut self,
         session: &Session,
         config: &mut SessionConfig,
-        finished: &AgentLoopFinished,
+        done: &Completion,
     ) {
-        match &finished.outcome {
-            LoopOutcome::HookStopped(_) => {
-                self.requested = false;
-                return;
-            }
-            LoopOutcome::Natural(Some(_)) => {
-                // 只有完整回答可以触发模式扩展。
-            }
-            LoopOutcome::Natural(None)
-            | LoopOutcome::MaxTurnsReached
-            | LoopOutcome::ToolStopped
-            | LoopOutcome::ModelStopped(_)
-            | LoopOutcome::Deferred
-            | LoopOutcome::Interrupted(_)
-            | LoopOutcome::Failed(_) => return,
-        }
-        let mut budget = self.control.len();
-        self.collect_controls(session, config, &mut budget);
-        if self.requested
-            || !self.can_forward()
-            || self.disconnected()
-            || !self.input.is_empty()
-            || self.stop.is_cancelled()
-            || session.state.prompts.pending().next().is_some()
-        {
-            return;
-        }
-        let Some(extension) = &mut config.mode.extension else {
+        let Some(extension) = config.mode.extension.as_mut() else {
             return;
         };
-        let Some(prompt) = extension.next_prompt(ModeInput {
+        let input = ModeInput {
             session_id: session.id,
             context: &session.state.context,
-            finished,
-        }) else {
-            return;
+            trigger_prompt_id: done.trigger,
+            admitted: &done.admitted,
+            finished: &done.finished,
+            cancelled: done.cancelled,
         };
-        self.records.push_back(QueueRecord::Push(prompt));
-        self.requested = true;
+        extension.on_result(input);
+        let rejected = self
+            .mode_prompt
+            .is_some_and(|id| !done.admitted.contains(&id));
+        self.mode_prompt = None;
+        let stop = match &done.finished.outcome {
+            _ if done.cancelled => ModeStop::Interrupted,
+            _ if rejected => ModeStop::Rejected,
+            LoopOutcome::Natural(Some(_)) => {
+                if self.stop.is_cancelled() || done.result.is_err() {
+                    return;
+                }
+                let mut budget = self.control.len();
+                self.collect_controls(session, config, &mut budget);
+                if self.paused.is_some()
+                    || self.pending(&session.state)
+                    || self.disconnected()
+                    || !self.control.is_empty()
+                {
+                    return;
+                }
+                let Some(extension) = config.mode.extension.as_ref() else {
+                    return;
+                };
+                let suggestion = match extension.next_prompt(input) {
+                    Ok(Some(prompt)) => prompt,
+                    Ok(None) => return,
+                    Err(reason) => {
+                        self.paused = Some(ModeStop::Failed(reason));
+                        return;
+                    }
+                };
+                if valid(&suggestion)
+                    && !session.state.context.conversations().iter().any(|item| {
+                        let ConversationItem::User(user) = item else {
+                            return false;
+                        };
+                        user.prompt.id == suggestion.prompt.id
+                    })
+                {
+                    self.candidate = Some(suggestion);
+                    return;
+                }
+                ModeStop::Rejected
+            }
+            LoopOutcome::Natural(None) => return,
+            LoopOutcome::MaxTurnsReached => ModeStop::Limit,
+            LoopOutcome::Interrupted(_) => ModeStop::Interrupted,
+            LoopOutcome::Failed(failure) => ModeStop::Failed(failure.to_string()),
+            LoopOutcome::HookStopped(reason) => ModeStop::Failed(reason.clone()),
+            LoopOutcome::ToolStopped | LoopOutcome::ModelStopped(_) | LoopOutcome::Deferred => {
+                ModeStop::Stopped
+            }
+        };
+        self.paused = Some(stop);
     }
 
     pub(super) fn close(&mut self) {
         self.input.close();
         self.control.close();
-        for (_, tx) in self.settings.drain(..) {
-            reply(tx, Err(MailError::Closed));
+        for setting in self.settings.drain(..) {
+            match setting {
+                Setting::Mode(_, tx) | Setting::Permission(_, tx) => {
+                    reply(tx, Err(MailError::Closed))
+                }
+                Setting::Extension(_, tx) => reply(tx, Err(MailError::Closed)),
+                Setting::Rewind(_, tx) => reply(tx, Err(MailError::Closed)),
+            }
         }
         while let Ok(mail) = self.input.try_recv() {
             reply(mail.reply, Err(MailError::Closed));
@@ -418,8 +595,15 @@ impl Inbox {
         while let Ok(command) = self.control.try_recv() {
             command.reject(MailError::Closed);
         }
-        for request in self.forks.drain(..) {
-            reply(request.tx, Err(MailError::Closed));
-        }
     }
+}
+
+fn valid(input: &QueuedPrompt) -> bool {
+    input.prompt.content.iter().any(|item| match item {
+        PromptContent::Text(text) => !text.as_str().trim().is_empty(),
+        PromptContent::Audio(_)
+        | PromptContent::Image(_)
+        | PromptContent::Video(_)
+        | PromptContent::File(_) => true,
+    })
 }

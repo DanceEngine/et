@@ -3,12 +3,12 @@
 use std::sync::Arc;
 
 use aelita_absolute_path::AbsolutePathBuf;
-use aelita_agent_loop::{LoopConfig, LoopLimits, QueuedPrompt, TurnRequest};
+use aelita_agent_loop::{LoopConfig, LoopLimits, TurnRequest};
 use aelita_compaction::{
     CompactionCarryover, CompactionTools, ModelWindowSpec, ReconstructionSnapshot,
     v1::V1CompactionStrategy,
 };
-use aelita_events::{AgentLoopFinished, Observation};
+use aelita_events::Observation;
 use aelita_hooks::Hook;
 use aelita_permission::{AutoReviewer, PermissionMode, PermissionRequest, PermissionSession};
 use aelita_protocol_serialization::{
@@ -16,28 +16,12 @@ use aelita_protocol_serialization::{
 };
 use aelita_sampler::{Endpoint, RequestOptions, ResponseMode, SamplerMailAddr};
 use aelita_tool_executor::ExecutionConfig;
-use aelita_types::context::Context;
-use aelita_types::id::{ChannelCapacity, MaxOutputTokens, ModeName, SessionId, Timestamp};
+use aelita_types::id::{ChannelCapacity, MaxOutputTokens, Timestamp};
 use aelita_types::prompt::{PromptContent, SystemPrompt};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-/// 基础模式只处理外部输入。扩展模式还可以在一次回答完成后提交下一条任务。
-pub struct SessionMode {
-    pub name: ModeName,
-    pub extension: Option<Box<dyn ModeExtension>>,
-}
-
-pub struct ModeInput<'a> {
-    pub session_id: SessionId,
-    pub context: &'a Context,
-    pub finished: &'a AgentLoopFinished,
-}
-
-/// 模式自身的进度由扩展持有。返回的输入仍经过普通队列、Hook 和权限检查。
-pub trait ModeExtension: Send {
-    fn next_prompt(&mut self, input: ModeInput<'_>) -> Option<QueuedPrompt>;
-}
+use crate::SessionMode;
 
 pub struct SessionConfig {
     /// 本会话的上下文文件，父目录在新建时按需创建。

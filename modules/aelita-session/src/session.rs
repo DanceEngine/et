@@ -4,9 +4,10 @@ use std::collections::HashSet;
 
 use aelita_agent_loop::{LoopError, LoopState, PromptQueue};
 use aelita_compaction::CompactionState;
+use aelita_compaction::util::grouping::{ensure_valid_head, repair_tool_pairs};
 use aelita_events::{
-    Event, Observation, ObservationSendError, PromptAdded, SessionCloseReason, SessionOrigin,
-    SessionResumed, SessionStartFailed, SessionStarted, emit_observation,
+    Event, Observation, PromptAdded, SessionCloseReason, SessionOrigin, SessionResumed,
+    SessionStartFailed, SessionStarted,
 };
 use aelita_hooks::{ContextHookAction, SessionStartParams, SessionStartSource};
 use aelita_permission::ToolPermissionError;
@@ -14,23 +15,41 @@ use aelita_types::context::{Context, ConversationItem, InputSource, UserItem};
 use aelita_types::id::{PromptId, SessionId, TurnIndex};
 use aelita_types::prompt::{Delivery, Prompt};
 use aelita_types::protocol::Usage;
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio::task::JoinError;
 use tokio_util::sync::CancellationToken;
 
+use crate::history::retain_answers;
 use crate::session_loop::{self, Inbox};
-use crate::storage::{self, StoredLoop, WriteMode};
-use crate::{ActorHandle, MailAddr, SessionConfig, SessionRuntime, StorageError};
+use crate::storage::{self, WriteMode};
+use crate::{ActorHandle, AnswerBoundary, MailAddr, SessionConfig, SessionRuntime, StorageError};
 
-#[derive(Serialize, Deserialize)]
+/// 由宿主提供的在线起点。只恢复工作窗口时无需查询事件库。
+pub struct ResumeOptions {
+    pub session_id: SessionId,
+    pub origin: SessionOrigin,
+    pub next_turn: TurnIndex,
+    pub total_usage: Usage,
+    pub answers: Vec<AnswerBoundary>,
+}
+
+impl ResumeOptions {
+    pub fn new(session_id: SessionId) -> Self {
+        Self {
+            session_id,
+            origin: SessionOrigin::Created,
+            next_turn: TurnIndex::new(0),
+            total_usage: Usage::default(),
+            answers: Vec::new(),
+        }
+    }
+}
+
 pub struct Session {
     pub(crate) id: SessionId,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) forked_from: Option<SessionId>,
-    #[serde(with = "StoredLoop")]
     pub(crate) state: LoopState,
+    pub(crate) answers: Vec<AnswerBoundary>,
 }
 
 #[derive(Debug)]
@@ -51,8 +70,6 @@ pub enum SessionError {
     Permission(#[from] ToolPermissionError),
     #[error("AgentLoop 运行失败，{0}")]
     Agent(#[source] Box<LoopError>),
-    #[error(transparent)]
-    Observation(#[from] ObservationSendError),
     #[error("关闭时观测通道已满，仍有事件未交付")]
     DeliveryBlocked,
     #[error("会话观测端已关闭")]
@@ -73,30 +90,32 @@ impl Session {
         config: SessionConfig,
         runtime: SessionRuntime<C>,
     ) -> Result<(MailAddr, ActorHandle), SessionError> {
-        let session = Box::new(Self {
-            id,
-            forked_from: None,
-            state: LoopState {
-                next_turn: TurnIndex::new(0),
-                total_usage: Usage::default(),
-                context: Context::new(),
-                compaction: CompactionState::default(),
-                prompts: PromptQueue::default(),
-                injection_keys: HashSet::new(),
-            },
-        });
-        start(session, SessionStartSource::Create, false, config, runtime).await
+        start(
+            ResumeOptions::new(id),
+            Context::new(),
+            SessionStartSource::Create,
+            false,
+            config,
+            runtime,
+        )
+        .await
     }
 
-    /// 恢复工作窗口。在线模式、模型和宿主资源取自本次调用。
+    /// 身份、来源和可选计数由发件方提供。磁盘只保存当前 Context。
     pub async fn resume<C: Send + 'static>(
+        options: ResumeOptions,
         config: SessionConfig,
         runtime: SessionRuntime<C>,
     ) -> Result<(MailAddr, ActorHandle), SessionError> {
-        let (session, repaired) =
-            storage::load(config.context_path.clone(), (runtime.now)()).await?;
+        let mut context = storage::load(config.context_path.clone()).await?;
+        let mut items = context.into_conversations();
+        let pairs = repair_tool_pairs(&mut items);
+        let head = ensure_valid_head(&mut items, (runtime.now)());
+        let repaired = head || pairs.total_changes() != 0;
+        context = Context::from_conversations(items);
         start(
-            session,
+            options,
+            context,
             SessionStartSource::Resume,
             repaired,
             config,
@@ -107,12 +126,26 @@ impl Session {
 }
 
 async fn start<C: Send + 'static>(
-    mut session: Box<Session>,
+    mut options: ResumeOptions,
+    context: Context,
     source: SessionStartSource,
     repaired: bool,
     config: SessionConfig,
     mut runtime: SessionRuntime<C>,
 ) -> Result<(MailAddr, ActorHandle), SessionError> {
+    retain_answers(&context, &mut options.answers);
+    let mut session = Box::new(Session {
+        id: options.session_id,
+        answers: options.answers,
+        state: LoopState {
+            next_turn: options.next_turn,
+            total_usage: options.total_usage,
+            context,
+            compaction: CompactionState::default(),
+            prompts: PromptQueue::default(),
+            injection_keys: HashSet::new(),
+        },
+    });
     runtime.permission.set_mode(config.permission_mode)?;
     let started = SessionStarted {
         session_id: session.id,
@@ -136,9 +169,7 @@ async fn start<C: Send + 'static>(
         SessionStartSource::Create => Event::SessionInitialized(started),
         SessionStartSource::Resume => Event::SessionResumed(SessionResumed {
             session: started,
-            origin: session
-                .forked_from
-                .map_or(SessionOrigin::Created, SessionOrigin::Forked),
+            origin: options.origin,
             next_turn: session.state.next_turn,
             total_usage: session.state.total_usage,
             history_repaired: repaired,
@@ -192,25 +223,31 @@ async fn start<C: Send + 'static>(
         } else {
             WriteMode::Update
         };
-        let stored;
-        (session, stored) = storage::save(config.context_path.clone(), session, mode).await?;
-        stored?;
+        storage::save(&config.context_path, &session.state.context, mode).await?;
     }
-    let (addr, inbox) = Inbox::open(&config);
+    let (addr, inbox) = Inbox::open(&config, !create);
     let shutdown = inbox.stop.clone().drop_guard();
     let task = tokio::spawn(session_loop::run(session, config, runtime, inbox, events));
     Ok((addr, ActorHandle { shutdown, task }))
 }
 
-/// 正常运行时逐条背压发送。关闭时若宿主停止消费，显式返回未交付错误。
+/// 等待容量时允许关闭打断，仍优先交付已经有空位的事件。
+pub(crate) async fn reserve_event<'a>(
+    events: &'a Observation,
+    stop: &CancellationToken,
+) -> Result<mpsc::Permit<'a, Event>, SessionError> {
+    tokio::select! {
+        biased;
+        permit = events.reserve() => permit.map_err(|mpsc::error::SendError(())| SessionError::ObserverClosed),
+        () = stop.cancelled() => Err(SessionError::DeliveryBlocked),
+    }
+}
+
 pub(crate) async fn publish(
     events: &Observation,
     stop: &CancellationToken,
     event: Event,
 ) -> Result<(), SessionError> {
-    tokio::select! {
-        biased;
-        sent = emit_observation(events, event) => sent.map_err(SessionError::from),
-        () = stop.cancelled() => Err(SessionError::DeliveryBlocked),
-    }
+    reserve_event(events, stop).await?.send(event);
+    Ok(())
 }

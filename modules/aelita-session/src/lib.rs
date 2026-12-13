@@ -4,17 +4,24 @@
 #![deny(clippy::indexing_slicing)]
 
 mod data;
+mod history;
 mod mail;
+mod mode;
 mod session;
 mod session_loop;
 mod storage;
 
-pub use data::{
-    Execution, ModeExtension, ModeInput, RunConfig, SessionConfig, SessionMode, SessionRuntime,
+pub use data::{Execution, RunConfig, SessionConfig, SessionRuntime};
+pub use history::{
+    AnswerBoundary, ForkRange, ForkRequest, HistoryTail, RewindPoint, RewindReceipt, RewindRequest,
 };
 pub use mail::{
     ActorHandle, ConfigUpdate, MailAddr, MailError, MailReply, ModeChange, Receipt, SessionCommand,
     SessionMail, SessionStatus,
 };
-pub use session::{Session, SessionError, SessionExit};
+pub use mode::{
+    ModeAction, ModeExtension, ModeInput, ModeRequest, ModeRewind, ModeStatus, ModeStop,
+    SessionMode,
+};
+pub use session::{ResumeOptions, Session, SessionError, SessionExit};
 pub use storage::StorageError;

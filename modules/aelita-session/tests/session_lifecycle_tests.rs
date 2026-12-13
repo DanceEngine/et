@@ -1,6 +1,8 @@
 //! 通过公开地址驱动会话，输入取自协议库的真实录制。所有工作窗口写入工作区 target 临时目录。
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod cases;
+
 use std::collections::HashMap;
 use std::fs;
 use std::num::{NonZeroU32, NonZeroUsize};
@@ -29,9 +31,11 @@ use aelita_sampler::{
     SecretToken, TransportError,
 };
 use aelita_session::{
-    ActorHandle, ConfigUpdate, MailAddr, MailError, MailReply, ModeChange, ModeExtension,
-    ModeInput, Receipt, RunConfig, Session, SessionCommand, SessionConfig, SessionError,
-    SessionMail, SessionMode, SessionRuntime, SessionStatus, StorageError,
+    ActorHandle, AnswerBoundary, ConfigUpdate, ForkRange, ForkRequest, HistoryTail, MailAddr,
+    MailError, MailReply, ModeAction, ModeChange, ModeExtension, ModeInput, ModeRequest,
+    ModeRewind, ModeStatus, ModeStop, Receipt, ResumeOptions, RewindPoint, RewindReceipt,
+    RewindRequest, RunConfig, Session, SessionCommand, SessionConfig, SessionError, SessionMail,
+    SessionMode, SessionRuntime, SessionStatus, StorageError,
 };
 use aelita_tool_executor::{ExecutionConfig, OutputLimits, ToolSet};
 use aelita_types::context::{Context, ConversationItem, SyntheticReason};
@@ -41,7 +45,6 @@ use aelita_types::id::{
 };
 use aelita_types::prompt::{Prompt, PromptContent};
 use aelita_types::protocol::{ApiProtocol, ReasoningEffort, Usage};
-use serde::Deserialize;
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio::sync::{mpsc, oneshot};
@@ -76,7 +79,14 @@ fn recorded(name: &str) -> Value {
 fn question(name: &str) -> QueuedPrompt {
     let record = recorded(name);
     let text = record
-        .pointer("/request/messages/0/content")
+        .pointer("/request/messages")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message.get("role").and_then(Value::as_str) == Some("user"))
+        .unwrap()
+        .get("content")
         .unwrap()
         .as_str()
         .unwrap();
@@ -101,9 +111,13 @@ struct Host {
 
 impl Host {
     fn start() -> Self {
+        Self::start_in(Path::new(env!("CARGO_TARGET_TMPDIR")))
+    }
+
+    fn start_in(root: &Path) -> Self {
         let (sampler, actor) = SamplerActor::spawn(SamplerActorConfig::default());
         Self {
-            directory: tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap(),
+            directory: tempfile::tempdir_in(root).unwrap(),
             sampler,
             actor,
         }
@@ -217,8 +231,20 @@ impl Host {
     }
 
     fn runtime(&self, capacity: usize) -> (SessionRuntime<()>, ObservationReceiver) {
+        self.runtime_with_tools(
+            capacity,
+            ToolSet::build([]).unwrap(),
+            AnalyzerRegistry::default(),
+        )
+    }
+
+    fn runtime_with_tools(
+        &self,
+        capacity: usize,
+        tools: Arc<ToolSet<()>>,
+        analyzers: AnalyzerRegistry,
+    ) -> (SessionRuntime<()>, ObservationReceiver) {
         let (events, receiver) = observation_channel(ChannelCapacity::try_new(capacity).unwrap());
-        let tools = ToolSet::build([]).unwrap();
         let session = SessionRuntime {
             sampler: self.sampler.clone(),
             compaction: V1CompactionStrategy::new(V1Config::default(), self.sampler.clone())
@@ -229,7 +255,7 @@ impl Host {
             permission: PermissionSession::try_new(
                 PermissionConfig::default(),
                 vec![],
-                AnalyzerRegistry::default(),
+                analyzers,
                 None,
             )
             .unwrap(),
@@ -254,7 +280,7 @@ impl Host {
         (session, receiver)
     }
 
-    fn stored(&self) -> Stored {
+    fn stored(&self) -> Context {
         read_window(&self.path())
     }
 
@@ -272,30 +298,62 @@ impl Host {
     }
 }
 
-#[derive(Deserialize)]
-struct Stored {
-    id: SessionId,
-    state: Window,
+fn read_window(path: &AbsolutePathBuf) -> Context {
+    let bytes = fs::read(path.as_path()).unwrap();
+    let json: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        json.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["conversations"]
+    );
+    serde_json::from_slice(&bytes).unwrap()
 }
 
-#[derive(Deserialize)]
-struct Window {
-    next_turn: TurnIndex,
-    total_usage: Usage,
-    context: Context,
-}
-
-fn read_window(path: &AbsolutePathBuf) -> Stored {
-    serde_json::from_reader(fs::File::open(path.as_path()).unwrap()).unwrap()
-}
-
-async fn fork(addr: &MailAddr, target: AbsolutePathBuf) -> Result<AbsolutePathBuf, MailError> {
+async fn branch(addr: &MailAddr, request: ForkRequest) -> Result<AbsolutePathBuf, MailError> {
     let (tx, rx) = oneshot::channel();
     addr.control
-        .send(SessionCommand::Fork(target, tx))
+        .send(SessionCommand::Fork(request, tx))
         .await
         .unwrap();
     timeout(LOCAL_WAIT, rx).await.unwrap().unwrap()
+}
+
+async fn fork(addr: &MailAddr, target: AbsolutePathBuf) -> Result<AbsolutePathBuf, MailError> {
+    branch(addr, ForkRequest::new(target, ForkRange::Full)).await
+}
+
+async fn rewind(
+    addr: &MailAddr,
+    expected: HistoryTail,
+    point: RewindPoint,
+) -> Result<RewindReceipt, MailError> {
+    let (tx, rx) = oneshot::channel();
+    addr.control
+        .send(SessionCommand::Rewind(
+            RewindRequest { expected, point },
+            tx,
+        ))
+        .await
+        .unwrap();
+    timeout(LOCAL_WAIT, rx).await.unwrap().unwrap()
+}
+
+fn send_mode(
+    addr: &MailAddr,
+    target: ModeName,
+    action: ModeAction,
+) -> oneshot::Receiver<Result<ModeStatus, MailError>> {
+    let (tx, rx) = oneshot::channel();
+    addr.control
+        .try_send(SessionCommand::Mode(ModeRequest { target, action }, tx))
+        .unwrap();
+    rx
+}
+
+async fn extension(addr: &MailAddr, action: ModeAction) -> Result<ModeStatus, MailError> {
+    timeout(LOCAL_WAIT, send_mode(addr, mode("exec").name, action))
+        .await
+        .unwrap()
+        .unwrap()
 }
 
 async fn status(addr: &MailAddr) -> SessionStatus {
@@ -373,7 +431,7 @@ async fn create_close_resume_and_explicit_retry_use_one_committed_window() {
         panic!("重复新建覆盖了原会话")
     };
     assert_eq!(path, host.path());
-    assert_eq!(host.stored().id, id);
+    assert!(host.stored().is_empty());
 
     let prompt = question("moderation_unary_clean");
     let expected = prompt.prompt.clone();
@@ -393,14 +451,14 @@ async fn create_close_resume_and_explicit_retry_use_one_committed_window() {
     assert_eq!(model.kind, CanonicalErrorKind::ContextLength);
     assert_eq!(end.turn_count, 1);
     let saved = host.stored();
-    assert_eq!(saved.state.next_turn, TurnIndex::new(1));
-    let [ConversationItem::User(item)] = saved.state.context.conversations() else {
+    let [ConversationItem::User(item)] = saved.conversations() else {
         panic!("输入未单独写入工作窗口")
     };
     assert_eq!(item.prompt, expected);
-    assert_eq!(saved.state.total_usage, end.total_usage);
     let closed = handle.close().await.unwrap();
     assert_eq!(closed.session_id, id);
+    assert_eq!(closed.total_usage, end.total_usage);
+    assert_eq!(closed.next_turn, TurnIndex::new(1));
     assert_eq!(closed.reason, SessionCloseReason::UserClosed);
     assert!(addr.input.is_closed() && addr.control.is_closed());
     let Some(Event::SessionClosed(event)) = events.recv().await else {
@@ -409,7 +467,17 @@ async fn create_close_resume_and_explicit_retry_use_one_committed_window() {
     assert_eq!(event.total_usage, closed.total_usage);
 
     let (runtime, mut events) = host.runtime(32);
-    let (addr, handle) = Session::resume(host.config(false), runtime).await.unwrap();
+    let (addr, handle) = Session::resume(
+        ResumeOptions {
+            next_turn: closed.next_turn,
+            total_usage: closed.total_usage,
+            ..ResumeOptions::new(id)
+        },
+        host.config(false),
+        runtime,
+    )
+    .await
+    .unwrap();
     let Some(Event::SessionResumed(resumed)) = events.recv().await else {
         panic!("缺少恢复事件")
     };
@@ -425,7 +493,7 @@ async fn create_close_resume_and_explicit_retry_use_one_committed_window() {
     };
     assert_eq!(start.start_turn, closed.next_turn);
     assert_eq!(retry.turn_count, 1);
-    assert_eq!(host.stored().state.context, saved.state.context);
+    assert_eq!(host.stored(), saved);
     drop(addr);
     let exit = timeout(LOCAL_WAIT, handle.join()).await.unwrap().unwrap();
     assert_eq!(exit.reason, SessionCloseReason::HostShutdown);
@@ -442,30 +510,39 @@ async fn idle_fork_resumes_independently_and_never_replaces_an_existing_file() {
     assert_eq!(received(accepted).await.unwrap(), Receipt::Queued);
     through_finish(&mut events, LOCAL_WAIT).await;
     let original = host.stored();
-    assert_eq!(original.state.next_turn, TurnIndex::new(1));
+    let parent_id = status(&addr).await.session_id;
     let target = host.path().parent().unwrap().join("branch/context.json");
     let path = fork(&addr, target.clone()).await.unwrap();
     assert_eq!(path, target);
     let Some(Event::SessionForked(child_id)) = events.recv().await else {
         panic!("原会话未报告分支身份")
     };
-    assert_ne!(child_id, original.id);
+    assert_ne!(child_id, parent_id);
 
     // 回执可直接用于冷恢复。分支沿用工作窗口，独立记录后续轮次与用量。
     let mut config = host.config(false);
     config.context_path = path;
     let (runtime, mut child_events) = host.runtime(16);
-    let (branch, child) = Session::resume(config, runtime).await.unwrap();
+    let (branch, child) = Session::resume(
+        ResumeOptions {
+            origin: SessionOrigin::Forked(parent_id),
+            ..ResumeOptions::new(child_id)
+        },
+        config,
+        runtime,
+    )
+    .await
+    .unwrap();
     let Some(Event::SessionResumed(resumed)) = child_events.recv().await else {
         panic!("缺少分支恢复事件")
     };
     assert_eq!(resumed.session.session_id, child_id);
-    assert_eq!(resumed.origin, SessionOrigin::Forked(original.id));
+    assert_eq!(resumed.origin, SessionOrigin::Forked(parent_id));
     assert_eq!(resumed.next_turn, TurnIndex::new(0));
     assert_eq!(resumed.total_usage, Usage::default());
     assert!(!status(&branch).await.busy);
     let saved = read_window(&target);
-    assert_eq!(saved.state.context, original.state.context);
+    assert_eq!(saved, original);
 
     let second = question("annotations_unary");
     let accepted = submit(&branch, QueueRecord::Push(second));
@@ -473,11 +550,8 @@ async fn idle_fork_resumes_independently_and_never_replaces_an_existing_file() {
     through_finish(&mut child_events, LOCAL_WAIT).await;
     assert_eq!(child.close().await.unwrap().next_turn, TurnIndex::new(1));
     let changed = read_window(&target);
-    assert_eq!(
-        changed.state.context.len(),
-        original.state.context.len() + 1
-    );
-    assert_eq!(host.stored().state.context, original.state.context);
+    assert_eq!(changed.len(), original.len() + 1);
+    assert_eq!(host.stored(), original);
 
     for destination in [host.path(), target] {
         let before = fs::read(destination.as_path()).unwrap();
@@ -493,8 +567,8 @@ async fn idle_fork_resumes_independently_and_never_replaces_an_existing_file() {
         };
     }
     let exit = handle.close().await.unwrap();
-    assert_eq!(exit.session_id, original.id);
-    assert_eq!(exit.next_turn, original.state.next_turn);
+    assert_eq!(exit.session_id, parent_id);
+    assert_eq!(exit.next_turn, TurnIndex::new(1));
     host.stop().await;
 }
 
@@ -506,7 +580,7 @@ async fn busy_fork_replies_with_the_last_commit_before_the_active_run_finishes()
     assert_eq!(received(first).await.unwrap(), Receipt::Queued);
     through_finish(&mut events, LOCAL_WAIT).await;
     let committed = host.stored();
-    assert_eq!(committed.state.context.len(), 1);
+    assert_eq!(committed.len(), 1);
 
     // PromptAdded 表示第二条输入已进入运行窗口。暂停消费单槽观测通道，阻止本轮提交。
     let second = question("annotations_unary");
@@ -527,9 +601,14 @@ async fn busy_fork_replies_with_the_last_commit_before_the_active_run_finishes()
     assert!(status(&addr).await.busy);
     let target = host.path().parent().unwrap().join("busy.json");
     // 两个调用方同时争用同一目标。只有原子创建成功的一方能拿到可恢复的文件。
-    let copies = tokio::join!(fork(&addr, target.clone()), fork(&addr, target.clone()));
-    let (path, conflict) = match copies {
-        (Ok(path), Err(error)) | (Err(error), Ok(path)) => (path, error),
+    let a = ForkRequest::new(target.clone(), ForkRange::Full);
+    let b = ForkRequest::new(target.clone(), ForkRange::Full);
+    let ids = (a.child_id, b.child_id);
+    let parent_id = status(&addr).await.session_id;
+    let copies = tokio::join!(branch(&addr, a), branch(&addr, b));
+    let (path, conflict, child_id) = match copies {
+        (Ok(path), Err(error)) => (path, error, ids.0),
+        (Err(error), Ok(path)) => (path, error, ids.1),
         _ => panic!("同一分支路径只能有一个创建者"),
     };
     let MailError::Storage(StorageError::AlreadyExists(existing)) = conflict else {
@@ -541,11 +620,20 @@ async fn busy_fork_replies_with_the_last_commit_before_the_active_run_finishes()
     let mut config = host.config(false);
     config.context_path = path;
     let (runtime, _child_events) = host.runtime(4);
-    let (branch, child) = Session::resume(config, runtime).await.unwrap();
+    let (branch, child) = Session::resume(
+        ResumeOptions {
+            origin: SessionOrigin::Forked(parent_id),
+            ..ResumeOptions::new(child_id)
+        },
+        config,
+        runtime,
+    )
+    .await
+    .unwrap();
     let branch_id = status(&branch).await.session_id;
-    assert_ne!(branch_id, committed.id);
+    assert_ne!(branch_id, parent_id);
     let saved = read_window(&target);
-    assert_eq!(saved.state.context, committed.state.context);
+    assert_eq!(saved, committed);
     child.close().await.unwrap();
 
     let (log, end) = through_finish(&mut events, LOCAL_WAIT).await;
@@ -557,8 +645,7 @@ async fn busy_fork_replies_with_the_last_commit_before_the_active_run_finishes()
     }));
     assert_eq!(end.turn_count, 1);
     let current = host.stored();
-    assert_eq!(current.state.next_turn, TurnIndex::new(2));
-    let Some(ConversationItem::User(last)) = current.state.context.conversations().last() else {
+    let Some(ConversationItem::User(last)) = current.conversations().last() else {
         panic!("原会话丢失了运行中的输入")
     };
     assert_eq!(last.prompt.id, id);
@@ -611,13 +698,18 @@ async fn queue_changes_and_configuration_are_reduced_by_agent_loop() {
     assert_eq!(duplicate.prompt_id, id);
     assert_eq!(stale.prompt_id, id);
     assert_eq!(end.turn_count, 0);
-    assert!(host.stored().state.context.is_empty());
+    assert!(host.stored().is_empty());
+    let tail = status(&addr).await.tail;
+    let Err(MailError::PendingWork) = rewind(&addr, tail, RewindPoint::BeforePrompt(id)).await
+    else {
+        panic!("挂起输入不能随回退丢失")
+    };
     let at = Timestamp::new(at.into_inner() + 2);
     let receipt = submit(&addr, QueueRecord::Unhold(PromptChange { id, at }));
     assert_eq!(received(receipt).await.unwrap(), Receipt::Queued);
     let (_, end) = through_finish(&mut events, LOCAL_WAIT).await;
     assert_eq!(end.turn_count, 1);
-    assert_eq!(host.stored().state.context.len(), 1);
+    assert_eq!(host.stored().len(), 1);
     handle.close().await.unwrap();
     host.stop().await;
 }
@@ -672,7 +764,7 @@ async fn busy_commands_cancel_one_run_and_defer_mutation_without_losing_later_in
     assert_eq!(changed.current_mode, mode("plan").name);
     assert_eq!(done.turn_count, 1);
     let saved = host.stored();
-    let Some(ConversationItem::User(last)) = saved.state.context.conversations().last() else {
+    let Some(ConversationItem::User(last)) = saved.conversations().last() else {
         panic!("中断后的输入丢失")
     };
     assert_eq!(last.prompt.id, second_id);
@@ -696,7 +788,13 @@ async fn lifecycle_remains_exclusive_under_backpressure_and_observer_loss() {
     };
     assert!(addr.input.is_closed());
     let (runtime, events) = host.runtime(8);
-    let (addr, handle) = Session::resume(host.config(false), runtime).await.unwrap();
+    let (addr, handle) = Session::resume(
+        ResumeOptions::new(SessionId::now_v7()),
+        host.config(false),
+        runtime,
+    )
+    .await
+    .unwrap();
     assert!(!status(&addr).await.busy);
     drop(events);
     let result = timeout(LOCAL_WAIT, handle.join()).await.unwrap();
@@ -754,7 +852,13 @@ async fn permission_gate_and_handle_drop_leave_a_resumable_session() {
         panic!("权限事件链不完整")
     };
     let (runtime, _events) = host.runtime(8);
-    let (addr, handle) = Session::resume(host.config(false), runtime).await.unwrap();
+    let (addr, handle) = Session::resume(
+        ResumeOptions::new(started.session_id),
+        host.config(false),
+        runtime,
+    )
+    .await
+    .unwrap();
     let resumed = status(&addr).await;
     assert_eq!(resumed.session_id, started.session_id);
     assert_eq!(resumed.permission_mode, PermissionMode::Default);
@@ -773,8 +877,12 @@ async fn corrupt_workspace_is_reported_without_overwriting_the_file() {
     bytes.truncate(bytes.len() / 2);
     fs::write(path.as_path(), &bytes).unwrap();
     let (runtime, _events) = host.runtime(4);
-    let Err(SessionError::Storage(StorageError::Json(_, _))) =
-        Session::resume(host.config(false), runtime).await
+    let Err(SessionError::Storage(StorageError::Json(_, _))) = Session::resume(
+        ResumeOptions::new(SessionId::now_v7()),
+        host.config(false),
+        runtime,
+    )
+    .await
     else {
         panic!("损坏的窗口被当作新会话")
     };
@@ -782,20 +890,60 @@ async fn corrupt_workspace_is_reported_without_overwriting_the_file() {
     host.stop().await;
 }
 
-/// 宿主扩展只追加一次实录中的另一条问题，依靠上下文判断是否完成。
+/// 宿主指定允许追加的一条问题，扩展只在它实际被接纳并得到回答后记为完成。
 struct FollowUp {
     next: Option<QueuedPrompt>,
 }
 
 impl ModeExtension for FollowUp {
-    fn next_prompt(&mut self, input: ModeInput<'_>) -> Option<QueuedPrompt> {
+    fn control(
+        &mut self,
+        _id: SessionId,
+        _context: &Context,
+        payload: Value,
+    ) -> Result<(), String> {
+        let text = payload
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+            .ok_or("缺少待追问的问题")?;
+        self.next = Some(QueuedPrompt {
+            prompt: Prompt::user_text(PromptId::now_v7(), now(), text),
+            follow_up: FollowUpMode::Single,
+        });
+        Ok(())
+    }
+    fn cancel(&mut self) {
+        self.next = None;
+    }
+    fn on_rewind(&mut self, _input: ModeRewind<'_>) {
+        self.cancel();
+    }
+    fn on_result(&mut self, input: ModeInput<'_>) {
+        let Some(next) = &self.next else { return };
+        let LoopOutcome::Natural(Some(_)) = input.finished.outcome else {
+            return;
+        };
+        if !input.cancelled && input.admitted.contains(&next.prompt.id) {
+            assert_eq!(input.trigger_prompt_id, Some(next.prompt.id));
+            self.next = None;
+        }
+    }
+    fn status(&self) -> Option<Value> {
+        self.next
+            .as_ref()
+            .map(|next| serde_json::to_value(next.prompt.id).unwrap())
+    }
+    fn next_prompt(&self, input: ModeInput<'_>) -> Result<Option<QueuedPrompt>, String> {
         assert!(input.context.conversations().iter().any(|item| {
             let ConversationItem::Assistant(answer) = item else {
                 return false;
             };
             !answer.text_content().is_empty()
         }));
-        self.next.take()
+        Ok(self.next.as_ref().map(|item| QueuedPrompt {
+            prompt: item.prompt.clone(),
+            follow_up: item.follow_up,
+        }))
     }
 }
 
@@ -807,9 +955,7 @@ async fn live_mode_extends_one_answer_and_resume_preserves_both_answers() {
     let mut config = host.config(true);
     // 首次运行解除本地请求大小限制，第二次运行应继承已通过门禁的配置。
     config.run.options.max_request_bytes = Some(MaxRequestBytes::try_new(1).unwrap());
-    let next = question("annotations_unary");
-    let next_id = next.prompt.id;
-    config.mode.extension = Some(Box::new(FollowUp { next: Some(next) }));
+    config.mode.extension = Some(Box::new(FollowUp { next: None }));
     let id = SessionId::now_v7();
     let (addr, handle) = Session::new(id, config, runtime).await.unwrap();
     let update = ConfigUpdate {
@@ -823,7 +969,14 @@ async fn live_mode_extends_one_answer_and_resume_preserves_both_answers() {
     };
     let receipt = control(&addr, |tx| SessionCommand::Configure(Box::new(update), tx));
     assert_eq!(received(receipt).await.unwrap(), Receipt::Queued);
+    let command = recorded("annotations_unary")
+        .pointer("/request/messages/0/content")
+        .unwrap()
+        .clone();
+    let accepted = extension(&addr, ModeAction::Apply(command)).await.unwrap();
+    let next_id: PromptId = serde_json::from_value(accepted.detail.unwrap()).unwrap();
     let first = question("moderation_unary_clean");
+    let first_id = first.prompt.id;
     let receipt = submit(&addr, QueueRecord::Push(first));
     assert_eq!(received(receipt).await.unwrap(), Receipt::Queued);
     let wait = Duration::from_secs(120);
@@ -836,16 +989,22 @@ async fn live_mode_extends_one_answer_and_resume_preserves_both_answers() {
         panic!("没有执行扩展模式的输入")
     };
     assert_eq!(start.trigger_prompt_id, Some(next_id));
+    assert!(log.iter().any(|event| {
+        let Event::PromptAdded(prompt) = event else {
+            return false;
+        };
+        prompt.item.prompt.id == next_id
+    }));
+    assert_eq!(
+        extension(&addr, ModeAction::Query).await.unwrap().detail,
+        None
+    );
     let LoopOutcome::Natural(Some(_)) = &second.outcome else {
         panic!("第二次请求未正常完成 {:?}", second.outcome)
     };
     assert!(!status(&addr).await.busy);
     let saved = host.stored();
-    assert_eq!(saved.state.next_turn, TurnIndex::new(2));
-    assert_eq!(saved.state.total_usage, second.total_usage);
     let answers = saved
-        .state
-        .context
         .conversations()
         .iter()
         .filter_map(|item| {
@@ -861,17 +1020,46 @@ async fn live_mode_extends_one_answer_and_resume_preserves_both_answers() {
 
     // 完成两次真实回答后，分支沿用完整对话，费用和轮次独立起算。
     let target = host.path().parent().unwrap().join("answers.json");
+    let prefix = host.path().parent().unwrap().join("first.json");
+    let path = branch(
+        &addr,
+        ForkRequest::new(prefix, ForkRange::ThroughPrompt(first_id)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_window(&path).conversations(),
+        saved.conversations().get(..2).unwrap()
+    );
+    let tail = host.path().parent().unwrap().join("recent.json");
+    let path = branch(
+        &addr,
+        ForkRequest::new(tail, ForkRange::LastTurns(NonZeroUsize::MIN)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_window(&path).conversations(),
+        saved.conversations().get(2..).unwrap()
+    );
     let path = fork(&addr, target).await.unwrap();
     let branch = read_window(&path);
-    assert_ne!(branch.id, id);
-    assert_eq!(branch.state.context, saved.state.context);
-    assert_eq!(branch.state.next_turn, TurnIndex::new(0));
-    assert_eq!(branch.state.total_usage, Usage::default());
+    assert_eq!(branch, saved);
     let exit = handle.close().await.unwrap();
     assert_eq!(exit.total_usage, second.total_usage);
-    assert_eq!(exit.next_turn, saved.state.next_turn);
+    assert_eq!(exit.next_turn, TurnIndex::new(2));
     let (runtime, mut events) = host.runtime(4);
-    let (addr, handle) = Session::resume(host.config(true), runtime).await.unwrap();
+    let (addr, handle) = Session::resume(
+        ResumeOptions {
+            next_turn: exit.next_turn,
+            total_usage: exit.total_usage,
+            ..ResumeOptions::new(id)
+        },
+        host.config(true),
+        runtime,
+    )
+    .await
+    .unwrap();
     let Some(Event::SessionResumed(resumed)) = events.recv().await else {
         panic!("缺少恢复事件")
     };
@@ -880,7 +1068,7 @@ async fn live_mode_extends_one_answer_and_resume_preserves_both_answers() {
     assert_eq!(resumed.next_turn, exit.next_turn);
     assert!(!resumed.history_repaired);
     assert!(!status(&addr).await.busy);
-    assert_eq!(host.stored().state.context, saved.state.context);
+    assert_eq!(host.stored(), saved);
     handle.close().await.unwrap();
     host.stop().await;
 }
@@ -897,9 +1085,17 @@ impl Hook for WorkspaceInstructions {
 
     fn on_session_start<'a>(
         &'a mut self,
-        _params: SessionStartParams<'a>,
+        params: SessionStartParams<'a>,
     ) -> BoxFuture<'a, ContextHookAction> {
-        Box::pin(async {
+        Box::pin(async move {
+            if params
+                .context
+                .conversations()
+                .iter()
+                .any(|item| item.synthetic_reason() == Some(SyntheticReason::ProjectInstructions))
+            {
+                return ContextHookAction::Proceed;
+            }
             let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../AGENTS.md");
             let instructions = fs::read_to_string(&path).unwrap();
             ContextHookAction::Inject(vec![ContextInjection {
@@ -931,7 +1127,7 @@ async fn resume_keeps_startup_instructions_once_without_triggering_a_turn() {
     assert_eq!(added.turn, None);
     assert!(!status(&addr).await.busy);
     let saved = host.stored();
-    let [ConversationItem::User(first)] = saved.state.context.conversations() else {
+    let [ConversationItem::User(first)] = saved.conversations() else {
         panic!("启动内容缺失")
     };
     assert_eq!(first, &added.item);
@@ -941,7 +1137,13 @@ async fn resume_keeps_startup_instructions_once_without_triggering_a_turn() {
     runtime.hooks = Box::new(WorkspaceInstructions {
         name: HookName::try_new(Arc::from("AGENTS.md")).unwrap(),
     });
-    let (addr, handle) = Session::resume(host.config(false), runtime).await.unwrap();
+    let (addr, handle) = Session::resume(
+        ResumeOptions::new(SessionId::now_v7()),
+        host.config(false),
+        runtime,
+    )
+    .await
+    .unwrap();
     assert!(!status(&addr).await.busy);
     assert_eq!(handle.close().await.unwrap().next_turn, TurnIndex::new(0));
     let Some(Event::SessionResumed(_)) = events.recv().await else {
@@ -950,7 +1152,7 @@ async fn resume_keeps_startup_instructions_once_without_triggering_a_turn() {
     let Some(Event::SessionClosed(_)) = events.recv().await else {
         panic!("恢复时重复注入了工作区指令")
     };
-    assert_eq!(host.stored().state.context, saved.state.context);
+    assert_eq!(host.stored(), saved);
     host.stop().await;
 }
 
@@ -979,7 +1181,7 @@ async fn manual_compaction_and_idle_controls_do_not_invent_a_prompt() {
     assert_eq!(start.trigger_prompt_id, None);
     assert_eq!(compact.trigger, CompactionTrigger::Manual);
     assert_eq!(done.turn_count, 0);
-    assert!(host.stored().state.context.is_empty());
+    assert!(host.stored().is_empty());
     handle.close().await.unwrap();
     host.stop().await;
 }
@@ -1001,7 +1203,7 @@ async fn failed_sampler_still_commits_admitted_input_before_fatal_exit() {
         panic!("采样器退出需报告流程错误")
     };
     let saved = host.stored();
-    let [ConversationItem::User(item)] = saved.state.context.conversations() else {
+    let [ConversationItem::User(item)] = saved.conversations() else {
         panic!("最后一项应为原始输入")
     };
     assert_eq!(item.prompt.id, expected);
@@ -1042,7 +1244,7 @@ async fn input_only_sender_can_finish_after_the_control_address_is_gone() {
     let (_, end) = through_finish(&mut events, LOCAL_WAIT).await;
     assert_eq!(end.turn_count, 1);
     let saved = host.stored();
-    let [ConversationItem::User(item)] = saved.state.context.conversations() else {
+    let [ConversationItem::User(item)] = saved.conversations() else {
         panic!("离线前已受理的输入丢失")
     };
     assert_eq!(item.prompt.id, id);
@@ -1101,6 +1303,11 @@ async fn interrupt_before_admission_keeps_the_input_without_starting_it_again() 
         .await
         .unwrap()
         .unwrap();
+    let state = status(&addr).await;
+    let Err(MailError::Busy) = rewind(&addr, state.tail, RewindPoint::BeforePrompt(expected)).await
+    else {
+        panic!("等待准入时仍处于忙态")
+    };
     let rx = control(&addr, SessionCommand::Interrupt);
     assert_eq!(received(rx).await.unwrap(), Receipt::Applied);
     confirmation.send(()).unwrap();
@@ -1113,7 +1320,7 @@ async fn interrupt_before_admission_keeps_the_input_without_starting_it_again() 
     };
     assert_eq!(end.turn_count, 0);
     assert!(!status(&addr).await.busy, "被中断的输入未经确认又自动开工");
-    assert!(host.stored().state.context.is_empty());
+    assert!(host.stored().is_empty());
 
     // 单槽队列被归还的输入占满，发件人仍能收到退信并通过控制地址继续。
     let more = submit(&addr, QueueRecord::Push(question("annotations_unary")));
@@ -1144,7 +1351,7 @@ async fn interrupt_before_admission_keeps_the_input_without_starting_it_again() 
     assert_eq!(setting.key, "max_turns");
     assert_eq!(end.turn_count, 1);
     let saved = host.stored();
-    let [ConversationItem::User(item)] = saved.state.context.conversations() else {
+    let [ConversationItem::User(item)] = saved.conversations() else {
         panic!("继续后应只领取一次")
     };
     assert_eq!(item.prompt.id, expected);

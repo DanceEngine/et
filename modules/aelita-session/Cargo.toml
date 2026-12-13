@@ -15,15 +15,16 @@ aelita-protocol-serialization.workspace = true
 aelita-sampler.workspace = true
 aelita-tool-executor.workspace = true
 aelita-types.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync"] }
 tokio-util.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
+aelita-tools.workspace = true
 dotenvy = "0.15.7"
 tokio = { workspace = true, features = ["time"] }
 

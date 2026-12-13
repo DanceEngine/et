@@ -1,17 +1,17 @@
 # Aelita Session 设计
 
-2026-12-13 · 目标方案 · 适用范围 `aelita-session`
+2026-12-13 · 适用范围 `aelita-session`
 
 **Session 始终只持久化当前活跃的 `Context`。** 每次保存都用最新工作窗口替换上一次的内容。宿主通过独立的事件通道持久化完整历史、用量、轮次和会话关系。两条路径各自提交，Session 可以只凭窗口文件和启动参数恢复工作。
 
-一个常驻的 SessionLoop Actor 负责收信、把任务交给 AgentLoop、提交上下文并回复发件人。本文描述目标契约。当前 [Session 实现](../../modules/aelita-session/src/storage.rs) 仍将运行状态一起写盘，改造时收窄为直接读写 `Context`。现有使用方式见 [Session 使用说明](../../modules/aelita-session/README.md) 和 [SessionLoop](../../modules/aelita-session/session_loop.md)。
+一个常驻的 SessionLoop Actor 负责收信、把任务交给 AgentLoop、提交上下文并回复发件人。[存储实现](../../modules/aelita-session/src/storage.rs) 直接读写 `Context`。调用示例见 [Session 使用说明](../../modules/aelita-session/README.md)，调度顺序见 [SessionLoop](../../modules/aelita-session/session_loop.md)。
 
-| 能力 | 当前实现 | 本设计增加的行为 |
+| 能力 | 入口 | 行为 |
 | --- | --- | --- |
-| Turn 持久化 | 创建、恢复修复和一次 AgentLoop 归还时写盘 | 成功轮末和压缩后更新同一份活跃窗口 |
-| Fork | 复制完整窗口，忙时读盘，回信给出目标绝对路径 | 可选输入前、回答后或最近若干次对话，分支文件只含选中的窗口 |
-| 历史操作 | 支持编辑尚未消费的队列记录 | 共用历史切点，支持回退、重新回答和编辑后重发 |
-| 模式扩展 | 基础模式、切换及自然结束后的 `next_prompt` | 扩展控制、状态查询、暂停和恢复，定义中断与历史变化后的行为 |
+| Turn 持久化 | [持久化 Hook](../../modules/aelita-session/src/session_loop/persist.rs) | 成功轮末和压缩后更新同一份活跃窗口，归还时补写变化 |
+| Fork | [ForkRequest](../../modules/aelita-session/src/history.rs) | 复制完整窗口或选定范围，忙时读盘，回信给出目标绝对路径 |
+| 历史操作 | [RewindRequest](../../modules/aelita-session/src/history.rs) | 共用历史切点，支持回退、重新回答和编辑后重发 |
+| 模式扩展 | [ModeExtension](../../modules/aelita-session/src/mode.rs) | 扩展控制、状态查询、暂停和恢复，定义中断与历史变化后的行为 |
 
 ## 1. 所有权和通信
 
@@ -108,7 +108,7 @@ sequenceDiagram
 
 ### 3.1 命令和回信
 
-保留一个 `SessionCommand::Fork`。将原来的路径参数扩展为 `ForkRequest`，回信类型保持 `MailReply<AbsolutePathBuf>`。调用方迁移现有整份复制时显式传 `Full`。下列为目标类型，代码尚未切换。
+`SessionCommand::Fork` 接收 `ForkRequest` 和 `MailReply<AbsolutePathBuf>`。复制完整窗口时显式传 `ForkRange::Full`。
 
 ```rust
 pub struct ForkRequest {
@@ -210,7 +210,7 @@ pub enum ForkRange {
 
 ### 5.1 扩展只负责决策
 
-保留 [ModeInput 与 ModeExtension](../../modules/aelita-session/src/data.rs) 的只读上下文边界。扩展自己的业务数据与决策函数分开，状态在扩展实例中独占持有。回调同步返回，不能等待同一邮箱的回信、调用采样器、直接执行工具或修改工作窗口。
+[ModeInput 与 ModeExtension](../../modules/aelita-session/src/mode.rs) 提供只读上下文。扩展自己的业务数据与决策函数分开，状态在扩展实例中独占持有。回调同步返回，不能等待同一邮箱的回信、调用采样器、直接执行工具或修改工作窗口。
 
 | 扩展入口 | 显式输入 | 结果和调用时机 |
 | --- | --- | --- |
@@ -251,7 +251,7 @@ pub enum ForkRange {
 
 ## 6. 验收
 
-现有 [生命周期测试](../../modules/aelita-session/tests/session_lifecycle_tests.rs) 覆盖整份 Fork、忙时读盘、恢复、控制、关闭和真实模型下的扩展续跑。以下是新增行为的验收条件。全部从 `new/resume`、两个邮箱和生命周期句柄进入，使用真实文件、仓内实录输入、真实采样与工具路径。仅观察事件不足以证明已落盘，每个持久化场景都要重新打开文件并用 `resume` 验证。
+[生命周期测试](../../modules/aelita-session/tests/session_lifecycle_tests.rs)、[范围与模式测试](../../modules/aelita-session/tests/cases/mod.rs) 和 [真实模型测试](../../modules/aelita-session/tests/cases/live.rs) 从 `new/resume`、两个邮箱和生命周期句柄进入，使用真实文件、仓内实录输入、真实采样与工具路径。持久化验收需重新打开文件并用 `resume` 验证。
 
 | 场景 | 操作与可观察结果 |
 | --- | --- |
@@ -266,5 +266,3 @@ pub enum ForkRange {
 | 历史操作 | 忙时、挂起输入和过期尾部均拒绝回退。有效回退后重开文件，只剩保留的前缀。宿主仍保留原事件和已发生的用量。重答和编辑使用新 ID，再次通过准入和权限 |
 | 扩展完整路径 | 真实扩展收到命令后执行一次追加任务并停止。检查准入事件、触发 ID、两个真实回答和查询到的进度。基础模式没有额外请求 |
 | 扩展抢占与退出 | 在运行中分别投递人工输入、暂停、取消、切换和中断。旧模式不抢占、不重复计步。验证切换拒绝、候选被拒、回退、冷恢复、分支恢复及关闭后均无意外续跑 |
-
-实施顺序为直接读写 `Context`、接入轮末与压缩 Hook、共享切点和范围 Fork、原会话回退、扩展控制。所有入口使用相同的窗口文件契约，完整记录由宿主独立保存。

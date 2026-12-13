@@ -4,13 +4,16 @@ use aelita_absolute_path::AbsolutePathBuf;
 use aelita_agent_loop::QueueRecord;
 use aelita_events::{ConfigChange, ConfigChangeSource};
 use aelita_permission::{PermissionMode, ToolPermissionError};
-use aelita_types::id::{ModeName, SessionId};
+use aelita_types::id::{ModeName, PromptId, SessionId};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::DropGuard;
 
-use crate::{RunConfig, SessionError, SessionExit, SessionMode, StorageError};
+use crate::{
+    ForkRequest, HistoryTail, ModeRequest, ModeStatus, RewindReceipt, RewindRequest, RunConfig,
+    SessionError, SessionExit, SessionMode, StorageError,
+};
 
 #[derive(Debug, Clone)]
 pub struct MailAddr {
@@ -40,7 +43,25 @@ pub enum MailError {
     EmptyContent,
     #[error("会话正在关闭")]
     Closed,
-    #[error("模式切换被拒绝，{0}")]
+    #[error("当前模式没有扩展")]
+    NoExtension,
+    #[error("目标模式已切换")]
+    ModeChanged,
+    #[error("工作窗口中不存在这条输入")]
+    PromptNotFound,
+    #[error("合并输入共享回答，请选择整组边界 {0:?} 到 {1:?}")]
+    SharedAnswer(PromptId, PromptId),
+    #[error("无法确认回答边界")]
+    BoundaryUnavailable,
+    #[error("对话数量不足")]
+    RangeOutOfBounds,
+    #[error("切点会破坏响应、工具配对或续写")]
+    UnsafeCut,
+    #[error("工作窗口已经变化")]
+    HistoryChanged,
+    #[error("仍有等待处理的输入或变更")]
+    PendingWork,
+    #[error("模式操作被拒绝，{0}")]
     ModeRejected(String),
     #[error(transparent)]
     Permission(#[from] ToolPermissionError),
@@ -60,6 +81,7 @@ pub struct SessionStatus {
     pub mode: ModeName,
     pub permission_mode: PermissionMode,
     pub busy: bool,
+    pub tail: HistoryTail,
 }
 
 pub struct ModeChange {
@@ -77,7 +99,9 @@ pub struct ConfigUpdate {
 pub enum SessionCommand {
     Status(MailReply<SessionStatus>),
     /// 指定分支的上下文文件。原子创建成功后回信绝对路径，加载由宿主发起。
-    Fork(AbsolutePathBuf, MailReply<AbsolutePathBuf>),
+    Fork(ForkRequest, MailReply<AbsolutePathBuf>),
+    Rewind(RewindRequest, MailReply<RewindReceipt>),
+    Mode(ModeRequest, MailReply<ModeStatus>),
     Interrupt(MailReply),
     Continue(MailReply),
     ForceCompact(Option<String>, MailReply),
@@ -91,6 +115,8 @@ impl SessionCommand {
         match self {
             Self::Status(tx) => reply(tx, Err(error)),
             Self::Fork(_, tx) => reply(tx, Err(error)),
+            Self::Rewind(_, tx) => reply(tx, Err(error)),
+            Self::Mode(_, tx) => reply(tx, Err(error)),
             Self::Interrupt(tx)
             | Self::Continue(tx)
             | Self::SwitchMode(_, tx)

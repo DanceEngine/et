@@ -1,16 +1,15 @@
 //! 一个常驻任务串行处理邮件。闲时读写会话，忙时等同一份 AgentLoop 归还所有权。
 
+mod persist;
 mod run;
 mod state;
 
 use aelita_events::{Event, SessionCloseReason, SessionClosed};
 use aelita_hooks::SessionEndParams;
-use tokio::task::spawn_blocking;
 
 use self::state::Action;
 pub(crate) use self::state::Inbox;
 use crate::session::publish;
-use crate::storage::{self, WriteMode};
 use crate::{Session, SessionConfig, SessionError, SessionExit, SessionRuntime};
 
 pub(crate) async fn run<C: Send + 'static>(
@@ -20,56 +19,41 @@ pub(crate) async fn run<C: Send + 'static>(
     mut inbox: Inbox,
     initial: Vec<Event>,
 ) -> Result<SessionExit, SessionError> {
-    let result = 'actor: {
+    let result: Result<(), SessionError> = async {
         for event in initial {
-            let sent = publish(&runtime.events, &inbox.stop, event).await;
-            if sent.is_err() {
-                break 'actor sent;
-            }
+            publish(&runtime.events, &inbox.stop, event).await?;
         }
         loop {
-            let (event, result) = match inbox.wait(&session, &mut config, &mut runtime).await {
-                Err(error) => break Err(error),
-                Ok(Action::Stop) => break Ok(()),
-                Ok(Action::Fork(request)) => {
-                    // 空闲时转交内存窗口，写入失败也要取回原会话。
-                    let event;
-                    (session, event) = spawn_blocking(move || {
-                        let (parent, stored) = storage::fork(session, request.id, &request.target);
-                        (parent, request.finish(stored))
-                    })
-                    .await?;
-                    (event, Ok(()))
-                }
-                Ok(Action::Run) => {
-                    // 运行失败或取消时也要提交已写入工作窗口的内容。
-                    let execution =
-                        run::execute(&mut session, &mut config, &mut runtime, &mut inbox).await;
-                    let stored;
-                    (session, stored) =
-                        storage::save(config.context_path.clone(), session, WriteMode::Update)
-                            .await?;
-                    let completed = match stored.map_err(SessionError::from).and(execution) {
-                        Ok(completed) => completed,
-                        Err(error) => break Err(error),
-                    };
-                    if !completed.cancelled {
-                        inbox.schedule(&session, &mut config, &completed.finished);
+            let (terminal, result) =
+                match inbox.wait(&mut session, &mut config, &mut runtime).await? {
+                    Action::Stop => break Ok(()),
+                    Action::Fork => (None, Ok(())),
+                    Action::Run => {
+                        let completed =
+                            run::execute(&mut session, &mut config, &mut runtime, &mut inbox)
+                                .await?;
+                        inbox.schedule(&session, &mut config, &completed);
+                        (
+                            Some(Event::AgentLoopFinished(completed.finished)),
+                            completed.result,
+                        )
                     }
-                    (
-                        Event::AgentLoopFinished(completed.finished),
-                        completed.result,
-                    )
+                };
+            // 续跑检查也可能已领取 Fork。先完成复制并回信，再按顺序投递观测事件。
+            let forked = match inbox.fork.take() {
+                Some(request) => {
+                    let result = request.copy(&session.state.context, &session.answers).await;
+                    Some(request.finish(result))
                 }
+                None => None,
             };
-            let result = publish(&runtime.events, &inbox.stop, event)
-                .await
-                .and(result);
-            if result.is_err() {
-                break result;
+            for event in terminal.into_iter().chain(forked) {
+                publish(&runtime.events, &inbox.stop, event).await?;
             }
+            result?;
         }
-    };
+    }
+    .await;
 
     inbox.close();
     let (reason, message) = match &result {
