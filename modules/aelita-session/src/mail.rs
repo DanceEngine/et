@@ -1,58 +1,125 @@
-//! `Session` 邮箱投递面（`MailAddr<SessionMail>`）。
+//! 输入地址可单独分发。控制地址负责运行中的操作，两者都不能销毁会话。
 
-use aelita_agent_loop::prompt_queue::{FollowUpMode, QueueRecordKind};
-use aelita_types::{
-    id::{PromptId, Timestamp},
-    prompt::Prompt,
-};
+use aelita_absolute_path::AbsolutePathBuf;
+use aelita_agent_loop::QueueRecord;
+use aelita_events::{ConfigChange, ConfigChangeSource};
+use aelita_permission::{PermissionMode, ToolPermissionError};
+use aelita_types::id::{ModeName, SessionId};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio_util::sync::DropGuard;
 
-pub type MailAddr<C> = mpsc::Sender<C>;
-pub type MailBox<C> = mpsc::Receiver<C>;
-pub type SessionMailAddr = MailAddr<SessionMail>;
-pub type SessionMailBox = MailBox<SessionMail>;
-pub type MailReply = oneshot::Sender<Result<MailReceipt, SessionMailError>>;
+use crate::{RunConfig, SessionError, SessionExit, SessionMode, StorageError};
+
+#[derive(Debug, Clone)]
+pub struct MailAddr {
+    pub input: mpsc::Sender<SessionMail>,
+    pub control: mpsc::Sender<SessionCommand>,
+}
+
+/// 受理回执只表示操作已进入内部队列。实际归约结果随 AgentLoop 事件返回。
+#[derive(Debug)]
+pub struct SessionMail {
+    pub record: QueueRecord,
+    pub reply: MailReply,
+}
+
+pub type MailReply<T = Receipt> = oneshot::Sender<Result<T, MailError>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MailReceipt {
-    pub prompt_id: PromptId,
-    pub record: QueueRecordKind,
+pub enum Receipt {
+    Queued,
+    Applied,
+    Idle,
+}
+
+#[derive(Debug, Error)]
+pub enum MailError {
+    #[error("输入内容为空")]
+    EmptyContent,
+    #[error("会话正在关闭")]
+    Closed,
+    #[error("模式切换被拒绝，{0}")]
+    ModeRejected(String),
+    #[error(transparent)]
+    Permission(#[from] ToolPermissionError),
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    #[error("没有待继续的上下文")]
+    NoPendingHistory,
+    #[error("会话正在运行")]
+    Busy,
+    #[error("待处理操作已满")]
+    Full,
 }
 
 #[derive(Debug)]
-pub enum SessionMail {
-    Push {
-        prompt: Prompt,
-        follow_up: FollowUpMode,
-        reply: MailReply,
-    },
-    Replace {
-        prompt: Prompt,
-        follow_up: FollowUpMode,
-        reply: MailReply,
-    },
-    Remove {
-        id: PromptId,
-        at: Timestamp,
-        reply: MailReply,
-    },
-    Hold {
-        id: PromptId,
-        at: Timestamp,
-        reply: MailReply,
-    },
-    Unhold {
-        id: PromptId,
-        at: Timestamp,
-        reply: MailReply,
-    },
+pub struct SessionStatus {
+    pub session_id: SessionId,
+    pub mode: ModeName,
+    pub permission_mode: PermissionMode,
+    pub busy: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-pub enum SessionMailError {
-    #[error("session mail channel is closed")]
-    Closed,
-    #[error("prompt content must not be empty")]
-    EmptyContent,
+pub struct ModeChange {
+    pub next: SessionMode,
+    pub reason: Option<String>,
+}
+
+/// 由 AgentLoop 在轮前执行配置 Hook、模型切换和必要的压缩。
+pub struct ConfigUpdate {
+    pub source: ConfigChangeSource,
+    pub changes: Vec<ConfigChange>,
+    pub next: RunConfig,
+}
+
+pub enum SessionCommand {
+    Status(MailReply<SessionStatus>),
+    /// 指定分支的上下文文件。原子创建成功后回信绝对路径，加载由宿主发起。
+    Fork(AbsolutePathBuf, MailReply<AbsolutePathBuf>),
+    Interrupt(MailReply),
+    Continue(MailReply),
+    ForceCompact(Option<String>, MailReply),
+    Configure(Box<ConfigUpdate>, MailReply),
+    SwitchMode(ModeChange, MailReply),
+    SetPermissionMode(PermissionMode, MailReply),
+}
+
+impl SessionCommand {
+    pub(crate) fn reject(self, error: MailError) {
+        match self {
+            Self::Status(tx) => reply(tx, Err(error)),
+            Self::Fork(_, tx) => reply(tx, Err(error)),
+            Self::Interrupt(tx)
+            | Self::Continue(tx)
+            | Self::SwitchMode(_, tx)
+            | Self::SetPermissionMode(_, tx)
+            | Self::Configure(_, tx)
+            | Self::ForceCompact(_, tx) => reply(tx, Err(error)),
+        }
+    }
+}
+
+/// 独占退出权。丢弃句柄会请求协作关闭，join 只等待自然退出。
+pub struct ActorHandle {
+    pub(crate) shutdown: DropGuard,
+    pub(crate) task: JoinHandle<Result<SessionExit, SessionError>>,
+}
+
+impl ActorHandle {
+    pub async fn close(self) -> Result<SessionExit, SessionError> {
+        drop(self.shutdown);
+        self.task.await?
+    }
+
+    pub async fn join(self) -> Result<SessionExit, SessionError> {
+        self.task.await?
+    }
+}
+
+pub(crate) fn reply<T>(sender: oneshot::Sender<T>, result: T) {
+    if sender.send(result).is_err() {
+        tracing::debug!("会话邮件的回执接收端已关闭");
+    }
 }

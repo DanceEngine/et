@@ -1,302 +1,216 @@
-//! `Session` 启动入口（`create` / `resume`）、配置（`SessionConfig`）与运行依赖（`SessionRuntime`）。
+//! 新建与恢复共用启动流程。会话数据只在 Actor、当前运行和写盘任务之间转交。
 
-use std::sync::Arc;
+use std::collections::HashSet;
 
-use aelita_agent_loop::prompt_queue::{
-    FollowUpMode, PromptPendingQueue, QueueRecord, prompt_queue,
-};
-use aelita_agent_loop::{ActiveModelConfig, AgentLoopConfig, LoopError, LoopState};
+use aelita_agent_loop::{LoopError, LoopState, PromptQueue};
 use aelita_compaction::CompactionState;
-use aelita_compaction::v1::V1CompactionStrategy;
-use aelita_events::{Event, HookPoint, SessionOrigin};
-use aelita_hooks::{
-    AgentLoopHook, HookChain, HookErrorSeverity, SessionStartAction, SessionStartContext,
-    SessionStartHookOutcome, SessionStartSource, StopGuard,
+use aelita_events::{
+    Event, Observation, ObservationSendError, PromptAdded, SessionCloseReason, SessionOrigin,
+    SessionResumed, SessionStartFailed, SessionStarted, emit_observation,
 };
-use aelita_permission::{PermissionEngine, PermissionRequestSender};
-use aelita_sampler::SamplerMailAddr;
-use aelita_tool_executor::DefaultToolRuntime;
-use aelita_tools::{ServiceMap, ToolRegistry, ToolSessionState};
-use aelita_types::context::Context;
-use aelita_types::id::{HookName, ModeName};
-use aelita_types::prompt::SystemPrompt;
+use aelita_hooks::{ContextHookAction, SessionStartParams, SessionStartSource};
+use aelita_permission::ToolPermissionError;
+use aelita_types::context::{Context, ConversationItem, InputSource, UserItem};
+use aelita_types::id::{PromptId, SessionId, TurnIndex};
+use aelita_types::prompt::{Delivery, Prompt};
+use aelita_types::protocol::Usage;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
 use tokio::sync::mpsc;
+use tokio::task::JoinError;
 use tokio_util::sync::CancellationToken;
 
-use crate::data::{SessionError, SessionIdentity, SessionMeta, repair_context_for_resume};
-use crate::handle::{ControlHandle, MailHandle, SessionHandle};
-use crate::paths::SessionPaths;
-use crate::session_loop::{
-    OwnerCommand, ReconstructionProvider, SessionChannelCapacities, SessionEventSender,
-    SessionLoopConfig, SessionRunData, apply_hook_injections, has_effective_content, now_timestamp,
-    run_session_loop,
-};
-use crate::storage::{
-    ensure_session_not_exists, load_session, save_new_session_atomic, save_session_atomic,
-};
+use crate::session_loop::{self, Inbox};
+use crate::storage::{self, StoredLoop, WriteMode};
+use crate::{ActorHandle, MailAddr, SessionConfig, SessionRuntime, StorageError};
+
+#[derive(Serialize, Deserialize)]
+pub struct Session {
+    pub(crate) id: SessionId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) forked_from: Option<SessionId>,
+    #[serde(with = "StoredLoop")]
+    pub(crate) state: LoopState,
+}
 
 #[derive(Debug)]
-pub struct SessionConfig {
-    pub mode: ModeName,
-    pub active_model: ActiveModelConfig,
-    pub system_prompt: Option<Arc<SystemPrompt>>,
-    pub loop_config: AgentLoopConfig,
-    pub capacities: SessionChannelCapacities,
-    pub max_agent_depth: u32,
+pub struct SessionExit {
+    pub session_id: SessionId,
+    pub reason: SessionCloseReason,
+    pub next_turn: TurnIndex,
+    pub total_usage: Usage,
 }
 
-pub struct SessionRuntime {
-    pub tool_registry: Arc<ToolRegistry>,
-    pub tool_runtime: DefaultToolRuntime,
-    pub compaction: V1CompactionStrategy,
-    pub hooks: HookChain,
-    pub permission: PermissionEngine,
-    pub sampler: SamplerMailAddr,
-    pub permission_tx: Option<PermissionRequestSender>,
-    pub event_tx: Option<SessionEventSender>,
-    pub services: Arc<ServiceMap>,
-    pub reconstruction_provider: Option<ReconstructionProvider>,
+#[derive(Debug, Error)]
+pub enum SessionError {
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    #[error("会话启动被 Hook 中止，{0}")]
+    StartAborted(String),
+    #[error(transparent)]
+    Permission(#[from] ToolPermissionError),
+    #[error("AgentLoop 运行失败，{0}")]
+    Agent(#[source] Box<LoopError>),
+    #[error(transparent)]
+    Observation(#[from] ObservationSendError),
+    #[error("关闭时观测通道已满，仍有事件未交付")]
+    DeliveryBlocked,
+    #[error("会话观测端已关闭")]
+    ObserverClosed,
+    #[error("AgentLoop 退出时缺少结束事件")]
+    MissingCompletion,
+    #[error("会话任务执行失败，{0}")]
+    Task(#[from] JoinError),
+    #[error("AgentLoop 已停止接收命令")]
+    CommandsClosed(#[from] mpsc::error::SendError<()>),
 }
-
-pub struct Session;
 
 impl Session {
-    pub async fn create(
-        identity: SessionIdentity,
-        paths: SessionPaths,
+    /// 新建时独占创建上下文文件。外部只取得投递地址和退出句柄。
+    #[expect(clippy::new_ret_no_self, reason = "构造的 Session 留在 Actor 内部")]
+    pub async fn new<C: Send + 'static>(
+        id: SessionId,
         config: SessionConfig,
-        runtime: SessionRuntime,
-        close_token: CancellationToken,
-    ) -> Result<SessionHandle, SessionError> {
-        if !matches!(identity.origin, SessionOrigin::Created) {
-            return Err(SessionError::CreateRequiresCreatedOrigin);
-        }
-        identity.validate(config.max_agent_depth)?;
-        let hook_name = validate_config_and_hook(&config, &runtime.hooks)?;
-        ensure_session_not_exists(&paths).await?;
-
-        let meta = SessionMeta::new(identity);
-        let ev = Event::SessionInitialized {
-            session_id: meta.identity.id,
-            origin: meta.identity.origin,
-            mode: config.mode.clone(),
-            model_id: config.active_model.window_spec.model_id.clone(),
-            protocol: config.active_model.window_spec.protocol,
-        };
-        boot_session(
-            SessionStartSource::Startup,
-            paths,
-            hook_name,
-            meta,
-            Context::new(),
-            true,
-            true,
-            ev,
-            config,
-            runtime,
-            close_token,
-        )
-        .await
+        runtime: SessionRuntime<C>,
+    ) -> Result<(MailAddr, ActorHandle), SessionError> {
+        let session = Box::new(Self {
+            id,
+            forked_from: None,
+            state: LoopState {
+                next_turn: TurnIndex::new(0),
+                total_usage: Usage::default(),
+                context: Context::new(),
+                compaction: CompactionState::default(),
+                prompts: PromptQueue::default(),
+                injection_keys: HashSet::new(),
+            },
+        });
+        start(session, SessionStartSource::Create, false, config, runtime).await
     }
 
-    pub async fn resume(
-        paths: SessionPaths,
+    /// 恢复工作窗口。在线模式、模型和宿主资源取自本次调用。
+    pub async fn resume<C: Send + 'static>(
         config: SessionConfig,
-        runtime: SessionRuntime,
-        close_token: CancellationToken,
-    ) -> Result<SessionHandle, SessionError> {
-        let hook_name = validate_config_and_hook(&config, &runtime.hooks)?;
-        let (meta, raw_ctx) = load_session(&paths).await?;
-        meta.validate(config.max_agent_depth)?;
-
-        let (context, repair) = repair_context_for_resume(raw_ctx, now_timestamp());
-        let ev = Event::SessionResumed {
-            session_id: meta.identity.id,
-            mode: config.mode.clone(),
-            model_id: config.active_model.window_spec.model_id.clone(),
-        };
-        boot_session(
+        runtime: SessionRuntime<C>,
+    ) -> Result<(MailAddr, ActorHandle), SessionError> {
+        let (session, repaired) =
+            storage::load(config.context_path.clone(), (runtime.now)()).await?;
+        start(
+            session,
             SessionStartSource::Resume,
-            paths,
-            hook_name,
-            meta,
-            context,
-            false,
-            repair.any_changed(),
-            ev,
+            repaired,
             config,
             runtime,
-            close_token,
         )
         .await
     }
 }
 
-fn validate_config_and_hook(
-    config: &SessionConfig,
-    hooks: &HookChain,
-) -> Result<HookName, SessionError> {
-    config
-        .loop_config
-        .validate()
-        .map_err(|err| SessionError::InvalidConfig(Box::new(err)))?;
-    let raw = hooks.name();
-    HookName::try_new(Arc::<str>::from(raw)).map_err(|err| {
-        SessionError::InvalidConfig(Box::new(LoopError::InvalidConfig {
-            detail: format!("invalid hook name `{raw}`: {err}"),
-        }))
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn boot_session(
+async fn start<C: Send + 'static>(
+    mut session: Box<Session>,
     source: SessionStartSource,
-    paths: SessionPaths,
-    hook_name: HookName,
-    meta: SessionMeta,
-    mut context: Context,
-    create_new: bool,
-    must_save: bool,
-    init_event: Event,
+    repaired: bool,
     config: SessionConfig,
-    mut runtime: SessionRuntime,
-    close_token: CancellationToken,
-) -> Result<SessionHandle, SessionError> {
-    let mut startup_events = vec![init_event];
-    let hook_res = runtime
+    mut runtime: SessionRuntime<C>,
+) -> Result<(MailAddr, ActorHandle), SessionError> {
+    runtime.permission.set_mode(config.permission_mode)?;
+    let started = SessionStarted {
+        session_id: session.id,
+        mode: config.mode.name.clone(),
+        permission_mode: config.permission_mode,
+        model_id: config.run.window.model_id.clone(),
+        protocol: config.run.window.protocol,
+    };
+    let action = runtime
         .hooks
-        .on_session_start(SessionStartContext {
-            session_id: meta.identity.id,
-            origin: meta.identity.origin,
+        .on_session_start(SessionStartParams {
+            session_id: session.id,
             source,
-            mode: &config.mode,
-            model_id: &config.active_model.window_spec.model_id,
-            protocol: config.active_model.window_spec.protocol,
-            subagent: None,
-            services: &runtime.services,
+            mode: &started.mode,
+            model_id: &started.model_id,
+            protocol: started.protocol,
+            context: &session.state.context,
         })
         .await;
-
-    let outcome = match hook_res {
-        Ok(o) => {
-            for rec in runtime.hooks.take_failures() {
-                if let Some(hook_point) = rec.point.to_event_hook_point() {
-                    startup_events.push(Event::HookFailed {
-                        turn: rec.turn,
-                        hook_name: rec.hook_name,
-                        hook_point,
-                        failure: rec.kind,
-                        message: rec.message,
-                    });
-                }
+    let initial = match source {
+        SessionStartSource::Create => Event::SessionInitialized(started),
+        SessionStartSource::Resume => Event::SessionResumed(SessionResumed {
+            session: started,
+            origin: session
+                .forked_from
+                .map_or(SessionOrigin::Created, SessionOrigin::Forked),
+            next_turn: session.state.next_turn,
+            total_usage: session.state.total_usage,
+            history_repaired: repaired,
+            deferred: None,
+        }),
+    };
+    let injections = match action {
+        ContextHookAction::Abort(message) => {
+            let error = SessionError::StartAborted(message.clone());
+            let failed = Event::SessionStartFailed(SessionStartFailed { source, message });
+            if runtime.events.try_send(failed).is_err() {
+                tracing::warn!("启动失败事件未能投递");
             }
-            o
+            return Err(error);
         }
-        Err(err) => {
-            if err.severity() == HookErrorSeverity::Fatal {
-                return Err(SessionError::StartHookFatal(err));
-            }
-            let _ = runtime.hooks.take_failures();
-            startup_events.push(Event::HookFailed {
-                turn: None,
-                hook_name: hook_name.clone(),
-                hook_point: HookPoint::SessionStart,
-                failure: err.failure_kind(),
-                message: Arc::from(err.to_string()),
-            });
-            SessionStartHookOutcome::default()
+        ContextHookAction::Proceed => Vec::new(),
+        ContextHookAction::Inject(items) => items,
+    };
+    let mut events = vec![initial];
+    let before = session.state.context.len();
+    for item in injections {
+        if item.content.is_empty()
+            || item
+                .dedup_key
+                .is_some_and(|key| !session.state.injection_keys.insert(key))
+        {
+            continue;
         }
-    };
-    if let SessionStartAction::Abort { reason } = outcome.action {
-        return Err(SessionError::StartAborted { reason });
-    }
-    let injected = apply_hook_injections(&mut context, outcome.additional_context, |ev| {
-        startup_events.push(ev)
-    });
-
-    if create_new {
-        save_new_session_atomic(&paths, &meta, &context).await?;
-    } else if must_save || injected > 0 {
-        save_session_atomic(&paths, &meta, &context).await?;
-    }
-
-    let cap = config.capacities;
-    let identity = meta.identity.clone();
-    let (mail_tx, mail_rx) = mpsc::channel(cap.mail.into_inner());
-    let (command_tx, command_rx) = mpsc::channel(cap.commands.into_inner());
-    let (owner_tx, owner_rx) = mpsc::channel::<OwnerCommand>(cap.owner.into_inner());
-    let (prompt_tx, prompt_rx) = prompt_queue();
-    if let Some(prompt) = outcome.initial_prompt
-        && has_effective_content(&prompt.content)
-        && let Err(err) = prompt_tx.send(QueueRecord::Push {
-            prompt,
-            follow_up: FollowUpMode::Single,
-        })
-    {
-        tracing::warn!(%err, "failed to enqueue session start initial prompt");
+        let prompt = Prompt::system_injection(
+            PromptId::now_v7(),
+            (runtime.now)(),
+            Delivery::Steering,
+            item.content,
+        );
+        let user = UserItem::synthetic(prompt, item.reason, InputSource::Engine);
+        session
+            .state
+            .context
+            .push(ConversationItem::User(user.clone()));
+        events.push(Event::PromptAdded(PromptAdded {
+            turn: None,
+            item: user,
+            tag: item.tag,
+        }));
     }
 
-    let SessionRuntime {
-        tool_registry,
-        tool_runtime,
-        compaction,
-        hooks,
-        permission,
-        sampler,
-        permission_tx,
-        event_tx,
-        services,
-        reconstruction_provider,
-    } = runtime;
-    let mut tool_state = ToolSessionState::new(tool_registry);
-    for tool_name in &meta.discovered_tools {
-        let _ = tool_state.mark_discovered(Arc::clone(tool_name.as_ref()));
+    let create = source == SessionStartSource::Create;
+    if create || repaired || session.state.context.len() != before {
+        let mode = if create {
+            WriteMode::Create
+        } else {
+            WriteMode::Update
+        };
+        let stored;
+        (session, stored) = storage::save(config.context_path.clone(), session, mode).await?;
+        stored?;
     }
+    let (addr, inbox) = Inbox::open(&config);
+    let shutdown = inbox.stop.clone().drop_guard();
+    let task = tokio::spawn(session_loop::run(session, config, runtime, inbox, events));
+    Ok((addr, ActorHandle { shutdown, task }))
+}
 
-    let stop_guard = StopGuard::new(config.loop_config.max_stop_continuations);
-    let loop_state = LoopState {
-        next_turn: meta.next_turn,
-        ..LoopState::default()
-    };
-    let loop_config = SessionLoopConfig {
-        session_id: identity.id,
-        hook_name,
-        capacities: cap,
-        mail_rx,
-        command_rx,
-        owner_rx,
-        prompt_tx,
-        event_tx,
-        close_token: close_token.clone(),
-    };
-    let run_data = Box::new(SessionRunData {
-        paths: Arc::new(paths.clone()),
-        meta,
-        context,
-        config,
-        prompt_rx,
-        pending_queue: PromptPendingQueue::default(),
-        tool_state,
-        compaction_state: CompactionState::default(),
-        stop_guard,
-        loop_state,
-        tool_runtime,
-        compaction,
-        hooks,
-        permission,
-        sampler,
-        permission_tx,
-        services,
-        reconstruction_provider,
-    });
-    let task = tokio::spawn(run_session_loop(loop_config, startup_events, run_data));
-    Ok(SessionHandle::new(
-        identity,
-        paths,
-        MailHandle { tx: mail_tx },
-        ControlHandle { tx: command_tx },
-        owner_tx,
-        close_token,
-        task,
-    ))
+/// 正常运行时逐条背压发送。关闭时若宿主停止消费，显式返回未交付错误。
+pub(crate) async fn publish(
+    events: &Observation,
+    stop: &CancellationToken,
+    event: Event,
+) -> Result<(), SessionError> {
+    tokio::select! {
+        biased;
+        sent = emit_observation(events, event) => sent.map_err(SessionError::from),
+        () = stop.cancelled() => Err(SessionError::DeliveryBlocked),
+    }
 }

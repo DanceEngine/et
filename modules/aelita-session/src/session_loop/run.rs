@@ -1,615 +1,240 @@
-//! 活跃运行任务装配：`AgentLoop`（零拷贝套 `SessionPersistHook`）与 `ManualCompaction`。
+//! 忙态只在此作用域内存在。AgentLoop 独占可变数据，收件与转发可在等待模型时继续。
 
-use std::collections::VecDeque;
-use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::ptr;
 
+use aelita_absolute_path::AbsolutePathBuf;
 use aelita_agent_loop::{
-    LoopControlCommand, LoopControlReceiver, LoopDeps, LoopIo, loop_control_channel, run_agent_loop,
-};
-use aelita_compaction::{
-    CompactionCarryover, CompactionError, CompactionRequest, CompactionStrategy,
-    CompactionSystemPrompt, CompactionTools, CompactionTransport, ModelWindowSpec,
-    NativeCompactionCapability,
+    AgentLoop, ConfigUpdate as LoopUpdate, LoopCommand, LoopTools, QueueRecord, run_agent_loop,
 };
 use aelita_events::{
-    CompactionKind, CompactionTrigger, Event, HookPoint, Observation, ObservationReceiver,
-    observation_channel,
+    AgentLoopFinished, Event, Observation, ObservationReceiver, observation_channel,
 };
-use aelita_hooks::{
-    AgentLoopHook, HookChain, HookContextInjection, HookError, HookErrorSeverity,
-    PostCompactContext, PreCompactAction, PreCompactContext, PreCompactHookOutcome,
-};
-use aelita_tools::ToolRuntime;
-use aelita_types::context::{Context, ConversationItem, InputSource, UserItem};
-use aelita_types::id::{DurationMs, HookName, PromptId, Timestamp, TokenCount, ToolName};
-use aelita_types::prompt::{Delivery, Prompt, PromptContent, PromptSource, TrustLevel};
-use aelita_types::protocol::Usage;
+use aelita_types::id::{PromptId, RequestId};
+use tokio::sync::mpsc;
+use tokio::task::{JoinSet, spawn_blocking};
 use tokio_util::sync::CancellationToken;
 
-use super::persist_hook::SessionPersistHook;
-use super::types::{ActiveRun, RunCompletion, RunOutcome, SessionLoopConfig, SessionRunData};
+use super::state::{Fork, Inbox, Occupancy};
+use crate::mail::reply;
+use crate::session::publish;
+use crate::storage;
+use crate::{
+    ConfigUpdate, MailError, RunConfig, Session, SessionConfig, SessionError, SessionRuntime,
+};
 
-#[must_use]
-pub(crate) fn now_timestamp() -> Timestamp {
-    let ms = match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(d) => i64::try_from(d.as_millis()).unwrap_or(i64::MAX),
-        Err(err) => {
-            tracing::warn!(%err, "system clock precedes UNIX_EPOCH");
-            0
-        }
-    };
-    Timestamp::new(ms)
+pub(super) struct Completion {
+    pub finished: AgentLoopFinished,
+    pub result: Result<(), SessionError>,
+    pub cancelled: bool,
 }
 
-pub(crate) fn apply_hook_injections(
-    context: &mut Context,
-    injections: impl IntoIterator<Item = HookContextInjection>,
-    mut on_event: impl FnMut(Event),
-) -> usize {
-    let mut count = 0_usize;
-    for inj in injections {
-        if inj
-            .content
-            .iter()
-            .all(|p| matches!(p, PromptContent::Text(t) if t.as_str().trim().is_empty()))
-        {
+/// 只暂存最后一条结束事件，等窗口提交后再交付。中间事件直接转发。
+async fn forward(
+    mut input: ObservationReceiver,
+    output: &Observation,
+    stop: &CancellationToken,
+    cancel: &CancellationToken,
+) -> Result<AgentLoopFinished, SessionError> {
+    while let Some(event) = input.recv().await {
+        let Event::AgentLoopFinished(finished) = event else {
+            publish(output, stop, event)
+                .await
+                .inspect_err(|_| cancel.cancel())?;
             continue;
-        }
-        let prompt_id = PromptId::now_v7();
-        let event_content = inj.content.clone();
-        let prompt = Prompt {
-            id: prompt_id,
-            source: PromptSource::SystemInjection,
-            delivery: Delivery::Steering,
-            created_at: now_timestamp(),
-            trust: TrustLevel::Internal,
-            content: inj.content,
         };
-        context.push(ConversationItem::User(UserItem::synthetic(
-            prompt,
-            inj.reason,
-            InputSource::Engine,
-        )));
-        on_event(Event::PromptInjected {
-            turn: None,
-            prompt_id,
-            reason: inj.reason,
-            tag: inj.tag,
-            content: event_content,
+        return Ok(finished);
+    }
+    Err(SessionError::MissingCompletion)
+}
+
+/// 只借助已提交的文件创建分支。发送回执后再交付观测事件，观测背压不延迟回信。
+async fn fork_committed(
+    request: Fork,
+    source: AbsolutePathBuf,
+    events: Observation,
+    stop: CancellationToken,
+) -> Result<(), SessionError> {
+    let event = spawn_blocking(move || {
+        let result = storage::read(&source).and_then(|parent| {
+            let (_, stored) = storage::fork(parent, request.id, &request.target);
+            stored
         });
-        count = count.saturating_add(1);
-    }
-    count
-}
-
-fn make_obs_channel(
-    config: &SessionLoopConfig,
-) -> (Option<Observation>, Option<ObservationReceiver>) {
-    if config.event_tx.is_some() {
-        let (tx, rx) = observation_channel(config.capacities.observation);
-        (Some(tx), Some(rx))
-    } else {
-        (None, None)
-    }
-}
-
-const fn default_compaction_kind(model: &ModelWindowSpec) -> CompactionKind {
-    match model.native_compaction {
-        NativeCompactionCapability::None => CompactionKind::Summary,
-        NativeCompactionCapability::ResponsesTrigger
-        | NativeCompactionCapability::ResponsesEndpoint => CompactionKind::NativeResponses,
-        NativeCompactionCapability::AnthropicMessages => CompactionKind::NativeAnthropic,
-    }
-}
-
-const fn sat_u32(v: usize) -> u32 {
-    if v > u32::MAX as usize {
-        u32::MAX
-    } else {
-        v as u32
-    }
-}
-const fn sat_u32_u64(v: u64) -> u32 {
-    if v > u32::MAX as u64 {
-        u32::MAX
-    } else {
-        v as u32
-    }
-}
-
-#[allow(clippy::boxed_local)]
-pub(super) fn spawn_agent_loop_run(
-    data: Box<SessionRunData>,
-    pending_preempt: Option<PromptId>,
-    config: &SessionLoopConfig,
-) -> ActiveRun {
-    let (obs_tx, obs_rx) = make_obs_channel(config);
-    let (control_tx, control_rx) = loop_control_channel();
-    let cancel = config.close_token.child_token();
-    if let Some(prompt_id) = pending_preempt
-        && let Err(err) = control_tx.send(LoopControlCommand::Preempt { prompt_id })
-    {
-        tracing::warn!(%err, "failed to enqueue initial preempt command");
-    }
-    let handle = tokio::spawn(agent_loop_task(data, control_rx, obs_tx, cancel.clone()));
-    ActiveRun {
-        handle,
-        cancel,
-        control_tx: Some(control_tx),
-        obs_rx,
-    }
-}
-
-#[allow(clippy::boxed_local)]
-pub(super) fn spawn_manual_compaction_run(
-    data: Box<SessionRunData>,
-    custom_instructions: Option<Arc<str>>,
-    hook_name: HookName,
-    config: &SessionLoopConfig,
-) -> ActiveRun {
-    let (obs_tx, obs_rx) = make_obs_channel(config);
-    let cancel = config.close_token.child_token();
-    let handle = tokio::spawn(manual_compaction_task(
-        data,
-        custom_instructions,
-        hook_name,
-        obs_tx,
-        cancel.clone(),
-    ));
-    ActiveRun {
-        handle,
-        cancel,
-        control_tx: None,
-        obs_rx,
-    }
-}
-
-#[allow(clippy::boxed_local)]
-async fn agent_loop_task(
-    data: Box<SessionRunData>,
-    mut control_rx: LoopControlReceiver,
-    obs_tx: Option<Observation>,
-    run_cancel: CancellationToken,
-) -> Box<RunCompletion> {
-    let SessionRunData {
-        paths,
-        meta,
-        mut context,
-        mut config,
-        mut prompt_rx,
-        mut pending_queue,
-        mut tool_state,
-        mut compaction_state,
-        mut stop_guard,
-        mut loop_state,
-        tool_runtime,
-        compaction,
-        hooks,
-        mut permission,
-        sampler,
-        permission_tx,
-        services,
-        reconstruction_provider,
-    } = *data;
-    loop_state.total_usage = Usage::default();
-    loop_state.trigger_prompt_id = None;
-
-    let session_id = meta.identity.id;
-    let mut persist_hook = SessionPersistHook::new(hooks, paths, meta);
-    let result = run_agent_loop(
-        LoopDeps {
-            session_id,
-            system_prompt: config.system_prompt.as_deref(),
-            sampler: &sampler,
-            tool_runtime: &tool_runtime,
-            compaction: &compaction,
-            hooks: &mut persist_hook,
-            permission: &mut permission,
-            permission_tx: permission_tx.as_ref(),
-            observation: obs_tx.as_ref(),
-            services: Arc::clone(&services),
-            cancel: &run_cancel,
-            config: &config.loop_config,
-            reconstruction_provider: reconstruction_provider.as_deref(),
-        },
-        LoopIo {
-            context: &mut context,
-            prompt_rx: &mut prompt_rx,
-            pending_queue: &mut pending_queue,
-            control_rx: &mut control_rx,
-            active_model: &mut config.active_model,
-            tool_state: &mut tool_state,
-            compaction_state: &mut compaction_state,
-            stop_guard: &mut stop_guard,
-            loop_state: &mut loop_state,
-        },
-    )
-    .await;
-
-    let SessionPersistHook {
-        inner: hooks,
-        paths,
-        meta,
-        persist_error,
-        usage_overflow,
-        ..
-    } = persist_hook;
-    let usage_delta = loop_state.total_usage;
-    control_rx.close();
-    let mut unconsumed_controls = VecDeque::new();
-    while let Some(cmd) = control_rx.recv().await {
-        unconsumed_controls.push_back(cmd);
-    }
-    drop(obs_tx);
-
-    let data = Box::new(SessionRunData {
-        paths,
-        meta,
-        context,
-        config,
-        prompt_rx,
-        pending_queue,
-        tool_state,
-        compaction_state,
-        stop_guard,
-        loop_state,
-        tool_runtime,
-        compaction,
-        hooks,
-        permission,
-        sampler,
-        permission_tx,
-        services,
-        reconstruction_provider,
-    });
-    Box::new(RunCompletion {
-        data,
-        outcome: RunOutcome::AgentLoop(result),
-        usage_delta,
-        unconsumed_controls,
-        persist_error,
-        usage_overflow,
+        request.finish(result)
     })
+    .await?;
+    publish(&events, &stop, event).await
 }
 
-async fn emit_opt(obs: Option<&Observation>, event: Event) {
-    if let Some(tx) = obs
-        && let Err(err) = tx.send(event).await
+fn trigger(record: &QueueRecord) -> Option<PromptId> {
+    match record {
+        QueueRecord::Push(item) | QueueRecord::Replace(item) => Some(item.prompt.id),
+        QueueRecord::Unhold(change) => Some(change.id),
+        QueueRecord::Preempt(id) => Some(*id),
+        QueueRecord::Hold(_) | QueueRecord::Remove(_) => None,
+    }
+}
+
+pub(super) async fn execute<C: Send + 'static>(
+    session: &mut Session,
+    config: &mut SessionConfig,
+    runtime: &mut SessionRuntime<C>,
+    inbox: &mut Inbox,
+) -> Result<Completion, SessionError> {
+    let id = session.id;
+    let cancel = inbox.stop.child_token();
+    let stop = inbox.stop.clone();
+    // 变更清单交给 AgentLoop，配置本体留在这里供本次运行借用。
+    let (mut profiles, metadata): (Vec<_>, Vec<_>) = inbox
+        .updates
+        .drain(..)
+        .map(|update| (update.next, (update.source, update.changes)))
+        .unzip();
+    let inference = config.run.inference();
+    let mut active = config.run.bind(&inference);
+    let candidates: Vec<_> = profiles.iter().map(RunConfig::inference).collect();
+    let compact = inbox.compact.pop_front();
+    let mut sent_compact = compact.is_some();
+    let capacity = config.mail_capacity.into_inner() + profiles.len() + usize::from(sent_compact);
+    let (send, mut commands) = mpsc::channel(capacity);
+    let updates = metadata
+        .into_iter()
+        .zip(profiles.iter().zip(&candidates))
+        .map(|((source, changes), (profile, view))| {
+            LoopCommand::Configure(Box::new(LoopUpdate {
+                source,
+                changes,
+                next: profile.bind(view),
+            }))
+        });
+    let trigger_prompt_id = inbox.records.iter().find_map(trigger);
+    let count = inbox.records.len().min(config.mail_capacity.into_inner());
+    let prompts = inbox.records.drain(..count).map(LoopCommand::Prompt);
+    for command in updates
+        .chain(compact.map(LoopCommand::ForceCompact))
+        .chain(prompts)
     {
-        tracing::debug!(%err, "manual compaction observation receiver closed");
+        send.reserve().await?.send(command);
     }
-}
-
-async fn settle_compact_hook<T: Default>(
-    obs: Option<&Observation>,
-    hooks: &mut HookChain,
-    hook_name: &HookName,
-    point: HookPoint,
-    res: Result<T, HookError>,
-) -> Result<T, HookError> {
-    match res {
-        Ok(outcome) => {
-            for rec in hooks.take_failures() {
-                if let Some(hp) = rec.point.to_event_hook_point() {
-                    emit_opt(
-                        obs,
-                        Event::HookFailed {
-                            turn: rec.turn,
-                            hook_name: rec.hook_name,
-                            hook_point: hp,
-                            failure: rec.kind,
-                            message: rec.message,
-                        },
-                    )
-                    .await;
-                }
-            }
-            Ok(outcome)
-        }
-        Err(err) => {
-            let _ = hooks.take_failures();
-            if err.severity() == HookErrorSeverity::Fatal {
-                return Err(err);
-            }
-            emit_opt(
-                obs,
-                Event::HookFailed {
-                    turn: None,
-                    hook_name: hook_name.clone(),
-                    hook_point: point,
-                    failure: err.failure_kind(),
-                    message: Arc::from(err.to_string()),
-                },
-            )
-            .await;
-            Ok(T::default())
-        }
-    }
-}
-
-async fn manual_compaction_task(
-    mut data: Box<SessionRunData>,
-    custom_instructions: Option<Arc<str>>,
-    hook_name: HookName,
-    obs_tx: Option<Observation>,
-    run_cancel: CancellationToken,
-) -> Box<RunCompletion> {
-    let obs = obs_tx.as_ref();
-    let strategy = default_compaction_kind(&data.config.active_model.window_spec);
-    let session_id = data.meta.identity.id;
-
-    if run_cancel.is_cancelled() {
-        emit_opt(
-            obs,
-            Event::CompactionCancelled {
-                turn: None,
-                strategy,
-                duration_ms: DurationMs::new(0),
-            },
-        )
-        .await;
-        return RunCompletion::manual(
-            data,
-            RunOutcome::ManualCompaction(Err(CompactionError::Cancelled)),
-            Usage::default(),
-        );
-    }
-
-    let status = data.compaction.evaluate(
-        &data.context,
-        &data.compaction_state,
-        &data.config.active_model.window_spec,
-    );
-    let before_tokens = TokenCount::new(sat_u32_u64(status.active_tokens));
-    let pre_res = data
-        .hooks
-        .before_compact(PreCompactContext {
-            session_id,
-            turn: None,
-            trigger: CompactionTrigger::Manual,
-            strategy,
-            before_tokens,
-            custom_instructions: custom_instructions.as_deref(),
-            context: &data.context,
-            subagent: None,
-            services: &data.services,
-        })
-        .await;
-    let pre_out: PreCompactHookOutcome = match settle_compact_hook(
-        obs,
-        &mut data.hooks,
-        &hook_name,
-        HookPoint::BeforeCompact,
-        pre_res,
-    )
-    .await
-    {
-        Ok(o) => o,
-        Err(err) => {
-            return RunCompletion::manual(
-                data,
-                RunOutcome::ManualCompactionHookFatal(err),
-                Usage::default(),
-            );
-        }
-    };
-    let effective_instructions = match pre_out.action {
-        PreCompactAction::Proceed => custom_instructions,
-        PreCompactAction::ProceedWithInstructions { instructions } => Some(instructions),
-        PreCompactAction::Skip { .. } => {
-            return RunCompletion::manual(
-                data,
-                RunOutcome::ManualCompactionSkipped,
-                Usage::default(),
-            );
-        }
-        PreCompactAction::Abort { reason } => {
-            return RunCompletion::manual(
-                data,
-                RunOutcome::ManualCompactionHookAborted(reason),
-                Usage::default(),
-            );
-        }
-    };
-
-    emit_opt(
-        obs,
-        Event::CompactionStarted {
-            turn: None,
-            trigger: CompactionTrigger::Manual,
-            strategy,
-            before_tokens,
-        },
-    )
-    .await;
-
-    let active_dynamic_tools: Vec<ToolName> = data
-        .tool_state
-        .discovered_tools
-        .iter()
-        .filter_map(|name| {
-            data.tool_state
-                .active_registry
-                .find_by_str(name.as_ref())
-                .map(|t| t.descriptor().name.clone())
-                .or_else(|| {
-                    data.tool_state
-                        .departed_schemas
-                        .get(name.as_ref())
-                        .map(|d| d.name.clone())
-                })
-        })
-        .collect();
-    let carryover = CompactionCarryover {
-        active_dynamic_tools,
-        pending_deferred_calls: data
-            .meta
-            .deferred_call
-            .as_ref()
-            .map_or_else(Vec::new, |d| vec![d.tool_call.id.clone()]),
-        cwd_generation: data
-            .context
-            .conversations()
-            .iter()
-            .rev()
-            .find_map(ConversationItem::working_directory_switch_generation),
-    };
-    let reconstruction = data
-        .reconstruction_provider
-        .as_ref()
-        .map(|p| p(&data.context));
-    let transport = CompactionTransport {
-        request_path: Some(data.config.active_model.request_path.as_str()),
-        extra_headers: &data.config.active_model.extra_headers,
-        sampler_options: Some(&data.config.active_model.sampler_options),
-    };
-    let precomputed_wire_bytes = data
-        .tool_state
-        .active_tools_wire_bytes(data.config.active_model.tool_profile.deferred_capability);
-    let started = Instant::now();
-    let mut step_usage = Usage::default();
-    let compact_res = {
-        let tool_plan = data.tool_runtime.plan_turn(
-            &data.config.active_model.tool_profile,
-            &data.context,
-            &mut data.tool_state,
-        );
-        let compaction_tools = tool_plan
-            .custom_tools
-            .as_ref()
-            .map(|defs| CompactionTools::with_precomputed_bytes(defs, precomputed_wire_bytes));
-        let req = CompactionRequest {
-            trigger: CompactionTrigger::Manual,
-            model: &data.config.active_model.window_spec,
-            endpoint: &data.config.active_model.endpoint,
-            system_prompt: data
-                .config
-                .system_prompt
-                .as_deref()
-                .map(CompactionSystemPrompt::from_frozen),
-            tools: compaction_tools,
-            custom_instructions: effective_instructions.as_deref(),
-            carryover: (!carryover.is_empty()).then_some(&carryover),
-            reconstruction: reconstruction.as_ref(),
-            now: now_timestamp(),
-            cancel: run_cancel.child_token(),
-            require_portable_summary: false,
+    inbox.requested = false;
+    let (events, receiver) = observation_channel(config.run.channel_capacity);
+    let mut forks = JoinSet::new();
+    let mut delivered = Ok(());
+    let (result, terminal) = {
+        let drive = async {
+            let agent = AgentLoop {
+                session_id: id,
+                trigger_prompt_id,
+                state: &mut session.state,
+                config: &mut active,
+                commands: &mut commands,
+                hooks: runtime.hooks.as_mut(),
+                observation: &events,
+                cancel: &cancel,
+                now: runtime.now,
+                next_prompt_id: PromptId::now_v7,
+                next_request_id: RequestId::now_v7,
+            };
+            let tools = LoopTools {
+                execution: &mut runtime.execution,
+                permission: &mut runtime.permission,
+                approvals: runtime.approvals.as_ref(),
+                reviewer: runtime.reviewer.as_deref(),
+            };
+            let result = run_agent_loop(&runtime.sampler, agent, &runtime.compaction, tools).await;
+            drop(events);
+            result
         };
-        data.compaction
-            .compact_with_options(
-                &mut data.context,
-                &mut data.compaction_state,
-                req,
-                &transport,
-                &mut step_usage,
-            )
-            .await
-    };
-    let elapsed = DurationMs::from(started.elapsed());
-
-    match compact_res {
-        Ok(outcome) => {
-            let (compacted_items, before_tok, after_tok) = (
-                sat_u32(outcome.replaced_items.len()),
-                TokenCount::new(sat_u32_u64(outcome.before_tokens)),
-                TokenCount::new(sat_u32_u64(outcome.after_tokens)),
-            );
-            emit_opt(
-                obs,
-                Event::CompactionCompleted {
-                    turn: None,
-                    strategy: outcome.kind,
-                    before_tokens: before_tok,
-                    after_tokens: after_tok,
-                    compacted_items,
-                    duration_ms: outcome.duration_ms,
-                },
-            )
-            .await;
-            for item in data
-                .tool_runtime
-                .on_compacted(&data.context, &mut data.tool_state)
-            {
-                data.context.push(ConversationItem::User(item));
-            }
-            let post_res = data
-                .hooks
-                .after_compact(PostCompactContext {
-                    session_id,
-                    turn: None,
-                    trigger: CompactionTrigger::Manual,
-                    strategy: outcome.kind,
-                    before_tokens: before_tok,
-                    after_tokens: after_tok,
-                    compacted_items,
-                    duration_ms: outcome.duration_ms,
-                    summary: outcome.summary.as_ref().map(|s| s.as_str()),
-                    context: &data.context,
-                    subagent: None,
-                    services: &data.services,
-                })
-                .await;
-            let post_out = match settle_compact_hook(
-                obs,
-                &mut data.hooks,
-                &hook_name,
-                HookPoint::AfterCompact,
-                post_res,
-            )
-            .await
-            {
-                Ok(o) => o,
-                Err(err) => {
-                    return RunCompletion::manual(
-                        data,
-                        RunOutcome::ManualCompactionHookFatal(err),
-                        step_usage,
-                    );
+        let emit = forward(receiver, &runtime.events, &stop, &cancel);
+        let running = async { tokio::join!(drive, emit) };
+        tokio::pin!(running);
+        loop {
+            // 同一准备阶段的多条压缩指令会互相覆盖，每次运行只转交一条。
+            let can_send = inbox.can_forward() && !cancel.is_cancelled();
+            let compact = !sent_compact && !inbox.compact.is_empty();
+            let prompt = inbox.compact.is_empty() && !inbox.records.is_empty();
+            tokio::select! {
+                completed = &mut running => break completed,
+                () = inbox.receive(id, &config.mode.name, config.permission_mode, Occupancy::Busy(&cancel)), if !stop.is_cancelled() => {
+                    let Some(request) = inbox.forks.pop_front() else { continue };
+                    if forks.len() >= config.control_capacity.into_inner() {
+                        reply(request.tx, Err(MailError::Full));
+                        continue;
+                    }
+                    forks.spawn(fork_committed(
+                        request,
+                        config.context_path.clone(),
+                        runtime.events.clone(),
+                        stop.clone(),
+                    ));
                 }
-            };
-            let mut post_events = Vec::new();
-            let _ = apply_hook_injections(&mut data.context, post_out.additional_context, |ev| {
-                post_events.push(ev)
-            });
-            for ev in post_events {
-                emit_opt(obs, ev).await;
+                Some(joined) = forks.join_next(), if !forks.is_empty() => {
+                    delivered = delivered.and(joined.map_err(SessionError::from).flatten());
+                    if delivered.is_err() { cancel.cancel(); }
+                }
+                () = runtime.events.closed(), if !cancel.is_cancelled() => cancel.cancel(),
+                permit = send.reserve(), if can_send && compact => {
+                    let Some(instructions) = inbox.compact.pop_front() else { continue };
+                    permit?.send(LoopCommand::ForceCompact(instructions));
+                    sent_compact = true;
+                }
+                permit = send.reserve(), if can_send && prompt => {
+                    let Some(record) = inbox.records.pop_front() else { continue };
+                    permit?.send(LoopCommand::Prompt(record));
+                }
             }
-            RunCompletion::manual(data, RunOutcome::ManualCompaction(Ok(outcome)), step_usage)
         }
-        Err(CompactionError::Cancelled) => {
-            emit_opt(
-                obs,
-                Event::CompactionCancelled {
-                    turn: None,
-                    strategy,
-                    duration_ms: elapsed,
-                },
-            )
-            .await;
-            RunCompletion::manual(
-                data,
-                RunOutcome::ManualCompaction(Err(CompactionError::Cancelled)),
-                step_usage,
-            )
-        }
-        Err(err) => {
-            let model_error = match &err {
-                CompactionError::Model(m) => Some(Box::new(m.clone())),
-                _ => None,
-            };
-            emit_opt(
-                obs,
-                Event::CompactionFailed {
-                    turn: None,
-                    strategy,
-                    message: Arc::from(err.to_string()),
-                    model_error,
-                    duration_ms: elapsed,
-                },
-            )
-            .await;
-            RunCompletion::manual(data, RunOutcome::ManualCompaction(Err(err)), step_usage)
+    };
+
+    // 当次运行归还后，先等已受理的分支读完旧文件，再允许下一次原子提交。
+    while let Some(joined) = forks.join_next().await {
+        delivered = delivered.and(joined.map_err(SessionError::from).flatten());
+    }
+    delivered?;
+
+    // 轮间命令可能晚于最后一次领取。先取回它们，再拼接 Actor 尚未转交的邮件。
+    drop(send);
+    let mut remaining = Vec::new();
+    let mut prompts = 0;
+    while let Ok(command) = commands.try_recv() {
+        match command {
+            LoopCommand::Prompt(record) => {
+                inbox.records.push_back(record);
+                prompts += 1;
+            }
+            LoopCommand::ForceCompact(instructions) => inbox.compact.push_front(instructions),
+            LoopCommand::Configure(update) => remaining.push((update.source, update.changes)),
+            LoopCommand::Interrupt(reason) => {
+                tracing::debug!(?reason, "中断只对本次运行生效");
+            }
         }
     }
+    inbox.records.rotate_right(prompts);
+    // AgentLoop 只在门禁和模型切换成功后替换请求借用。借用指向实际生效的那份配置。
+    let selected = candidates
+        .iter()
+        .position(|view| ptr::eq(active.request.inference, view));
+
+    drop(commands);
+    let pending = profiles.drain(profiles.len() - remaining.len()..);
+    for ((source, changes), next) in remaining.into_iter().zip(pending).rev() {
+        inbox.updates.push_front(Box::new(ConfigUpdate {
+            source,
+            changes,
+            next,
+        }));
+    }
+    match selected {
+        Some(index) => config.run = profiles.swap_remove(index),
+        None => {
+            // 保持原配置。
+        }
+    }
+    if !cancel.is_cancelled() {
+        inbox.requested = !inbox.records.is_empty() || !inbox.compact.is_empty();
+    }
+    Ok(Completion {
+        finished: terminal?,
+        result: result.map_err(|error| SessionError::Agent(Box::new(error))),
+        cancelled: cancel.is_cancelled(),
+    })
 }

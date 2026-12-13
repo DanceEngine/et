@@ -2,34 +2,30 @@
 name = "aelita-session"
 version = "0.1.0"
 edition.workspace = true
-description = "L2 single-owner lock-free Session Actor mail, control, storage, and lifecycle runtime for Aelita"
+description = "单会话 Actor、模式调度与上下文恢复"
 
 [dependencies]
-aelita-absolute-path = { workspace = true }
-aelita-agent-loop = { workspace = true }
-aelita-compaction = { workspace = true }
-aelita-events = { workspace = true }
-aelita-hooks = { workspace = true }
-aelita-permission = { workspace = true }
-aelita-sampler = { workspace = true }
-aelita-tool-executor = { workspace = true }
-aelita-tools = { workspace = true }
-aelita-types = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-thiserror = { workspace = true }
-tokio = { workspace = true, features = ["rt", "sync", "time"] }
-tokio-util = { workspace = true }
-tracing = { workspace = true }
+aelita-absolute-path.workspace = true
+aelita-agent-loop.workspace = true
+aelita-compaction.workspace = true
+aelita-events.workspace = true
+aelita-hooks.workspace = true
+aelita-permission.workspace = true
+aelita-protocol-serialization.workspace = true
+aelita-sampler.workspace = true
+aelita-tool-executor.workspace = true
+aelita-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }
+tokio-util.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
-aelita-permission = { workspace = true, features = ["llm-reviewer"] }
-aelita-protocol-serialization = { workspace = true }
-aelita-tool-search = { workspace = true }
-futures = { workspace = true }
-smallvec = { workspace = true }
-tempfile = { workspace = true }
-tokio = { workspace = true, features = ["fs", "io-util", "net", "rt", "rt-multi-thread", "macros", "sync", "time"] }
+dotenvy = "0.15.7"
+tokio = { workspace = true, features = ["time"] }
 
 [lints]
 workspace = true
