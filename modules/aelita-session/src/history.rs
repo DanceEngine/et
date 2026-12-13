@@ -9,6 +9,7 @@ use aelita_compaction::util::grouping::{group_conversations, needs_tool_pair_rep
 use aelita_types::context::{Context, ConversationItem};
 use aelita_types::id::{PromptId, ResponseId, SessionId};
 use aelita_types::prompt::Prompt;
+use serde::{Serialize, Serializer};
 use uuid::Uuid;
 
 use crate::MailError;
@@ -84,28 +85,28 @@ pub(crate) fn human(item: &ConversationItem) -> Option<&Prompt> {
     user.synthetic_reason.is_human().then_some(&user.prompt)
 }
 
-struct Group {
+struct Group<'a> {
     items: Range<usize>,
-    answer: AnswerBoundary,
+    answer: &'a AnswerBoundary,
 }
 
 /// 只接受能在当前窗口中重新定位的完整组。压缩移走任一端后，旧锚点不能沿用。
-fn groups(items: &[ConversationItem], answers: &[AnswerBoundary]) -> Vec<Group> {
+fn groups<'a>(items: &[ConversationItem], answers: &'a [AnswerBoundary]) -> Vec<Group<'a>> {
     if answers.is_empty() {
         return Vec::new();
     }
     let starts: HashMap<_, _> = answers
         .iter()
-        .map(|answer| (answer.first, *answer))
+        .map(|answer| (answer.first, answer))
         .collect();
     let mut pending = None;
-    let mut groups = Vec::new();
+    let mut groups = Vec::with_capacity(answers.len().min(items.len() / 2));
     for (index, item) in items.iter().enumerate() {
         let (start, answer, last, message) = match (pending, item) {
             (_, ConversationItem::User(user)) if item.is_human_user_turn() => {
                 let id = user.prompt.id;
                 pending = match starts.get(&id) {
-                    Some(answer) => Some((index, *answer, id)),
+                    Some(&answer) => Some((index, answer, id)),
                     None => pending.map(|(start, answer, _)| (start, answer, id)),
                 };
                 continue;
@@ -143,27 +144,30 @@ fn groups(items: &[ConversationItem], answers: &[AnswerBoundary]) -> Vec<Group> 
 pub(crate) fn retain_answers(context: &Context, answers: &mut Vec<AnswerBoundary>) {
     *answers = groups(context.conversations(), answers)
         .into_iter()
-        .map(|group| group.answer)
+        .map(|group| *group.answer)
         .collect();
 }
 
-/// 切点只借用选中条目。完整复制与零移除回退都可直接使用原窗口。
+/// 用两段借用序列化 Context 的 conversations，主系统前缀和保留区间都沿用原条目。
+#[derive(Serialize)]
 pub(crate) struct Selection<'a> {
-    prefix: &'a [ConversationItem],
-    kept: &'a [ConversationItem],
+    #[serde(serialize_with = "serialize_items")]
+    conversations: [&'a [ConversationItem]; 2],
+    #[serde(skip)]
     inputs: &'a [ConversationItem],
+}
+
+fn serialize_items<S: Serializer>(
+    [prefix, kept]: &[&[ConversationItem]; 2],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(prefix.iter().chain(kept.iter()))
 }
 
 impl Selection<'_> {
     pub fn len(&self) -> usize {
-        self.prefix.len() + self.kept.len()
-    }
-
-    pub fn to_context(&self) -> Context {
-        let mut items = Vec::with_capacity(self.len());
-        items.extend_from_slice(self.prefix);
-        items.extend_from_slice(self.kept);
-        Context::from_conversations(items)
+        let [prefix, kept] = self.conversations;
+        prefix.len() + kept.len()
     }
 
     pub fn prompts(&self) -> Vec<Prompt> {
@@ -173,7 +177,7 @@ impl Selection<'_> {
 
 fn prefix(
     items: &[ConversationItem],
-    groups: &[Group],
+    groups: &[Group<'_>],
     point: RewindPoint,
 ) -> Result<(Range<usize>, Range<usize>), MailError> {
     let id = match point {
@@ -228,7 +232,7 @@ fn prefix(
 
 fn recent(
     items: &[ConversationItem],
-    groups: &[Group],
+    groups: &[Group<'_>],
     count: NonZeroUsize,
 ) -> Result<Range<usize>, MailError> {
     let Some(last) = groups.last() else {
@@ -280,8 +284,7 @@ pub(crate) fn select<'a>(
     let (keep, inputs) = match range {
         ForkRange::Full => {
             return Ok(Selection {
-                prefix: &[],
-                kept: items,
+                conversations: [&[], items],
                 inputs: &[],
             });
         }
@@ -317,8 +320,7 @@ pub(crate) fn select<'a>(
         return Err(MailError::UnsafeCut);
     }
     Ok(Selection {
-        prefix,
-        kept,
+        conversations: [prefix, kept],
         inputs: items.get(inputs).ok_or(MailError::UnsafeCut)?,
     })
 }

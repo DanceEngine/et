@@ -1,5 +1,6 @@
 //! 从协议录制恢复宿主已知的问答边界，经公共邮箱裁剪、回退、续答。
 
+mod allocations;
 mod goal;
 mod live;
 
@@ -145,6 +146,66 @@ async fn ranges_keep_shared_answers_and_use_only_confirmed_boundaries() {
         };
     }
     assert_eq!(read_window(&fork(&addr, path).await.unwrap()), original);
+    handle.close().await.unwrap();
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn busy_range_fork_streams_only_committed_groups_and_rejects_truncation() {
+    let host = Host::start();
+    let (mut original, answers) = history(&host);
+    let (runtime, mut events) = host.runtime(1);
+    let mut options = ResumeOptions::new(SessionId::now_v7());
+    options.answers = answers.to_vec();
+    let (addr, handle) = Session::resume(options, host.config(false), runtime)
+        .await
+        .unwrap();
+    let Some(Event::SessionResumed(_)) = events.recv().await else {
+        panic!("未收到恢复事件")
+    };
+    let next = question("service_tier_fast");
+    let pending = next.prompt.id;
+    received(submit(&addr, QueueRecord::Push(next)))
+        .await
+        .unwrap();
+    // 单槽观测通道保留背压，确认新输入已进入内存，磁盘仍是恢复时的两组回答。
+    timeout(LOCAL_WAIT, async {
+        while let Some(event) = events.recv().await {
+            let Event::PromptAdded(added) = event else {
+                continue;
+            };
+            assert_eq!(added.item.prompt.id, pending);
+            return;
+        }
+        panic!("未交付新输入")
+    })
+    .await
+    .unwrap();
+    assert!(status(&addr).await.busy);
+    let [first, _] = answers;
+    let target = host.path().parent().unwrap().join("busy-prefix.json");
+    let request = ForkRequest::new(target, ForkRange::ThroughPrompt(first.last));
+    let path = branch(&addr, request).await.unwrap();
+    original.truncate(3);
+    assert_eq!(
+        fs::read(path.as_path()).unwrap(),
+        serde_json::to_vec(&original).unwrap()
+    );
+
+    // 截断同一份真实提交。复制失败不能创建子文件，也不能使用内存中的未提交输入。
+    let source = host.path();
+    let committed = fs::read(source.as_path()).unwrap();
+    fs::write(source.as_path(), committed.split_at(committed.len() / 2).0).unwrap();
+    let target = source.parent().unwrap().join("broken.json");
+    let Err(MailError::Storage(StorageError::Json(failed, _))) = fork(&addr, target.clone()).await
+    else {
+        panic!("损坏的分支源未退信")
+    };
+    assert_eq!(failed, source);
+    assert!(!target.as_path().exists());
+    fs::write(source.as_path(), committed).unwrap();
+    through_finish(&mut events, LOCAL_WAIT).await;
+    assert_eq!(host.stored().len(), 8);
     handle.close().await.unwrap();
     host.stop().await;
 }

@@ -9,11 +9,11 @@ use aelita_permission::{Access, AnalyzerRegistry, InputAnalyzer};
 use aelita_tool_executor::{Invocation, ToolBinding, ToolError};
 use aelita_tools::{ToolContract, ToolExposure, ToolMetadata, ToolSource};
 use aelita_types::basic_types::ToolExecOutput;
-use aelita_types::id::ToolName;
+use aelita_types::id::{SessionId, ToolName};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::{Audit, Goal, GoalError, GoalProgress, GoalStatus, objective};
 
@@ -89,7 +89,11 @@ fn binding<C: Send + 'static, T: DeserializeOwned + JsonSchema + 'static>(
         },
         move |input| {
             let request = prepare(input)?;
-            let render = |request| Ok([ToolExecOutput::text(json!(request).to_string(), None)]);
+            let render = |request| {
+                let text = serde_json::to_string(&request)
+                    .map_err(|error| ToolError::Conversion(error.to_string()))?;
+                Ok([ToolExecOutput::text(text, None)])
+            };
             Ok(match request {
                 Request::Get => Invocation::concurrent(async { Ok(Request::Get) }, render),
                 operation => {
@@ -143,6 +147,26 @@ pub fn tools<C: Send + 'static>(
     ])
 }
 
+/// 直接借用目标正文编码最终回执，避免先构造两层 JSON 树再复制字符串。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GoalView<'a> {
+    objective: &'a str,
+    status: GoalStatus,
+    thread_id: SessionId,
+    time_used_seconds: u64,
+    token_budget: Option<NonZeroU64>,
+    tokens_used: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolReply<'a> {
+    completion_budget_report: Option<&'static str>,
+    goal: Option<GoalView<'a>>,
+    remaining_tokens: Option<u64>,
+}
+
 /// 同一回复中的后一个工具必须读到前一个已提交的变更。
 pub(super) fn commit(goal: &mut Goal, params: PostToolParams<'_>) -> PostToolAction {
     let [ToolExecOutput::Text(text)] = params.output else {
@@ -191,18 +215,24 @@ pub(super) fn commit(goal: &mut Goal, params: PostToolParams<'_>) -> PostToolAct
         }
     };
     let current = goal.progress.as_ref();
-    let result = json!({
-        "goal": current.map(|g| json!({
-            "threadId": params.session_id,
-            "objective": g.objective,
-            "status": g.status,
-            "tokenBudget": g.token_budget,
-            "tokensUsed": g.tokens_used,
-            "timeUsedSeconds": g.elapsed_ms.into_inner() / 1000,
-        })),
-        "remainingTokens": current.and_then(GoalProgress::remaining),
-        "completionBudgetReport": current.filter(|g| completing && (g.token_budget.is_some() || g.elapsed_ms.into_inner() >= 1000))
+    let result = ToolReply {
+        goal: current.map(|g| GoalView {
+            thread_id: params.session_id,
+            objective: &g.objective,
+            status: g.status,
+            token_budget: g.token_budget,
+            tokens_used: g.tokens_used,
+            time_used_seconds: g.elapsed_ms.into_inner() / 1000,
+        }),
+        remaining_tokens: current.and_then(GoalProgress::remaining),
+        completion_budget_report: current
+            .filter(|g| {
+                completing && (g.token_budget.is_some() || g.elapsed_ms.into_inner() >= 1000)
+            })
             .map(|_| "向用户报告最终用量。若设置了预算，列出已用 token 和预算。有耗时则简述用时。"),
-    });
-    PostToolAction::ReplaceOutput(vec![ToolExecOutput::text(result.to_string(), None)])
+    };
+    match serde_json::to_string(&result) {
+        Ok(text) => PostToolAction::ReplaceOutput(vec![ToolExecOutput::text(text, None)]),
+        Err(error) => PostToolAction::Abort(error.to_string()),
+    }
 }

@@ -163,47 +163,37 @@ impl SessionMode {
         reason: &mut Option<ModeStop>,
         id: SessionId,
         context: &Context,
-        now: Timestamp,
-    ) -> Result<(ModeStatus, Option<QueuedPrompt>), MailError> {
+    ) -> Result<ModeStatus, MailError> {
         if request.target != self.name {
             return Err(MailError::ModeChanged);
         }
         let extension = self.extension.as_mut().ok_or(MailError::NoExtension)?;
-        let candidate = match request.action {
+        match request.action {
             ModeAction::Apply(payload) => {
                 extension
                     .control(id, context, payload)
                     .map_err(MailError::ModeRejected)?;
-                // 调额等变更不能解除暂停，也不能让活动任务丢失下一步。
-                match reason {
-                    None => extension.on_idle(now),
-                    Some(_) => None,
-                }
             }
             ModeAction::Start(payload) => {
                 extension
                     .control(id, context, payload)
                     .map_err(MailError::ModeRejected)?;
                 *reason = None;
-                extension.on_idle(now)
             }
             ModeAction::Pause => {
                 extension.pause();
                 *reason = Some(ModeStop::Paused);
-                None
             }
             ModeAction::Resume => {
                 extension.resume().map_err(MailError::ModeRejected)?;
                 *reason = None;
-                extension.on_idle(now)
             }
             ModeAction::Cancel => {
                 extension.cancel();
                 *reason = Some(ModeStop::Cancelled);
-                None
             }
-            ModeAction::Query => None,
-        };
-        Ok((self.status(reason.as_ref()), candidate))
+            ModeAction::Query => {}
+        }
+        Ok(self.status(reason.as_ref()))
     }
 }

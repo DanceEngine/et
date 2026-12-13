@@ -15,8 +15,8 @@ use aelita_types::id::{DurationMs, HookName, TurnIndex};
 use aelita_types::protocol::Usage;
 use tokio::sync::mpsc;
 
-use crate::ModeExtension;
 use crate::storage::{self, StorageError, WriteMode};
+use crate::{ModeExtension, Session};
 
 /// 追加改变长度，原位修改和截断改变 append_epoch。成功压缩总会显式提交。
 fn mark(context: &Context) -> (usize, u64) {
@@ -34,7 +34,8 @@ pub(super) struct Persist<'a> {
     path: &'a AbsolutePathBuf,
     saved: (usize, u64),
     error: Option<StorageError>,
-    pub changed: bool,
+    previous_len: usize,
+    encoded: Option<Vec<u8>>,
     pub compacted: bool,
 }
 
@@ -43,21 +44,21 @@ impl<'a> Persist<'a> {
         host: &'a mut dyn Hook,
         mode: Option<&'a mut (dyn ModeExtension + 'static)>,
         path: &'a AbsolutePathBuf,
-        context: &Context,
-        usage: Usage,
+        session: &Session,
         samples: Option<mpsc::Receiver<(TurnIndex, Usage)>>,
     ) -> Self {
         Self {
             host,
             mode,
-            usage,
+            usage: session.state.total_usage,
             samples,
             charged: None,
             measured: Instant::now(),
             path,
-            saved: mark(context),
+            saved: mark(&session.state.context),
             error: None,
-            changed: false,
+            previous_len: session.encoded_len,
+            encoded: None,
             compacted: false,
         }
     }
@@ -94,23 +95,28 @@ impl<'a> Persist<'a> {
         if self.error.is_some() {
             return;
         }
-        match storage::save(self.path, context, WriteMode::Update).await {
-            Ok(()) => {
+        // 仅在实际写盘时分配。第一次按上次窗口长度预留，后续轮次直接复用。
+        let buffer = self.encoded.take().or_else(|| {
+            (self.saved.0 != 0 && self.previous_len != 0)
+                .then(|| Vec::with_capacity(self.previous_len.next_power_of_two()))
+        });
+        match storage::save(self.path, context, WriteMode::Update, buffer).await {
+            Ok(bytes) => {
                 self.saved = mark(context);
-                self.changed = true;
+                self.encoded = Some(bytes);
             }
             Err(error) => self.error = Some(error),
         }
     }
 
     /// 取消和模型失败可能只追加了输入。先保留原始写盘错误，避免重试掩盖失败。
-    pub async fn finish(&mut self, context: &Context) -> Result<(), StorageError> {
+    pub async fn finish(&mut self, context: &Context) -> Result<Option<usize>, StorageError> {
         if self.saved != mark(context) {
             self.commit(context).await;
         }
         match self.error.take() {
             Some(error) => Err(error),
-            None => Ok(()),
+            None => Ok(self.encoded.as_ref().map(Vec::len)),
         }
     }
 }
@@ -138,6 +144,9 @@ impl Hook for Persist<'_> {
         params: AfterCompactParams<'a>,
     ) -> BoxFuture<'a, ContextHookAction> {
         Box::pin(async move {
+            // 压缩后新窗口可能大幅缩小，立即归还旧窗口的编码空间。
+            self.encoded = None;
+            self.previous_len = 0;
             self.commit(params.context).await;
             self.compacted = true;
             let mut action = self.host.after_compact(params).await;
@@ -240,6 +249,9 @@ impl Hook for Persist<'_> {
         &'a mut self,
         params: PostToolParams<'a>,
     ) -> BoxFuture<'a, PostToolAction> {
+        if self.mode.is_none() {
+            return self.host.on_post_tool_use(params);
+        }
         Box::pin(async move {
             self.sample(params.turn).await;
             let action = self.host.on_post_tool_use(params).await;

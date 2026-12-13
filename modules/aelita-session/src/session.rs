@@ -50,6 +50,8 @@ pub struct Session {
     pub(crate) id: SessionId,
     pub(crate) state: LoopState,
     pub(crate) answers: Vec<AnswerBoundary>,
+    /// 空闲时只记上次写入的长度，释放整份编码缓冲区。
+    pub(crate) encoded_len: usize,
 }
 
 #[derive(Debug)]
@@ -134,9 +136,11 @@ async fn start<C: Send + 'static>(
     mut runtime: SessionRuntime<C>,
 ) -> Result<(MailAddr, ActorHandle), SessionError> {
     retain_answers(&context, &mut options.answers);
+    // 保持启动和常驻任务中的会话句柄大小固定，避免两个 Future 内联整份 LoopState。
     let mut session = Box::new(Session {
         id: options.session_id,
         answers: options.answers,
+        encoded_len: 0,
         state: LoopState {
             next_turn: options.next_turn,
             total_usage: options.total_usage,
@@ -188,7 +192,8 @@ async fn start<C: Send + 'static>(
         ContextHookAction::Proceed => Vec::new(),
         ContextHookAction::Inject(items) => items,
     };
-    let mut events = vec![initial];
+    let mut events = Vec::with_capacity(1 + injections.len());
+    events.push(initial);
     let before = session.state.context.len();
     for item in injections {
         if item.content.is_empty()
@@ -223,7 +228,10 @@ async fn start<C: Send + 'static>(
         } else {
             WriteMode::Update
         };
-        storage::save(&config.context_path, &session.state.context, mode).await?;
+        session.encoded_len =
+            storage::save(&config.context_path, &session.state.context, mode, None)
+                .await?
+                .len();
     }
     let (addr, inbox) = Inbox::open(&config, !create);
     let shutdown = inbox.stop.clone().drop_guard();

@@ -16,7 +16,7 @@ use aelita_types::context::{Context, ConversationItem};
 use aelita_types::id::{PromptId, RequestId, ResponseId, TurnIndex};
 use aelita_types::protocol::Usage;
 use tokio::sync::mpsc;
-use tokio::task::JoinSet;
+use tokio::task::{JoinSet, spawn_blocking};
 use tokio_util::sync::CancellationToken;
 
 use super::state::{Fork, Inbox, Occupancy};
@@ -39,7 +39,8 @@ pub(super) struct Completion {
 /// 单次运行只记输入和已确认的回答边界，不保存事件副本。
 #[derive(Default)]
 struct Trace {
-    admitted: Vec<PromptId>,
+    // 只有扩展的结果回调需要整批输入 ID，基础模式只维护人工回答边界。
+    admitted: Option<Vec<PromptId>>,
     humans: Vec<(TurnIndex, PromptId)>,
     response: Option<(TurnIndex, RequestId, ResponseId)>,
     compaction_cost: Usage,
@@ -56,7 +57,9 @@ impl Trace {
         match event {
             Event::PromptAdded(added) => {
                 let id = added.item.prompt.id;
-                self.admitted.push(id);
+                for admitted in self.admitted.iter_mut() {
+                    admitted.push(id);
+                }
                 if added.item.synthetic_reason.is_human() {
                     self.humans.extend(added.turn.map(|turn| (turn, id)));
                 }
@@ -152,9 +155,18 @@ async fn fork_committed(
     events: Observation,
     stop: CancellationToken,
 ) -> Result<(), SessionError> {
-    let result = match storage::load(source).await {
-        Ok(context) => request.copy(&context, &answers).await,
-        Err(error) => Err(error.into()),
+    // 同一个磁盘任务完成读取、范围校验和写盘，避免把整份窗口送回 Actor 再编码。
+    let target = request.request.target.clone();
+    let range = request.request.range;
+    let job = spawn_blocking(move || {
+        let context = storage::read(&source)?;
+        let selected = history::select(&context, &answers, range)?;
+        storage::create_branch(&target, &selected)?;
+        Ok::<_, MailError>(())
+    });
+    let result = match job.await {
+        Ok(result) => result,
+        Err(error) => Err(storage::StorageError::Task(error).into()),
     };
     let event = request.finish(result);
     publish(&events, &stop, event).await
@@ -232,6 +244,7 @@ pub(super) async fn execute<C: Send + 'static>(
     let (events, receiver) = observation_channel(config.run.channel_capacity);
     let mut forks = JoinSet::new();
     let mut trace = Trace {
+        admitted: status.has_extension.then(Vec::new),
         humans: pending_users(&session.state.context, session.state.next_turn),
         ..Trace::default()
     };
@@ -247,8 +260,7 @@ pub(super) async fn execute<C: Send + 'static>(
         runtime.hooks.as_mut(),
         extension,
         &config.context_path,
-        &session.state.context,
-        session.state.total_usage,
+        session,
         samples,
     );
     let (result, terminal) = {
@@ -343,8 +355,9 @@ pub(super) async fn execute<C: Send + 'static>(
     while let Some(joined) = forks.join_next().await {
         delivered = delivered.and(joined.map_err(SessionError::from).flatten());
     }
-    hook.finish(&session.state.context).await?;
-    if hook.changed {
+    let written = hook.finish(&session.state.context).await?;
+    session.encoded_len = written.unwrap_or(session.encoded_len);
+    if written.is_some() {
         inbox.tail = HistoryTail::fresh();
     }
     delivered?;
@@ -401,7 +414,7 @@ pub(super) async fn execute<C: Send + 'static>(
     Ok(Completion {
         finished,
         trigger: trigger_prompt_id,
-        admitted: trace.admitted,
+        admitted: trace.admitted.unwrap_or_default(),
         result: result.map_err(|error| SessionError::Agent(Box::new(error))),
         cancelled: cancel.is_cancelled(),
     })

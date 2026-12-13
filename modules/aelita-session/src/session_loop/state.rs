@@ -46,27 +46,26 @@ enum Setting {
     Rewind(RewindRequest, MailReply<RewindReceipt>),
 }
 
+/// 设置或恢复只记启动意图。外部工作优先，确认空闲后再构造提示。
+enum Candidate {
+    Start,
+    FollowUp(QueuedPrompt),
+}
+
 pub(super) struct Fork {
     pub request: ForkRequest,
     pub tx: MailReply<AbsolutePathBuf>,
 }
 
 impl Fork {
-    /// 同一条复制路径处理空闲窗口和忙时读出的窗口，绝不修改父会话。
+    /// 闲时直接借用父会话窗口，与忙时的磁盘任务共用范围校验。
     pub async fn copy(
         &self,
         context: &Context,
         answers: &[AnswerBoundary],
     ) -> Result<(), MailError> {
         let selection = history::select(context, answers, self.request.range)?;
-        let trimmed;
-        let context = if selection.len() == context.len() {
-            context
-        } else {
-            trimmed = selection.to_context();
-            &trimmed
-        };
-        storage::save(&self.request.target, context, WriteMode::Create).await?;
+        storage::save(&self.request.target, &selection, WriteMode::Create, None).await?;
         Ok(())
     }
 
@@ -98,7 +97,7 @@ pub(crate) struct Inbox {
     pub(super) requested: bool,
     pub(super) tail: HistoryTail,
     pub(super) paused: Option<ModeStop>,
-    candidate: Option<QueuedPrompt>,
+    candidate: Option<Candidate>,
     mode_prompt: Option<PromptId>,
 }
 
@@ -187,12 +186,26 @@ impl Inbox {
             }
             // 热配置在领取新输入时生效，不能使显式启动的第一条任务永久搁置。
             match self.candidate.take() {
-                Some(prompt)
+                Some(candidate)
                     if self.paused.is_none()
                         && self.records.is_empty()
                         && self.input.is_empty()
                         && session.state.prompts.pending().next().is_none() =>
                 {
+                    let prompt = match candidate {
+                        Candidate::FollowUp(prompt) => prompt,
+                        Candidate::Start => {
+                            let Some(prompt) = config
+                                .mode
+                                .extension
+                                .as_ref()
+                                .and_then(|extension| extension.on_idle((runtime.now)()))
+                            else {
+                                continue;
+                            };
+                            prompt
+                        }
+                    };
                     let duplicate = session.state.context.conversations().iter().any(|item| {
                         let ConversationItem::User(user) = item else {
                             return false;
@@ -419,11 +432,9 @@ impl Inbox {
                             &mut self.paused,
                             session.id,
                             &session.state.context,
-                            (runtime.now)(),
                         )
-                        .map(|(status, candidate)| {
-                            self.candidate = candidate;
-                            status
+                        .inspect(|status| {
+                            self.candidate = (!status.paused).then_some(Candidate::Start);
                         });
                     reply(tx, result);
                     continue;
@@ -504,9 +515,13 @@ impl Inbox {
         let removed = session.state.context.len() - choice.len();
         let prompts = choice.prompts();
         if removed != 0 {
-            let context = choice.to_context();
-            storage::save(&config.context_path, &context, WriteMode::Update).await?;
-            session.state.context = context;
+            // 回退只保留连续前缀。写盘成功后才原位截断，失败时整个窗口仍可用。
+            let keep = choice.len();
+            session.encoded_len =
+                storage::save(&config.context_path, &choice, WriteMode::Update, None)
+                    .await?
+                    .len();
+            session.state.context.truncate(keep);
             session.state.compaction = CompactionState::default();
             history::retain_answers(&session.state.context, &mut session.answers);
             self.candidate = None;
@@ -580,7 +595,7 @@ impl Inbox {
                 };
                 match extension.next_prompt(input) {
                     Ok(candidate) => {
-                        self.candidate = candidate;
+                        self.candidate = candidate.map(Candidate::FollowUp);
                         return;
                     }
                     Err(reason) => ModeStop::Failed(reason),

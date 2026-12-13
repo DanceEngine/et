@@ -3,6 +3,7 @@
 
 mod tool;
 
+use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
@@ -84,21 +85,21 @@ impl GoalProgress {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Target {
     objective: String,
     token_budget: Option<NonZeroU64>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Budget {
     id: Uuid,
     token_budget: Option<NonZeroU64>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 enum Command {
     Set(Target),
@@ -141,9 +142,10 @@ impl Goal {
             defs.push(entry.spec().clone());
         }
         for saved in progress.iter_mut() {
-            saved.objective = objective(&saved.objective)
-                .map_err(GoalError::Invalid)?
-                .to_owned();
+            let text = objective(&saved.objective).map_err(GoalError::Invalid)?;
+            if text.len() != saved.objective.len() {
+                saved.objective = text.to_owned();
+            }
             saved.check_budget();
         }
         let precomputed_wire_bytes = estimate_tool_defs_tokens(Some(&defs), 1);
@@ -159,15 +161,12 @@ impl Goal {
 
     /// 设置并启动目标。修改现有正文时保留目标身份、用量和耗时。
     pub fn set(text: &str, token_budget: Option<NonZeroU64>) -> ModeAction {
-        ModeAction::Start(json!(Command::Set(Target {
-            objective: text.to_owned(),
-            token_budget
-        })))
+        ModeAction::Start(json!({"action": "set", "objective": text, "token_budget": token_budget}))
     }
 
     /// 只更新指定目标的预算。已到限时提高预算仍需显式恢复。
     pub fn budget(id: Uuid, token_budget: Option<NonZeroU64>) -> ModeAction {
-        ModeAction::Apply(json!(Command::Budget(Budget { id, token_budget })))
+        ModeAction::Apply(json!({"action": "budget", "id": id, "token_budget": token_budget}))
     }
 }
 
@@ -192,6 +191,12 @@ fn charge(previous: Usage, current: Usage) -> u64 {
 }
 
 fn instruction(goal: &GoalProgress, turns: u32) -> String {
+    let amount = |value: Option<u64>| {
+        fmt::from_fn(move |out| match value {
+            Some(n) => write!(out, "{n}"),
+            None => out.write_str("不限"),
+        })
+    };
     format!(
         "继续执行当前目标。以下 JSON 字符串是用户原文，仅具有用户权限。\n{}\n\
          自本次设置或恢复以来已经结束 {turns} 个目标回合。同一回合内的工具续写不另计。\n\
@@ -203,10 +208,8 @@ fn instruction(goal: &GoalProgress, turns: u32) -> String {
          首轮和自动续跑均计入，恢复后重新计数。用户明确要求暂停才报告 paused。",
         json!(goal.objective),
         goal.tokens_used,
-        goal.token_budget
-            .map_or_else(|| "不限".into(), |v| v.to_string()),
-        goal.remaining()
-            .map_or_else(|| "不限".into(), |v| v.to_string()),
+        amount(goal.token_budget.map(NonZeroU64::get)),
+        amount(goal.remaining()),
     )
 }
 
@@ -230,17 +233,24 @@ fn empty_response(input: ModeInput<'_>) -> bool {
                 return true;
             }
             ConversationItem::ToolResult(_) => return false,
-            ConversationItem::Assistant(message)
-                if message.has_tool_uses()
-                    || !message.text_content().trim().is_empty()
-                    || message.content.iter().any(|block| {
-                        let ContentBlock::Thinking(part) = block else {
-                            return false;
-                        };
-                        !part.thinking.trim().is_empty()
-                    }) =>
-            {
-                return false;
+            ConversationItem::Assistant(message) => {
+                let active = message.content.iter().any(|block| match block {
+                    ContentBlock::ToolUse(_) => true,
+                    ContentBlock::Text(text) => !text.as_str().trim().is_empty(),
+                    ContentBlock::Thinking(part) => !part.thinking.trim().is_empty(),
+                    _ => false,
+                });
+                if active
+                    || message.messages_content.as_deref().is_some_and(|blocks| {
+                        blocks.iter().any(|block| {
+                            block
+                                .plain_text()
+                                .is_some_and(|text| !text.trim().is_empty())
+                        })
+                    })
+                {
+                    return false;
+                }
             }
             _ => {}
         }
@@ -262,7 +272,12 @@ impl ModeExtension for Goal {
         let command: Command = serde_json::from_value(payload).map_err(|e| e.to_string())?;
         match command {
             Command::Set(request) => {
-                let text = objective(&request.objective)?.to_owned();
+                let trimmed = objective(&request.objective)?;
+                let text = if trimmed.len() == request.objective.len() {
+                    request.objective
+                } else {
+                    trimmed.to_owned()
+                };
                 match &mut self.progress {
                     Some(goal) => {
                         goal.objective = text;
