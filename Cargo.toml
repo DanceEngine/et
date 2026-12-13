@@ -14,6 +14,7 @@ members = [
     "modules/aelita-session",
     "modules/aelita-session-manager",
     "modules/aelita-shell-safe-analysis",
+    "modules/aelita-subagent",
     "modules/aelita-token-estimation",
     "modules/aelita-tool-executor",
     "modules/aelita-tool-search",
@@ -226,6 +227,7 @@ aelita-sampler = { path = "modules/aelita-sampler" }
 aelita-session = { path = "modules/aelita-session" }
 aelita-session-manager = { path = "modules/aelita-session-manager" }
 aelita-shell-safe-analysis = { path = "modules/aelita-shell-safe-analysis" }
+aelita-subagent = { path = "modules/aelita-subagent" }
 aelita-token-estimation = { path = "modules/aelita-token-estimation" }
 aelita-tool-executor = { path = "modules/aelita-tool-executor" }
 aelita-tool-search = { path = "modules/aelita-tool-search" }
