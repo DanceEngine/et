@@ -13,6 +13,7 @@ members = [
     "modules/aelita-sampler",
     "modules/aelita-session",
     "modules/aelita-session-manager",
+    "modules/aelita-session-workspace",
     "modules/aelita-shell-safe-analysis",
     "modules/aelita-subagent",
     "modules/aelita-token-estimation",
@@ -226,6 +227,7 @@ aelita-protocol-serialization = { path = "modules/aelita-protocol-serialization"
 aelita-sampler = { path = "modules/aelita-sampler" }
 aelita-session = { path = "modules/aelita-session" }
 aelita-session-manager = { path = "modules/aelita-session-manager" }
+aelita-session-workspace = { path = "modules/aelita-session-workspace" }
 aelita-shell-safe-analysis = { path = "modules/aelita-shell-safe-analysis" }
 aelita-subagent = { path = "modules/aelita-subagent" }
 aelita-token-estimation = { path = "modules/aelita-token-estimation" }

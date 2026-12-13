@@ -1,0 +1,20 @@
+[package]
+name = "aelita-session-workspace"
+version = "0.1.0"
+edition.workspace = true
+description = "工作区识别、项目信任与顶层会话归属"
+
+[dependencies]
+aelita-absolute-path.workspace = true
+aelita-permission.workspace = true
+aelita-types.workspace = true
+rusqlite = { workspace = true, features = ["uuid"] }
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
