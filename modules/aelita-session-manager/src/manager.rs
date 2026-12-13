@@ -53,6 +53,7 @@ pub(crate) enum Command<C> {
     Get(SessionId, Reply<Option<SessionInfo>>),
     GetOnline(SessionId, Reply<Option<MailAddr>>),
     List(Reply<Vec<SessionInfo>>),
+    IdleTimeout(SessionId, Option<Duration>, Reply<()>),
     Unload(SessionId, Reply<Arc<SessionExit>>),
     Close(SessionId, Reply<Option<Arc<SessionExit>>>),
     Shutdown(ShutdownLimit),
@@ -168,6 +169,17 @@ impl<C: Send + 'static> SessionManager<C> {
     /// 按 ID 返回当前登记和运行状态。
     pub async fn list(&self) -> Result<Vec<SessionInfo>, ManagerError> {
         self.request(Command::List).await
+    }
+
+    /// 最后一位使用者离开时传入空闲时长，重新接入时传 None 取消。
+    /// 策略随同一登记的后续实例生效，设置时无需唤醒。
+    pub async fn set_idle_timeout(
+        &self,
+        id: SessionId,
+        timeout: Option<Duration>,
+    ) -> Result<(), ManagerError> {
+        self.request(move |tx| Command::IdleTimeout(id, timeout, tx))
+            .await
     }
 
     /// 显式停止实例并保留可唤醒记录。宿主应先确认当前工作已结束，

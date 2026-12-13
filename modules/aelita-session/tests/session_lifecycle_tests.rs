@@ -18,7 +18,8 @@ use aelita_compaction::ModelWindowSpec;
 use aelita_compaction::v1::{V1CompactionStrategy, V1Config};
 use aelita_events::{
     AgentLoopFinished, CompactionTrigger, ConfigChange, ConfigChangeSource, Event, LoopOutcome,
-    ObservationReceiver, SessionCloseReason, SessionOrigin, TurnFailure, observation_channel,
+    ObservationReceiver, SessionCloseReason, SessionEvictReason, SessionOrigin, TurnFailure,
+    observation_channel,
 };
 use aelita_hooks::{
     BoxFuture, ContextHookAction, ContextInjection, Hook, LoopStartParams, NoopHook,
@@ -49,9 +50,10 @@ use serde_json::Value;
 use tempfile::TempDir;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 const LOCAL_WAIT: Duration = Duration::from_secs(15);
+const IDLE: Duration = Duration::from_millis(25);
 const CHAT: &str = "/v1/chat/completions";
 
 fn now() -> Timestamp {
@@ -390,6 +392,12 @@ async fn received(rx: Pending) -> Result<Receipt, MailError> {
     timeout(LOCAL_WAIT, rx).await.unwrap().unwrap()
 }
 
+// 等过多个真实空闲期限，再通过旧地址继续操作，确认没有换实例。
+async fn stays_online(addr: &MailAddr) {
+    assert!(timeout(IDLE * 3, addr.input.closed()).await.is_err());
+    assert!(!addr.control.is_closed());
+}
+
 fn submit(addr: &MailAddr, record: QueueRecord) -> Pending {
     let (reply, rx) = oneshot::channel();
     addr.input.try_send(SessionMail { record, reply }).unwrap();
@@ -704,13 +712,15 @@ async fn queue_changes_and_configuration_are_reduced_by_agent_loop() {
     else {
         panic!("挂起输入不能随回退丢失")
     };
+    handle.set_idle_timeout(Some(IDLE));
+    stays_online(&addr).await;
     let at = Timestamp::new(at.into_inner() + 2);
     let receipt = submit(&addr, QueueRecord::Unhold(PromptChange { id, at }));
     assert_eq!(received(receipt).await.unwrap(), Receipt::Queued);
     let (_, end) = through_finish(&mut events, LOCAL_WAIT).await;
     assert_eq!(end.turn_count, 1);
     assert_eq!(host.stored().len(), 1);
-    handle.close().await.unwrap();
+    timeout(LOCAL_WAIT, handle.join()).await.unwrap().unwrap();
     host.stop().await;
 }
 
@@ -1295,6 +1305,8 @@ async fn interrupt_before_admission_keeps_the_input_without_starting_it_again() 
         .unwrap();
     let update = limit_to_one_turn(&host, &addr);
     assert_eq!(received(update).await.unwrap(), Receipt::Queued);
+    handle.set_idle_timeout(Some(IDLE));
+    stays_online(&addr).await;
     let prompt = question("moderation_unary_clean");
     let expected = prompt.prompt.id;
     let receipt = submit(&addr, QueueRecord::Push(prompt));
@@ -1308,6 +1320,7 @@ async fn interrupt_before_admission_keeps_the_input_without_starting_it_again() 
     else {
         panic!("等待准入时仍处于忙态")
     };
+    stays_online(&addr).await;
     let rx = control(&addr, SessionCommand::Interrupt);
     assert_eq!(received(rx).await.unwrap(), Receipt::Applied);
     confirmation.send(()).unwrap();
@@ -1321,6 +1334,7 @@ async fn interrupt_before_admission_keeps_the_input_without_starting_it_again() 
     assert_eq!(end.turn_count, 0);
     assert!(!status(&addr).await.busy, "被中断的输入未经确认又自动开工");
     assert!(host.stored().is_empty());
+    stays_online(&addr).await;
 
     // 单槽队列被归还的输入占满，发件人仍能收到退信并通过控制地址继续。
     let more = submit(&addr, QueueRecord::Push(question("annotations_unary")));
@@ -1355,6 +1369,108 @@ async fn interrupt_before_admission_keeps_the_input_without_starting_it_again() 
         panic!("继续后应只领取一次")
     };
     assert_eq!(item.prompt.id, expected);
-    handle.close().await.unwrap();
+    let exit = timeout(LOCAL_WAIT, handle.join()).await.unwrap().unwrap();
+    assert_eq!(exit.next_turn, TurnIndex::new(1));
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn idle_unload_waits_for_both_mailbox_permits_and_can_be_disabled() {
+    let host = Host::start();
+    let (addr, handle, mut events) = host.open(32).await;
+    let id = status(&addr).await.session_id;
+    let input = addr.input.reserve().await.unwrap();
+    handle.set_idle_timeout(Some(IDLE));
+    stays_online(&addr).await;
+
+    // 预约尚未投递时两个通道都可以显示为空。旧预约必须仍能交接，且只执行一次。
+    let command = addr.control.reserve().await.unwrap();
+    let prompt = question("moderation_unary_clean");
+    let expected = prompt.prompt.id;
+    let (reply, receipt) = oneshot::channel();
+    input.send(SessionMail {
+        record: QueueRecord::Push(prompt),
+        reply,
+    });
+    assert_eq!(received(receipt).await.unwrap(), Receipt::Queued);
+    let (_, end) = through_finish(&mut events, LOCAL_WAIT).await;
+    assert_eq!(end.turn_count, 1);
+    stays_online(&addr).await;
+
+    handle.set_idle_timeout(None);
+    let (tx, rx) = oneshot::channel();
+    command.send(SessionCommand::Status(tx));
+    assert_eq!(
+        timeout(LOCAL_WAIT, rx)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .session_id,
+        id
+    );
+    stays_online(&addr).await;
+    handle.set_idle_timeout(Some(IDLE));
+    let exit = timeout(LOCAL_WAIT, handle.join()).await.unwrap().unwrap();
+    assert_eq!(exit.reason, SessionCloseReason::HostShutdown);
+    assert_eq!(exit.next_turn, TurnIndex::new(1));
+    assert_eq!(exit.total_usage, end.total_usage);
+    assert!(addr.input.is_closed() && addr.control.is_closed());
+    let Some(Event::SessionEvicted(SessionEvictReason::IdleTimeout)) = events.recv().await else {
+        panic!("空闲回收应发布 IdleTimeout 淘汰通知")
+    };
+    assert!(events.recv().await.is_none());
+    let saved = host.stored();
+    let [ConversationItem::User(item)] = saved.conversations() else {
+        panic!("已受理的输入必须恰好写入一次")
+    };
+    assert_eq!(item.prompt.id, expected);
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn reconnection_cancels_unload_but_observation_does_not_extend_the_deadline() {
+    let host = Host::start();
+    let (addr, handle, _events) = host.open(8).await;
+    handle.set_idle_timeout(Some(IDLE));
+    assert!(!status(&addr).await.busy);
+    handle.set_idle_timeout(None);
+    stays_online(&addr).await;
+
+    // 宿主定期同步连接状态并读取会话状态。相同的策略和只读邮件不能永久推迟卸载。
+    handle.set_idle_timeout(Some(IDLE));
+    timeout(LOCAL_WAIT, async {
+        loop {
+            tokio::select! {
+                biased;
+                () = addr.input.closed() => break,
+                () = sleep(IDLE / 5) => {
+                    handle.set_idle_timeout(Some(IDLE));
+                    assert!(!status(&addr).await.busy);
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let exit = timeout(LOCAL_WAIT, handle.join()).await.unwrap().unwrap();
+    assert_eq!(exit.next_turn, TurnIndex::new(0));
+    assert!(host.stored().is_empty());
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn releasing_an_unused_permit_allows_unload_without_another_message() {
+    let host = Host::start();
+    let (addr, handle, _events) = host.open(8).await;
+    let slot = addr.input.reserve().await.unwrap();
+    drop(addr.control);
+    handle.set_idle_timeout(Some(IDLE));
+    assert!(timeout(IDLE * 3, addr.input.closed()).await.is_err());
+    // 放弃投递不会唤醒 recv。只剩输入地址时也要在下一次空闲检查释放实例。
+    drop(slot);
+    let exit = timeout(LOCAL_WAIT, handle.join()).await.unwrap().unwrap();
+    assert_eq!(exit.next_turn, TurnIndex::new(0));
+    assert!(addr.input.is_closed());
     host.stop().await;
 }

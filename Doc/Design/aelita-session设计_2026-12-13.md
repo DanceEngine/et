@@ -17,7 +17,7 @@
 
 遵循 [Actor 与 Mail 通信模型](Actor与Mail通信模型_必读_2026-12-02.md)。沿用 [创建与恢复入口](../../modules/aelita-session/src/session.rs) 和 [邮箱分工](../../modules/aelita-session/src/mail.rs)。
 
-- `Session::new` 和 `Session::resume` 都返回 `(MailAddr, ActorHandle)`。句柄只负责关闭和等待。新分支仍由调用方选择何时恢复。
+- `Session::new` 和 `Session::resume` 都返回 `(MailAddr, ActorHandle)`。句柄负责设置空闲卸载策略、关闭和等待。新分支仍由调用方选择何时恢复。
 - `addr.input` 接收 `SessionMail`。`QueueRecord` 的领取、合并、挂起、替换、优先级和拒绝都由 [AgentLoop 队列](../../modules/aelita-agent-loop/src/prompt_queue.rs) 处理。排队回执只确认收件。
 - `addr.control` 接收 `SessionCommand`。发件人随信提供一次性回信地址。查询、Fork、历史修改和模式控制分别返回自己的结果。单向观测从 `SessionRuntime.events` 发给宿主。
 - `Idle` 时 Actor 独占 Session。`Busy` 时一次 `run_agent_loop` 独占借用运行数据。Actor 继续收信、响应中断和处理磁盘 Fork。保存操作沿用这条所有权链，无共享可变上下文、内部锁或第二个执行 Actor。
@@ -36,7 +36,17 @@
 | `Rewind` | 校验无待办后执行 | 立即回信 `Busy`，不排队改变未来的历史 |
 | 扩展控制 | 处理并回复生效结果 | 暂停可立即禁止续跑，其余变更在归还后按序处理 |
 
-关闭由 `ActorHandle` 发起。停止接收新工作，取消本次运行，等待已经开始的提交和已受理的 Fork，完成可用状态的收尾、结束 Hook 和关闭通知。未执行的变更回信说明已关闭。等待宿主消费观测事件时仍沿用现有关闭与投递错误处理。
+显式关闭由 `ActorHandle` 发起。停止接收新工作，取消本次运行，等待已经开始的提交和已受理的 Fork，完成可用状态的收尾、结束 Hook 和关闭通知。未执行的变更回信说明已关闭。等待宿主消费观测事件时仍沿用现有关闭与投递错误处理。
+
+#### 空闲自动卸载
+
+[生命周期句柄](../../modules/aelita-session/src/mail.rs#L142)接收宿主指定的空闲时长。默认常驻，传入 `None` 取消计时。宿主负责判断最后一位使用者何时离开。启用计时需要 Tokio 时间驱动。当前实例的 [`Inbox::wait`](../../modules/aelita-session/src/session_loop/state.rs#L193) 在归还和提交结束后处理外部变更、分支与模式续跑，再开始连续空闲计时。重新接入会取消尚未开始的卸载，查询状态和重复设置相同时长保留原期限。
+
+1. 运行、审批和准入等待都在计时区间外。已受理记录、挂起输入、待执行的配置、压缩和模式变更保留实例。模式扩展通过 [`can_unload`](../../modules/aelita-session/src/mode.rs#L83) 确认业务进度可以释放。默认保留扩展，[Goal](../../modules/aelita-session/src/goal/mod.rs#L262) 在没有目标进度时允许卸载。
+2. 到期和邮件同时就绪时先处理邮件。Actor 复查待办与最新策略，从两条邮箱的弱发送端分别尝试一次性预约全部槽位。已有消息或发件人未使用的预约会使检查失败。任一通道仍有在途投递时立即归还预约。两条都可关闭时，保持预约直到关闭完成。
+3. 空闲回收交付 [`SessionEvicted(IdleTimeout)`](../../modules/aelita-events/src/event.rs#L233)，遵循 [Hook 的内存淘汰约定](../../modules/aelita-hooks/src/hook.rs#L36)，不调用 `on_session_end`，也不发送 `SessionClosed`。已提交的未答历史随 `Context` 恢复，宿主可显式 `Continue`。轮次、用量及其他恢复资料仍按下节分工交接。
+
+[真实邮箱用例](../../modules/aelita-session/tests/session_lifecycle_tests.rs#L1378)覆盖两条通道的在途预约、策略撤销和持续查询。[准入前中断用例](../../modules/aelita-session/tests/session_lifecycle_tests.rs#L1293)验证 `busy == false` 时尚未领取的输入和配置能继续执行。
 
 ### 1.2 两条持久化路径
 

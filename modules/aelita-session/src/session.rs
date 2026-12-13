@@ -16,7 +16,7 @@ use aelita_types::id::{PromptId, SessionId, TurnIndex};
 use aelita_types::prompt::{Delivery, Prompt};
 use aelita_types::protocol::Usage;
 use thiserror::Error;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinError;
 use tokio_util::sync::CancellationToken;
 
@@ -57,6 +57,7 @@ pub struct Session {
 #[derive(Debug)]
 pub struct SessionExit {
     pub session_id: SessionId,
+    /// 实例按宿主策略退出时为 HostShutdown。空闲回收的具体原因由 SessionEvicted 交付。
     pub reason: SessionCloseReason,
     pub next_turn: TurnIndex,
     pub total_usage: Usage,
@@ -235,8 +236,18 @@ async fn start<C: Send + 'static>(
     }
     let (addr, inbox) = Inbox::open(&config, !create);
     let shutdown = inbox.stop.clone().drop_guard();
-    let task = tokio::spawn(session_loop::run(session, config, runtime, inbox, events));
-    Ok((addr, ActorHandle { shutdown, task }))
+    let (idle_timeout, policy) = watch::channel(None);
+    let task = tokio::spawn(session_loop::run(
+        session, config, runtime, inbox, events, policy,
+    ));
+    Ok((
+        addr,
+        ActorHandle {
+            shutdown,
+            idle_timeout,
+            task,
+        },
+    ))
 }
 
 /// 等待容量时允许关闭打断，仍优先交付已经有空位的事件。

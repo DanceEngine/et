@@ -259,6 +259,11 @@ fn empty_response(input: ModeInput<'_>) -> bool {
 }
 
 impl ModeExtension for Goal {
+    fn can_unload(&self) -> bool {
+        // 暂停或耗尽预算的目标仍可继续，进度由宿主确认清除。
+        self.progress.is_none()
+    }
+
     fn status(&self) -> Option<Value> {
         self.progress.as_ref().map(|goal| json!(goal))
     }

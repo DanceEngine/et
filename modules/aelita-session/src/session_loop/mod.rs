@@ -4,8 +4,11 @@ mod persist;
 mod run;
 mod state;
 
-use aelita_events::{Event, SessionCloseReason, SessionClosed};
+use std::time::Duration;
+
+use aelita_events::{Event, SessionCloseReason, SessionClosed, SessionEvictReason};
 use aelita_hooks::SessionEndParams;
+use tokio::sync::watch;
 
 use self::state::Action;
 pub(crate) use self::state::Inbox;
@@ -18,27 +21,29 @@ pub(crate) async fn run<C: Send + 'static>(
     mut runtime: SessionRuntime<C>,
     mut inbox: Inbox,
     initial: Vec<Event>,
+    mut idle_timeout: watch::Receiver<Option<Duration>>,
 ) -> Result<SessionExit, SessionError> {
-    let result: Result<(), SessionError> = async {
+    let result: Result<Option<SessionEvictReason>, SessionError> = async {
         for event in initial {
             publish(&runtime.events, &inbox.stop, event).await?;
         }
         loop {
-            let (terminal, result) =
-                match inbox.wait(&mut session, &mut config, &mut runtime).await? {
-                    Action::Stop => break Ok(()),
-                    Action::Fork => (None, Ok(())),
-                    Action::Run => {
-                        let completed =
-                            run::execute(&mut session, &mut config, &mut runtime, &mut inbox)
-                                .await?;
-                        inbox.schedule(&session, &mut config, &completed, (runtime.now)());
-                        (
-                            Some(Event::AgentLoopFinished(completed.finished)),
-                            completed.result,
-                        )
-                    }
-                };
+            let (terminal, result) = match inbox
+                .wait(&mut session, &mut config, &mut runtime, &mut idle_timeout)
+                .await?
+            {
+                Action::Stop(eviction) => break Ok(eviction),
+                Action::Fork => (None, Ok(())),
+                Action::Run => {
+                    let completed =
+                        run::execute(&mut session, &mut config, &mut runtime, &mut inbox).await?;
+                    inbox.schedule(&session, &mut config, &completed, (runtime.now)());
+                    (
+                        Some(Event::AgentLoopFinished(completed.finished)),
+                        completed.result,
+                    )
+                }
+            };
             // 续跑检查也可能已领取 Fork。先完成复制并回信，再按顺序投递观测事件。
             let forked = match inbox.fork.take() {
                 Some(request) => {
@@ -55,29 +60,35 @@ pub(crate) async fn run<C: Send + 'static>(
     }
     .await;
 
-    inbox.close();
     let (reason, message) = match &result {
-        Ok(()) if inbox.stop.is_cancelled() => (SessionCloseReason::UserClosed, None),
-        Ok(()) => (SessionCloseReason::HostShutdown, None),
+        Ok(None) if inbox.stop.is_cancelled() => (SessionCloseReason::UserClosed, None),
+        Ok(_) => (SessionCloseReason::HostShutdown, None),
         Err(error) => (SessionCloseReason::FatalError, Some(error.to_string())),
     };
     let total_usage = session.state.total_usage;
-    runtime
-        .hooks
-        .on_session_end(SessionEndParams {
-            session_id: session.id,
-            reason,
-            message: message.as_deref(),
-            total_usage,
-            context: &session.state.context,
-        })
-        .await;
-    let closed = Event::SessionClosed(SessionClosed {
-        reason,
-        message,
-        total_usage,
-    });
-    let delivered = publish(&runtime.events, &inbox.stop, closed).await;
+    let event = match &result {
+        // 淘汰时已在预约保护下关停邮箱，宿主仍可恢复同一会话。
+        Ok(Some(cause)) => Event::SessionEvicted(*cause),
+        Ok(None) | Err(_) => {
+            inbox.close();
+            runtime
+                .hooks
+                .on_session_end(SessionEndParams {
+                    session_id: session.id,
+                    reason,
+                    message: message.as_deref(),
+                    total_usage,
+                    context: &session.state.context,
+                })
+                .await;
+            Event::SessionClosed(SessionClosed {
+                reason,
+                message,
+                total_usage,
+            })
+        }
+    };
+    let delivered = publish(&runtime.events, &inbox.stop, event).await;
     result?;
     delivered?;
     Ok(SessionExit {

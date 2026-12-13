@@ -7,6 +7,7 @@ mod stop;
 use std::collections::hash_map::Entry as MapEntry;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::time::Duration;
 
 use aelita_absolute_path::AbsolutePathBuf;
 use aelita_session::{ActorHandle, MailAddr, ResumeOptions, Session, SessionExit, SessionMail};
@@ -45,6 +46,7 @@ enum Stage {
 struct Entry {
     record: Arc<SessionRecord>,
     stage: Stage,
+    idle_timeout: Option<Duration>,
     // 首个打开请求随登记保存，只有并发打开同一目标才需要额外空间。
     opens: SmallVec<[Reply<MailAddr>; 1]>,
     pending: VecDeque<WakeRequest>,
@@ -74,13 +76,16 @@ impl Entry {
         }
     }
 
-    fn online(&self) -> Option<MailAddr> {
+    fn published(&self) -> Option<&Instance> {
         let Stage::Active(instance) = &self.stage else {
             return None;
         };
-        let addr = &instance.addr;
-        (instance.published && !addr.input.is_closed() && !addr.control.is_closed())
-            .then(|| addr.clone())
+        instance.published.then_some(instance)
+    }
+
+    fn online(&self) -> Option<MailAddr> {
+        let addr = &self.published()?.addr;
+        (!addr.input.is_closed() && !addr.control.is_closed()).then(|| addr.clone())
     }
 
     fn announce(&self, events: &broadcast::Sender<LifecycleEvent>) {
@@ -194,11 +199,43 @@ impl<F: SessionFactory> Registry<F> {
                 list.sort_unstable_by_key(|info| info.record.session_id);
                 reply(tx, Ok(list));
             }
+            Command::IdleTimeout(id, timeout, tx) => reply(tx, self.set_idle_timeout(id, timeout)),
             Command::Unload(id, tx) => self.stop(id, Stop::Unload(tx)),
             Command::Close(id, tx) => self.stop(id, Stop::Close(tx)),
             Command::Shutdown(limit) => return Some(limit),
         }
         None
+    }
+
+    fn set_idle_timeout(
+        &mut self,
+        id: SessionId,
+        timeout: Option<Duration>,
+    ) -> Result<(), ManagerError> {
+        let Some(mut entry) = self.entries.get_mut(&id) else {
+            return Err(ManagerError::UnknownSession(id));
+        };
+        if entry.close.is_some() {
+            return Err(ManagerError::Closing(id));
+        }
+        // 未发布的实例只记策略，首次交接完成时再启用。
+        let closed = match entry.published() {
+            Some(instance) => {
+                instance.handle.set_idle_timeout(timeout);
+                instance.addr.input.is_closed()
+            }
+            None => false,
+        };
+        if closed {
+            // 重新接入晚于邮箱关闭，先按旧策略处理未交接的邮件。
+            self.stop(id, Stop::Natural);
+            entry = self
+                .entries
+                .get_mut(&id)
+                .ok_or(ManagerError::UnknownSession(id))?;
+        }
+        entry.idle_timeout = timeout;
+        Ok(())
     }
 
     fn register(&mut self, record: Arc<SessionRecord>) -> Result<(), ManagerError> {
@@ -244,6 +281,7 @@ impl<F: SessionFactory> Registry<F> {
         let entry = slot.insert(Entry {
             record,
             stage,
+            idle_timeout: None,
             opens: SmallVec::new(),
             pending: VecDeque::new(),
             unload: None,
@@ -299,19 +337,16 @@ impl<F: SessionFactory> Registry<F> {
                 self.stop(id, Stop::Natural);
                 return self.request(id, request);
             }
-            Stage::Active(instance) => Some(instance),
+            Stage::Active(..) => true,
             Stage::Dormant
             | Stage::Forking
             | Stage::Creating
             | Stage::Resuming
-            | Stage::Unloading => None,
+            | Stage::Unloading => false,
         };
         match request {
-            Request::Open(tx) => match active {
-                Some(instance) if instance.published => {
-                    return reply(tx, Ok(instance.addr.clone()));
-                }
-                Some(..) => return entry.opens.push(tx),
+            Request::Open(tx) => match entry.published() {
+                Some(instance) => return reply(tx, Ok(instance.addr.clone())),
                 None => entry.opens.push(tx),
             },
             Request::Send(mail) => {
@@ -326,17 +361,14 @@ impl<F: SessionFactory> Registry<F> {
                     entry.pending.reserve_exact(1);
                 }
                 entry.pending.push_back(mail);
-                if active.is_some() {
-                    if entry.pending.len() == 1 {
-                        Self::advance(
-                            &self.jobs,
-                            &self.router.online,
-                            &self.events,
-                            entry,
-                            &mut self.pending,
-                        );
-                    }
-                    return;
+                if active && entry.pending.len() == 1 {
+                    return Self::advance(
+                        &self.jobs,
+                        &self.router.online,
+                        &self.events,
+                        entry,
+                        &mut self.pending,
+                    );
                 }
             }
         }
@@ -481,23 +513,25 @@ impl<F: SessionFactory> Registry<F> {
                     return jobs::reserve(jobs, id, input);
                 }
                 Err(TrySendError::Closed(_)) => {
-                    // 关闭监听负责收回实例，并将尚未交接的输入退给原发件方。
+                    // 输入尚未交接，等关闭监听收回实例后再决定唤醒或退信。
                     entry.pending.push_front(mail);
                     return;
                 }
             }
         }
-        if !instance.published {
-            routes.publish(id, &instance.addr.input);
-            instance.published = true;
-            notify(
-                events,
-                LifecycleEvent::StateChanged(id, SessionState::Online),
-            );
+        // 已发布时，打开请求直接取得在线地址，只有首次交接需要通知等待者。
+        if instance.published {
+            return;
+        }
+        routes.publish(id, &instance.addr.input);
+        instance.published = true;
+        if entry.idle_timeout.is_some() {
+            instance.handle.set_idle_timeout(entry.idle_timeout);
         }
         for tx in entry.opens.drain(..) {
             reply(tx, Ok(instance.addr.clone()));
         }
+        entry.announce(events);
     }
 
     fn deliver(&mut self, id: SessionId, permit: OwnedPermit<SessionMail>) {

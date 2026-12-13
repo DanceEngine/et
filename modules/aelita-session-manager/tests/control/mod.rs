@@ -1,5 +1,6 @@
 //! 通过宿主入口核对登记、分支落盘、生命周期通知和限时关停。
 
+use aelita_events::SessionEvictReason;
 use aelita_session_manager::{ForkSession, LifecycleEvent, ShutdownOutcome, ShutdownPhase};
 use tokio::sync::broadcast::{Receiver, error::RecvError};
 
@@ -15,6 +16,106 @@ async fn state(events: &mut Receiver<LifecycleEvent>, expected: SessionId) -> Se
     };
     assert_eq!(id, expected);
     state
+}
+
+#[tokio::test]
+async fn idle_unload_keeps_mail_during_exit_and_rearms_after_resume() {
+    let (mut host, manager) = Host::start(limits());
+    let router = manager.router();
+    let id = SessionId::now_v7();
+    let delay = Duration::from_millis(25);
+    let Err(ManagerError::UnknownSession(unknown)) =
+        manager.set_idle_timeout(id, Some(delay)).await
+    else {
+        panic!("空闲策略不能创建登记")
+    };
+    assert_eq!(unknown, id);
+    let (tx, mut commits) = mpsc::channel(1);
+    let (mut request, mut events) = host.create(id, Sampling::Limited);
+    request.runtime.hooks = Box::new(SaveUsage {
+        name: HookName::try_new(Arc::from(env!("CARGO_PKG_NAME"))).unwrap(),
+        commits: tx,
+    });
+    let observer = request.runtime.events.clone();
+    let old = manager.create(request).await.unwrap();
+    let first = question(FIRST);
+    let first_id = first.prompt.id;
+    assert_eq!(
+        router.send_prompt(id, first).await.unwrap(),
+        Receipt::Queued
+    );
+    let (_, first_end) = finished(&mut events, WAIT).await;
+    let mut changes = manager.subscribe();
+    // 真实观测端暂时没有容量。旧实例须等淘汰事件交付，不能触发会话结束 Hook。
+    let slots = observer.try_reserve_many(observer.max_capacity()).unwrap();
+    manager.set_idle_timeout(id, Some(delay)).await.unwrap();
+    let SessionState::Unloading = state(&mut changes, id).await else {
+        panic!("淘汰通知尚未交付，必须保留旧实例的占位")
+    };
+    assert!(commits.is_empty());
+    assert!(old.input.is_closed() && old.control.is_closed());
+    assert!(manager.get_online(id).await.unwrap().is_none());
+
+    // 发件方只持有同一个路由器，不参与新实例的装配。
+    let second = question(SECOND);
+    let second_id = second.prompt.id;
+    let mut mail = Box::pin(router.send_prompt(id, second));
+    assert!(poll!(&mut mail).is_pending());
+    let (ManagerError::UnknownSession(_), _) = returned(
+        router
+            .send_prompt(SessionId::now_v7(), question(SECOND))
+            .await
+            .unwrap_err(),
+    ) else {
+        panic!("管理器未继续处理唤醒队列")
+    };
+    assert_eq!(manager.get(id).await.unwrap().unwrap().pending, 1);
+    assert!(host.activations.is_empty());
+    drop(slots);
+    let Some(Event::SessionEvicted(SessionEvictReason::IdleTimeout)) =
+        timeout(WAIT, events.recv()).await.unwrap()
+    else {
+        panic!("缺少旧实例的空闲淘汰通知")
+    };
+    let boot = host.activation(id).await;
+    assert!(commits.recv().await.is_none());
+    assert_eq!(boot.record.next_turn, TurnIndex::new(1));
+    assert_eq!(boot.record.total_usage, first_end.total_usage);
+    let mut resumed = host.activate(boot, Sampling::Limited);
+    assert_eq!(timeout(WAIT, mail).await.unwrap().unwrap(), Receipt::Queued);
+    let (log, end) = finished(&mut resumed, WAIT).await;
+    let Some(Event::SessionResumed(start)) = log.first() else {
+        panic!("第二封信没有从上次的提交恢复")
+    };
+    assert_eq!(start.next_turn, TurnIndex::new(1));
+    assert_eq!(start.total_usage, first_end.total_usage);
+    let SessionState::Starting = state(&mut changes, id).await else {
+        panic!("待投输入没有触发恢复")
+    };
+    let SessionState::Draining = state(&mut changes, id).await else {
+        panic!("恢复时没有先交接输入")
+    };
+    let SessionState::Online = state(&mut changes, id).await else {
+        panic!("恢复完成后未上线")
+    };
+    let SessionState::Unloading = state(&mut changes, id).await else {
+        panic!("后续实例没有继承空闲策略")
+    };
+    let SessionState::Dormant = state(&mut changes, id).await else {
+        panic!("没有待投时应保留休眠登记")
+    };
+    let info = manager.get(id).await.unwrap().unwrap();
+    assert_eq!(info.record.next_turn, TurnIndex::new(2));
+    assert_eq!(info.record.total_usage, end.total_usage);
+    let saved = host.window(id);
+    let [ConversationItem::User(a), ConversationItem::User(b)] = saved.conversations() else {
+        panic!("两封信必须各写入一次")
+    };
+    assert_eq!((a.prompt.id, b.prompt.id), (first_id, second_id));
+    manager.set_idle_timeout(id, None).await.unwrap();
+    assert!(manager.get_online(id).await.unwrap().is_none());
+    assert!(manager.shutdown().await.unwrap().is_empty());
+    host.stop().await;
 }
 
 #[tokio::test]

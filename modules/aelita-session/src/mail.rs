@@ -1,12 +1,14 @@
 //! 输入地址可单独分发。控制地址负责运行中的操作，两者都不能销毁会话。
 
+use std::time::Duration;
+
 use aelita_absolute_path::AbsolutePathBuf;
 use aelita_agent_loop::QueueRecord;
 use aelita_events::{ConfigChange, ConfigChangeSource};
 use aelita_permission::{PermissionMode, ToolPermissionError};
 use aelita_types::id::{ModeName, PromptId, SessionId};
 use thiserror::Error;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::DropGuard;
 
@@ -130,10 +132,23 @@ impl SessionCommand {
 /// 独占退出权。丢弃句柄会请求协作关闭，join 只等待自然退出。
 pub struct ActorHandle {
     pub(crate) shutdown: DropGuard,
+    pub(crate) idle_timeout: watch::Sender<Option<Duration>>,
     pub(crate) task: JoinHandle<Result<SessionExit, SessionError>>,
 }
 
 impl ActorHandle {
+    /// 仅句柄持有者能开启或取消自动卸载。新实例默认常驻，重复设置相同时长保留原截止时间。
+    /// 策略作用于本实例，已开始的退出仍由 join 等待。
+    pub fn set_idle_timeout(&self, timeout: Option<Duration>) {
+        self.idle_timeout.send_if_modified(|current| {
+            if *current == timeout {
+                return false;
+            }
+            *current = timeout;
+            true
+        });
+    }
+
     pub async fn close(self) -> Result<SessionExit, SessionError> {
         drop(self.shutdown);
         self.task.await?

@@ -25,7 +25,7 @@
 | 05　重连在线实例 | 检测到驻留实例后先请求刷写缓冲，再按请求决定是否回放，复用现有线程 | 优先尝试 `resume_running_thread`，复用运行实例并接入监听。重新连接可以继续接收在途轮次的输出 | 后台用 `attachJob` 接回已有 worker。前台 `--resume` 走恢复流程，遇后台占用时先尝试交接 | `resume` 为已上线的实例返回同一 `MailAddr`。接续输出和审批见 13、37。 [管理循环](../../modules/aelita-session-manager/src/lifecycle/mod.rs) |
 | 06　身份或来源冲突 | 解析本地 ID 时会报告跨工作目录重复。`session/resume` 拒绝额外目录和 Chat 类型 | 同 ID 线程运行时，拒绝路径不匹配或另传历史的恢复请求。本地存储还检查跨进程写入权 | 非分支恢复检查其他非交互进程的占用，核对作业与会话 ID，可提示接入、停止或分支。此检查未覆盖所有前台进程 | 同一管理器内 ID 和路径各自唯一。多个宿主写入同一目录时还需协调写入权。 [管理循环](../../modules/aelita-session-manager/src/lifecycle/mod.rs) |
 | 07　同时打开同一会话 | `Attaching` 保存原状态及等待者。后来的加载可以取代先前加载，失败时可还原原状态 | 同一规范 ID 的请求按队列排序。独立且来源明确的会话可并行恢复，别名、路径等来源先独占解析 | daemon 按 `job.short` 识别重复分发。已有作业在停止或回收时有限重试。未确认前台存在按会话 ID 合并恢复的机制 | 同 ID 的打开和来信共用一次恢复，不同 ID 可并行装配。 [管理循环](../../modules/aelita-session-manager/src/lifecycle/mod.rs)、[管理器测试](../../modules/aelita-session-manager/tests/manager.rs) |
-| 08　旧操作晚于新实例完成 | 身份写入结果匹配递增的 `install_id`。关闭前还会核对命令通道是否仍指向原实例 | 延迟卸载通过 `remove_thread_if_matches` 和 `Arc::ptr_eq` 核对实例，保留同 ID 的新实例 | 活进程发现及后台接管校验 PID 与启动时间，识别 PID 复用。保护的对象是进程身份 | 关闭通知与容量回执均核对通道。`unload` 按 ID 操作，自动回收仍需复核实例。 [管理循环](../../modules/aelita-session-manager/src/lifecycle/mod.rs) |
+| 08　旧操作晚于新实例完成 | 身份写入结果匹配递增的 `install_id`。关闭前还会核对命令通道是否仍指向原实例 | 延迟卸载通过 `remove_thread_if_matches` 和 `Arc::ptr_eq` 核对实例，保留同 ID 的新实例 | 活进程发现及后台接管校验 PID 与启动时间，识别 PID 复用。保护的对象是进程身份 | 计时绑定当前实例。管理器核对退出通知和容量回执的通道，再回收旧实例。 [管理循环](../../modules/aelita-session-manager/src/lifecycle/mod.rs) |
 
 ### 在线状态、客户端与空闲卸载
 
@@ -37,8 +37,8 @@
 | 12　多个客户端同时接入 | 同一会话维护订阅集合和 driver，driver 离线时可移交给其他订阅者 | 每个线程记录订阅连接，服务端协调监听器的安装与复用 | 后台按接入者登记并订阅输出。Windows 路径在新接入时会断开旧接入者 | 实例使用有界单消费者事件通道。宿主负责持续读取并向客户端分发。 [lib.rs](../../modules/aelita-events/src/lib.rs)、[data.rs](../../modules/aelita-session/src/data.rs) |
 | 13　历史回放与实时输出 | `load` 可回放并按配置恢复代码，`resume` 固定跳过两者。Leader 单播历史给请求方，缓冲接入期间的实时更新，正常增量广播给订阅者 | 恢复可排除历史轮次或请求首屏分页。服务端分别管理连接回放和线程实时监听 | 前台从 transcript 重建对话。后台接入用终端重绘、缓冲输出和实时流，传递的是终端画面与交互 | 在线恢复只交回邮箱。接续输出需要宿主提供历史位置、在途快照与增量。 [data.rs](../../modules/aelita-session/src/data.rs)、[管理循环](../../modules/aelita-session-manager/src/lifecycle/mod.rs) |
 | 14　客户端退出 | 仍有订阅者时保留会话。最后一位离开后发送卸载检查，Leader 是否随全部客户端退出另有开关 | `thread/unsubscribe` 只解除该连接的订阅，结果区分未加载、未订阅、退订成功 | `detach` 移除终端接入者和流订阅，worker 可以继续运行 | 事件接收端关闭可能导致实例故障。宿主持有接收端，客户端断开只取消自身订阅。 [管理器测试](../../modules/aelita-session-manager/tests/manager.rs) |
-| 15　哪些活动阻止卸载 | 加载中、正在运行、计划等待批准或忙闲查询超时时保留实例。异步查询后再核对目标 | 无订阅且非 `Active` 才进入卸载倒计时。审批与用户输入等待也会阻止卸载 | 常规回收检查接入者、近期输入、刚接管、固定标记和在途任务。持续低内存时另有回收固定作业的分支 | `unload` 检查地址已发布且管理器没有待交接输入。会话内部仍可能有待办。 [stop.rs](../../modules/aelita-session-manager/src/lifecycle/stop.rs) |
-| 16　何时释放运行资源 | 断连检查确认空闲后记录恢复状态、请求正常关闭、移出驻留表并标为 `Dormant` | 从“无人订阅”和“变为非活动”两者中较晚的时间起算 `thread_unload_delay`，到期复查后异步关闭 | daemon 定期扫描并按内存压力触发额外检查，符合条件时回收 worker。前台进程登记表只负责发现 | 一轮结束后仍驻留。显式 `unload` 由宿主选择时机。无损自动回收还需要单会话支持条件卸载。 [manager.rs](../../modules/aelita-session-manager/src/manager.rs)、[README.md](../../modules/aelita-session-manager/README.md) |
+| 15　哪些活动阻止卸载 | 加载中、正在运行、计划等待批准或忙闲查询超时时保留实例。异步查询后再核对目标 | 无订阅且非 `Active` 才进入卸载倒计时。审批与用户输入等待也会阻止卸载 | 常规回收检查接入者、近期输入、刚接管、固定标记和在途任务。持续低内存时另有回收固定作业的分支 | 运行、准入或审批、挂起输入、未应用变更、分支、续跑候选、需保留的模式进度以及任一邮箱的在途预约都会阻止自动卸载。 [收件与到期复查](../../modules/aelita-session/src/session_loop/state.rs#L161) |
+| 16　何时释放运行资源 | 断连检查确认空闲后记录恢复状态、请求正常关闭、移出驻留表并标为 `Dormant` | 从“无人订阅”和“变为非活动”两者中较晚的时间起算 `thread_unload_delay`，到期复查后异步关闭 | daemon 定期扫描并按内存压力触发额外检查，符合条件时回收 worker。前台进程登记表只负责发现 | 宿主允许回收且工作结束后计时。到期由当前 Actor 原子检查并关闭两条邮箱。退出后按需唤醒。 [句柄](../../modules/aelita-session/src/mail.rs#L142)、[管理器](../../modules/aelita-session-manager/src/manager.rs) |
 
 ### 历史目录、检索与修改
 
@@ -93,10 +93,21 @@
 | --- | --- | --- |
 | 03、10 | 按 ID 查询登记和在线邮箱 | 休眠时查看状态不会唤醒实例，启动期间查在线邮箱也无需等候装配 |
 | 10、11、29 | 生命周期通知 | 可区分上线、退回休眠、故障和撤销占位。慢订阅者能发现丢失并重读登记 |
+| 08、15、16 | 无损空闲自动卸载 | 允许回收和工作结束都满足后计时。重新接入可取消倒计时，退出期间来信等新实例接收 |
 | 23 | 顶层分支创建与登记 | 冲突在写入前返回。取消等待后，管理器仍接收复制结果，交接目标的待投输入 |
 | 31、32 | 限时关停 | 装配或结束 Hook 阻塞时，宿主仍能获得其他会话的退出结果和错误，可继续等待同一批任务 |
 
-**为什么保留显式卸载**　[准入前中断用例](../../modules/aelita-session/tests/session_lifecycle_tests.rs#L1283)中，`busy` 已为 `false`，输入仍保留在会话内部，`Continue` 可以继续执行。管理器的 `pending` 只统计尚未交接的输入。无损自动卸载需要单会话在同一次处理里检查内部待办并停机，另由宿主决定回收时机。
+### 空闲卸载的选择
+
+**采用 Codex 的延迟回收时机，最终检查交给持有队列的 Session。** 宿主在最后一位使用者离开后设置时长，重新接入时取消。会话从允许回收、工作结束两者中较晚的时刻起算。若无人接入期间还有任务，执行时间不计入空闲期。
+
+| 参考实现 | 取舍 |
+| --- | --- |
+| [Grok 断连检查](file:///G:/BACK/code/agent/grok-build/crates/codegen/xai-grok-shell/src/agent/mvp_agent/agent_ops.rs#L2840) | 采用按实例核对。若断连时仍忙，Aelita 保留策略，归还工作后再计时，无需等下一次断连。 |
+| [Codex 延迟计算](file:///D:/Code/Github/codex/codex-rs/app-server/src/request_processors/thread_lifecycle.rs#L67)与[到期复查](file:///D:/Code/Github/codex/codex-rs/app-server/src/request_processors/thread_lifecycle.rs#L650) | 使用状态变化和单次计时器。短暂断连后接回可复用原实例。[本地配置](file:///D:/Code/Github/codex/codex-rs/core/src/config/mod.rs#L4371)默认 60 秒。Aelita 示例沿用该时长，运行时由宿主显式选择。 |
+| [Claude Code 后台进程回收](file:///J:/Analysis/CC/JS-project-restored/src/_unclassified/chunk-qcma485q.js#L1264)与[压力扫描](file:///J:/Analysis/CC/JS-project-restored/src/_unclassified/chunk-3ck2n7pf.js#L1360) | 采用在途任务和待投输入检查。Aelita 的工作集中在单个 Actor，可直接观察收件与归还，无需周期扫描全部登记。 |
+
+[准入前中断](../../modules/aelita-session/tests/session_lifecycle_tests.rs#L1293)后，`busy` 已为 `false`，`Continue` 仍能执行原输入。[已预约的输入或控制槽位](../../modules/aelita-session/tests/session_lifecycle_tests.rs#L1378)也可能尚未写入消息。Actor 到期时在持有两条通道全部容量的情况下关停。[管理器用例](../../modules/aelita-session-manager/tests/control/mod.rs#L22)覆盖退出期间来信、计数交接和恢复后再次卸载。显式 `unload` 仍由宿主决定是否中止当前工作。
 
 ### 后续场景与责任归属
 
@@ -111,14 +122,14 @@
 
 ### 管理器与单会话的交接
 
-| 场景 | 冻结的 `aelita-session` 已提供 | 与管理方或宿主的衔接 |
+| 场景 | `aelita-session` 提供的能力 | 与管理方或宿主的衔接 |
 | --- | --- | --- |
 | 新建与恢复 | [Session::new 与 Session::resume](../../modules/aelita-session/src/session.rs) 都返回 `(MailAddr, ActorHandle)`。新建时独占创建窗口文件，恢复读取当前 `Context` | 宿主提供会话 ID、[上下文绝对路径和运行配置](../../modules/aelita-session/src/data.rs)。会话来源、轮次起点、累计用量和回答边界可由宿主通过 `ResumeOptions` 传入 |
 | 查址与投递 | [邮箱](../../modules/aelita-session/src/mail.rs) 可克隆，`input` 接收输入，`control` 接收状态查询、中断、继续、配置、压缩与历史操作 | [项目的寻址模型](../Design/Actor通信寻址与跨层交互抽象概念模型_2026-11-29.md)将在线地址簿和离线恢复交给管理层。获得地址后，常规消息直达会话 |
-| 忙闲与所有权 | `SessionStatus` 返回 ID、模式、权限、`busy` 和 `tail`。`ActorHandle::close(self)` 请求关闭并等待，`join(self)` 等待自然退出。丢弃句柄也会请求关闭 | 可分发的邮箱地址和独占的退出句柄需要区分。客户端是否连接、是否已归档和是否有运行实例，不能从 `busy` 推出 |
+| 忙闲与所有权 | `SessionStatus` 返回 ID、模式、权限、`busy` 和 `tail`。`ActorHandle::set_idle_timeout` 控制空闲卸载，`close(self)` 请求关闭并等待，`join(self)` 等待自然退出。丢弃句柄也会请求关闭 | 可分发的邮箱地址和独占的退出句柄需要区分。客户端是否连接、是否已归档和是否有运行实例，不能从 `busy` 推出 |
 | 分支与回退 | [ForkRequest](../../modules/aelita-session/src/history.rs) 预先生成分支 ID。空闲时复制内存窗口，忙时取最近提交版本，回信给出新文件路径。`Rewind` 在会话内执行 | 管理器在复制前预占 ID 和路径，收到成功回执后完成登记。宿主决定何时恢复新分支 |
 | 历史与归档 | [持久化说明](../../modules/aelita-session/README.md)明确窗口文件只保存当前上下文。`SessionRuntime.events` 交给宿主独立记录 | 完整对话回放依赖事件档案。[工作区设计](../Design/WorkspaceRegistry细化设计_2026-12-02.md)将归属与归档账本列在工作区侧，将在线实例生命周期列在管理侧 |
-| 退出与故障 | [会话循环](../../modules/aelita-session/src/session_loop/mod.rs)区分用户关闭、宿主退出和致命错误，发布关闭事件并返回退出结果或错误 | 管理方可用独占句柄观察退出结果。关闭实例不会替宿主执行工作区归档或历史删除 |
+| 退出与故障 | [会话循环](../../modules/aelita-session/src/session_loop/mod.rs)在空闲回收时发布 `SessionEvicted(IdleTimeout)`。用户关闭、宿主退出和致命错误走结束 Hook 与 `SessionClosed` | 管理方用独占句柄取得退出结果。宿主通过观测事件区分回收和关闭，独立管理归档或历史删除 |
 
 ## 源码索引
 

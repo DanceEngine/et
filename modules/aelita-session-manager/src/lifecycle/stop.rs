@@ -35,11 +35,7 @@ impl<F: SessionFactory> Registry<F> {
 
         let request_close = match action {
             Stop::Unload(tx) => {
-                let Stage::Active(instance) = &entry.stage else {
-                    self.entries.insert(id, entry);
-                    return reply(tx, Err(ManagerError::CannotUnload(id)));
-                };
-                if !instance.published || !entry.pending.is_empty() {
+                if entry.published().is_none() || !entry.pending.is_empty() {
                     self.entries.insert(id, entry);
                     return reply(tx, Err(ManagerError::CannotUnload(id)));
                 }
@@ -47,7 +43,10 @@ impl<F: SessionFactory> Registry<F> {
                 true
             }
             Stop::Natural => {
-                entry.reject(&ManagerError::Undelivered, &mut self.pending);
+                // 自动卸载可能与交接相遇。保留尚未交给旧实例的邮件，等退出结果决定唤醒或退信。
+                if entry.idle_timeout.is_none() {
+                    entry.reject(&ManagerError::Undelivered, &mut self.pending);
+                }
                 false
             }
             Stop::Close(tx) => {

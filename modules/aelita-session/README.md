@@ -16,6 +16,7 @@
 | `Interrupt`、`Continue` | 中断只取消本次运行。恢复未回答的历史后，调用方可以显式继续。 |
 | `SwitchMode`、`SetPermissionMode` | 空闲时经 Hook 或权限策略裁决。忙时保留回信地址，等运行归还后再应用。 |
 | `Configure`、`ForceCompact` | 通过 AgentLoop 的轮间命令应用整份配置或执行手动压缩。配置随下一次运行提交。 |
+| `ActorHandle::set_idle_timeout` | 由实例所有者设置或取消空闲自动卸载。 |
 | `ActorHandle::close`、`join` | 前者请求协作关闭并等待退出，后者只等待。丢弃句柄也会请求关闭。 |
 
 发送方随信附上 `oneshot` 回信地址。`send` 成功表示邮件进入通道，`Receipt::Queued` 表示 Actor 已受理。队列操作的结果见 `PromptQueueChanged` 或 `PromptRejected`。模式和权限变更直接回信 `Receipt::Applied` 或相应错误。
@@ -38,6 +39,22 @@ async fn submit(addr: &MailAddr, prompt: Prompt) -> Result<Receipt, Box<dyn std:
     Ok(receipt.await??)
 }
 ```
+
+## 空闲自动卸载
+
+新实例默认常驻。宿主在最后一位使用者离开后设置空闲时长，重新接入时传 `None`。使用[管理器](../aelita-session-manager/README.md)时直接按 ID 设置策略。单独持有实例的宿主可这样操作。
+
+```rust
+handle.set_idle_timeout(Some(std::time::Duration::from_secs(60)));
+// 持有句柄期间可用 handle.set_idle_timeout(None) 取消尚未开始的卸载。
+let exit = handle.join().await?;
+```
+
+允许卸载和工作结束两个条件都满足后开始计时。状态查询和重复设置相同时长保留原截止时间。运行、等待准入或审批、挂起输入、待生效配置、压缩、分支和自动续跑都会保留实例。模式扩展通过 `can_unload()` 明确允许回收，默认保留。Goal 有目标进度时保留，清除进度后可以卸载。
+
+到期时 Actor 复查待办，同时取得两条邮箱的全部容量再关停。尚未投递的预约也能阻止卸载。空闲回收只发布 `SessionEvicted(IdleTimeout)`，不触发 `on_session_end` 或 `SessionClosed`。实例的 `SessionExit.reason` 沿用 `HostShutdown`，宿主以观测事件区分空闲回收与会话关闭。
+
+宿主持续消费观测事件，并在恢复时交还轮次、用量、回答边界及运行配置。已写入窗口的未答历史可以通过 `Continue` 继续。
 
 ## 创建分支
 

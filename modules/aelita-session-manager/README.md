@@ -2,7 +2,7 @@
 
 宿主用 `SessionManager` 托管多个会话，发件方用 `SessionRouter` 和目标 `SessionId` 投递 `QueuedPrompt`。目标在线时直接写入输入邮箱。目标已卸载时，管理器先接收消息，恢复原会话，再交给新邮箱。
 
-**一轮任务自然结束后，Session 仍驻留。** 此时 `list()` 返回 `Online`，通过 `MailAddr.control` 查询 `SessionCommand::Status` 可见 `busy == false`。下一封信直接启动下一轮。只有宿主明确要求释放实例时才调用 `unload`。
+**Session 默认常驻。** 宿主可按 ID 开启空闲自动卸载。卸载后保留登记，下一封信仍使用同一个路由器。
 
 ## 职责与能力
 
@@ -25,6 +25,7 @@
 | `router().send_prompt(id, input)` | 等待目标 Session 的受理回执。普通发信只需这一步 |
 | `list()` | 按 ID 排序的登记、运行状态和待交接数量。在线进度从事件流读取 |
 | `subscribe()` | 接收自订阅起的 `LifecycleEvent`。多位订阅者分别读取同一批变化 |
+| `set_idle_timeout(id, timeout)` | 设置连续空闲时长，传入 `None` 取消。策略在同一登记下跨卸载和恢复保留 |
 | `unload(id)` | 协作关闭当前实例，保留登记，返回包含 `next_turn` 与 `total_usage` 的退出结果 |
 | `close(id)` | 关闭并撤销登记。未运行的目标返回 `None`。窗口文件保留 |
 | `shutdown()` | 停止接收新请求，退回未交接的消息，等待在途任务，按 ID 返回退出结果 |
@@ -45,6 +46,21 @@
 把 [ForkRequest](../aelita-session/src/history.rs) 与源 ID、分支的轮次和用量起点交给 `fork`。冲突在唤醒源之前返回。目标为 `Forking` 时，打开请求和输入等待复制结果。复制成功后，无人等待的分支进入 `Dormant`，有等待者则共用一次恢复。
 
 调用方放弃等待后，管理器继续处理已受理的复制。复制期间调用 `close` 会等到源回执，再撤销登记并保留已写好的文件。源明确拒绝时，`ForkFailed` 保留原始 `MailError`。若命令已交给源但回执丢失，`ForkOutcomeUnknown` 提示宿主核对目标文件。仍可单独发送 `SessionCommand::Fork`，再自行 `register`。
+
+### 空闲自动卸载
+
+宿主管理客户端连接。最后一位使用者离开后才开启计时，重新接入时先取消策略，再取得当前实例的地址。生命周期广播的订阅者只负责观测。
+
+```rust
+// 最后一位使用者离开。仍在执行的任务会先运行完。
+manager.set_idle_timeout(id, Some(std::time::Duration::from_secs(60))).await?;
+
+// 使用者重新接入。若旧实例已开始退出，resume 会等它退出后再打开。
+manager.set_idle_timeout(id, None).await?;
+let addr = manager.resume(id).await?;
+```
+
+设置策略本身不会唤醒会话。管理器在交接待投输入并发布地址后启用策略。[Session](../aelita-session/README.md)在空闲边界核对待办、模式和邮箱预约。进入 `Unloading` 后，来信等待旧实例交付 `SessionEvicted(IdleTimeout)` 并返回退出结果。无人等待时回到 `Dormant`，有来信或打开请求时从新起点恢复一次。宿主通过 `SessionFactory` 重建运行资源和回答边界。
 
 ### 限时关停
 

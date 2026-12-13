@@ -79,6 +79,11 @@ pub struct ModeRewind<'a> {
 
 /// 扩展持有业务状态。建议阶段只读，实际进度由已提交的结果驱动。
 pub trait ModeExtension: Send {
+    /// 只有扩展确认没有需要随实例保留的业务进度，才能自动卸载。
+    fn can_unload(&self) -> bool {
+        false
+    }
+
     fn status(&self) -> Option<Value> {
         None
     }

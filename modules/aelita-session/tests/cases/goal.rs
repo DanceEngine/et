@@ -162,6 +162,9 @@ async fn goal_commands_validate_input_and_preserve_the_current_objective_on_reje
     let paused = pause.await.unwrap().unwrap();
     assert!(paused.paused);
     assert_eq!(progress(paused).status, GoalStatus::Paused);
+    handle.set_idle_timeout(Some(IDLE));
+    stays_online(&addr).await;
+    handle.set_idle_timeout(None);
     let Err(MailError::ModeRejected(_)) = action(&addr, Goal::budget(Uuid::now_v7(), None)).await
     else {
         panic!("旧目标的额度不能套用到新目标")
@@ -215,7 +218,11 @@ async fn goal_commands_validate_input_and_preserve_the_current_objective_on_reje
     assert_eq!(setup.synthetic_reason, SyntheticReason::GoalSetup);
     assert!(setup.prompt.text_content().contains(&text));
     assert!(!status(&addr).await.busy);
-    handle.close().await.unwrap();
+    handle.set_idle_timeout(Some(IDLE));
+    stays_online(&addr).await;
+    let cleared = action(&addr, ModeAction::Cancel).await.unwrap();
+    assert!(cleared.detail.is_none());
+    timeout(LOCAL_WAIT, handle.join()).await.unwrap().unwrap();
     host.stop().await;
 }
 
