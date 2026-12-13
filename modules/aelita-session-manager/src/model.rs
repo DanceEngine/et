@@ -104,7 +104,8 @@ pub enum SessionState {
 /// 当前管理状态。运行时忙闲、权限和历史尾部由会话的 Status 返回。
 #[derive(Debug)]
 pub struct SessionInfo {
-    pub record: SessionRecord,
+    /// 列表共享同一版恢复起点。后续卸载更新进度时，已取出的快照保持原值。
+    pub record: Arc<SessionRecord>,
     pub state: SessionState,
     /// 尚未交给目标邮箱的输入数，不含目标已受理的队列操作。
     pub pending: usize,

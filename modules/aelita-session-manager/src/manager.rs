@@ -1,15 +1,14 @@
 //! 宿主只持有管理入口。最后一个管理发送端关闭时，管理循环负责回收运行实例。
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use aelita_session::{MailAddr, SessionExit};
 use aelita_types::id::SessionId;
-use arc_swap::ArcSwap;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinError, JoinHandle};
 
 use crate::lifecycle;
+use crate::router::Routes;
 use crate::{
     CreateSession, ManagerError, ManagerLimits, SessionFactory, SessionInfo, SessionRecord,
     SessionRouter, ShutdownReport,
@@ -19,7 +18,7 @@ pub(crate) type Reply<T> = oneshot::Sender<Result<T, ManagerError>>;
 
 pub(crate) enum Command<C> {
     Create(Box<CreateSession<C>>, Reply<MailAddr>),
-    Register(SessionRecord, Reply<()>),
+    Register(Arc<SessionRecord>, Reply<()>),
     Resume(SessionId, Reply<MailAddr>),
     List(Reply<Vec<SessionInfo>>),
     Unload(SessionId, Reply<Arc<SessionExit>>),
@@ -39,7 +38,7 @@ impl<C: Send + 'static> SessionManager<C> {
         let (commands, inbox) = mpsc::channel(limits.commands.into_inner());
         let (wake, incoming) = mpsc::channel(limits.wake.into_inner());
         let router = SessionRouter {
-            online: Arc::new(ArcSwap::from_pointee(HashMap::new())),
+            online: Arc::new(Routes::new()),
             wake,
         };
         let task = tokio::spawn(lifecycle::run(
@@ -62,15 +61,17 @@ impl<C: Send + 'static> SessionManager<C> {
         self.router.clone()
     }
 
-    /// 一次请求携带自己的回信地址，管理通道只承载生命周期命令。
+    /// 先等管理通道有空位，再创建回执并组装命令。等待期间只保留本次操作的参数。
     async fn request<T>(
         &self,
-        command: Command<C>,
-        result: oneshot::Receiver<Result<T, ManagerError>>,
+        build: impl FnOnce(Reply<T>) -> Command<C>,
     ) -> Result<T, ManagerError> {
-        if self.commands.send(command).await.is_err() {
-            return Err(ManagerError::ManagerStopped);
-        }
+        let slot = self.commands.reserve().await.map_err(|error| {
+            tracing::debug!(%error, "管理命令通道已关闭");
+            ManagerError::ManagerStopped
+        })?;
+        let (tx, result) = oneshot::channel();
+        slot.send(build(tx));
         match result.await {
             Ok(value) => value,
             Err(error) => {
@@ -81,41 +82,44 @@ impl<C: Send + 'static> SessionManager<C> {
     }
 
     /// 新建独占的上下文文件，并托管成功启动的 Actor。
-    pub async fn create(&self, request: CreateSession<C>) -> Result<MailAddr, ManagerError> {
-        let (tx, rx) = oneshot::channel();
-        self.request(Command::Create(Box::new(request), tx), rx)
-            .await
+    pub fn create(
+        &self,
+        request: CreateSession<C>,
+    ) -> impl Future<Output = Result<MailAddr, ManagerError>> + Send + '_ {
+        // 装配资源只装箱一次，等待入队的 Future 和每一个管理通道槽位都只需持有指针。
+        let request = Box::new(request);
+        self.request(move |tx| Command::Create(request, tx))
     }
 
     /// 登记已有工作窗口，或为故障退出的同一路径更新恢复起点。
-    pub async fn register(&self, record: SessionRecord) -> Result<(), ManagerError> {
-        let (tx, rx) = oneshot::channel();
-        self.request(Command::Register(record, tx), rx).await
+    /// 接受宿主新建的记录或从列表取得的共享记录。
+    pub fn register(
+        &self,
+        record: impl Into<Arc<SessionRecord>>,
+    ) -> impl Future<Output = Result<(), ManagerError>> + Send + '_ {
+        let record = record.into();
+        self.request(move |tx| Command::Register(record, tx))
     }
 
     /// 复用在线实例，或与正在唤醒该 ID 的发件方共用一次恢复。
     pub async fn resume(&self, id: SessionId) -> Result<MailAddr, ManagerError> {
-        let (tx, rx) = oneshot::channel();
-        self.request(Command::Resume(id, tx), rx).await
+        self.request(move |tx| Command::Resume(id, tx)).await
     }
 
     /// 按 ID 返回当前登记和运行状态。
     pub async fn list(&self) -> Result<Vec<SessionInfo>, ManagerError> {
-        let (tx, rx) = oneshot::channel();
-        self.request(Command::List(tx), rx).await
+        self.request(Command::List).await
     }
 
     /// 显式停止实例并保留可唤醒记录。宿主应先确认当前工作已结束，
     /// 协作关闭可能中止已受理、尚未写入工作窗口的输入。
     pub async fn unload(&self, id: SessionId) -> Result<Arc<SessionExit>, ManagerError> {
-        let (tx, rx) = oneshot::channel();
-        self.request(Command::Unload(id, tx), rx).await
+        self.request(move |tx| Command::Unload(id, tx)).await
     }
 
     /// 退出并撤销登记。未运行的会话返回 None，窗口文件仍保留。
     pub async fn close(&self, id: SessionId) -> Result<Option<Arc<SessionExit>>, ManagerError> {
-        let (tx, rx) = oneshot::channel();
-        self.request(Command::Close(id, tx), rx).await
+        self.request(move |tx| Command::Close(id, tx)).await
     }
 
     /// 停止唤醒，等待所有实例退出。各会话的失败分别保留在报告中。

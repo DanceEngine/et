@@ -43,7 +43,7 @@ pub(super) fn start(
 
 pub(super) async fn restore(
     factory: Arc<impl SessionFactory>,
-    record: SessionRecord,
+    record: Arc<SessionRecord>,
     router: SessionRouter,
 ) -> Started {
     let PreparedSession {
@@ -56,7 +56,7 @@ pub(super) async fn restore(
         .map_err(|error| ManagerError::PrepareFailed(Arc::new(error)))?;
     if config.context_path != record.context_path {
         return Err(ManagerError::PathMismatch(
-            record.context_path,
+            record.context_path.clone(),
             config.context_path,
         ));
     }

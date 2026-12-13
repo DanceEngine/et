@@ -11,7 +11,8 @@ use aelita_absolute_path::AbsolutePathBuf;
 use aelita_session::{ActorHandle, MailAddr, ResumeOptions, Session, SessionExit, SessionMail};
 use aelita_types::id::SessionId;
 use futures::StreamExt;
-use tokio::sync::mpsc::{OwnedPermit, Receiver};
+use smallvec::SmallVec;
+use tokio::sync::mpsc::{OwnedPermit, Receiver, error::TrySendError};
 
 use crate::manager::{Command, Reply};
 use crate::router::{Routes, WakeRequest};
@@ -39,9 +40,10 @@ enum Stage {
 }
 
 struct Entry {
-    record: SessionRecord,
+    record: Arc<SessionRecord>,
     stage: Stage,
-    opens: Vec<Reply<MailAddr>>,
+    // 首个打开请求随登记保存，只有并发打开同一目标才需要额外空间。
+    opens: SmallVec<[Reply<MailAddr>; 1]>,
     pending: VecDeque<WakeRequest>,
     unload: Option<Reply<Arc<SessionExit>>>,
     close: Option<Reply<Option<Arc<SessionExit>>>>,
@@ -59,7 +61,7 @@ impl Entry {
             Stage::Failed(error) => SessionState::Failed(error.clone()),
         };
         SessionInfo {
-            record: self.record.clone(),
+            record: Arc::clone(&self.record),
             state,
             pending: self.pending.len(),
         }
@@ -109,13 +111,6 @@ fn reply<T>(tx: Reply<T>, result: Result<T, ManagerError>) {
     }
 }
 
-/// 只在上下线时复制地址表，发件方持有的旧快照仍然可读。
-fn publish(routes: &Routes, id: SessionId, addr: &MailAddr) {
-    let mut next = HashMap::clone(&routes.load());
-    next.insert(id, addr.input.clone());
-    routes.store(Arc::new(next));
-}
-
 pub(crate) async fn run<F: SessionFactory>(
     limits: ManagerLimits,
     factory: F,
@@ -150,7 +145,7 @@ pub(crate) async fn run<F: SessionFactory>(
 impl<F: SessionFactory> Registry<F> {
     fn manage(&mut self, command: Command<F::Context>) {
         match command {
-            Command::Create(request, tx) => self.create(*request, tx),
+            Command::Create(request, tx) => self.create(request, tx),
             Command::Register(record, tx) => reply(tx, self.register(record)),
             Command::Resume(id, tx) => self.request(id, Request::Open(tx)),
             Command::List(tx) => {
@@ -163,7 +158,7 @@ impl<F: SessionFactory> Registry<F> {
         }
     }
 
-    fn register(&mut self, record: SessionRecord) -> Result<(), ManagerError> {
+    fn register(&mut self, record: Arc<SessionRecord>) -> Result<(), ManagerError> {
         let Some(entry) = self.entries.get_mut(&record.session_id) else {
             self.bind(record, Stage::Dormant)?;
             return Ok(());
@@ -174,7 +169,7 @@ impl<F: SessionFactory> Registry<F> {
         if entry.record.context_path != record.context_path {
             return Err(ManagerError::PathMismatch(
                 entry.record.context_path.clone(),
-                record.context_path,
+                Arc::unwrap_or_clone(record).context_path,
             ));
         }
         entry.record = record;
@@ -183,45 +178,56 @@ impl<F: SessionFactory> Registry<F> {
     }
 
     /// 路径与 ID 在调用任何异步启动逻辑之前一并占用。
-    fn bind(&mut self, record: SessionRecord, stage: Stage) -> Result<&mut Entry, ManagerError> {
+    fn bind(
+        &mut self,
+        record: Arc<SessionRecord>,
+        stage: Stage,
+    ) -> Result<&mut Entry, ManagerError> {
         let id = record.session_id;
         let slot = self.entries.entry(id);
         let MapEntry::Vacant(slot) = slot else {
             return Err(ManagerError::AlreadyRegistered(id));
         };
         match self.paths.get(&record.context_path) {
-            Some(owner) => return Err(ManagerError::PathInUse(*owner, record.context_path)),
+            Some(owner) => {
+                return Err(ManagerError::PathInUse(
+                    *owner,
+                    Arc::unwrap_or_clone(record).context_path,
+                ));
+            }
             None => self.paths.insert(record.context_path.clone(), id),
         };
         Ok(slot.insert(Entry {
             record,
             stage,
-            opens: Vec::new(),
+            opens: SmallVec::new(),
             pending: VecDeque::new(),
             unload: None,
             close: None,
         }))
     }
 
-    fn create(&mut self, request: CreateSession<F::Context>, tx: Reply<MailAddr>) {
-        let CreateSession {
-            id,
-            config,
-            runtime,
-        } = request;
+    fn create(&mut self, request: Box<CreateSession<F::Context>>, tx: Reply<MailAddr>) {
+        let id = request.id;
         let start = ResumeOptions::new(id);
         let record = SessionRecord {
             session_id: id,
-            context_path: config.context_path.clone(),
+            context_path: request.config.context_path.clone(),
             origin: start.origin,
             next_turn: start.next_turn,
             total_usage: start.total_usage,
         };
-        match self.bind(record, Stage::Creating) {
+        match self.bind(Arc::new(record), Stage::Creating) {
             Ok(entry) => entry.opens.push(tx),
             Err(error) => return reply(tx, Err(error)),
         }
         jobs::start(&self.jobs, id, async move {
+            // 启动任务取得整份资源，管理循环只读取登记所需的身份与窗口路径。
+            let CreateSession {
+                id,
+                config,
+                runtime,
+            } = *request;
             Session::new(id, config, runtime)
                 .await
                 .map_err(|error| ManagerError::StartFailed(Arc::new(error)))
@@ -259,16 +265,16 @@ impl<F: SessionFactory> Registry<F> {
                     return mail.reject(ManagerError::WakeQueueFull);
                 }
                 self.pending += 1;
+                // 冷启动通常只有一封待投输入，后续突发才按 VecDeque 的策略扩容。
+                if entry.pending.is_empty() {
+                    entry.pending.reserve_exact(1);
+                }
                 entry.pending.push_back(mail);
-                // 活跃实例只在队列由空变为非空时预约第一次交接。
-                match active {
-                    Some(instance) if entry.pending.len() == 1 => {
-                        return jobs::reserve(&self.jobs, id, instance.addr.input.clone());
+                if active.is_some() {
+                    if entry.pending.len() == 1 {
+                        Self::advance(&self.jobs, &self.router.online, entry, &mut self.pending);
                     }
-                    Some(..) => return,
-                    None => {
-                        // 等待恢复或旧实例退出。
-                    }
+                    return;
                 }
             }
         }
@@ -278,7 +284,11 @@ impl<F: SessionFactory> Registry<F> {
 
     fn resume(jobs: &Jobs, factory: &Arc<F>, router: &SessionRouter, entry: &mut Entry) {
         entry.stage = Stage::Resuming;
-        let launch = jobs::restore(Arc::clone(factory), entry.record.clone(), router.clone());
+        let launch = jobs::restore(
+            Arc::clone(factory),
+            Arc::clone(&entry.record),
+            router.clone(),
+        );
         jobs::start(jobs, entry.record.session_id, launch);
     }
 
@@ -336,23 +346,36 @@ impl<F: SessionFactory> Registry<F> {
                     handle,
                     published: false,
                 });
-                Self::advance(&self.jobs, &self.router.online, entry);
+                Self::advance(&self.jobs, &self.router.online, entry, &mut self.pending);
             }
         }
     }
 
-    /// 每次只为队首预约一个槽位，交接完所有已接收输入才公开发送端。
-    fn advance(jobs: &Jobs, routes: &Routes, entry: &mut Entry) {
+    /// 有空位就按顺序直接交接，只有遇到背压才为队首创建异步预约。
+    fn advance(jobs: &Jobs, routes: &Routes, entry: &mut Entry, pending: &mut usize) {
         let Stage::Active(instance) = &mut entry.stage else {
             return;
         };
         let id = entry.record.session_id;
-        if !entry.pending.is_empty() {
-            jobs::reserve(jobs, id, instance.addr.input.clone());
-            return;
+        while let Some(mail) = entry.pending.pop_front() {
+            match instance.addr.input.clone().try_reserve_owned() {
+                Ok(slot) => {
+                    *pending -= 1;
+                    mail.deliver(slot);
+                }
+                Err(TrySendError::Full(input)) => {
+                    entry.pending.push_front(mail);
+                    return jobs::reserve(jobs, id, input);
+                }
+                Err(TrySendError::Closed(_)) => {
+                    // 关闭监听负责收回实例，并将尚未交接的输入退给原发件方。
+                    entry.pending.push_front(mail);
+                    return;
+                }
+            }
         }
         if !instance.published {
-            publish(routes, id, &instance.addr);
+            routes.publish(id, &instance.addr.input);
             instance.published = true;
         }
         for tx in entry.opens.drain(..) {
@@ -378,6 +401,6 @@ impl<F: SessionFactory> Registry<F> {
         };
         self.pending -= 1;
         mail.deliver(permit);
-        Self::advance(&self.jobs, &self.router.online, entry);
+        Self::advance(&self.jobs, &self.router.online, entry, &mut self.pending);
     }
 }

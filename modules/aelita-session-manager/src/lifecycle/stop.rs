@@ -1,6 +1,5 @@
 //! 主动停止和自然退出共用同一份句柄。旧实例退出前保留 ID 与路径占位。
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use aelita_session::SessionExit;
@@ -76,9 +75,7 @@ impl<F: SessionFactory> Registry<F> {
         match entry.stage {
             Stage::Active(instance) => {
                 if instance.published && !self.shutting_down {
-                    let mut routes = HashMap::clone(&self.router.online.load());
-                    routes.remove(&id);
-                    self.router.online.store(Arc::new(routes));
+                    self.router.online.remove(id);
                 }
                 // 只有自然退出需要 join，其他操作都主动通知 Session 收尾。
                 if request_close {
@@ -126,8 +123,14 @@ impl<F: SessionFactory> Registry<F> {
             Stage::Unloading => {
                 match result {
                     Ok(exit) => {
-                        entry.record.next_turn = exit.next_turn;
-                        entry.record.total_usage = exit.total_usage;
+                        // 空闲卸载复用原记录。进度变化且外部还保留快照时，才复制窗口路径。
+                        if entry.record.next_turn != exit.next_turn
+                            || entry.record.total_usage != exit.total_usage
+                        {
+                            let record = Arc::make_mut(&mut entry.record);
+                            record.next_turn = exit.next_turn;
+                            record.total_usage = exit.total_usage;
+                        }
                         if entry.pending.is_empty() && entry.opens.is_empty() {
                             entry.stage = Stage::Dormant;
                         } else {
@@ -155,10 +158,17 @@ impl<F: SessionFactory> Registry<F> {
     pub(super) async fn shutdown(mut self, mut incoming: Receiver<WakeRequest>) -> ShutdownReport {
         self.shutting_down = true;
         incoming.close();
-        self.router.online.store(Arc::new(HashMap::new()));
+        self.router.online.clear();
         while let Some(request) = incoming.recv().await {
             request.reject(ManagerError::ShuttingDown);
         }
+        // 休眠登记没有待回收的实例。直接释放，避免再复制这些 ID 并逐个查表。
+        self.entries.retain(|_, entry| {
+            let Stage::Dormant = entry.stage else {
+                return true;
+            };
+            false
+        });
         let ids: Vec<_> = self.entries.keys().copied().collect();
         for id in ids {
             self.stop(id, Stop::Shutdown);

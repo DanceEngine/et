@@ -1,6 +1,11 @@
 //! 只通过管理器、路由器、真实 Session 邮箱和宿主事件检查状态与落盘结果。
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[expect(
+    clippy::print_stdout,
+    reason = "按操作输出公开接口的对象大小和分配统计"
+)]
+mod allocations;
 mod host;
 mod subagent;
 
@@ -39,7 +44,7 @@ fn returned(error: SendPromptError) -> (ManagerError, QueuedPrompt) {
     (reason, *input)
 }
 
-async fn dormant(host: &Host, manager: &SessionManager<()>, id: SessionId) -> SessionRecord {
+async fn dormant(host: &Host, manager: &SessionManager<()>, id: SessionId) -> Arc<SessionRecord> {
     let (request, _events) = host.create(id, Sampling::Limited);
     let old = manager.create(request).await.unwrap();
     manager.unload(id).await.unwrap();
@@ -151,7 +156,7 @@ async fn simultaneous_wake_and_resume_use_one_actor_and_return_excess_input() {
     let mut one = Box::pin(router.send_prompt(id, first));
     assert!(poll!(&mut one).is_pending());
     let boot = host.activation(id).await;
-    assert_eq!(boot.record, record);
+    assert_eq!(&boot.record, record.as_ref());
 
     let mut two = Box::pin(router.send_prompt(id, second));
     assert!(poll!(&mut two).is_pending());
@@ -328,7 +333,7 @@ async fn restore_rejects_another_sessions_window_and_returns_the_unmodified_prom
     let mut retry = Box::pin(router.send_prompt(target, input));
     assert!(poll!(&mut retry).is_pending());
     let correct = host.activation(target).await;
-    assert_eq!(correct.record, original);
+    assert_eq!(&correct.record, original.as_ref());
     let mut events = host.activate(correct, Sampling::Limited);
     assert_eq!(
         timeout(WAIT, retry).await.unwrap().unwrap(),
@@ -481,7 +486,7 @@ async fn one_slow_restore_does_not_block_others_and_close_holds_its_binding_unti
         panic!("关闭过程又启动了同一会话")
     };
     assert_eq!(id, slow);
-    let mut conflict = record.clone();
+    let mut conflict = record.as_ref().clone();
     conflict.session_id = SessionId::now_v7();
     let Err(ManagerError::PathInUse(owner, _)) = manager.register(conflict).await else {
         panic!("旧实例结束前释放了路径")
@@ -706,6 +711,7 @@ async fn live_router_resumes_the_committed_conversation_and_completes_another_tu
     let wait = Duration::from_secs(120);
     let (create, mut events) = host.create(id, Sampling::Live);
     let old = manager.create(create).await.unwrap();
+    let initial = manager.list().await.unwrap().pop().unwrap().record;
     assert_eq!(
         router.send_prompt(id, question(FIRST)).await.unwrap(),
         Receipt::Queued
@@ -718,6 +724,15 @@ async fn live_router_resumes_the_committed_conversation_and_completes_another_tu
     let exit = manager.unload(id).await.unwrap();
     assert!(old.input.is_closed());
     assert_eq!(exit.total_usage, first.total_usage);
+    // 旧列表仍描述执行前的恢复起点，新列表必须反映本次卸载的真实进度。
+    let current = manager.list().await.unwrap().pop().unwrap().record;
+    assert!(!Arc::ptr_eq(&initial, &current));
+    let original_counts = ResumeOptions::new(id);
+    assert_eq!(initial.next_turn, original_counts.next_turn);
+    assert_eq!(initial.total_usage, original_counts.total_usage);
+    assert_eq!(current.next_turn, exit.next_turn);
+    assert_eq!(current.total_usage, exit.total_usage);
+    assert_eq!(current.context_path, initial.context_path);
 
     let next = question(SECOND);
     let prompt_id = next.prompt.id;

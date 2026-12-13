@@ -12,6 +12,7 @@ aelita-session.workspace = true
 aelita-types.workspace = true
 arc-swap.workspace = true
 futures.workspace = true
+smallvec.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync"] }
 tracing.workspace = true
