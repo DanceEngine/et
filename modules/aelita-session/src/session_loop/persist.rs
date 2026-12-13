@@ -1,4 +1,6 @@
-//! 在 AgentLoop 的提交点保存窗口。其他拦截点仍由宿主裁决。
+//! 在 AgentLoop 的提交点保存窗口。扩展只接收通过宿主门禁的输入和工具事实。
+
+use std::time::Instant;
 
 use aelita_absolute_path::AbsolutePathBuf;
 use aelita_hooks::{
@@ -9,8 +11,11 @@ use aelita_hooks::{
     TurnStartParams,
 };
 use aelita_types::context::Context;
-use aelita_types::id::HookName;
+use aelita_types::id::{DurationMs, HookName, TurnIndex};
+use aelita_types::protocol::Usage;
+use tokio::sync::mpsc;
 
+use crate::ModeExtension;
 use crate::storage::{self, StorageError, WriteMode};
 
 /// 追加改变长度，原位修改和截断改变 append_epoch。成功压缩总会显式提交。
@@ -20,6 +25,12 @@ fn mark(context: &Context) -> (usize, u64) {
 
 pub(super) struct Persist<'a> {
     host: &'a mut dyn Hook,
+    mode: Option<&'a mut (dyn ModeExtension + 'static)>,
+    usage: Usage,
+    // 采样完成先于工具结果提交。每个请求的读数只消费一次。
+    samples: Option<mpsc::Receiver<(TurnIndex, Usage)>>,
+    charged: Option<TurnIndex>,
+    measured: Instant,
     path: &'a AbsolutePathBuf,
     saved: (usize, u64),
     error: Option<StorageError>,
@@ -28,14 +39,54 @@ pub(super) struct Persist<'a> {
 }
 
 impl<'a> Persist<'a> {
-    pub fn new(host: &'a mut dyn Hook, path: &'a AbsolutePathBuf, context: &Context) -> Self {
+    pub fn new(
+        host: &'a mut dyn Hook,
+        mode: Option<&'a mut (dyn ModeExtension + 'static)>,
+        path: &'a AbsolutePathBuf,
+        context: &Context,
+        usage: Usage,
+        samples: Option<mpsc::Receiver<(TurnIndex, Usage)>>,
+    ) -> Self {
         Self {
             host,
+            mode,
+            usage,
+            samples,
+            charged: None,
+            measured: Instant::now(),
             path,
             saved: mark(context),
             error: None,
             changed: false,
             compacted: false,
+        }
+    }
+
+    /// 工具提交前结算本次采样，轮末累计值负责压缩、重试和取消的差额。
+    fn observe(&mut self, current: Usage) {
+        let previous = self.usage;
+        self.usage = current;
+        let Some(mode) = self.mode.as_mut() else {
+            return;
+        };
+        let now = Instant::now();
+        mode.on_usage(previous, current, DurationMs::from(now - self.measured));
+        self.measured = now;
+    }
+
+    async fn sample(&mut self, turn: TurnIndex) {
+        if self.charged == Some(turn) {
+            return;
+        }
+        let Some(samples) = &mut self.samples else {
+            return;
+        };
+        while let Some((index, cost)) = samples.recv().await {
+            if index == turn {
+                self.charged = Some(turn);
+                self.observe(self.usage + cost);
+                break;
+            }
         }
     }
 
@@ -71,6 +122,8 @@ impl Hook for Persist<'_> {
 
     fn on_turn_end<'a>(&'a mut self, params: TurnEndParams<'a>) -> BoxFuture<'a, HookDecision> {
         Box::pin(async move {
+            self.sample(params.turn).await;
+            self.observe(params.total_usage);
             self.commit(params.context).await;
             let action = self.host.on_turn_end(params).await;
             match &self.error {
@@ -87,11 +140,21 @@ impl Hook for Persist<'_> {
         Box::pin(async move {
             self.commit(params.context).await;
             self.compacted = true;
-            let action = self.host.after_compact(params).await;
-            match &self.error {
-                Some(error) => ContextHookAction::Abort(error.to_string()),
-                None => action,
+            let mut action = self.host.after_compact(params).await;
+            let mode = match (&self.error, self.mode.as_ref()) {
+                (Some(error), _) => return ContextHookAction::Abort(error.to_string()),
+                (None, None) => return action,
+                (None, Some(mode)) => mode,
+            };
+            let Some(item) = mode.after_compact() else {
+                return action;
+            };
+            match &mut action {
+                ContextHookAction::Proceed => return ContextHookAction::Inject(vec![item]),
+                ContextHookAction::Inject(items) => items.push(item),
+                ContextHookAction::Abort(_) => return action,
             }
+            action
         })
     }
 
@@ -117,6 +180,10 @@ impl Hook for Persist<'_> {
     }
 
     fn on_loop_end<'a>(&'a mut self, params: LoopEndParams<'a>) -> BoxFuture<'a, ()> {
+        // 仅压缩或中断时没有正常轮末，循环此时已停止。
+        if self.usage != params.total_usage {
+            self.observe(params.total_usage);
+        }
         self.host.on_loop_end(params)
     }
 
@@ -131,10 +198,27 @@ impl Hook for Persist<'_> {
         &'a mut self,
         params: TurnStartParams<'a>,
     ) -> BoxFuture<'a, ContextHookAction> {
-        self.host.on_turn_start(params)
+        let host = self.host.on_turn_start(params);
+        let Some(mode) = self.mode.as_mut() else {
+            return host;
+        };
+        Box::pin(async move {
+            match host.await {
+                ContextHookAction::Abort(reason) => ContextHookAction::Abort(reason),
+                ContextHookAction::Proceed => match mode.before_turn(params.context) {
+                    Some(item) => ContextHookAction::Inject(vec![item]),
+                    None => ContextHookAction::Proceed,
+                },
+                ContextHookAction::Inject(mut items) => {
+                    items.extend(mode.before_turn(params.context));
+                    ContextHookAction::Inject(items)
+                }
+            }
+        })
     }
 
     fn on_turn_error<'a>(&'a mut self, params: TurnErrorParams<'a>) -> BoxFuture<'a, HookDecision> {
+        self.observe(self.usage + params.partial_usage.unwrap_or_default());
         self.host.on_turn_error(params)
     }
 
@@ -156,7 +240,17 @@ impl Hook for Persist<'_> {
         &'a mut self,
         params: PostToolParams<'a>,
     ) -> BoxFuture<'a, PostToolAction> {
-        self.host.on_post_tool_use(params)
+        Box::pin(async move {
+            self.sample(params.turn).await;
+            let action = self.host.on_post_tool_use(params).await;
+            let Some(mode) = self.mode.as_mut() else {
+                return action;
+            };
+            if action != PostToolAction::Proceed {
+                return action;
+            }
+            mode.on_tool_result(params)
+        })
     }
 
     fn on_tool_denied<'a>(&'a mut self, params: ToolDeniedParams<'a>) -> BoxFuture<'a, ()> {

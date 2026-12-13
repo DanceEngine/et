@@ -32,7 +32,7 @@ pub(crate) async fn run<C: Send + 'static>(
                         let completed =
                             run::execute(&mut session, &mut config, &mut runtime, &mut inbox)
                                 .await?;
-                        inbox.schedule(&session, &mut config, &completed);
+                        inbox.schedule(&session, &mut config, &completed, (runtime.now)());
                         (
                             Some(Event::AgentLoopFinished(completed.finished)),
                             completed.result,

@@ -4,6 +4,7 @@
 #![deny(clippy::indexing_slicing)]
 
 mod data;
+pub mod goal;
 mod history;
 mod mail;
 mod mode;

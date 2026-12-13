@@ -12,7 +12,8 @@ use aelita_events::Observation;
 use aelita_hooks::Hook;
 use aelita_permission::{AutoReviewer, PermissionMode, PermissionRequest, PermissionSession};
 use aelita_protocol_serialization::{
-    InferenceConfig, ReasoningConfig, ServiceTier, Temperature, TextVerbosity, ToolsConfig, TopP,
+    InferenceConfig, ReasoningConfig, ServiceTier, Temperature, TextVerbosity, ToolDefSource,
+    ToolDefinition, ToolsConfig, TopP,
 };
 use aelita_sampler::{Endpoint, RequestOptions, ResponseMode, SamplerMailAddr};
 use aelita_tool_executor::ExecutionConfig;
@@ -56,15 +57,56 @@ pub struct RunConfig {
     pub reconstruction: Option<ReconstructionSnapshot>,
 }
 
+/// 两个只读目录共用原始 Schema。模式退出后宿主配置仍是原来的目录。
+#[derive(Debug)]
+struct CombinedTools {
+    base: Arc<dyn ToolDefSource>,
+    extra: Arc<dyn ToolDefSource>,
+}
+
+impl ToolDefSource for CombinedTools {
+    fn tool_len(&self) -> usize {
+        self.base.tool_len() + self.extra.tool_len()
+    }
+
+    fn tool_at(&self, index: usize) -> ToolDefinition<'_> {
+        let count = self.base.tool_len();
+        if index < count {
+            self.base.tool_at(index)
+        } else {
+            self.extra.tool_at(index - count)
+        }
+    }
+}
+
 impl RunConfig {
-    pub(crate) fn inference(&self) -> InferenceConfig<'_> {
+    pub(crate) fn run_tools(&self, extra: Option<&CompactionTools>) -> Option<CompactionTools> {
+        match (self.tools.as_ref(), extra) {
+            (None, None) => None,
+            (Some(tools), None) | (None, Some(tools)) => Some(CompactionTools {
+                defs: Arc::clone(&tools.defs),
+                precomputed_wire_bytes: tools.precomputed_wire_bytes,
+            }),
+            (Some(base), Some(extra)) => Some(CompactionTools {
+                defs: Arc::new(CombinedTools {
+                    base: Arc::clone(&base.defs),
+                    extra: Arc::clone(&extra.defs),
+                }),
+                precomputed_wire_bytes: base
+                    .precomputed_wire_bytes
+                    .saturating_add(extra.precomputed_wire_bytes),
+            }),
+        }
+    }
+
+    pub(crate) fn inference<'a>(
+        &'a self,
+        tools: Option<&'a CompactionTools>,
+    ) -> InferenceConfig<'a> {
         let mut request = InferenceConfig::new(&self.window.model_id, self.max_tokens);
         request.stream = self.options.response_mode == ResponseMode::SseStream;
         request.system = self.system.as_deref();
-        request.tools = self
-            .tools
-            .as_ref()
-            .map(|tools| ToolsConfig::from_custom(tools.defs.as_ref()));
+        request.tools = tools.map(|tools| ToolsConfig::from_custom(tools.defs.as_ref()));
         request.reasoning = self.reasoning;
         request.temperature = self.temperature;
         request.top_p = self.top_p;
@@ -75,7 +117,11 @@ impl RunConfig {
         request
     }
 
-    pub(crate) fn bind<'a>(&'a self, inference: &'a InferenceConfig<'a>) -> LoopConfig<'a> {
+    pub(crate) fn bind<'a>(
+        &'a self,
+        inference: &'a InferenceConfig<'a>,
+        tools: Option<&'a CompactionTools>,
+    ) -> LoopConfig<'a> {
         LoopConfig {
             request: TurnRequest {
                 inference,
@@ -88,7 +134,7 @@ impl RunConfig {
             window: self.window.clone(),
             limits: LoopLimits { ..self.limits },
             length_continuation: &self.length_continuation,
-            compaction_tools: self.tools.as_ref(),
+            compaction_tools: tools,
             carryover: self.carryover.as_ref(),
             reconstruction: self.reconstruction.as_ref(),
         }

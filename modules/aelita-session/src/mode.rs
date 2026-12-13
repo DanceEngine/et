@@ -1,9 +1,12 @@
 //! 模式只处理业务进度和下一步建议。会话负责控制顺序、准入与暂停。
 
 use aelita_agent_loop::QueuedPrompt;
+use aelita_compaction::CompactionTools;
 use aelita_events::AgentLoopFinished;
+use aelita_hooks::{ContextInjection, PostToolAction, PostToolParams};
 use aelita_types::context::Context;
-use aelita_types::id::{ModeName, PromptId, SessionId};
+use aelita_types::id::{DurationMs, ModeName, PromptId, SessionId, Timestamp};
+use aelita_types::protocol::Usage;
 use serde_json::Value;
 
 use crate::{HistoryTail, MailError};
@@ -24,6 +27,8 @@ pub struct ModeRequest {
 pub enum ModeAction {
     Query,
     Apply(Value),
+    /// 宿主明确要求设置并启动任务。首条建议仍须经过普通队列和准入检查。
+    Start(Value),
     Pause,
     Resume,
     Cancel,
@@ -42,7 +47,7 @@ pub enum ModeStop {
     Stopped,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ModeStatus {
     pub name: ModeName,
     pub has_extension: bool,
@@ -60,6 +65,10 @@ pub struct ModeInput<'a> {
     pub admitted: &'a [PromptId],
     pub finished: &'a AgentLoopFinished,
     pub cancelled: bool,
+    /// 本次运行是否由扩展发起。人工插话仍通过 admitted 单独报告。
+    pub automatic: bool,
+    pub paused: bool,
+    pub now: Timestamp,
 }
 
 pub struct ModeRewind<'a> {
@@ -82,6 +91,50 @@ pub trait ModeExtension: Send {
         _payload: Value,
     ) -> Result<(), String> {
         Err("当前模式没有业务命令".into())
+    }
+
+    /// 恢复前由扩展检查任务是否仍可推进。
+    fn resume(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn pause(&mut self) {}
+
+    /// 显式启动、恢复或活动任务参数变更后，按最新进度重新提议一次。
+    fn on_idle(&self, _now: Timestamp) -> Option<QueuedPrompt> {
+        None
+    }
+
+    /// 扩展内部也可以结束自动调度，例如模型确认用户要求暂停。
+    fn paused(&self) -> bool {
+        false
+    }
+
+    /// 只补充本次请求可见的工具。执行绑定和权限仍由宿主的工具目录提供。
+    fn tools(&self) -> Option<&CompactionTools> {
+        None
+    }
+
+    /// 在已有的下一轮请求中追加指令，不单独发起采样。
+    fn before_turn(&mut self, _context: &Context) -> Option<ContextInjection> {
+        None
+    }
+
+    fn after_compact(&self) -> Option<ContextInjection> {
+        None
+    }
+
+    /// 宿主放行后，按模型调用顺序提交工具结果。执行失败仍以原错误配对。
+    fn on_tool_result(&mut self, _params: PostToolParams<'_>) -> PostToolAction {
+        PostToolAction::Proceed
+    }
+
+    /// 首次提交工具前结算模型报告的用量，轮末按累计值补足压缩和失败用量。
+    fn on_usage(&mut self, _previous: Usage, _current: Usage, _elapsed: DurationMs) {}
+
+    /// 已完成采样但没有最终文本时，扩展可根据实际活动和停止条件续跑。
+    fn continue_without_answer(&self) -> bool {
+        false
     }
 
     fn cancel(&mut self);
@@ -110,23 +163,47 @@ impl SessionMode {
         reason: &mut Option<ModeStop>,
         id: SessionId,
         context: &Context,
-    ) -> Result<ModeStatus, MailError> {
+        now: Timestamp,
+    ) -> Result<(ModeStatus, Option<QueuedPrompt>), MailError> {
         if request.target != self.name {
             return Err(MailError::ModeChanged);
         }
         let extension = self.extension.as_mut().ok_or(MailError::NoExtension)?;
-        match request.action {
-            ModeAction::Apply(payload) => extension
-                .control(id, context, payload)
-                .map_err(MailError::ModeRejected)?,
-            ModeAction::Pause => *reason = Some(ModeStop::Paused),
-            ModeAction::Resume => *reason = None,
+        let candidate = match request.action {
+            ModeAction::Apply(payload) => {
+                extension
+                    .control(id, context, payload)
+                    .map_err(MailError::ModeRejected)?;
+                // 调额等变更不能解除暂停，也不能让活动任务丢失下一步。
+                match reason {
+                    None => extension.on_idle(now),
+                    Some(_) => None,
+                }
+            }
+            ModeAction::Start(payload) => {
+                extension
+                    .control(id, context, payload)
+                    .map_err(MailError::ModeRejected)?;
+                *reason = None;
+                extension.on_idle(now)
+            }
+            ModeAction::Pause => {
+                extension.pause();
+                *reason = Some(ModeStop::Paused);
+                None
+            }
+            ModeAction::Resume => {
+                extension.resume().map_err(MailError::ModeRejected)?;
+                *reason = None;
+                extension.on_idle(now)
+            }
             ModeAction::Cancel => {
                 extension.cancel();
                 *reason = Some(ModeStop::Cancelled);
+                None
             }
-            ModeAction::Query => {}
-        }
-        Ok(self.status(reason.as_ref()))
+            ModeAction::Query => None,
+        };
+        Ok((self.status(reason.as_ref()), candidate))
     }
 }

@@ -21,15 +21,15 @@ use serde_json::json;
 
 use super::*;
 
-const WAIT: Duration = Duration::from_secs(120);
+pub(super) const WAIT: Duration = Duration::from_secs(120);
 const CHILD_DIR: &str = "AELITA_SESSION_EXIT_TEST_DIRECTORY";
 
 /// 两个只读统计工具使用实录里的名称和相对路径，只把实际数字返回模型。
-fn file_tools(
+pub(super) fn file_bindings(
     count: usize,
 ) -> (
     CompactionTools,
-    Arc<ToolSet<()>>,
+    Vec<ToolBinding<()>>,
     AnalyzerRegistry,
     QueuedPrompt,
 ) {
@@ -105,7 +105,7 @@ fn file_tools(
         defs: Arc::new(specs),
         precomputed_wire_bytes: 0,
     };
-    (tools, ToolSet::build(bindings).unwrap(), analyzers, input)
+    (tools, bindings, analyzers, input)
 }
 
 struct ConfirmSecondTurn {
@@ -159,7 +159,8 @@ fn check_tool_result(ctx: &Context) {
 )]
 async fn exit_during_second_turn(root: &Path) {
     let host = Host::start_in(root);
-    let (tools, lib, analyzers, input) = file_tools(1);
+    let (tools, bindings, analyzers, input) = file_bindings(1);
+    let lib = ToolSet::build(bindings).unwrap();
     let (mut runtime, mut events) = host.runtime_with_tools(256, lib, analyzers);
     let (requests, mut approvals) = mpsc::channel(1);
     runtime.hooks = Box::new(ConfirmSecondTurn {
@@ -625,7 +626,8 @@ async fn live_rejected_mode_input_cannot_claim_an_answer_or_retry() {
 async fn live_turn_write_error_prevents_second_request() {
     use std::os::windows::fs::OpenOptionsExt;
     let host = Host::start();
-    let (tools, lib, analyzers, input) = file_tools(1);
+    let (tools, bindings, analyzers, input) = file_bindings(1);
+    let lib = ToolSet::build(bindings).unwrap();
     let (runtime, mut events) = host.runtime_with_tools(256, lib, analyzers);
     let mut config = host.config(true);
     config.run.tools = Some(tools);
@@ -673,7 +675,8 @@ async fn live_turn_write_error_prevents_second_request() {
 #[ignore = "真实模型调用两个只读工具，分支和回退保留同一组完整结果"]
 async fn live_multiple_tools_form_one_answer() {
     let host = Host::start();
-    let (tools, library, analyzers, input) = file_tools(2);
+    let (tools, bindings, analyzers, input) = file_bindings(2);
+    let library = ToolSet::build(bindings).unwrap();
     let (runtime, mut events) = host.runtime_with_tools(64, library, analyzers);
     let mut config = host.config(true);
     config.run.tools = Some(tools);

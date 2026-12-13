@@ -9,11 +9,12 @@ use aelita_agent_loop::{
     AgentLoop, ConfigUpdate as LoopUpdate, LoopCommand, LoopTools, QueueRecord, run_agent_loop,
 };
 use aelita_events::{
-    AgentLoopFinished, Continuation, Event, LoopOutcome, Observation, StreamEvent,
-    observation_channel,
+    AgentLoopFinished, CompactionResult, Continuation, Event, LoopOutcome, Observation,
+    StreamEvent, observation_channel,
 };
 use aelita_types::context::{Context, ConversationItem};
 use aelita_types::id::{PromptId, RequestId, ResponseId, TurnIndex};
+use aelita_types::protocol::Usage;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -23,7 +24,7 @@ use crate::mail::reply;
 use crate::session::{publish, reserve_event};
 use crate::storage;
 use crate::{
-    ConfigUpdate, HistoryTail, MailError, RunConfig, Session, SessionConfig, SessionError,
+    ConfigUpdate, HistoryTail, MailError, ModeStop, Session, SessionConfig, SessionError,
     SessionRuntime,
 };
 
@@ -41,11 +42,17 @@ struct Trace {
     admitted: Vec<PromptId>,
     humans: Vec<(TurnIndex, PromptId)>,
     response: Option<(TurnIndex, RequestId, ResponseId)>,
+    compaction_cost: Usage,
 }
 
 impl Trace {
     /// 只跟踪实际收到的末条响应。工具、截断和暂停的续写不会提前结束本组。
-    fn observe(&mut self, event: &Event, answers: &mut Vec<AnswerBoundary>) {
+    async fn observe(
+        &mut self,
+        event: &Event,
+        answers: &mut Vec<AnswerBoundary>,
+        meter: Option<&mpsc::Sender<(TurnIndex, Usage)>>,
+    ) -> Result<(), SessionError> {
         match event {
             Event::PromptAdded(added) => {
                 let id = added.item.prompt.id;
@@ -54,18 +61,29 @@ impl Trace {
                     self.humans.extend(added.turn.map(|turn| (turn, id)));
                 }
             }
+            // 压缩可能先于报告完成的工具。把它计入该次回执，轮末再以累计值核对。
+            Event::CompactionEnded(end) if meter.is_some() => {
+                let CompactionResult::Completed(completed) = &end.result else {
+                    return Ok(());
+                };
+                self.compaction_cost += completed.usage;
+            }
             Event::Sampler(sample) => {
                 let Ok(StreamEvent::Message(reply)) = &sample.envelope.outcome else {
-                    return;
+                    return Ok(());
                 };
                 self.response = reply
                     .messages
                     .last()
                     .map(|last| (sample.turn, sample.envelope.request_id, last.response_id));
+                let Some(meter) = meter else { return Ok(()) };
+                let cost = self.compaction_cost + reply.usage.unwrap_or_default();
+                meter.reserve().await?.send((sample.turn, cost));
+                self.compaction_cost = Usage::default();
             }
             Event::LoopContinued(next) if next.reason == Continuation::FollowUp => {
                 let Some((turn, _, response)) = self.response.take() else {
-                    return;
+                    return Ok(());
                 };
                 if turn == next.after_turn {
                     self.confirm(turn, response, answers);
@@ -73,10 +91,10 @@ impl Trace {
             }
             Event::AgentLoopFinished(done) => {
                 let LoopOutcome::Natural(Some(position)) = done.outcome else {
-                    return;
+                    return Ok(());
                 };
                 let Some((turn, request, response)) = self.response.take() else {
-                    return;
+                    return Ok(());
                 };
                 if request == position.request_id {
                     self.confirm(turn, response, answers);
@@ -84,6 +102,7 @@ impl Trace {
             }
             _ => {}
         }
+        Ok(())
     }
 
     fn confirm(
@@ -165,21 +184,39 @@ pub(super) async fn execute<C: Send + 'static>(
         .drain(..)
         .map(|update| (update.next, (update.source, update.changes)))
         .unzip();
-    let inference = config.run.inference();
-    let mut active = config.run.bind(&inference);
-    let candidates: Vec<_> = profiles.iter().map(RunConfig::inference).collect();
+    // 运行中扩展与宿主 Hook 一起独占借出。查询只读取上一次已提交的进度。
+    let status = config.mode.status(inbox.paused.as_ref());
+    // 显式暂停只停止自动调度。用户仍能在普通输入中查询已经暂停的任务。
+    let extension = config
+        .mode
+        .extension
+        .as_deref_mut()
+        .filter(|_| !status.paused || status.reason == Some(ModeStop::Paused));
+    let extra = extension.as_ref().and_then(|mode| mode.tools());
+    let tools = config.run.run_tools(extra);
+    let inference = config.run.inference(tools.as_ref());
+    let mut active = config.run.bind(&inference, tools.as_ref());
+    let directories: Vec<_> = profiles
+        .iter()
+        .map(|profile| profile.run_tools(extra))
+        .collect();
+    let candidates: Vec<_> = profiles
+        .iter()
+        .zip(&directories)
+        .map(|(profile, tools)| profile.inference(tools.as_ref()))
+        .collect();
     let compact = inbox.compact.pop_front();
     let mut sent_compact = compact.is_some();
     let capacity = config.mail_capacity.into_inner() + profiles.len() + usize::from(sent_compact);
     let (send, mut commands) = mpsc::channel(capacity);
     let updates = metadata
         .into_iter()
-        .zip(profiles.iter().zip(&candidates))
-        .map(|((source, changes), (profile, view))| {
+        .zip(profiles.iter().zip(&candidates).zip(&directories))
+        .map(|((source, changes), ((profile, view), tools))| {
             LoopCommand::Configure(Box::new(LoopUpdate {
                 source,
                 changes,
-                next: profile.bind(view),
+                next: profile.bind(view, tools.as_ref()),
             }))
         });
     let trigger_prompt_id = inbox.records.iter().find_map(trigger);
@@ -198,10 +235,21 @@ pub(super) async fn execute<C: Send + 'static>(
         humans: pending_users(&session.state.context, session.state.next_turn),
         ..Trace::default()
     };
+    // 工具结果先于轮末 Hook 写入，转发本次真实用量供模式在提交报告前结算。
+    let (meter, samples) = match extra {
+        Some(_) => {
+            let (send, recv) = mpsc::channel(1);
+            (Some(send), Some(recv))
+        }
+        None => (None, None),
+    };
     let mut hook = Persist::new(
         runtime.hooks.as_mut(),
+        extension,
         &config.context_path,
         &session.state.context,
+        session.state.total_usage,
+        samples,
     );
     let (result, terminal) = {
         let drive = async {
@@ -231,6 +279,7 @@ pub(super) async fn execute<C: Send + 'static>(
         // 发送阻塞时仍能处理中断、状态和 Fork。切点在对外投递续跑事件之前确认。
         let serve = async {
             let mut input = receiver;
+            let billing = meter;
             let mut pending = None;
             loop {
                 // 同一准备阶段的多条压缩指令会互相覆盖，每次运行只转交一条。
@@ -240,7 +289,7 @@ pub(super) async fn execute<C: Send + 'static>(
                 tokio::select! {
                     event = input.recv(), if pending.is_none() => {
                         let event = event.ok_or(SessionError::MissingCompletion)?;
-                        trace.observe(&event, &mut session.answers);
+                        trace.observe(&event, &mut session.answers, billing.as_ref()).await?;
                         let Event::AgentLoopFinished(done) = event else {
                             pending = Some(event);
                             continue;
@@ -251,7 +300,7 @@ pub(super) async fn execute<C: Send + 'static>(
                         let Some(event) = pending.take() else {continue};
                         slot?.send(event);
                     }
-                    () = inbox.receive(id, &mut config.mode, config.permission_mode, Occupancy::Busy(&cancel)), if !stop.is_cancelled() => {
+                    () = inbox.receive(id, config.permission_mode, Occupancy::Busy(&cancel, &status)), if !stop.is_cancelled() => {
                         let Some(request) = inbox.fork.take() else { continue };
                         if forks.len() >= config.control_capacity.into_inner() {
                             reply(request.tx, Err(MailError::Full));

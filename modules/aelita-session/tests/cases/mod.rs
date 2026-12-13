@@ -1,5 +1,6 @@
 //! 从协议录制恢复宿主已知的问答边界，经公共邮箱裁剪、回退、续答。
 
+mod goal;
 mod live;
 
 use aelita_types::basic_types::ContentBlock;

@@ -75,10 +75,37 @@ let (child_addr, child_handle) =
 
 基础模式的 `SessionMode.extension` 为 `None`。宿主在启动时提供扩展，或通过 `SwitchMode` 经 Hook 更换实例。`ModeRequest` 带目标模式名和 `ModeAction`。
 
-- `Query` 随时读取最近生效的状态。`Apply(payload)` 将业务参数交给扩展校验，首条任务仍由发件人投递。
+- `Query` 随时读取最近生效的状态。`Apply(payload)` 只变更业务参数。`Start(payload)` 还会在变更成功后解除暂停，允许扩展通过 `on_idle` 建议第一条输入。
 - `Pause` 保留进度，`Cancel` 清除任务。两者都阻止自动追问。停止正在运行的请求使用 `Interrupt`。
-- `Resume` 仅解除自动暂停。冷恢复时装入的扩展初始暂停。成功回退会通知 `on_rewind` 并暂停扩展。
+- `Resume` 先由扩展校验，成功后解除暂停。实现了 `on_idle` 的扩展可以建议一条输入，其余扩展等待新任务。冷恢复和实际回退后均暂停调度。
 - `on_result` 按实际准入 ID 和运行结果更新进度。自然回答结束且没有外部待办时，`next_prompt` 可建议一条新输入。用户授权的输入保持用户来源，自主生成的提示用 `Prompt::system_injection`。提议、排队和实际完成分别处理。
+
+## 自带 Goal 扩展
+
+[Goal](src/goal/mod.rs) 由当前工作模型使用[三个工具](src/goal/tool.rs)管理目标。扩展负责计量和空闲续跑，不另发模型请求评审结果。
+
+| 工具 | 行为 |
+| --- | --- |
+| `get_goal({})` | 查询目标、状态、已用 token、预算、剩余额度和耗时。未创建时 `goal` 为 `null`。 |
+| `create_goal({objective, token_budget?})` | 仅在用户或系统明确要求时创建。正文去除首尾空白后为 1 到 4000 个字符。只有没有目标或已有目标完成时才可新建。 |
+| `update_goal({status})` | 主模型只能报告 `complete`、`blocked`、`paused`。恢复、额度限制和预算调整由宿主或运行时控制。 |
+
+### 装配与控制
+
+1. 把 `goal::tools(&mut analyzers)?` 返回的三个隐藏绑定与宿主工具一起交给 `ToolSet::build`。执行器和权限会话分别使用这份工具集与分析器。宿主的 `RunConfig.tools` 只列常规工具。
+2. 将 `Goal::new(library.registry(), progress)?` 放进 `SessionMode.extension`。新建和分支使用 `None`。宿主恢复同一目标时可传回自己保存的 `GoalProgress`。
+3. 通过 `addr.control` 发送 `SessionCommand::Mode`。操作使用 `Goal::set(objective, token_budget)`。它会申请空闲启动，无需再投递原文。外部输入优先，自动输入仍走正常队列、Hook 和权限检查。
+4. 通过 `ModeAction::Query` 读取最近一次已归还的状态。将非空的 `ModeStatus.detail` 解码为 `GoalProgress`。调度暂停原因见 `ModeStatus.reason`。正在运行时的查询读到本次运行开始前的进度。
+5. 修改正文保留目标 ID、已用 token 和耗时。只调整预算用 `Goal::budget(id, token_budget)`，`None` 取消上限。活动任务按新预算继续，暂停的任务保持暂停。到限后需要先调高或解除上限，再发 `ModeAction::Resume`。要从零开始新目标，先 `Cancel` 清除旧目标，再 `set`。
+
+### 续跑与停止
+
+- 工作模型根据当前证据逐项核验目标。只有全部达成才报告完成。仅在用户明确要求时报告暂停。遇到同一外部障碍连续至少三个目标回合且已无法推进时报告阻塞。首次和自动续跑都计入，恢复后重新计算。是否属于同一障碍由工作模型判断。
+- 一次目标回合可以有多次模型采样和工具续写。正常文字回复、非空推理摘要和工具活动都属于有效活动。连续三次空自动回复，或三个回合实际执行 `exec` 失败且期间没有成功工具时，扩展停止并标记阻塞。最终模型失败进入阻塞，服务额度不足进入 `usageLimited`。
+- 预算按未命中缓存的输入加输出计算。模型报告的本轮用量在工具结果提交前结算。通过宿主后置门禁的操作按调用顺序生效，后续总结不计入已结束目标。软预算允许单次请求越线。工具后已有下一次采样时，会加入一次收尾提示。越线时仍可确认完成，暂停或阻塞报告保留 `budgetLimited`。
+- `Pause` 保留目标，`Cancel` 和实际回退清除进度。冷恢复等待宿主指令。分支只复制窗口，不从旧对话里的目标提示或工具结果重建目标。
+
+[公开入口测试](tests/cases/goal.rs) 包含离线邮箱测试和使用真实模型的 `live_goal_` 用例。
 
 ## 上下文与事件
 

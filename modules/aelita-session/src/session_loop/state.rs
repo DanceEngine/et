@@ -11,7 +11,7 @@ use aelita_events::{
 use aelita_hooks::{ChangeDecision, ModeChangeParams};
 use aelita_permission::PermissionMode;
 use aelita_types::context::{Context, ConversationItem};
-use aelita_types::id::{PromptId, SessionId};
+use aelita_types::id::{PromptId, SessionId, Timestamp};
 use aelita_types::prompt::PromptContent;
 use tokio::sync::mpsc::{self, Receiver};
 use tokio_util::sync::CancellationToken;
@@ -29,8 +29,8 @@ use crate::{
 };
 
 pub(super) enum Occupancy<'a> {
-    Idle(&'a LoopState),
-    Busy(&'a CancellationToken),
+    Idle(&'a LoopState, &'a mut SessionMode),
+    Busy(&'a CancellationToken, &'a ModeStatus),
 }
 
 pub(super) enum Action {
@@ -97,7 +97,7 @@ pub(crate) struct Inbox {
     pub(super) compact: VecDeque<Option<String>>,
     pub(super) requested: bool,
     pub(super) tail: HistoryTail,
-    paused: Option<ModeStop>,
+    pub(super) paused: Option<ModeStop>,
     candidate: Option<QueuedPrompt>,
     mode_prompt: Option<PromptId>,
 }
@@ -185,8 +185,24 @@ impl Inbox {
             if self.candidate.is_some() && !self.control.is_empty() {
                 continue;
             }
+            // 热配置在领取新输入时生效，不能使显式启动的第一条任务永久搁置。
             match self.candidate.take() {
-                Some(prompt) if !self.pending(&session.state) && self.paused.is_none() => {
+                Some(prompt)
+                    if self.paused.is_none()
+                        && self.records.is_empty()
+                        && self.input.is_empty()
+                        && session.state.prompts.pending().next().is_none() =>
+                {
+                    let duplicate = session.state.context.conversations().iter().any(|item| {
+                        let ConversationItem::User(user) = item else {
+                            return false;
+                        };
+                        user.prompt.id == prompt.prompt.id
+                    });
+                    if !valid(&prompt) || duplicate {
+                        self.paused = Some(ModeStop::Rejected);
+                        continue;
+                    }
                     self.mode_prompt = Some(prompt.prompt.id);
                     self.records.push_back(QueueRecord::Push(prompt));
                     return Ok(Action::Run);
@@ -196,13 +212,18 @@ impl Inbox {
             tokio::select! {
                 () = stop.cancelled() => break,
                 () = runtime.events.closed() => return Err(SessionError::ObserverClosed),
-                () = self.receive(session.id, &mut config.mode, config.permission_mode, Occupancy::Idle(&session.state)) => continue,
+                () = self.receive(session.id, config.permission_mode, Occupancy::Idle(&session.state, &mut config.mode)) => continue,
             }
         }
         Ok(Action::Stop)
     }
 
-    fn collect_controls(&mut self, session: &Session, config: &SessionConfig, budget: &mut usize) {
+    fn collect_controls(
+        &mut self,
+        session: &Session,
+        config: &mut SessionConfig,
+        budget: &mut usize,
+    ) {
         while self.settings.is_empty() && self.fork.is_none() && *budget > 0 {
             let Ok(command) = self.control.try_recv() else {
                 break;
@@ -211,9 +232,8 @@ impl Inbox {
             self.command(
                 command,
                 session.id,
-                &config.mode,
                 config.permission_mode,
-                Occupancy::Idle(&session.state),
+                Occupancy::Idle(&session.state, &mut config.mode),
             );
         }
     }
@@ -222,14 +242,13 @@ impl Inbox {
     pub(super) async fn receive(
         &mut self,
         id: SessionId,
-        mode: &mut SessionMode,
         permission_mode: PermissionMode,
         occupancy: Occupancy<'_>,
     ) {
         let space = self.records.len() < self.input.max_capacity();
         let idle = match occupancy {
-            Occupancy::Idle(_) => true,
-            Occupancy::Busy(_) => false,
+            Occupancy::Idle(..) => true,
+            Occupancy::Busy(..) => false,
         };
         tokio::select! {
             Some(mail) = self.input.recv(), if space || idle => {
@@ -240,7 +259,7 @@ impl Inbox {
                     reply(mail.reply, Err(MailError::Full));
                 }
             }
-            Some(command) = self.control.recv() => self.command(command, id, mode, permission_mode, occupancy),
+            Some(command) = self.control.recv() => self.command(command, id, permission_mode, occupancy),
             else => {
                 if !idle {
                     self.stop.cancelled().await;
@@ -271,10 +290,13 @@ impl Inbox {
         &mut self,
         command: SessionCommand,
         id: SessionId,
-        mode: &SessionMode,
         permission_mode: PermissionMode,
         occupancy: Occupancy<'_>,
     ) {
+        let (name, extended) = match &occupancy {
+            Occupancy::Idle(_, mode) => (&mode.name, mode.extension.is_some()),
+            Occupancy::Busy(_, status) => (&status.name, status.has_extension),
+        };
         let full = self.settings.len() + self.updates.len() + self.compact.len()
             >= self.control.max_capacity();
         match command {
@@ -282,22 +304,22 @@ impl Inbox {
                 tx,
                 Ok(SessionStatus {
                     session_id: id,
-                    mode: mode.name.clone(),
+                    mode: name.clone(),
                     permission_mode,
                     tail: self.tail,
                     busy: match occupancy {
-                        Occupancy::Busy(_) => true,
-                        Occupancy::Idle(_) => false,
+                        Occupancy::Busy(..) => true,
+                        Occupancy::Idle(..) => false,
                     },
                 }),
             ),
             SessionCommand::Fork(request, tx) => self.fork = Some(Fork { request, tx }),
             SessionCommand::Rewind(request, tx) => match occupancy {
-                Occupancy::Busy(_) => reply(tx, Err(MailError::Busy)),
-                Occupancy::Idle(state) if self.pending(state) => {
+                Occupancy::Busy(..) => reply(tx, Err(MailError::Busy)),
+                Occupancy::Idle(state, _) if self.pending(state) => {
                     reply(tx, Err(MailError::PendingWork))
                 }
-                Occupancy::Idle(_) => self.settings.push_back(Setting::Rewind(request, tx)),
+                Occupancy::Idle(..) => self.settings.push_back(Setting::Rewind(request, tx)),
             },
             SessionCommand::Mode(
                 ModeRequest {
@@ -306,16 +328,16 @@ impl Inbox {
                 },
                 tx,
             ) => {
-                let status = if target == mode.name {
-                    Ok(mode.status(self.paused.as_ref()))
-                } else {
-                    Err(MailError::ModeChanged)
+                let status = match occupancy {
+                    _ if target != *name => Err(MailError::ModeChanged),
+                    Occupancy::Idle(_, mode) => Ok(mode.status(self.paused.as_ref())),
+                    Occupancy::Busy(_, status) => Ok(status.clone()),
                 };
                 reply(tx, status);
             }
             SessionCommand::Interrupt(tx) => match occupancy {
-                Occupancy::Idle(_) => reply(tx, Ok(Receipt::Idle)),
-                Occupancy::Busy(cancel) => {
+                Occupancy::Idle(..) => reply(tx, Ok(Receipt::Idle)),
+                Occupancy::Busy(cancel, _) => {
                     // 中断可能早于首次领取。归还的旧邮件保留到显式继续或新任务到达。
                     self.requested = false;
                     cancel.cancel();
@@ -323,7 +345,7 @@ impl Inbox {
                 }
             },
             SessionCommand::Continue(tx) => match occupancy {
-                Occupancy::Idle(state)
+                Occupancy::Idle(state, _)
                     if state.context.has_pending_history()
                         || !self.records.is_empty()
                         || state.prompts.pending().any(|(_, held)| !held)
@@ -332,8 +354,8 @@ impl Inbox {
                     self.requested = true;
                     reply(tx, Ok(Receipt::Queued));
                 }
-                Occupancy::Idle(_) => reply(tx, Err(MailError::NoPendingHistory)),
-                Occupancy::Busy(_) => reply(tx, Err(MailError::Busy)),
+                Occupancy::Idle(..) => reply(tx, Err(MailError::NoPendingHistory)),
+                Occupancy::Busy(..) => reply(tx, Err(MailError::Busy)),
             },
 
             command if full => command.reject(MailError::Full),
@@ -362,9 +384,9 @@ impl Inbox {
                     };
                     true
                 });
-                if !switching && request.target != mode.name {
+                if !switching && request.target != *name {
                     reply(tx, Err(MailError::ModeChanged));
-                } else if !switching && mode.extension.is_none() {
+                } else if !switching && !extended {
                     reply(tx, Err(MailError::NoExtension));
                 } else {
                     self.settings.push_back(Setting::Extension(request, tx));
@@ -390,15 +412,19 @@ impl Inbox {
                     continue;
                 }
                 Setting::Extension(request, tx) => {
-                    let result = config.mode.apply(
-                        request,
-                        &mut self.paused,
-                        session.id,
-                        &session.state.context,
-                    );
-                    if result.is_ok() {
-                        self.candidate = None;
-                    }
+                    let result = config
+                        .mode
+                        .apply(
+                            request,
+                            &mut self.paused,
+                            session.id,
+                            &session.state.context,
+                            (runtime.now)(),
+                        )
+                        .map(|(status, candidate)| {
+                            self.candidate = candidate;
+                            status
+                        });
                     reply(tx, result);
                     continue;
                 }
@@ -508,6 +534,7 @@ impl Inbox {
         session: &Session,
         config: &mut SessionConfig,
         done: &Completion,
+        now: Timestamp,
     ) {
         let Some(extension) = config.mode.extension.as_mut() else {
             return;
@@ -519,8 +546,14 @@ impl Inbox {
             admitted: &done.admitted,
             finished: &done.finished,
             cancelled: done.cancelled,
+            automatic: self.mode_prompt.is_some(),
+            paused: self.paused.is_some(),
+            now,
         };
         extension.on_result(input);
+        let paused = self.paused.is_none() && extension.paused();
+        let continue_without_answer =
+            done.finished.turn_count > 0 && extension.continue_without_answer();
         let rejected = self
             .mode_prompt
             .is_some_and(|id| !done.admitted.contains(&id));
@@ -528,7 +561,8 @@ impl Inbox {
         let stop = match &done.finished.outcome {
             _ if done.cancelled => ModeStop::Interrupted,
             _ if rejected => ModeStop::Rejected,
-            LoopOutcome::Natural(Some(_)) => {
+            _ if paused => ModeStop::Paused,
+            LoopOutcome::Natural(position) if position.is_some() || continue_without_answer => {
                 if self.stop.is_cancelled() || done.result.is_err() {
                     return;
                 }
@@ -544,28 +578,15 @@ impl Inbox {
                 let Some(extension) = config.mode.extension.as_ref() else {
                     return;
                 };
-                let suggestion = match extension.next_prompt(input) {
-                    Ok(Some(prompt)) => prompt,
-                    Ok(None) => return,
-                    Err(reason) => {
-                        self.paused = Some(ModeStop::Failed(reason));
+                match extension.next_prompt(input) {
+                    Ok(candidate) => {
+                        self.candidate = candidate;
                         return;
                     }
-                };
-                if valid(&suggestion)
-                    && !session.state.context.conversations().iter().any(|item| {
-                        let ConversationItem::User(user) = item else {
-                            return false;
-                        };
-                        user.prompt.id == suggestion.prompt.id
-                    })
-                {
-                    self.candidate = Some(suggestion);
-                    return;
+                    Err(reason) => ModeStop::Failed(reason),
                 }
-                ModeStop::Rejected
             }
-            LoopOutcome::Natural(None) => return,
+            LoopOutcome::Natural(_) => return,
             LoopOutcome::MaxTurnsReached => ModeStop::Limit,
             LoopOutcome::Interrupted(_) => ModeStop::Interrupted,
             LoopOutcome::Failed(failure) => ModeStop::Failed(failure.to_string()),

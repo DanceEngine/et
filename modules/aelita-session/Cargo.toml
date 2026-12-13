@@ -14,7 +14,10 @@ aelita-permission.workspace = true
 aelita-protocol-serialization.workspace = true
 aelita-sampler.workspace = true
 aelita-tool-executor.workspace = true
+aelita-tools.workspace = true
 aelita-types.workspace = true
+schemars.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
@@ -24,7 +27,6 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-aelita-tools.workspace = true
 dotenvy = "0.15.7"
 tokio = { workspace = true, features = ["time"] }
 
