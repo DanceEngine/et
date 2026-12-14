@@ -1,0 +1,18 @@
+本目录基于 SpaceXAI Grok Build 99628f24b8c96622dd4d6bca819b5cb2880ba827 的终端界面组件。
+Copyright 2023-2026 SpaceXAI
+Apache License, Version 2.0，见 LICENSE。
+
+原始位置均位于 crates/codegen。
+text       xai-grok-markdown、xai-grok-pager-render、xai-ratatui-textarea
+inline     xai-ratatui-inline
+textarea   xai-ratatui-textarea、xai-grok-pager-render/src/input
+markdown   xai-grok-markdown、xai-grok-markdown-core
+render     xai-grok-pager/src/scrollback/layout、xai-grok-pager/src/views、xai-grok-pager-render、xai-grok-pager-diff、xai-tty-utils
+
+render     xai-grok-pager/src/views/{dock,turn_status,context_bar,agent_status,goal_detail}
+           xai-grok-pager-render/src/{render/terminal_output,util,glyphs}
+src        xai-grok-pager/src/scrollback/blocks/{markdown_content,user,subagent,bg_task,session_event,tool/execute}
+           xai-grok-pager/src/views/{tasks_pane,prompt_widget} 的命令着色、输入框布局与交互适配
+
+Aelita 将上述代码改为独立的 Rust 工作区，调整终端、配色和渲染接口，去掉产品配置、私有工具和会话协议依赖。
+终端与编辑器的上游声明分别见 inline/NOTICE 和 textarea/NOTICE。

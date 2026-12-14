@@ -1,0 +1,20 @@
+[package]
+name = "aelita-tui-inline"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+aelita-tui-text.workspace = true
+tracing = "0.1.44"
+anstyle-parse = "1.0.0"
+crossterm.workspace = true
+ratatui.workspace = true
+unicode-segmentation.workspace = true
+
+[features]
+scrolling-regions = ["ratatui/scrolling-regions"]
+
+[lints]
+workspace = true

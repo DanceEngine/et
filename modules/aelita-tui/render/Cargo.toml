@@ -1,0 +1,22 @@
+[package]
+name = "aelita-tui-render"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+unicode-width.workspace = true
+vte = "0.15.0"
+aelita-tui-text.workspace = true
+aelita-tui-markdown.workspace = true
+ratatui.workspace = true
+anstyle.workspace = true
+textwrap.workspace = true
+unicode-segmentation.workspace = true
+tui-scrollbar.workspace = true
+regex.workspace = true
+similar = "2.7.0"
+
+[lints]
+workspace = true

@@ -1,0 +1,71 @@
+[workspace]
+members = ["protocol", "text", "textarea", "inline", "markdown", "render"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+aelita-tui-text = { path = "text" }
+aelita-tui-protocol = { path = "protocol" }
+aelita-tui-textarea = { path = "textarea" }
+aelita-tui-inline = { path = "inline" }
+aelita-tui-markdown = { path = "markdown" }
+aelita-tui-render = { path = "render" }
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29", "underline-color"] }
+crossterm = "0.29.0"
+anstyle = "1.0.14"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+textwrap = "0.16.4"
+unicode-segmentation = "1.13.3"
+unicode-width = "0.2.3"
+syntect = { version = "5.3.0", default-features = false, features = ["default-onig"] }
+tui-scrollbar = "0.2.8"
+regex = "1.13.1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+await_holding_lock = "deny"
+
+[package]
+name = "aelita-tui"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+aelita-tui-text.workspace = true
+tracing = "0.1.44"
+aelita-tui-protocol.workspace = true
+aelita-tui-textarea.workspace = true
+aelita-tui-inline.workspace = true
+aelita-tui-markdown.workspace = true
+aelita-tui-render.workspace = true
+ratatui.workspace = true
+crossterm = { workspace = true, features = ["event-stream", "bracketed-paste"] }
+thiserror.workspace = true
+futures-util = "0.3.34"
+tokio = { version = "1.54.1", features = ["sync", "macros", "rt", "time"] }
+
+[dev-dependencies]
+serde_json.workspace = true
+serde.workspace = true
+tempfile = "3.27.0"
+
+[lints]
+workspace = true
